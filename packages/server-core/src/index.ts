@@ -21,6 +21,8 @@ import { handleAuthRoute } from "./auth-routes.ts";
 import { adminMaintenanceRoutes } from "./admin-maintenance-routes.ts";
 import type { ServerMaintenance } from "./maintenance.ts";
 import { handleVaultRoute } from "./vault-routes.ts";
+import { JobCoordinator, handleJobRoute } from "./jobs.ts";
+export * from "./jobs.ts";
 
 export * from "./config.ts";
 export * from "./http.ts";
@@ -59,6 +61,7 @@ export function createServerHandler(dependencies: ServerDependencies): (request:
   if (config.webUi && (!dependencies.authentication || !dependencies.owner)) throw new TypeError("webUi requires authentication and owner operations");
   const browser = config.webUi ? new BrowserAdministration(config, dependencies.authentication!, dependencies.owner!, dependencies.clock ?? Date.now, dependencies.adminAssets) : null;
   const service = new ObjectService({ filesystem: dependencies.filesystem, catalog: dependencies.catalog, maximumObjectSize: config.maximumObjectSize, clock: dependencies.clock });
+  const jobs = new JobCoordinator(dependencies.clock);
   const revisionService = new RevisionService({ filesystem: dependencies.filesystem, revisions: dependencies.revisions, clock: dependencies.clock });
   const bootstrapService = dependencies.bootstrap ? new BootstrapService(dependencies.bootstrap, dependencies.filesystem, dependencies.passwordHasher ?? new Argon2idPasswordHasher(), dependencies.clock) : null;
   const maintenanceRoute = dependencies.authentication && dependencies.maintenance
@@ -129,6 +132,10 @@ export function createServerHandler(dependencies: ServerDependencies): (request:
         await bootstrapAuthorize(dependencies.authorizeBootstrap, request);
         if (!bootstrapService) throw new ApiError(503, "UNAVAILABLE", "Bootstrap service is unavailable");
         return handleObjectRoute(request, `/v1/objects/${bootstrapObject[1]}/${bootstrapObject[2]}`, bootstrapService.context(), service);
+      }
+      if (pathname === "/v1/jobs" || pathname.startsWith("/v1/jobs/")) {
+        const context = await authorizeRequest(dependencies, request);
+        return await handleJobRoute(request, pathname, context, jobs);
       }
       if (pathname === "/v1/objects" || pathname.startsWith("/v1/objects/")) {
         const context = await authorizeRequest(dependencies, request);
