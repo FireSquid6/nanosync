@@ -21,6 +21,17 @@ nanosync client sync --path "$HOME/Sync"
 nanosync client sync --watch --path "$HOME/Sync"
 ```
 
+## Vault jobs
+
+`nanosync job approve` approves the vault-root `nanosync-jobs.yaml` locally.
+Configuration uses `jobs: {group: [job, ...]}`; the old flat job array must be migrated.
+`nanosync job run --group <group>` claims that vault/group's runner lease in the foreground;
+other groups can run independently on other clients.
+`nanosync job trigger <name> --group <group>` works from any bound client, or use
+`--server ALIAS_OR_ID --vault UUID` without a local binding. File triggers support
+create/update/delete regexp matches; cron uses the runner's **local system time**.
+See [configuration, security, and delivery semantics](../../docs/jobs.md).
+
 ## Commands and selection
 
 - `server init`, `server run`: owner password initialization and foreground runtime. Run supports `--host`, `--port`, `--acknowledge-exposure`, `--web-ui`, `--external-origin`, and `--trusted-proxy` (exact peer IP).
