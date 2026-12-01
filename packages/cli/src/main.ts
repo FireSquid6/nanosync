@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 import { join } from 'node:path';
 import { hostname } from 'node:os';
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { Command, CommanderError, Option } from 'commander';
 import { parseDeviceId, parseVaultId } from '@nanosync/protocol';
 import { RemoteError } from '@nanosync/sync-core';
 import { api, baseUrl } from './client.ts';
-import { privateDirectory, secureCreate, secureRead } from './security.ts';
+import { privateDirectory, secureCreate, secureRead, secureReplace } from './security.ts';
+import { jobRequest, parseJobs, readJobs, runJobs } from './jobs.ts';
 import { runServer, initializeServerOwner, localAdminReport, withLocalOwner, localOwner } from './server.ts';
 import { SyncRunner } from './sync-runner.ts';
 import { connectRegisteredVault, discoverConnection, records, disconnectConnections, removeServerConnection, withConnectionRegistry } from './connections.ts';
@@ -261,6 +262,58 @@ async function execute(args: string[], presentation: CliOutput): Promise<number>
         }
       } finally { await runner.stop(); }
     });
+    const job = flags(program.command('job').description('Approve, run and trigger vault jobs'), ...clientFlags, ...common);
+    for (const action of ['approve', 'run', 'trigger'] as const) {
+      const command = flags(job.command(action === 'trigger' ? 'trigger <name>' : action), ...clientFlags, ...common, '--path <directory>');
+      if (action !== 'approve') flags(command, '--group <name>');
+      if (action === 'trigger') flags(command, '--server <alias-or-id>', '--vault <uuid>');
+      command.action(async (...args: any[]) => {
+        const command = args.at(-1) as Command;
+        const dir = privateDirectory(root(command));
+        const group = action === 'approve' ? '' : await need(command, 'group', 'Job group (--group)');
+        if (action === 'trigger' && (opts(command).vault || opts(command).server)) {
+          const info = await selectServer(command);
+          const vaultId = parseVaultId(await need(command, 'vault'));
+          await jobRequest({ baseUrl: info.baseUrl, token: info.token, vaultId, group }, 'trigger', { name: args[0] });
+          result = { group, triggered: args[0] };
+          return;
+        }
+        const binding = discoverConnection(dir, opts(command).path ?? process.cwd());
+        const info = storedServer(dir, binding.serverId);
+        const connection = { baseUrl: info.baseUrl, token: info.token, vaultId: binding.vaultId, group };
+        if (action === 'trigger') {
+          const name = args[0] as string;
+          await jobRequest(connection, 'trigger', { name });
+          result = { group, triggered: name };
+          return;
+        }
+        const approvals = privateDirectory(join(dir, 'job-approvals'));
+        const approval = join(approvals, `${binding.connectionId}.yaml`);
+        if (action === 'approve') {
+          const source = await readJobs(binding.root);
+          const jobs = parseJobs(source);
+          output().warning('Approving these commands grants code execution as your local user, including manual triggers from other authenticated clients.');
+          output().info(source);
+          if (!opts(command).yes && !await acknowledge('Approve this exact job configuration?', canPrompt(command))) {
+            throw new CliError('CANCELLED', 'approval cancelled');
+          }
+          if (existsSync(approval)) secureReplace(approval, source);
+          else secureCreate(approval, source);
+          result = { approved: Object.fromEntries(Object.entries(jobs)
+            .map(([group, list]) => [group, list.map(job => job.name)])) };
+          return;
+        }
+        if (!existsSync(approval)) throw new CliError('INPUT_REQUIRED', 'Review nanosync-jobs.yaml and run nanosync job approve first');
+        const approved = secureRead(approval, 65_536).toString('utf8');
+        const controller = new AbortController(), stop = () => controller.abort();
+        process.once('SIGINT', stop); process.once('SIGTERM', stop);
+        try {
+          await runJobs({ ...connection, root: binding.root, approved, signal: controller.signal,
+            json: presentation.json, report: message => output().info(message) });
+          result = { stopped: true };
+        } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+      });
+    }
     function configureHelp(command: Command) {
       if (command.commands.length) {
         command.addHelpCommand(true);

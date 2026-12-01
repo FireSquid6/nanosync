@@ -36,6 +36,7 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 - [Version 1 formats and protocol contract](formats.md)
 - [Version 1 threat model](threat-model.md)
 - [Clients and operations](clients-and-operations.md)
+- [Vault jobs: configuration, local-time cron, runner ownership](jobs.md)
 - [Native Android client](mobile.md)
 - [Android implementation and acceptance](android-implementation.md)
 - [Decisions and open questions](decisions.md)
