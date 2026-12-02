@@ -5,6 +5,8 @@
         <item name="android:colorBackground">@color/fg_bg</item>
         <item name="android:windowBackground">@color/fg_bg</item>
         <item name="android:colorForeground">@color/fg_text</item>
+        <item name="android:textColorPrimaryDisableOnly">@color/fg_text</item>
+        <item name="android:textColorAlertDialogListItem">@color/fg_text</item>
         <item name="android:textColorPrimary">@color/fg_text</item>
         <item name="android:textColorSecondary">@color/fg_muted</item>
         <item name="android:textColorHint">@color/fg_muted</item>

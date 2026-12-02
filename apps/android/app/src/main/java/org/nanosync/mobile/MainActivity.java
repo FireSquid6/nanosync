@@ -653,7 +653,6 @@ public final class MainActivity extends Activity {
             view.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
             view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
             view.setSaveEnabled(false);
-            view.setLongClickable(false);
         }
         LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
         spacing.setMargins(0, dp(6), 0, dp(10));
