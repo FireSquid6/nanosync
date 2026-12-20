@@ -93,6 +93,10 @@ Server-local creation transiently handles plaintext key material (an intentional
 
 Deletion immediately tombstones a vault; cleanup may still be pending. It destroys history, encrypted objects and wraps, regardless of offline clients' unsynced work. Recovery secrets cannot replace a server backup. Server backup must capture metadata and objects consistently while stopped. Runtime defaults to loopback; remote access needs external TLS and explicit exposure acknowledgement. Browser administration is opt-in with `server run --web-ui`; configure `--external-origin` to advertise a trustworthy link. Never run multiple serving runtimes against one server directory; stop the runtime for offline storage maintenance/provisioning. See [operations](../../docs/clients-and-operations.md) and [security](../../docs/security.md).
 
+### Syncing an existing directory
+
+First sync combines local and remote directories at the same path. Identical files at the same path (including executable permission) share the remote identity rather than becoming conflict copies. Local-only and remote-only files are retained; different files at the same path are preserved under separate conflict names. This also applies to independently added matching paths on established clients. Existing conflict copies are not automatically cleaned up.
+
 ### Local ignore file
 
 For the user-facing guide and examples, see [Ignore rules](../../apps/site/content/docs/ignore-rules.md). The detailed semantics below are retained as a CLI reference.

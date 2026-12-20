@@ -312,6 +312,33 @@ test("fresh client merges pre-existing local files with remote history", async (
   finally { local.close(); }
 });
 
+test("fresh client adopts matching nested files and only conflicts on different files", async () => {
+  const e = await fixture();
+  for (const directory of [e.firstFiles, e.secondFiles]) {
+    mkdirSync(join(directory, "folder", "nested"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(directory, "folder", "nested", "same"), "matching contents", { mode: 0o600 });
+  }
+  writeFileSync(join(e.firstFiles, "folder", "different"), "remote version", { mode: 0o600 });
+  writeFileSync(join(e.secondFiles, "folder", "different"), "local version", { mode: 0o600 });
+  writeFileSync(join(e.secondFiles, "folder", "local-only"), "keep", { mode: 0o600 });
+  const a = start(e.a), b = start(e.b);
+  await a.syncOnce();
+  await b.syncOnce();
+  await a.syncOnce();
+  for (const directory of [e.firstFiles, e.secondFiles]) {
+    expect(readdirSync(directory).filter(name => name !== ".nanosync")).toEqual(["folder"]);
+    expect(readdirSync(join(directory, "folder", "nested"))).toEqual(["same"]);
+    expect(readFileSync(join(directory, "folder", "nested", "same"), "utf8")).toBe("matching contents");
+    const names = readdirSync(join(directory, "folder")).filter(name => name !== "nested");
+    expect(names.map(name => readFileSync(join(directory, "folder", name), "utf8")).sort())
+      .toEqual(["keep", "local version", "remote version"]);
+  }
+  const before = readdirSync(join(e.secondFiles, "folder"));
+  expect(before.filter(name => name.includes("conflict"))).toHaveLength(1);
+  await b.syncOnce();
+  expect(readdirSync(join(e.secondFiles, "folder"))).toEqual(before);
+});
+
 test("one-shot stale-head sync retains both concurrent edits and retries frozen accepted proposals", async () => {
   const e = await fixture();
   const a = start(e.a), b = start(e.b);

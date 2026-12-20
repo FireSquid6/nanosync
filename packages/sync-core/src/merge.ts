@@ -1,5 +1,6 @@
 import { parseDeviceId, parseRevisionId } from "@nanosync/protocol";
 import { encodeManifest, parseManifest, type ManifestEntry, type ManifestV1 } from "./manifest.ts";
+import { manifestPaths } from "./history.ts";
 
 export interface MergeConflict {
   kind: "content" | "delete-edit" | "location" | "name" | "directory-delete";
@@ -54,6 +55,24 @@ export async function mergeManifests(baseInput: unknown, localInput: unknown, re
       !local.parents.includes(base.revisionId) || !remote.parents.includes(base.revisionId) ||
       new Set([base.revisionId, local.revisionId, remote.revisionId, revisionId]).size !== 4) throw new Error("merge ancestry or vault mismatch");
   const b = byId(base), l = byId(local), r = byId(remote);
+  // Independent imports share directories and identical files, not just names.
+  const remotePaths = manifestPaths(remote), aliases = new Map<string, string>();
+  const localPaths = [...manifestPaths(local)].sort(([left], [right]) => left.length - right.length);
+  for (const [path, entry] of localPaths) {
+    const other = remotePaths.get(path);
+    if (!other || entry.parentId === null || b.has(entry.id) || b.has(other.id) ||
+        r.has(entry.id) || l.has(other.id) || entry.kind === "tombstone" ||
+        entry.kind !== other.kind || !same(content(entry), content(other)) ||
+        !same(entry.conflict, other.conflict) ||
+        (aliases.get(entry.parentId) ?? entry.parentId) !== other.parentId) continue;
+    aliases.set(entry.id, other.id);
+  }
+  for (const entry of local.entries) {
+    l.delete(entry.id);
+    const normalized = { ...entry, id: aliases.get(entry.id) ?? entry.id,
+      parentId: entry.parentId === null ? null : aliases.get(entry.parentId) ?? entry.parentId };
+    l.set(normalized.id, normalized);
+  }
   for (const branch of [l, r]) for (const [id, previous] of b) {
     const current = branch.get(id);
     // Tombstones cannot carry lineage in the v1 manifest format. Deleting a

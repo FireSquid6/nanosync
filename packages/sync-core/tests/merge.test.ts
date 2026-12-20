@@ -14,6 +14,45 @@ const merge = (b: ManifestV1, l: ManifestV1, r: ManifestV1) => mergeManifests(b,
 const edit = (e: ManifestEntry, n: number): ManifestEntry => ({ ...e, size: 1, chunks: [{ objectId: n.toString(16).padStart(64, "0"), length: 1 }], sha256: n.toString(16).padStart(64, "0"), executable: !!(n % 2) });
 const find = (entries: ManifestEntry[], entryId: string) => entries.find(e => e.id === entryId)!;
 
+test("independent imports combine nested directories and identical files using remote identities", async () => {
+  const b = base(); b.entries = [root];
+  const folder: ManifestEntry = { id: id(20), parentId: rootId, name: "folder", kind: "directory" };
+  const nested: ManifestEntry = { id: id(21), parentId: folder.id, name: "nested", kind: "directory" };
+  const imported = { ...file, parentId: nested.id };
+  const remoteFolder = { ...folder, id: id(22) };
+  const remoteNested = { ...nested, id: id(23), parentId: remoteFolder.id };
+  const remoteFile = { ...imported, id: id(24), parentId: remoteNested.id };
+  const localOnly = { ...file, id: id(25), parentId: nested.id, name: "local-only" };
+  const remoteOnly = { ...file, id: id(26), parentId: remoteNested.id, name: "remote-only" };
+  const result = await merge(b, side(b, 6, 7, [root, imported, nested, folder, localOnly]),
+    side(b, 8, 9, [root, remoteFolder, remoteNested, remoteFile, remoteOnly]));
+  expect(result.conflicts).toEqual([]);
+  expect(result.manifest.entries).toHaveLength(6);
+  expect(find(result.manifest.entries, remoteFile.id)).toEqual(remoteFile);
+  expect(find(result.manifest.entries, localOnly.id).parentId).toBe(remoteNested.id);
+});
+
+test("identical existing identities still conflict when moved to the same path", async () => {
+  const b = base(), other = { ...file, id: id(20), name: "other" };
+  b.entries.push(other);
+  const result = await merge(b, side(b, 6, 7, [root, { ...file, name: "shared" }, other]),
+    side(b, 8, 9, [root, file, { ...other, name: "shared" }]));
+  expect(result.conflicts.map(conflict => conflict.kind)).toContain("name");
+  expect(result.manifest.entries.filter(entry => entry.kind === "file")).toHaveLength(2);
+});
+
+test("independent imports still conflict on different content, permissions, kinds or lineage", async () => {
+  const b = base(); b.entries = [root];
+  for (const different of [edit(file, 2), { ...file, executable: true },
+    { id: file.id, parentId: rootId, name: file.name, kind: "directory" } as ManifestEntry,
+    { ...file, conflict: { sourceEntryId: id(30), sourceRevisionId: id(31) } }]) {
+    const result = await merge(b, side(b, 6, 7, [root, file]),
+      side(b, 8, 9, [root, { ...different, id: id(20) }]));
+    expect(result.conflicts.map(conflict => conflict.kind)).toContain("name");
+    expect(result.manifest.entries.filter(entry => entry.parentId === rootId)).toHaveLength(2);
+  }
+});
+
 test("offline concurrent edits preserve remote identity, local content and deterministic conflict lineage", async () => {
   const b = base(), l = side(b, 6, 7, [root, edit(file, 1)]), r = side(b, 8, 9, [root, edit(file, 2)]);
   const first = await merge(b, l, r), second = await merge(b, l, r);
