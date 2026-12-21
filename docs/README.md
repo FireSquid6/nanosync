@@ -15,14 +15,15 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 - Keep file contents and manifests encrypted from the server.
 - Preserve file history, moves, renames, conflicts, and deletions.
 - Resume interrupted transfers at completed fixed-size chunk boundaries.
-- Provide ordinary Linux folders and complete non-ignored offline Android shared folders; iOS remains deferred.
+- Provide ordinary Linux folders and complete non-ignored offline replicas on Android and iOS.
 - Remain straightforward to self-host as a single server binary.
 
 ## Version 1 scope
 
 - One owner and multiple encrypted vaults per server; server-wide device enrollment, per-vault recovery keys.
 - Portable sync core and Linux filesystem/local-state libraries, with foreground one-shot and continuous CLI sync commands. Users choose how to launch continuous sync at startup; no background service or local IPC is shipped.
-- Native Android 12+ multi-server dashboard and shared-folder synchronization, with explicit background controls; see [mobile architecture](mobile.md) and [verification tracking](android-implementation.md). iOS remains deferred.
+- Native Android 12+ multi-server dashboard and shared-folder synchronization, with explicit background controls; see [mobile architecture](mobile.md) and [verification tracking](android-implementation.md).
+- Native [iOS dashboard](../apps/ios/README.md) with Files integration and simulator interoperability checks. Device acceptance remains open.
 - Local server storage behind an abstract `Filesystem` interface.
 - Password authentication, device approval, and recovery-key-based vault access.
 - Operator-managed network security through a reverse proxy or VPN.
@@ -39,6 +40,7 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 - [Vault jobs: configuration, local-time cron, runner ownership](jobs.md)
 - [Native Android client](mobile.md)
 - [Android implementation and acceptance](android-implementation.md)
+- [iOS implementation and acceptance](ios-implementation.md)
 - [Decisions and open questions](decisions.md)
 
 ## Terminology

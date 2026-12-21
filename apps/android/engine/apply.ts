@@ -25,6 +25,11 @@ export class Applier {
   async apply(manifest: ManifestV1, sequence: number, key: Uint8Array) {
     this.bridge.progress("preparing", "Preparing downloads and checking available storage…");
     await this.scanner.refresh();
+    if (this.bridge.host.validatePaths) {
+      const existing = (this.scanner.snapshot() as Metadata[]).map(item => item.path);
+      const incoming = [...manifestPaths(manifest)].filter(([, entry]) => entry.kind !== "tombstone").map(([path]) => path);
+      this.bridge.host.validatePaths([...existing, ...incoming]);
+    }
     let intent = this.journal.state.applies.find(i => i.revision === manifest.revisionId);
     if (this.journal.state.applies.length && !intent) throw new Error("different apply already pending");
     if (!intent) {

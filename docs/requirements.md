@@ -105,7 +105,7 @@ Provide CLI commands for owner-password initialization/runtime, server-wide enro
 - Multiple users on one server (multiple independent vaults for one owner are supported).
 - Shared folders or access-control lists.
 - Peer-to-peer synchronization.
-- macOS, Windows, or iOS clients.
+- macOS and Windows clients. The [iOS client](ios-implementation.md) is a separate simulator-tested build, not a version 1 release gate.
 - Transparent Linux placeholders.
 - Server-side search, previews, thumbnails, or indexing.
 - Application-aware document merging.

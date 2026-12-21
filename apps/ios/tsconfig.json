@@ -1,0 +1,4 @@
+{
+  "extends": "../android/engine/tsconfig.tests.json",
+  "include": ["engine.ts", "simulator.ts", "../android/engine/polyfills.d.ts"]
+}

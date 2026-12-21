@@ -1,5 +1,6 @@
 import { randomUUID } from "./compatibility.ts";
 export interface NativeHost {
+  validatePaths?(paths: string[]): void;
   sync(method: string, json: string): string;
   request(method: string, json: string, id: string): void;
   event(json: string): void;

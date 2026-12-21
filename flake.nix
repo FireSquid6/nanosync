@@ -75,6 +75,9 @@
           includeEmulator = false;
         };
       };
+      devShells.aarch64-darwin.default = nixpkgs.legacyPackages.aarch64-darwin.mkShellNoCC {
+        packages = with nixpkgs.legacyPackages.aarch64-darwin; [ bun openssl ];
+      };
       packages.${system} = {
         inherit nanosync;
         default = nanosync;

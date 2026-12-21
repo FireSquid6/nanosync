@@ -1,0 +1,57 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 77;
+ objects = {
+  A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000002; developmentRegion = en; knownRegions = (en, Base); mainGroup = A00000000000000000000003; productRefGroup = A00000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000005, B00000000000000000000001); };
+  A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000006, A0000000000000000000000C); defaultConfigurationName = Release; };
+  A00000000000000000000003 = {isa = PBXGroup; children = (A0000000000000000000000B, B00000000000000000000002, A0000000000000000000000E, A00000000000000000000004); sourceTree = "<group>"; };
+  A00000000000000000000004 = {isa = PBXGroup; children = (A00000000000000000000014, B00000000000000000000003); name = Products; sourceTree = "<group>"; };
+  B00000000000000000000001 = {
+    isa = PBXNativeTarget; name = DashboardTests; productName = DashboardTests;
+    buildConfigurationList = B00000000000000000000004;
+    buildPhases = (B00000000000000000000005); dependencies = (B00000000000000000000006);
+    fileSystemSynchronizedGroups = (B00000000000000000000002);
+    productReference = B00000000000000000000003;
+    productType = "com.apple.product-type.bundle.ui-testing";
+  };
+  B00000000000000000000002 = {isa = PBXFileSystemSynchronizedRootGroup; path = DashboardTests; sourceTree = "<group>"; };
+  B00000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = DashboardTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+  B00000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000007, B00000000000000000000008); defaultConfigurationName = Release; };
+  B00000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  B00000000000000000000006 = {isa = PBXTargetDependency; target = A00000000000000000000005; };
+  B00000000000000000000007 = {isa = XCBuildConfiguration; baseConfigurationReference = B00000000000000000000009; buildSettings = {}; name = Debug; };
+  B00000000000000000000008 = {isa = XCBuildConfiguration; baseConfigurationReference = B00000000000000000000009; buildSettings = {}; name = Release; };
+  B00000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Tests.xcconfig; sourceTree = "<group>"; };
+  A00000000000000000000005 = {
+    isa = PBXNativeTarget;
+    buildConfigurationList = A00000000000000000000007;
+    buildPhases = (A00000000000000000000008, A0000000000000000000000F, A00000000000000000000009);
+    buildRules = (); dependencies = ();
+    fileSystemSynchronizedGroups = (A0000000000000000000000B);
+    name = Nanosync; productName = Nanosync; productReference = A00000000000000000000014;
+    productType = "com.apple.product-type.application";
+  };
+  A00000000000000000000006 = {isa = XCBuildConfiguration; buildSettings = { SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+  A0000000000000000000000C = {isa = XCBuildConfiguration; buildSettings = { SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+  A00000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (A0000000000000000000000A, A0000000000000000000000D); defaultConfigurationName = Release; };
+  A00000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  A0000000000000000000000F = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+  A00000000000000000000009 = {
+    isa = PBXShellScriptBuildPhase;
+    alwaysOutOfDate = 1; buildActionMask = 2147483647; files = ();
+    name = "Bundle sync engine";
+    outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Engine/engine.js", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Engine/engine.html", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/THIRD_PARTY_NOTICES.md");
+    runOnlyForDeploymentPostprocessing = 0;
+    shellPath = /bin/bash;
+    shellScript = "set -euo pipefail\nassets=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$assets/Engine\"\n\"${NANOSYNC_BUN:-bun}\" build engine.ts --target=browser --format=iife --outfile=\"$assets/Engine/engine.js\"\ncp ../android/engine/engine.html \"$assets/Engine/\"\ncp ../android/THIRD_PARTY_NOTICES.md \"$assets/\"\n";
+  };
+  A0000000000000000000000A = {isa = XCBuildConfiguration; baseConfigurationReference = A0000000000000000000000E; buildSettings = {}; name = Debug; };
+  A0000000000000000000000D = {isa = XCBuildConfiguration; baseConfigurationReference = A0000000000000000000000E; buildSettings = {}; name = Release; };
+  A0000000000000000000000E = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+  A0000000000000000000000B = {isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+  A00000000000000000000014 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Nanosync.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ };
+ rootObject = A00000000000000000000001;
+}

@@ -28,7 +28,7 @@
 | Android product | Native Android 12+ sync dashboard; multiple servers/vaults, existing-vault connections only |
 | Android execution | Explicit per-vault background enable/pause, one-shot manual reconciliation, best-effort foreground execution and reboot/unlock recovery with honest restricted status |
 | Android network policy | Global mobile-data default plus per-vault inherit/allow/Wi-Fi-only; global HTTP developer opt-in without disabling HTTPS certificate validation |
-| iOS local model | Complete offline vault in app-owned durable storage |
+| iOS local model | Complete non-ignored replica in a Files-visible folder; app-owned by default, with an experimental local folder picker. Swift owns file access, Keychain, URLSession and scheduling. |
 | History trigger | Debounced completed filesystem changes |
 | Retention | All for 3 days, daily through 30 days, monthly through one year, then current state |
 | Server durability | Validate checksums; operator manages backups |
@@ -104,7 +104,7 @@ These should not constrain version 1 unless a chosen data format would make them
 - Multiple users and folder sharing.
 - S3-compatible object storage.
 - Windows and macOS clients.
-- iOS client.
+- iOS File Provider extension and on-demand downloads.
 - Peer-assisted transfer.
 - Search over client-generated encrypted indexes.
 - Key rotation and cryptographic device removal.

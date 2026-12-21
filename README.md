@@ -35,7 +35,7 @@ To run the Linux CLI and server from source, see [packages/cli/README.md](packag
 The native Android 12+ dashboard connects existing vaults to shared local folders,
 with manual and opt-in background synchronization. See
 [apps/android/README.md](apps/android/README.md) for the pinned Nix toolchain,
-APK builds, enrollment, permissions, and emulator/device verification. There is no iOS app or build.
+APK builds, enrollment, permissions, and emulator/device verification.
 
 ```sh
 nix develop .#android-build
@@ -44,6 +44,10 @@ gradle -p apps/android :app:assembleDebug :app:assembleDebugAndroidTest :app:lin
 ```
 
 The planned release artifacts are `nanosync-android-debug.apk` and its `.sha256`: a **debug-signed validation build, not a production release**. Production signing keys are absent; production signing must remain fail-closed. The release build/lint gate does not run emulator or physical-device runtime checks. No release assets are published yet; build locally for now. The CLI installer installs only the CLI, never the APK.
+
+## iOS
+
+The [SwiftUI client](apps/ios/README.md) connects existing vaults to Files-visible folders. Build it from source with Xcode and Bun. Simulator sync is tested; signed device installation, external editors and real background scheduling still need hardware validation. There is no published iOS build.
 
 ## Owner and client quick start
 
