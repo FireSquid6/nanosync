@@ -360,11 +360,30 @@ export class LinuxScanner {
     });
     this.contentCache = nextCache;
     const scanner = this;
-    return { manifest, suppressed, commit: () => {
+    function checkSnapshot() {
       const current = scanner.snapshot();
       if (scanner.rules().signature !== rules.signature) throw new Error(".nanosyncignore changed before scan commit");
       if (current.length !== files.length || current.some((file, i) => file.path !== files[i]!.path || !same(file.stat, files[i]!.stat)))
         throw new Error("local tree changed before scan commit");
+    }
+    return { manifest, suppressed, commitAcceptedBaseline: () => {
+      if (identityHints?.revisionId !== revision) throw new Error("missing accepted scan baseline");
+      checkSnapshot();
+      // Only the authenticated proposal describes the baseline. Current inode hints
+      // can still identify its entries, but newer fingerprints belong to the next scan.
+      const baseline: Entry[] = [];
+      for (const [path, entry] of hints) {
+        const previous = localPath.get(path);
+        if (previous?.id === entry.id && (previous.hydration === "evicted" || ignoredLocalIds.has(entry.id)))
+          baseline.push(previous);
+        else baseline.push({ id: entry.id, path, kind: entry.kind, fingerprint: entry.sha256 ?? null,
+          executable: entry.kind === "file" ? (entry.executable ? 1 : 0) : null, hydration: "downloaded", revision });
+      }
+      const ids = new Set(baseline.map(entry => entry.id));
+      for (const local of localEntries) if (ignoredLocalIds.has(local.id) && !ids.has(local.id)) baseline.push(local);
+      scanner.local.recordScan(baseline, identities.filter(item => ids.has(item.entryId)));
+    }, commit: () => {
+      checkSnapshot();
       scanner.local.enqueueOperation(operationId, "scan");
       scanner.local.recordScan(updates, identities);
       scanner.local.clearIgnored(files.filter(f => f.path).map(f => assigned.get(f.path)!));

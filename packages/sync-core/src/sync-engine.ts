@@ -38,6 +38,8 @@ export interface ScanPlan {
   chunks(knownObjectIds?: ReadonlySet<string>): AsyncGenerator<EncryptedObject>;
   /** Commit only after acceptance or under a durable reconciliation intent. */
   commit(): void | Promise<void>;
+  /** Record the accepted local inventory, not the newer tree found during replay. */
+  commitAcceptedBaseline?(): void | Promise<void>;
   suppressed: string[];
 }
 export interface SyncScanner {
@@ -194,10 +196,10 @@ export class SyncEngine {
     return { stale: await this.verified(response.currentRevisionId), local };
   }
 
-  private async finishLocal(plan: ScanPlan, verified: Verified) {
+  private async finishLocal(plan: Pick<ScanPlan, "commit"> | null, verified: Verified) {
     const head = this.local.head("accepted");
     if (head.revisionId !== verified.manifest.revisionId || head.sequence !== verified.sequence) throw new Error("local revision was not accepted");
-    await plan.commit();
+    await plan?.commit();
     this.local.recordHead("applied", head);
     if (this.local.proposal()?.state === "accepted") this.local.clearProposal();
   }
@@ -357,9 +359,19 @@ export class SyncEngine {
     if (proposed && !stale && this.local.proposal()?.state === "accepted" && base) {
       // On a lost response the scan plan is reconstructed against the old applied
       // tree; never treat a remote merge as a local-only revision.
-      const scan = await this.scanner.plan(base.manifest, proposed.manifest.revisionId, this.device, this.key, proposed.manifest);
-      if (sameTree(scan.manifest, proposed.manifest)) await this.finishLocal(scan, proposed);
-      else {
+      const { manifest } = proposed;
+      const root = manifest.entries.find(entry => entry.parentId === null)!;
+      if (this.local.entry(root.id)?.revision === manifest.revisionId) {
+        // Inventory commit survived a crash before applied-head/proposal cleanup.
+        await this.finishLocal(null, proposed);
+        return this.run();
+      }
+      const scan = await this.scanner.plan(base.manifest, manifest.revisionId, this.device, this.key, manifest);
+      if (sameTree(scan.manifest, manifest)) await this.finishLocal(scan, proposed);
+      else if (manifest.creatingDeviceId === this.device && manifest.parents.length === 1 &&
+          manifest.parents[0] === applied.revisionId && scan.commitAcceptedBaseline) {
+        await this.finishLocal({ commit: scan.commitAcceptedBaseline }, proposed);
+      } else {
         // A merge revision includes remote entries. Identify the authenticated
         // local branch whose tree is still on disk before any destructive apply.
         let branch: Verified | null = proposed;
@@ -369,6 +381,7 @@ export class SyncEngine {
           branch = null;
           for (const candidate of parents) {
             if (candidate.manifest.vaultId !== this.vault) throw new Error("foreign merge parent");
+            if (candidate.manifest.revisionId === applied.revisionId) continue;
             const candidateScan = await this.scanner.plan(base.manifest, candidate.manifest.revisionId, this.device, this.key, candidate.manifest);
             if (sameTree(candidateScan.manifest, candidate.manifest)) { await candidateScan.commit(); matched = true; break; }
             if (candidate.sequence === null && candidate.manifest.creatingDeviceId === this.device) branch = candidate;

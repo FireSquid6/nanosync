@@ -779,6 +779,36 @@ async function syncPortable(options: SyncOptions, prepare?: (local: ClientLocal)
   } finally { local.close(); }
 }
 
+test("retry preserves edits made after acceptance but before scan commit", async () => {
+  const e = await fixture();
+  const base = await syncPortable(e.a);
+  const file = join(e.firstFiles, "note");
+  writeFileSync(file, "accepted", { mode: 0o600 });
+  const transport: NonNullable<SyncOptions["fetch"]> = async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const response = await fetch(request);
+    if (new URL(request.url).pathname === "/v1/head/advance" && (await response.clone().json()).status === "accepted")
+      writeFileSync(file, "newer local edit");
+    return response;
+  };
+  await expect(syncPortable({ ...e.a, fetch: transport })).rejects.toThrow("local tree changed before scan commit");
+  const accepted = await syncPortable(e.b);
+  expect(readFileSync(join(e.secondFiles, "note"), "utf8")).toBe("accepted");
+  const recovered = await syncPortable(e.a, local => {
+    expect(local.proposal()?.state).toBe("accepted");
+    expect(local.head("accepted")).toEqual(accepted);
+    expect(local.head("applied")).toEqual(base);
+    expect(local.head("observed")).toEqual(base);
+  });
+  expect(recovered.sequence).toBe(accepted.sequence + 1);
+  const remote = new HttpRemote({ baseUrl: e.url, token: e.a.token, fetch });
+  expect((await remote.manifest(recovered.revisionId!, e.a.masterKey)).manifest.parents).toEqual([accepted.revisionId]);
+  expect(await syncPortable(e.a)).toEqual(recovered);
+  expect(readFileSync(file, "utf8")).toBe("newer local edit");
+  expect(await syncPortable(e.b)).toEqual(recovered);
+  expect(readFileSync(join(e.secondFiles, "note"), "utf8")).toBe("newer local edit");
+});
+
 test("portable adapters recover a persisted interrupted apply before scanning", async () => {
   const e = await fixture();
   writeFileSync(join(e.firstFiles, "remote"), "durable remote bytes", { mode: 0o600 });
