@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_title">Pinned vault</string>
+    <string name="widget_description">Last recorded sync status for the vault you pin in Nanosync.</string>
+    <string name="widget_brand">↻ Nanosync</string>
+    <string name="widget_not_pinned">No vault pinned</string>
+    <string name="widget_pin_hint">Pin a vault in Nanosync.</string>
+    <string name="widget_last_success">Last success: %1$s</string>
+</resources>

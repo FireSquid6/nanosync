@@ -57,85 +57,70 @@ struct NanosyncApp: App {
 }
 
 struct Dashboard: View {
-    @Bindable var client: Client
-    @Environment(\.colorScheme) private var scheme
+    private enum Destination: Hashable {
+        case settings
+        case vault(UUID)
+    }
+
+    let client: Client
+    @State private var path: [Destination] = []
     @State private var adding = false
     @State private var selecting: Server?
     @State private var removing: UUID?
-    @State private var confirmHTTP = false
-    @State private var collapsed = Set<UUID>()
 
     var body: some View {
-        NavigationStack {
-            List {
-                if client.settings.servers.isEmpty {
-                    Section("Get started") {
-                        Text(
-                            "Add your server, approve this device, then connect an existing vault. Keep your recovery key outside this app."
-                        )
+        NavigationStack(path: $path) {
+            Group {
+                if client.settings.servers.isEmpty && !client.unavailable {
+                    ContentUnavailableView {
+                        Label("No Servers", systemImage: "server.rack")
+                    } description: {
+                        Text("Add your server, approve this device, then connect an existing vault. Keep your recovery key outside this app.")
+                    } actions: {
+                        Button("Add server") { adding = true }
+                            .buttonStyle(.borderedProminent)
                     }
-                }
-                ForEach(client.settings.servers) { server in
-                    Section {
-                        DisclosureGroup(
-                            isExpanded: Binding(
-                                get: { !collapsed.contains(server.id) },
-                                set: { open in
-                                    if open { collapsed.remove(server.id) } else { collapsed.insert(server.id) }
-                                })
-                        ) {
-                            if server.status == "approved" {
-                                ForEach(client.settings.vaults.filter { $0.serverID == server.id }) { vault in
-                                    VaultPanel(client: client, vault: vault) { removing = vault.id }
-                                }
-                                Button("Connect existing vault") { selecting = server }
-                            } else if server.status == "pending" {
-                                Text("Compare this code before approving on your server:")
-                                Text(server.code).textSelection(.enabled).font(.callout.monospaced())
-                                Button("Check approval / resume") { client.perform { try await client.resume(server) } }
-                            } else {
-                                Text("Remove this server and enroll again.")
-                            }
-                            Button("Remove server", role: .destructive) { removing = server.id }
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(server.origin).font(.headline.monospaced())
-                                Text("\(server.deviceName) · \(server.status)").font(.caption)
-                            }
+                } else {
+                    List {
+                        if client.unavailable {
+                            Label("Configuration unavailable", systemImage: "exclamationmark.triangle")
+                        }
+                        if client.busy && !adding && selecting == nil {
+                            ProgressView("Working…")
+                        }
+                        ForEach(client.settings.servers) { server in
+                            serverSection(server)
                         }
                     }
+                    .listStyle(.insetGrouped)
                 }
-                Button("Add server", systemImage: "plus") { adding = true }
-                Section("Settings") {
-                    Toggle(
-                        "Allow cellular by default",
-                        isOn: Binding(
-                            get: { client.settings.cellular == true },
-                            set: { value in client.configure { $0.cellular = value } }))
-                    Toggle(
-                        "Allow insecure local HTTP",
-                        isOn: Binding(
-                            get: { client.settings.allowHTTP },
-                            set: { value in
-                                if value { confirmHTTP = true } else { client.configure { $0.allowHTTP = false } }
-                            }))
-                    if let status = client.scheduling {
-                        Text(status).font(.caption)
-                    } else if client.settings.vaults.contains(where: { $0.background }) {
-                        Text("Background enabled. iOS may defer sync until the app reopens.").font(.caption)
+            }
+            .navigationTitle("Nanosync")
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink(value: Destination.settings) {
+                        Label("Settings", systemImage: "gearshape")
+                            .labelStyle(.iconOnly)
                     }
-                    Text(
-                        "Files are stored unencrypted in your chosen folder. Deleting Nanosync removes its On My iPhone folders. Back up unsynced edits first."
-                    ).font(.footnote)
+                    if !client.settings.servers.isEmpty {
+                        Button("Add server", systemImage: "plus") { adding = true }
+                            .labelStyle(.iconOnly)
+                    }
                 }
             }
             .disabled(client.busy || client.unavailable)
-            .overlay { if client.busy { ProgressView().padding().background(.regularMaterial) } }
-            .scrollContentBackground(.hidden)
-            .background(
-                scheme == .dark ? Color(red: 0.16, green: 0.16, blue: 0.16) : Color(red: 0.98, green: 0.94, blue: 0.79)
-            )
-            .navigationTitle("Nanosync")
+            .navigationDestination(for: Destination.self) { destination in
+                switch destination {
+                case .settings:
+                    AppSettings(client: client)
+                case .vault(let id):
+                    if let vault = client.settings.vaults.first(where: { $0.id == id }) {
+                        VaultDetail(client: client, vault: vault) { removing = id }
+                    } else {
+                        ContentUnavailableView("Vault not connected", systemImage: "folder.badge.questionmark")
+                    }
+                }
+            }
             .sheet(isPresented: $adding) { ConnectionForm(client: client, server: nil) }
             .sheet(item: $selecting) { ConnectionForm(client: client, server: $0) }
             .alert("Use cellular data?", isPresented: .constant(client.settings.cellular == nil && !client.unavailable)) {
@@ -144,91 +129,209 @@ struct Dashboard: View {
             } message: {
                 Text("Sync may transfer large files. You can override this default per vault.")
             }
-            .alert("Allow insecure HTTP?", isPresented: $confirmHTTP) {
-                Button("Allow", role: .destructive) { client.configure { $0.allowHTTP = true } }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("HTTP exposes passwords and tokens on the network. iOS may still block nonlocal servers.")
-            }
-            .alert(
-                "Disconnect?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-                presenting: removing
-            ) { id in
-                Button("Disconnect", role: .destructive) {
-                    do { try client.disconnect(id) } catch { client.message = error.localizedDescription }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text(
-                    "Local files stay. Private keys and pending sync history for this connection are removed. Keep your recovery key."
-                )
-            }
-            .alert(
-                "Nanosync", isPresented: Binding(get: { client.message != nil }, set: { if !$0 { client.message = nil } })
-            ) {
-                Button("OK") { client.message = nil }
-            } message: {
-                Text(client.message ?? "")
-            }
         }
-        .fontDesign(.monospaced)
-        .tint(scheme == .dark ? Color(red: 0.98, green: 0.74, blue: 0.18) : Color(red: 0.55, green: 0.22, blue: 0.05))
+        .onOpenURL { url in
+            guard let id = PinnedVault.vaultID(from: url), client.settings.vaults.contains(where: { $0.id == id }) else { return }
+            adding = false
+            selecting = nil
+            path = [.vault(id)]
+        }
+        .alert(
+            "Disconnect?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            presenting: removing
+        ) { id in
+            Button("Disconnect", role: .destructive) {
+                do {
+                    try client.disconnect(id)
+                    if case .vault(let openedID) = path.last, !client.settings.vaults.contains(where: { $0.id == openedID }) {
+                        path.removeLast()
+                    }
+                } catch { client.message = error.localizedDescription }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Local files stay. Private keys and pending sync history for this connection are removed. Keep your recovery key.")
+        }
+        .alert(
+            "Nanosync", isPresented: Binding(get: { client.message != nil }, set: { if !$0 { client.message = nil } })
+        ) {
+            Button("OK") { client.message = nil }
+        } message: {
+            Text(client.message ?? "")
+        }
+    }
+
+    private func serverSection(_ server: Server) -> some View {
+        Section {
+            if server.status == "approved" {
+                ForEach(client.settings.vaults.filter { $0.serverID == server.id }) { vault in
+                    NavigationLink(value: Destination.vault(vault.id)) {
+                        Label {
+                            VStack(alignment: .leading) {
+                                Text(vault.remote.name)
+                                Text(client.progress[vault.id]?.text ?? vault.widgetStatus.status)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "folder")
+                        }
+                    }
+                }
+                Button("Connect existing vault", systemImage: "folder.badge.plus") { selecting = server }
+            } else if server.status == "pending" {
+                Text("Compare this code before approving on your server:")
+                Text(server.code).textSelection(.enabled).monospaced()
+                Button("Check approval / resume", systemImage: "arrow.clockwise") {
+                    client.perform { try await client.resume(server) }
+                }
+            } else {
+                Text("Remove this server and enroll again.")
+            }
+            Button("Remove server", role: .destructive) { removing = server.id }
+        } header: {
+            Text(server.origin)
+                .textCase(nil)
+        } footer: {
+            Text("\(server.deviceName) · \(server.status.capitalized)")
+        }
     }
 }
 
-private struct VaultPanel: View {
+private struct AppSettings: View {
+    let client: Client
+    @State private var confirmHTTP = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(
+                    "Allow cellular by default",
+                    isOn: Binding(
+                        get: { client.settings.cellular == true },
+                        set: { value in client.configure { $0.cellular = value } }))
+                Toggle(
+                    "Allow insecure local HTTP",
+                    isOn: Binding(
+                        get: { client.settings.allowHTTP },
+                        set: { value in
+                            if value { confirmHTTP = true } else { client.configure { $0.allowHTTP = false } }
+                        }))
+            } header: {
+                Text("Network")
+            } footer: {
+                Text("HTTP exposes passwords and tokens on the network.")
+            }
+            if let status = client.scheduling {
+                Section("Background Sync") { Text(status) }
+            } else if client.settings.vaults.contains(where: { $0.background }) {
+                Section("Background Sync") {
+                    Text("Background enabled. iOS may defer sync until the app reopens.")
+                }
+            }
+            Section("Local Files") {
+                Text("Files are stored unencrypted in your chosen folder. Deleting Nanosync removes its On My iPhone folders. Back up unsynced edits first.")
+            }
+        }
+        .disabled(client.busy || client.unavailable)
+        .navigationTitle("Settings")
+        .alert("Allow insecure HTTP?", isPresented: $confirmHTTP) {
+            Button("Allow", role: .destructive) { client.configure { $0.allowHTTP = true } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("HTTP exposes passwords and tokens on the network. iOS may still block nonlocal servers.")
+        }
+    }
+}
+
+private struct VaultDetail: View {
     let client: Client
     let vault: Vault
     let disconnect: () -> Void
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(vault.remote.name).font(.headline)
-            Text("Files → \(vault.folder.bookmark == nil ? "On My iPhone → Nanosync → " : "")\(vault.folder.name)").font(
-                .caption
-            ).textSelection(.enabled)
-            if let last = vault.lastSync { Text("Last success: \(last.formatted())").font(.caption) }
-            if vault.deleted {
-                Text("Deleted on server. Local files preserved.")
-            } else {
-                if let progress = client.progress[vault.id] {
-                    ProgressView()
-                    Text(progress).font(.caption)
-                } else if let error = vault.error {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+        Form {
+            Section("Status") {
+                if vault.deleted {
+                    Label("Deleted on server. Local files preserved.", systemImage: "exclamationmark.triangle")
+                } else {
+                    if let progress = client.progress[vault.id] {
+                        ProgressView(progress.text, value: progress.downloadFraction)
+                            .progressViewStyle(.linear)
+                    } else if let error = vault.error {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(Color(uiColor: .systemRed))
+                            .textSelection(.enabled)
+                    } else if !vault.paused && vault.lastSync == nil {
+                        Text("Not synced yet").foregroundStyle(.secondary)
+                    }
+                    if vault.paused {
+                        Label("Paused · manual sync available", systemImage: "pause.circle")
+                    }
+                    ForEach(vault.conflicts, id: \.self) { Text("Conflict: \($0)").textSelection(.enabled) }
                 }
-                ForEach(vault.conflicts, id: \.self) { Text("Conflict: \($0)").textSelection(.enabled) }
-                if vault.paused { Text("Paused · manual sync available").font(.caption) }
-                Button(vault.paused ? "Resume" : "Pause") { client.change(vault) { $0.paused.toggle() } }
-                    .accessibilityHint("Controls automatic sync for \(vault.remote.name)")
-                Toggle(
-                    "Background sync",
-                    isOn: Binding(
-                        get: { vault.background },
-                        set: { value in
-                            client.change(vault) { $0.background = value }
-                            if value {
-                                Task {
-                                    do {
-                                        _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [
-                                            .alert, .sound,
-                                        ])
-                                    } catch { client.message = error.localizedDescription }
-                                }
-                            }
-                        }))
-                Picker(
-                    "Data",
-                    selection: Binding(get: { vault.policy }, set: { policy in client.change(vault) { $0.policy = policy } })
-                ) {
-                    ForEach(Policy.allCases, id: \.self) { Text($0.rawValue) }
+                if let last = vault.lastSync {
+                    LabeledContent("Last success", value: last.formatted())
                 }
-                Group {
-                    Button("Sync now") { Task { await client.sync(vault.id, once: true) } }
-                    Button("Sync once with cellular") { Task { await client.sync(vault.id, once: true, override: true) } }
-                }.disabled(client.progress[vault.id] != nil)
             }
-            Button("Disconnect vault", role: .destructive, action: disconnect)
-        }.buttonStyle(.borderless).padding(.vertical, 8)
+            if !vault.deleted {
+                Section("Sync") {
+                    Button(vault.paused ? "Resume" : "Pause", systemImage: vault.paused ? "play" : "pause") {
+                        client.change(vault) { $0.paused.toggle() }
+                    }
+                    .accessibilityHint("Controls automatic sync for \(vault.remote.name)")
+                    Toggle("Background sync", isOn: Binding(get: { vault.background }, set: setBackgroundSync))
+                    Picker(
+                        "Data",
+                        selection: Binding(get: { vault.policy }, set: { policy in client.change(vault) { $0.policy = policy } })
+                    ) {
+                        ForEach(Policy.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Button("Sync once with cellular", systemImage: "antenna.radiowaves.left.and.right") {
+                        Task { await client.sync(vault.id, once: true, override: true) }
+                    }
+                    .disabled(client.progress[vault.id] != nil)
+                }
+            }
+            Section("Files") {
+                Label(
+                    "\(vault.folder.bookmark == nil ? "On My iPhone → Nanosync → " : "")\(vault.folder.name)",
+                    systemImage: "folder"
+                ).textSelection(.enabled)
+            }
+            Section("Home Screen Widget") {
+                let pinned = client.settings.pinnedVaultID == vault.id
+                Button(pinned ? "Unpin from widget" : "Pin to widget", systemImage: pinned ? "pin.slash" : "pin") {
+                    client.configure { $0.pinnedVaultID = pinned ? nil : vault.id }
+                }
+            }
+            Section {
+                Button("Disconnect vault", role: .destructive, action: disconnect)
+            }
+        }
+        .navigationTitle(vault.remote.name)
+        .toolbar {
+            if !vault.deleted {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Sync now", systemImage: "arrow.clockwise") {
+                        Task { await client.sync(vault.id, once: true) }
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(client.progress[vault.id] != nil)
+                }
+            }
+        }
+        .disabled(client.busy || client.unavailable)
+    }
+
+    private func setBackgroundSync(_ enabled: Bool) {
+        client.change(vault) { $0.background = enabled }
+        guard enabled else { return }
+        Task {
+            do {
+                _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            } catch { client.message = error.localizedDescription }
+        }
     }
 }
 
@@ -250,29 +353,60 @@ private struct ConnectionForm: View {
         NavigationStack {
             Form {
                 if server != nil {
-                    if choices.isEmpty && !loading { Text("No unconnected vaults available.") }
-                    Picker("Vault", selection: $selected) { ForEach(choices) { Text($0.name).tag($0.id) } }
-                    SecureField("Recovery key", text: $secret)
-                    Text(existing?.lastPathComponent ?? "New folder in On My iPhone → Nanosync")
-                    Button("Choose existing local folder") { picking = true }
-                    if existing != nil { Button("Use a new folder") { existing = nil } }
-                    Text(
-                        "Non-ignored files in this folder will merge with the server and be uploaded. Choose a dedicated local folder, not cloud storage."
-                    ).font(.footnote)
+                    Section("Vault") {
+                        if !choices.isEmpty {
+                            Picker("Vault", selection: $selected) { ForEach(choices) { Text($0.name).tag($0.id) } }
+                            SecureField("Recovery key", text: $secret)
+                        } else if !loading && problem == nil {
+                            Text("No unconnected vaults available.")
+                        }
+                    }
+                    Section {
+                        Label(existing?.lastPathComponent ?? "New folder in On My iPhone → Nanosync", systemImage: "folder")
+                        Button("Choose existing local folder") { picking = true }
+                        if existing != nil { Button("Use a new folder") { existing = nil } }
+                    } header: {
+                        Text("Local Folder")
+                    } footer: {
+                        Text("Non-ignored files in this folder will merge with the server and be uploaded. Choose a dedicated local folder, not cloud storage.")
+                    }
                 } else {
-                    TextField("https://sync.example.com", text: $origin).keyboardType(.URL)
-                    TextField("Device name", text: $name)
-                    SecureField("Owner password", text: $secret)
+                    Section("Server") {
+                        TextField("https://sync.example.com", text: $origin)
+                            .accessibilityLabel("Server URL")
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                        SecureField("Owner password", text: $secret)
+                    }
+                    Section("This Device") {
+                        TextField("Device name", text: $name)
+                    }
                 }
-                if let problem { Text(problem).foregroundStyle(.red) }
-                if loading { ProgressView() }
-                Button(server == nil ? "Enroll" : "Connect and sync") { submit() }
-                    .disabled(secret.isEmpty || (server != nil && selected.isEmpty))
+                if let problem {
+                    Section {
+                        Label(problem, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(Color(uiColor: .systemRed))
+                    }
+                }
+                if loading || client.busy {
+                    Section {
+                        ProgressView(loading ? "Loading vaults…" : server == nil ? "Enrolling…" : "Connecting…")
+                    }
+                }
             }
             .disabled(client.busy || loading)
             .autocorrectionDisabled().textInputAutocapitalization(.never)
             .navigationTitle(server == nil ? "Add server" : "Connect vault")
-            .toolbar { Button("Cancel") { dismiss() }.disabled(client.busy) }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(client.busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(server == nil ? "Enroll" : "Connect and sync") { submit() }
+                        .disabled(client.busy || loading || secret.isEmpty || (server != nil && selected.isEmpty))
+                }
+            }
             .interactiveDismissDisabled(client.busy)
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 do { existing = try result.get() } catch { problem = error.localizedDescription }

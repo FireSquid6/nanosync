@@ -48,8 +48,12 @@ test("Android populated-folder import interoperates both ways with CLI; exclusio
   mkdirSync(join(e.androidFiles, "ignored")); symlinkSync("missing", join(e.androidFiles, "ignored", "link"));
   const result = await e.host.run(e.context);
   expect(e.host.events).toContainEqual({ phase: "scanning", progress: "Scanning local files…" });
-  expect(e.host.events).toContainEqual({ phase: "downloading", progress: "Downloading desktop: 0 / 8 bytes (verified and saved)" });
-  expect(e.host.events).toContainEqual({ phase: "downloading", progress: "Downloading desktop: 8 / 8 bytes (verified and saved)" });
+  expect(e.host.events).toContainEqual({
+    phase: "downloading", progress: "Downloading desktop: 0 / 8 bytes (verified and saved)", downloadFraction: 0,
+  });
+  expect(e.host.events).toContainEqual({
+    phase: "downloading", progress: "Downloading desktop: 8 / 8 bytes (verified and saved)", downloadFraction: 1,
+  });
   expect(e.host.events).toContainEqual({ phase: "verifying-download", progress: "Verifying downloaded file: desktop" });
   expect(e.host.events.at(-1)?.phase).toBe("verifying");
   expect(result.exclusionsActive).toBe(true); expect(result.pendingDownloads).toBe(0);
@@ -64,6 +68,60 @@ test("Android populated-folder import interoperates both ways with CLI; exclusio
   const next = await e.remote.manifest(renamed.revisionId, Buffer.from(e.context.vault.masterKeyHex!, "hex"));
   expect(next.manifest.entries.find(e => e.name === "renamed")!.id).toBe(id);
   expect(next.manifest.entries.some(e => e.name === "ignored")).toBe(false);
+}, 30000);
+
+test("first import into an Obsidian folder merges once against a long server history", async () => {
+  const e = await fixture();
+  const revisions = 12;
+  mkdirSync(join(e.cliFiles, ".obsidian"));
+  writeFileSync(join(e.cliFiles, ".obsidian/workspace.json"), "server workspace");
+  for (let revision = 0; revision < revisions; revision++) {
+    writeFileSync(join(e.cliFiles, "note"), `server edit ${revision}`);
+    await e.cli();
+  }
+  mkdirSync(join(e.androidFiles, ".obsidian"));
+  writeFileSync(join(e.androidFiles, ".obsidian/workspace.json"), "phone workspace");
+
+  await e.host.run(e.context);
+
+  const calls = e.host.calls.filter(call => call.method === "http");
+  const revisionReads = calls.filter(call => call.args.path.startsWith("/v1/revisions/")).length;
+  expect(revisionReads).toBeLessThanOrEqual(revisions * 4 + 16);
+  expect(calls.filter(call => call.args.path === "/v1/head/advance")).toHaveLength(2);
+  expect(readFileSync(join(e.androidFiles, "note"), "utf8")).toBe("server edit 11");
+  await e.cli();
+  for (const folder of [e.androidFiles, e.cliFiles]) {
+    const obsidian = join(folder, ".obsidian");
+    const workspaces = readdirSync(obsidian);
+    expect(workspaces).toHaveLength(2);
+    expect(new Set(workspaces.map(name => readFileSync(join(obsidian, name), "utf8"))))
+      .toEqual(new Set(["server workspace", "phone workspace"]));
+  }
+}, 30000);
+
+test("first import retries a concurrent server edit and resumes an interrupted apply", async () => {
+  const e = await fixture();
+  writeFileSync(join(e.cliFiles, "remote"), "before merge");
+  await e.cli();
+  writeFileSync(join(e.androidFiles, "local"), "keep this");
+  let advances = 0;
+  const host = new TestHost(e.androidFiles, e.androidPrivate, async request => {
+    if (new URL(request.url).pathname === "/v1/head/advance" && ++advances === 2) {
+      writeFileSync(join(e.cliFiles, "remote"), "during merge");
+      await e.cli();
+    }
+    return fetch(request);
+  }, e.context.server.baseUrl);
+  host.failure = method => { if (method === "stageCommit") throw new Error("interrupted import"); };
+  await expect(host.run(e.context)).rejects.toThrow("interrupted import");
+  expect(advances).toBe(3);
+  const accepted = await e.remote.head();
+
+  await e.host.run(e.context);
+
+  expect(await e.remote.head()).toEqual(accepted);
+  expect(readFileSync(join(e.androidFiles, "local"), "utf8")).toBe("keep this");
+  expect(readFileSync(join(e.androidFiles, "remote"), "utf8")).toBe("during merge");
 }, 30000);
 
 test("concurrent CLI and Android edits preserve both conflict versions", async () => {
@@ -90,8 +148,16 @@ test("durable apply resumes after crash without redownloading a completed chunk;
   writeFileSync(join(e.androidPrivate, stage.id), bytes.subarray(0, 4194304));
   const resumed = new TestHost(e.androidFiles, e.androidPrivate, fetch, e.context.server.baseUrl);
   await resumed.run(e.context);
-  expect(resumed.events).toContainEqual({ phase: "downloading", progress: `Downloading big: 4194304 / ${bytes.length} bytes (verified and saved)` });
-  expect(resumed.events).toContainEqual({ phase: "downloading", progress: `Downloading big: ${bytes.length} / ${bytes.length} bytes (verified and saved)` });
+  expect(resumed.events).toContainEqual({
+    phase: "downloading",
+    progress: `Downloading big: 4194304 / ${bytes.length} bytes (verified and saved)`,
+    downloadFraction: 4194304 / bytes.length,
+  });
+  expect(resumed.events).toContainEqual({
+    phase: "downloading",
+    progress: `Downloading big: ${bytes.length} / ${bytes.length} bytes (verified and saved)`,
+    downloadFraction: 1,
+  });
   expect(readFileSync(join(e.androidFiles, "big"))).toEqual(bytes);
   const finished = JSON.parse(readFileSync(join(e.androidPrivate, "state"), "utf8"));
   expect(finished.garbage).toHaveLength(0);

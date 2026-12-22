@@ -18,14 +18,14 @@ xcrun simctl install "$IOS_SIMULATOR" "$output/Build/Products/Debug-iphonesimula
 xcrun simctl launch "$IOS_SIMULATOR" org.nanosync.ios
 ```
 
-For an iPhone, configure signing in Xcode or use the command below with a unique bundle ID and a trusted, unlocked device in Developer Mode. Export `NANOSYNC_BUN=$(command -v bun)` in the shell launching Xcode or set the build setting to an absolute Bun path. No JavaScript is fetched at runtime.
+For an iPhone, use a development team that supports App Groups and a trusted, unlocked device in Developer Mode. Register `group.$BUNDLE_ID` and enable it on both `$BUNDLE_ID` and `$BUNDLE_ID.widget` in the team's signing configuration. Set `NANOSYNC_BUNDLE_ID` (not `PRODUCT_BUNDLE_IDENTIFIER`) so the app, widget, and group use the same base ID. Export `NANOSYNC_BUN=$(command -v bun)` in the shell launching Xcode or set the build setting to an absolute Bun path. No JavaScript is fetched at runtime.
 
 ```sh
 export NANOSYNC_BUN=$(command -v bun)
 output=$(mktemp -d)
 xcodebuild -project apps/ios/Nanosync.xcodeproj -scheme Nanosync -configuration Debug \
   -destination "platform=iOS,id=$DEVICE_UDID" -derivedDataPath "$output" \
-  -allowProvisioningUpdates DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" build
+  -allowProvisioningUpdates DEVELOPMENT_TEAM="$TEAM_ID" NANOSYNC_BUNDLE_ID="$BUNDLE_ID" build
 xcrun devicectl device install app --device "$DEVICE_UDID" \
   "$output/Build/Products/Debug-iphoneos/Nanosync.app"
 xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID"
@@ -33,13 +33,19 @@ xcrun devicectl device process launch --device "$DEVICE_UDID" "$BUNDLE_ID"
 
 ## Connect and operate
 
-1. Choose a cellular default, then **Add server**. Enter a dedicated HTTPS origin (no path), owner password and device name. For a local HTTP test server only, explicitly enable insecure local HTTP first. HTTP exposes passwords and tokens. System TLS and App Transport Security still apply.
+1. Choose a cellular default, then tap **Add server**. Enter a dedicated HTTPS origin (no path), owner password and device name, then tap **Enroll**. For a local HTTP test server only, first enable **Allow insecure local HTTP** under **Settings** (gear icon). HTTP exposes passwords and tokens. System TLS and App Transport Security still apply.
 2. Compare the verification code before approving the device in `/admin` or via the CLI. Tap **Check approval / resume**, even after restarting the app. A denied or expired request requires removing that server and enrolling again.
 3. **Connect existing vault**, select the vault, and enter its recovery key. By default, files appear under **Files → On My iPhone → Nanosync**. The experimental picker accepts writable local folders; existing non-ignored content is uploaded and reconciled. Avoid iCloud, third-party providers, and folders with unsaved edits. An unavailable or replaced root blocks sync; restore it rather than clearing app data.
-4. Edit files in place. Foreground reconciliation runs on activation and periodically while open. **Paused** stops automatic runs. **Sync now** and the one-run cellular exception leave preferences unchanged. **Background sync** requests best-effort iOS processing, not continuous transfers. Return to the foreground to resume deferred work.
+4. Edit files in place. Foreground reconciliation runs on activation and periodically while open. Tap the vault to see its status and controls. **Pause** stops automatic runs. **Sync now** (the refresh button) and **Sync once with cellular** leave preferences unchanged. **Background sync** requests best-effort iOS processing, not continuous transfers. Return to the foreground to resume deferred work.
 5. Conflicts preserve both versions. Read any recovery instructions before modifying a partially applied folder or changing `.nanosyncignore`. If the server deletes a vault, sync stops without deleting local files. Disconnect forgets private state, not the visible folder; it does not revoke the device on the server.
 
+During any sync, the vault shows a progress bar. Download progress is for the current file; phases without a known total show an animated bar.
+
 Files and staging are plaintext on the device. Use a passcode and retain recovery keys outside the app. **Uninstalling deletes app-owned folders, including any unsynced edits.**
+
+### Home-screen widget
+
+Tap **Pin to widget** on a connected vault, then add Nanosync's small **Pinned vault** widget from the Home Screen widget picker. Every copy shows the same vault; pin another vault to switch, or use **Unpin from widget** to clear it. Tapping the widget opens the vault. The widget displays the vault name, last recorded status and last successful sync on your Home Screen. Refresh is best-effort and the widget does not run sync.
 
 ## Verification
 

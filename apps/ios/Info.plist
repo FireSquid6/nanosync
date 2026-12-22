@@ -7,6 +7,11 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>
+<key>NanosyncWidgetGroup</key><string>group.$(NANOSYNC_BUNDLE_ID)</string>
+<key>NanosyncWidgetURLScheme</key><string>$(NANOSYNC_BUNDLE_ID)</string>
+<key>CFBundleURLTypes</key><array><dict>
+<key>CFBundleURLSchemes</key><array><string>$(NANOSYNC_BUNDLE_ID)</string></array>
+</dict></array>
 <key>UIFileSharingEnabled</key><true/>
 <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to your Nanosync server on the local network.</string>

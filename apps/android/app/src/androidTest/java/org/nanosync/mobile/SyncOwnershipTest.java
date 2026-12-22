@@ -112,14 +112,18 @@ public final class SyncOwnershipTest {
             assertFalse(f.vault(0).optBoolean("initialSyncComplete"));
             f.coordinator.startJob(new Object(), 60_000, () -> { });
             InstrumentationRegistry.getInstrumentation().waitForIdleSync();
-            FakeRun run = f.runs.get(f.ids.get(0));
+            String id = f.ids.get(0);
+            FakeRun run = f.runs.get(id);
             assertNotNull("Background work can start before initial sync completes", run);
+            var instrumentation = InstrumentationRegistry.getInstrumentation();
             run.listener.onEvent(new JSONObject().put("type", "runtimeCapabilities"));
-            run.listener.onEvent(new JSONObject().put("phase", "downloading").put("progress", "Downloading note: 0 / 8 bytes"));
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
-            assertEquals("Downloading note: 0 / 8 bytes", f.vault(0).optString("progress"));
+            run.listener.onEvent(new JSONObject().put("phase", "downloading")
+                    .put("progress", "Downloading note: 4 / 8 bytes").put("downloadFraction", 0.5));
+            instrumentation.runOnMainSync(() -> assertEquals(Double.valueOf(0.5), f.coordinator.downloadFraction(id)));
+            assertEquals("Downloading note: 4 / 8 bytes", f.vault(0).optString("progress"));
+            assertFalse(f.vault(0).has("downloadFraction"));
             run.listener.onEvent(new JSONObject().put("phase", "verifying").put("progress", "Verifying downloaded files"));
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            instrumentation.runOnMainSync(() -> assertNull(f.coordinator.downloadFraction(id)));
             assertEquals("Verifying downloaded files", f.vault(0).optString("progress"));
             run.listener.onFinished(new JSONObject().put("revisionId", UUID.randomUUID().toString())
                     .put("sequence", 1).put("pendingUploads", 0).put("pendingDownloads", 0));

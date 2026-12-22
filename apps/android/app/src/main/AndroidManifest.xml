@@ -12,12 +12,12 @@
          option can work. Every native request still enforces that preference;
          the computation WebView cannot make external network requests. -->
     <application
-        android:label="Nanosync"
+        android:label="@string/app_name"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true"
-        android:theme="@style/FieldGuideTheme">
+        android:theme="@style/NanosyncTheme">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -28,6 +28,12 @@
             android:name=".SyncService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <receiver android:name=".PinnedVaultWidget" android:exported="false" android:label="@string/widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/pinned_vault_widget" />
+        </receiver>
         <receiver android:name=".ResumeReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

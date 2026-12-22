@@ -668,14 +668,18 @@ for (const [before, after] of [[0o600, 0o700], [0o700, 0o600]]) {
 // Real HTTP/SQLite work for 65 revisions can exceed Bun's default CI timeout.
 test("offline edits survive an interrupted merge across 65 remote revisions", async () => {
   const e = await fixture();
+  mkdirSync(join(e.firstFiles, "baseline"));
+  const seed = start(e.a);
+  await seed.syncOnce(); await stop(seed);
   const initial = start(e.b);
   await initial.syncOnce(); await stop(initial);
   const remote = new HttpRemote({ baseUrl: e.url, token: e.a.token, vaultId: e.a.vaultId, fetch });
   let current = await remote.manifest((await remote.head()).revisionId!, e.a.masterKey);
-  const folder = randomUUID(), root = current.manifest.entries.find(entry => entry.parentId === null)!;
+  const folder = current.manifest.entries.find(entry => entry.name === "baseline")!;
+  const root = current.manifest.entries.find(entry => entry.parentId === null)!;
   for (let i = 0; i < 65; i++) {
     const manifest = { ...current.manifest, revisionId: randomUUID(), parents: [current.manifest.revisionId],
-      entries: [root, { id: folder, parentId: root.id, name: `remote-${i}`, kind: "directory" as const }] };
+      entries: [root, { ...folder, name: `remote-${i}` }] };
     expect((await remote.publish(manifest, [], [], e.a.masterKey, current.manifest.revisionId, new Date().toISOString())).status).toBe("accepted");
     current = await remote.manifest(manifest.revisionId, e.a.masterKey);
   }

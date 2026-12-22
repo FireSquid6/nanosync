@@ -1,16 +1,33 @@
 import WebKit
 
+struct SyncProgress {
+    let text: String
+    let downloadFraction: Double?
+
+    init(_ text: String, downloadFraction: Double? = nil) {
+        self.text = text
+        self.downloadFraction = downloadFraction.flatMap { (0...1).contains($0) ? $0 : nil }
+    }
+}
+
 @MainActor
 final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     private let page = Bundle.main.url(forResource: "engine", withExtension: "html", subdirectory: "Engine")!
     private let transport: Transport
     private let files: VaultFiles?
-    private let progress: (String) -> Void
+    private let progress: (SyncProgress) -> Void
     private var view: WKWebView?
     private var context: JSON = [:]
     private var completion: CheckedContinuation<String, Error>?
+    #if DEBUG
+        private let traceID = UUID().uuidString.prefix(8)
 
-    init(_ transport: Transport, files: VaultFiles?, progress: @escaping (String) -> Void) {
+        private func trace(_ message: String) {
+            print("[Nanosync sync \(traceID)] \(message)")
+        }
+    #endif
+
+    init(_ transport: Transport, files: VaultFiles?, progress: @escaping (SyncProgress) -> Void) {
         self.transport = transport
         self.files = files
         self.progress = progress
@@ -18,6 +35,10 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
 
     func run(_ context: JSON) async throws -> JSON {
         try Task.checkCancellation()
+        #if DEBUG
+            trace(files == nil ? "Unlock started" : "Sync started")
+            defer { trace("Run ended") }
+        #endif
         self.context = context
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -91,6 +112,11 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
         initiatedByFrame frame: WKFrameInfo
     ) async -> String? {
         guard trusted(frame), let files, let defaultText else { return nil }
+        #if DEBUG
+            let operation = prompt == "journalRead" ? "journal read" : "journal write"
+            trace("Begin \(operation)")
+            defer { trace("End \(operation)") }
+        #endif
         do { return try await files.journal(prompt, defaultText) } catch {
             stop(error)
             return nil
@@ -103,10 +129,17 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
         guard trusted(message.frameInfo), message.name == "native", let body = message.body as? [String: String],
             let method = body["method"], let json = body["json"]
         else { return (nil, "Untrusted request") }
+        #if DEBUG
+            if method != "progress" { trace("Begin \(method)") }
+            defer { if method != "progress" { trace("End \(method)") } }
+        #endif
         do {
             switch method {
             case "http":
                 let response = try await transport.engineRequest(json)
+                #if DEBUG
+                    if let status = response["status"] as? Int { trace("HTTP status \(status)") }
+                #endif
                 #if SIMULATOR_TEST && targetEnvironment(simulator)
                     if ProcessInfo.processInfo.environment["INTERRUPT_AFTER"] == "publish",
                         try object(json)["path"] as? String == "/v1/head/advance"
@@ -116,14 +149,18 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
                 #endif
                 return (response, nil)
             case "progress":
-                if let text = try object(json)["progress"] as? String {
+                let event = try object(json)
+                #if DEBUG
+                    if let phase = event["phase"] as? String { trace("Phase \(phase)") }
+                #endif
+                if let text = event["progress"] as? String {
                     #if SIMULATOR_TEST && targetEnvironment(simulator)
                         if ProcessInfo.processInfo.environment["INTERRUPT_AFTER"] == "chunk" && text.contains(": 4194304 / ")
                         {
                             _exit(0)
                         }
                     #endif
-                    progress(text)
+                    progress(SyncProgress(text, downloadFraction: event["downloadFraction"] as? Double))
                 }
                 return (true, nil)
             default:

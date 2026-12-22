@@ -64,10 +64,10 @@ production signing key or password belongs in Git or build logs.
 
 ## Appearance
 
-The native dashboard and dialogs use the website/admin **Field Guide** styling:
-monospace type, warm Gruvbox colors, square outlined controls and section dividers.
-Light/dark colors follow the Android system setting. Palette regression tests keep
-Android's resource tokens aligned with `packages/ui-theme/styles.css`.
+The dashboard uses Google's Material 3 app bars, dialogs, and controls. It follows
+Android's light/dark setting and uses the system dynamic palette where supported,
+with the default Material 3 palette as a fallback. The home-screen widget uses
+Android's system colors and launcher corner radius.
 
 ## Connect and operate
 
@@ -99,6 +99,9 @@ All non-ignored shared files are plaintext. Use device encryption. `.nanosyncign
 is local to each device, follows the same rules as the Linux client, and has no
 editor-specific defaults. Excluded paths are not traversed or synchronized.
 
+During any sync, the vault shows a progress bar. Download progress is for the
+current file; phases without a known total show an animated bar.
+
 Pause stops both transfer directions. **Sync now** runs once without changing
 pause/background preferences. Mobile-data settings clearly distinguish the global
 default from a vault's inherit/allow/Wi-Fi-only choice; one-time manual exceptions
@@ -114,6 +117,10 @@ stops that connection with a terminal status, preserving its shared files, keys
 and journal; it does not translate remote deletion into local file removal or
 keep retrying it as a temporary outage. Disconnect it explicitly or connect a
 different existing vault.
+
+### Home-screen widget
+
+Open a connected vault and tap **Pin to widget**. In your launcher, add Nanosync's small **Pinned vault** widget. Every copy shows the same pinned vault; pin another to switch, or use **Unpin from widget** to clear it. The widget shows the vault name, last recorded status and last successful sync on your Home Screen. Tap it to open the vault. It does not run sync.
 
 ## Recovery and platform limits
 

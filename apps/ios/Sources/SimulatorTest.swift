@@ -43,6 +43,7 @@
                             }
                         }
                         switch action {
+                        case "pin": try update { $0.pinnedVaultID = vault.id }
                         case "once": await sync(vault.id, once: true, override: true)
                         case "wifi": await sync(vault.id, once: true)
                         case "background":

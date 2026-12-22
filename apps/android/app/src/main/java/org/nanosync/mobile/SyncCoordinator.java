@@ -53,6 +53,12 @@ public final class SyncCoordinator implements UiActions {
         if (onChanged != null) state.main.post(() -> state.observers.add(new WeakReference<>(onChanged)));
     }
 
+    // Read by the dashboard on main, alongside the saved phase text.
+    Double downloadFraction(String id) {
+        Run run = state.runs.get(id);
+        return run == null ? null : run.downloadFraction;
+    }
+
     // Injectable platform/runtime seam for ownership tests without real storage/network transfers.
     SyncCoordinator(Context context, AppStore store, Runnable ignoredCallback, ExecutionEnvironment environment) {
         state = new Shared(context.getApplicationContext(), store, environment);
@@ -320,6 +326,7 @@ public final class SyncCoordinator implements UiActions {
         String serverId, vaultId;
         long lastEvent;
         String lastPhase = "";
+        Double downloadFraction;
         int previousYields;
         long generation;
     }
@@ -615,6 +622,9 @@ public final class SyncCoordinator implements UiActions {
             if (phase.equals(run.lastPhase) && now - run.lastEvent < 1000) return;
             run.lastEvent = now;
             run.lastPhase = phase;
+            Object reported = event.opt("downloadFraction");
+            double fraction = reported instanceof Number ? ((Number) reported).doubleValue() : Double.NaN;
+            run.downloadFraction = fraction >= 0 && fraction <= 1 ? fraction : null;
             // Never blindly merge bridge events (they may contain transient secrets).
             vaultState(id, vault -> {
                 for (String key : new String[]{"progress", "pendingUploads", "pendingDownloads"})

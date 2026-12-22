@@ -2,7 +2,7 @@ import { parseDeviceId, parseVaultId, type AdvanceHeadRequest, type RevisionEnve
 import { decryptManifest, type ManifestV1 } from "./manifest.ts";
 import { type HttpRemote, IntegrityError } from "./remote.ts";
 import { textMerger } from "./text-merge.ts";
-import { mergeManifests } from "./merge.ts";
+import { mergeInitialImport, mergeManifests } from "./merge.ts";
 import { verifyReferenceSetMac, type EncryptedObject } from "./index.ts";
 
 export interface Head { revisionId: string | null; sequence: number }
@@ -235,9 +235,9 @@ export class SyncEngine {
     return { stale: await this.verified(result.currentRevisionId), local };
   }
 
-  private async merge(base: Verified, local: Verified, remote: Verified): Promise<{ stale: Verified | null; local: Verified | null }> {
-    if (!local.manifest.parents.includes(base.manifest.revisionId) || !remote.manifest.parents.includes(base.manifest.revisionId))
-      throw new Error("merge requires a verified common base; manual intervention required");
+  private async merge(
+    base: Verified, local: Verified, remote: Verified, combine = mergeManifests,
+  ): Promise<{ stale: Verified | null; local: Verified | null }> {
     const known = new Map<string, VisibleObjectReference>();
     for (const ref of [...refs(base.revision), ...refs(local.revision), ...refs(remote.revision)]) {
       const existing = known.get(ref.objectId);
@@ -245,7 +245,7 @@ export class SyncEngine {
       known.set(ref.objectId, ref);
     }
     const text = textMerger(this.remote, this.key, this.vault, known);
-    const merged = await mergeManifests(base.manifest, local.manifest, remote.manifest,
+    const merged = await combine(base.manifest, local.manifest, remote.manifest,
       { revisionId: this.options.randomUUID(), creatingDeviceId: this.device, mergeText: text.mergeText,
         localCreatedAt: local.revision.createdAt, remoteCreatedAt: remote.revision.createdAt });
     const required = new Set(merged.manifest.entries.flatMap(e => (e.chunks ?? []).map(c => c.objectId)));
@@ -297,7 +297,8 @@ export class SyncEngine {
             if (path[i]!.sequence !== null) { lastAccepted = path[i]!; break; }
           }
           if (node.sequence !== null && node.sequence <= lastAccepted.sequence!) continue;
-          return [...path, node];
+          path.push(node);
+          return path;
         }
       }
       return null;
@@ -307,7 +308,28 @@ export class SyncEngine {
     return path;
   }
 
+  private async reconcileInitialImport(
+    base: Verified, local: Verified, current: Verified,
+  ): Promise<Verified> {
+    let verifiedHead = base;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await this.remotePath(verifiedHead, current, true);
+      const result = await this.merge(base, local, current, mergeInitialImport);
+      if (!result.stale) {
+        if (!result.local?.sequence) throw new Error("merge was not accepted");
+        return result.local;
+      }
+      verifiedHead = current;
+      current = result.stale;
+    }
+    throw new Error("head contention: merge retry limit exceeded");
+  }
+
   private async reconcile(base: Verified, local: Verified, current: Verified): Promise<Verified> {
+    // An independent import has no shared files at genesis, so intermediate edits
+    // cannot affect its merge. Keep the normal per-revision merge for shared history.
+    if (base.sequence === 1 && base.manifest.parents.length === 0 && base.manifest.entries.length === 1)
+      return this.reconcileInitialImport(base, local, current);
     let concurrentStales = 0, steps = 0;
     while (steps++ < MAX_ANCESTRY_NODES) {
       const path = await this.remotePath(base, current, true);

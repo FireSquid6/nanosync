@@ -15,8 +15,8 @@ function unwrap(result: Result): unknown {
 export class Bridge {
   private pending = new Map<string, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   constructor(readonly host: NativeHost, private timeout = 120_000) {}
-  progress(phase: string, progress: string): void {
-    this.host.event(JSON.stringify({ phase, progress }));
+  progress(phase: string, progress: string, downloadFraction?: number): void {
+    this.host.event(JSON.stringify({ phase, progress, downloadFraction }));
   }
   sync<T>(method: string, args: unknown = {}): T { return unwrap(JSON.parse(this.host.sync(method, JSON.stringify(args)))) as T; }
   call<T>(method: string, args: unknown = {}): Promise<T> {

@@ -2,6 +2,7 @@ import BackgroundTasks
 import Security
 import SwiftUI
 import UserNotifications
+import WidgetKit
 
 private enum Secrets {
     static func query(_ id: UUID) -> JSON {
@@ -65,6 +66,16 @@ struct Vault: Identifiable, Codable {
     var conflicts: [String] = []
     var error: String?
     var storage: URL { URL.applicationSupportDirectory.appending(component: id.uuidString) }
+
+    var widgetStatus: PinnedVault {
+        let status: String
+        if deleted { status = "Removed on server" }
+        else if error != nil { status = "Needs attention" }
+        else if !conflicts.isEmpty { status = conflicts.count == 1 ? "1 conflict" : "\(conflicts.count) conflicts" }
+        else if paused { status = "Paused" }
+        else { status = lastSync == nil ? "Not synced yet" : "Last sync OK" }
+        return PinnedVault(id: id, name: remote.name, status: status, lastSuccess: lastSync)
+    }
 }
 
 struct Settings: Codable {
@@ -73,6 +84,7 @@ struct Settings: Codable {
     var cellular: Bool?
     var allowHTTP = false
     var cleanup: [UUID] = []
+    var pinnedVaultID: UUID?
 }
 
 @MainActor @Observable
@@ -81,7 +93,7 @@ final class Client {
     private let config = URL.applicationSupportDirectory.appending(component: "settings.json")
     private(set) var settings = Settings()
     var message: String?
-    var progress: [UUID: String] = [:]
+    var progress: [UUID: SyncProgress] = [:]
     var scheduling: String?
     var busy = false
     private(set) var unavailable = false
@@ -103,9 +115,18 @@ final class Client {
         } catch {
             unavailable = true
             message = error.localizedDescription
+            publishWidget()
             return
         }
         do { try cleanup() } catch { message = error.localizedDescription }
+        publishWidget()
+    }
+
+    private func publishWidget() {
+        let vault = settings.vaults.first { $0.id == settings.pinnedVaultID }
+        if PinnedVault.publish(vault?.widgetStatus) {
+            WidgetCenter.shared.reloadTimelines(ofKind: PinnedVault.kind)
+        }
     }
 
     private func save() throws {
@@ -117,10 +138,12 @@ final class Client {
         guard !unavailable else { throw Failure("Configuration unavailable") }
         let before = settings
         edit(&settings)
+        if !settings.vaults.contains(where: { $0.id == settings.pinnedVaultID }) { settings.pinnedVaultID = nil }
         do { try save() } catch {
             settings = before
             throw error
         }
+        publishWidget()
     }
 
     func configure(_ edit: (inout Settings) -> Void) {
@@ -278,7 +301,7 @@ final class Client {
             once || !vault.paused, !background || vault.background,
             let server = settings.servers.first(where: { $0.id == vault.serverID })
         else { return }
-        progress[id] = "Starting…"
+        progress[id] = SyncProgress("Starting…")
         if background { backgroundRuns.insert(id) }
         defer {
             progress[id] = nil
@@ -297,7 +320,7 @@ final class Client {
             }
             let files = VaultFiles(root: root, key: vault.folder.key, storage: vault.storage)
             let engine = Engine(try network(server.origin, policy: vault.policy, override: override), files: files) {
-                [weak self] text in self?.progress[id] = text
+                [weak self] update in self?.progress[id] = update
             }
             engines[id] = engine
             let result = try await engine.run(context(server, vault.remote, ["masterKeyHex": Secrets.load(id)]))

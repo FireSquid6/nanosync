@@ -48,12 +48,31 @@ function shorten(value: string, max: number): string {
 }
 
 /** Merge authenticated/decrypted v1 manifests. Does not publish or inspect ciphertext. */
-export async function mergeManifests(baseInput: unknown, localInput: unknown, remoteInput: unknown, options: MergeOptions): Promise<MergeResult> {
+export function mergeManifests(
+  base: unknown, local: unknown, remote: unknown, options: MergeOptions,
+): Promise<MergeResult> {
+  return mergeTrees(base, local, remote, options, false);
+}
+
+/** The engine must verify the remote path from the empty genesis before calling this. */
+export function mergeInitialImport(
+  base: unknown, local: unknown, remote: unknown, options: MergeOptions,
+): Promise<MergeResult> {
+  return mergeTrees(base, local, remote, options, true);
+}
+
+async function mergeTrees(
+  baseInput: unknown, localInput: unknown, remoteInput: unknown, options: MergeOptions, initialImport: boolean,
+): Promise<MergeResult> {
   const base = parseManifest(baseInput), local = parseManifest(localInput), remote = parseManifest(remoteInput);
   const revisionId = parseRevisionId(options.revisionId), creatingDeviceId = parseDeviceId(options.creatingDeviceId);
   const times = { local: timestamp(options.localCreatedAt), remote: timestamp(options.remoteCreatedAt) };
+  const validRemoteBase = initialImport
+    ? base.parents.length === 0 && base.entries.length === 1
+      && local.parents.length === 1 && remote.parents.length > 0
+    : remote.parents.includes(base.revisionId);
   if (base.vaultId !== local.vaultId || base.vaultId !== remote.vaultId ||
-      !local.parents.includes(base.revisionId) || !remote.parents.includes(base.revisionId) ||
+      !local.parents.includes(base.revisionId) || !validRemoteBase ||
       new Set([base.revisionId, local.revisionId, remote.revisionId, revisionId]).size !== 4) throw new Error("merge ancestry or vault mismatch");
   const b = byId(base), l = byId(local), r = byId(remote);
   // Independent imports share directories and identical files, not just names.

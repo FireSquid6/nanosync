@@ -152,6 +152,13 @@ async function exercise(peerOrigin: string, origin: string) {
   await step("connect", { vaultId, recovery: "wrong" }, /recovery|secret|invalid/i);
   await step("connect", { vaultId, recovery: await displayRecoverySecret(recovery) });
   assert((await step("sync")).vaults[0].lastSync);
+  const pinned = (await step("pin")).vaults[0];
+  const group = await sim("get_app_container", device!, bundle, `group.${bundle}`);
+  const widgetFile = join(group, "Widget", "pinned-vault.json");
+  const widget = () => JSON.parse(readFileSync(widgetFile, "utf8"));
+  assert.deepEqual(widget(), {
+    id: pinned.id, name: "Simulator", status: "Last sync OK", lastSuccess: pinned.lastSync,
+  });
   assert.equal(readFileSync(join(local, "note"), "utf8"), "original");
   await other.sync();
   assert.equal(readFileSync(join(other.root, "phone"), "utf8"), "local");
@@ -159,6 +166,7 @@ async function exercise(peerOrigin: string, origin: string) {
 
   renameSync(join(local, "phone"), join(local, "renamed"));
   await step("pause");
+  assert.equal(widget().status, "Paused");
   await other.sync();
   assert(existsSync(join(other.root, "phone")));
   const manual = (await step("once")).vaults[0];
@@ -229,7 +237,8 @@ async function exercise(peerOrigin: string, origin: string) {
   if (process.env.IOS_DISPOSABLE_TLS === device) {
     await step("pause");
     console.log("iOS: XCUITest dashboard");
-    await run("env", `TEST_RUNNER_NANOSYNC_FIXTURE=${bundle}`, `NANOSYNC_BUN=${process.execPath}`,
+    await run("env", `TEST_RUNNER_NANOSYNC_FIXTURE=${bundle}`,
+      `TEST_RUNNER_NANOSYNC_PINNED_VAULT=${pinned.id}`, `NANOSYNC_BUN=${process.execPath}`,
       "xcodebuild", "-project", "apps/ios/Nanosync.xcodeproj", "-scheme", "Nanosync",
       "-destination", `platform=iOS Simulator,id=${device}`, "-parallel-testing-enabled", "NO",
       "-derivedDataPath", join(output, "UI"), "test");
@@ -237,7 +246,11 @@ async function exercise(peerOrigin: string, origin: string) {
 
   operations.markVaultDeleted(owner, vaultId);
   assert((await step("sync")).vaults[0].deleted);
-  assert.equal((await step("disconnect")).servers.length, 0);
+  assert.equal(widget().status, "Removed on server");
+  const disconnected = await step("disconnect");
+  assert.equal(disconnected.servers.length, 0);
+  assert.equal(disconnected.pinnedVaultID, undefined);
+  assert(!existsSync(widgetFile));
   assert(!existsSync(storage));
   assert(readFileSync(join(local, "sub", "large")).equals(large));
   console.log("Simulator interoperability passed");
@@ -245,7 +258,7 @@ async function exercise(peerOrigin: string, origin: string) {
 
 try {
   await run("bash", "apps/ios/build.sh", output,
-    "SWIFT_ACTIVE_COMPILATION_CONDITIONS=SIMULATOR_TEST", `PRODUCT_BUNDLE_IDENTIFIER=${bundle}`);
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS=SIMULATOR_TEST", `NANOSYNC_BUNDLE_ID=${bundle}`);
   await sim("install", device, join(output, "Build/Products/Debug-iphonesimulator/Nanosync.app"));
   try {
     const fetch = await start();

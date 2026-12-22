@@ -30,10 +30,10 @@ public final class DashboardTest {
             while (SystemClock.uptimeMillis() < deadline) {
                 AccessibilityNodeInfo choice = find("Wi-Fi only");
                 if (choice != null) { assertTrue(choice.performAction(AccessibilityNodeInfo.ACTION_CLICK)); break; }
-                if (find("Settings · network & mobile data") != null) break;
+                if (find("Settings") != null) break;
                 SystemClock.sleep(50);
             }
-            click("Settings · network & mobile data");
+            click("Settings");
             assertNotNull(await("Allow unencrypted HTTP"));
             assertNotNull(await("Global default: allow mobile data"));
             click("Cancel");
@@ -68,15 +68,16 @@ public final class DashboardTest {
         AccessibilityNodeInfo root = InstrumentationRegistry.getInstrumentation().getUiAutomation().getRootInActiveWindow();
         if (root == null) return null;
         List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(text);
-        return nodes.isEmpty() ? findHint(root, text) : nodes.get(0);
+        return nodes.isEmpty() ? findLabel(root, text) : nodes.get(0);
     }
-    private static AccessibilityNodeInfo findHint(AccessibilityNodeInfo node, String text) {
+    private static AccessibilityNodeInfo findLabel(AccessibilityNodeInfo node, String text) {
         CharSequence hint = node.getHintText();
         if (hint != null && hint.toString().contains(text)) return node;
+        if (text.contentEquals(java.util.Objects.toString(node.getContentDescription(), ""))) return node;
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
-            AccessibilityNodeInfo found = findHint(child, text);
+            AccessibilityNodeInfo found = findLabel(child, text);
             if (found != null) return found;
         }
         return null;

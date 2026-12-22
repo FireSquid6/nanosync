@@ -57,17 +57,34 @@ public final class AppStore {
         }
     }
 
+    void refreshWidget(int[] widgetIds) { state.refreshWidget(widgetIds); }
+
+    static JSONObject findVault(JSONObject config, String id) {
+        if (id == null || id.isEmpty()) return null;
+        JSONArray servers = config.optJSONArray("servers");
+        for (int i = 0; i < servers.length(); i++) {
+            JSONArray vaults = servers.optJSONObject(i).optJSONArray("vaults");
+            for (int j = 0; j < vaults.length(); j++) {
+                JSONObject vault = vaults.optJSONObject(j);
+                if (vault.optString("id").equals(id)) return vault;
+            }
+        }
+        return null;
+    }
+
     public File journalDirectory(String connectionId) { return state.journalDirectory(connectionId); }
     public void removeJournal(String connectionId) { state.removeJournal(connectionId); }
 
     private static final class State {
         private static final String KEY_ALIAS = "nanosync.config.v1";
         private static final byte[] AAD = "nanosync.config.v1".getBytes(StandardCharsets.UTF_8);
+        private final Context context;
         private final AtomicFile file;
         private final File journals;
         private JSONObject config;
 
         State(Context context) {
+            this.context = context;
             File directory = new File(context.getNoBackupFilesDir(), "nanosync");
             if (!directory.isDirectory() && !directory.mkdirs()) {
                 throw new IllegalStateException("Cannot open private Nanosync storage.");
@@ -102,6 +119,7 @@ public final class AppStore {
         /** Replaces a complete configuration, committing to disk before publishing it in memory. */
         public synchronized void update(JSONObject fullConfig) {
             JSONObject next = normalize(copy(fullConfig));
+            var previousWidget = PinnedVaultWidget.snapshot(config);
             FileOutputStream stream = null;
             try {
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -121,6 +139,12 @@ public final class AppStore {
                 if (stream != null) file.failWrite(stream);
                 throw new IllegalStateException("Could not save settings. Check free device storage and try again.", e);
             }
+            var widget = PinnedVaultWidget.snapshot(config);
+            if (!java.util.Objects.equals(widget, previousWidget)) PinnedVaultWidget.refresh(context, widget, null);
+        }
+
+        synchronized void refreshWidget(int[] widgetIds) {
+            PinnedVaultWidget.refresh(context, PinnedVaultWidget.snapshot(config), widgetIds);
         }
 
         /** Worker-thread API: journals can contain sensitive sync metadata and stay private. */
@@ -250,6 +274,9 @@ public final class AppStore {
                         defaults(vault, "progress", "");
                         defaults(vault, "initialSyncComplete", false);
                     }
+                }
+                if (!connectionIds.contains(value.optString(PinnedVaultWidget.PINNED_ID))) {
+                    value.remove(PinnedVaultWidget.PINNED_ID);
                 }
                 return value;
             } catch (JSONException e) {

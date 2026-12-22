@@ -108,6 +108,7 @@ export class Applier {
       }
       const reportDownload = () => this.bridge.progress(
         "downloading", `Downloading ${path}: ${file.offset} / ${entry.size} bytes (verified and saved)`,
+        entry.size ? file.offset / entry.size : undefined,
       );
       reportDownload();
       let offset = 0;

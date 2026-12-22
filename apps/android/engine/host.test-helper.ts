@@ -84,7 +84,7 @@ export class TestHost implements NativeHost {
       default: throw new Error(`unknown native method ${method}`);
     }
   }
-  readonly events: { phase?: string; progress?: string }[] = [];
+  readonly events: { phase?: string; progress?: string; downloadFraction?: number }[] = [];
   event(json: string) { this.events.push(JSON.parse(json)); }
   finish(json: string) { this.result = JSON.parse(json); }
   fail(message: string) { this.error = message; }
