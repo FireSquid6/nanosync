@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ClientLocal } from "@nanosync/client-local";
 import { applyNewFiles, hydrateFile, LinuxScanner, LinuxWatcher, type ScanOptions } from "@nanosync/linux-client";
-import { HttpRemote, RemoteError, SyncEngine, type RemoteOptions } from "@nanosync/sync-core";
+import { HttpRemote, RemoteError, SyncEngine, type SyncResult, type RemoteOptions } from "@nanosync/sync-core";
 import { parseDeviceId, parseVaultId } from "@nanosync/protocol";
 import { acquireSyncLock } from "./sync-lock.ts";
 import { privateDirectory } from "./security.ts";
@@ -100,7 +100,7 @@ export class SyncRunner {
     })();
   }
 
-  syncOnce(): Promise<{ revisionId: string; sequence: number }> {
+  syncOnce(): Promise<SyncResult> {
     if (this.stopped) return Promise.reject(new Error("sync runner stopped"));
     if (this.active) return this.active;
     const work = (async () => {
@@ -119,7 +119,7 @@ export class SyncRunner {
   }
 
   /** Foreground loop: watcher events are hints; periodic full passes catch missed notifications. */
-  async watch(signal: AbortSignal, onSuccess: (head: { revisionId: string; sequence: number }) => void,
+  async watch(signal: AbortSignal, onSuccess: (head: SyncResult) => void,
     onError: (error: unknown) => void,
     timing = { now: Date.now, wait: (signal: AbortSignal) => delay(250, undefined, { signal }) }): Promise<void> {
     const abort = () => { void this.stop(); };

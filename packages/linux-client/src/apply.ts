@@ -4,7 +4,8 @@ import {
   mkdirSync, openSync, readSync, readdirSync, renameSync, rmdirSync, unlinkSync,
   writeSync, type Stats,
 } from "node:fs";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
+import { dlopen } from "bun:ffi";
 import { CHUNK_SIZE } from "@nanosync/protocol";
 import {
   encodeManifest, manifestPaths, parseManifest,
@@ -12,6 +13,11 @@ import {
 } from "@nanosync/sync-core";
 import { ClientLocal, type Entry } from "@nanosync/client-local";
 import { IgnoreRules } from "./ignore.ts";
+
+const RENAME_EXCHANGE = 2;
+const { symbols: libc } = dlopen("libc.so.6", {
+  renameat2: { args: ["i32", "cstring", "i32", "cstring", "u32"], returns: "i32" },
+});
 
 const dirFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -145,6 +151,24 @@ class Root {
       } finally { closeSync(fd); }
     });
   }
+  exchange(stage: string, old: Old) {
+    const path = old.entry.path;
+    this.withParent(path, (target, check, parent) => {
+      const staged = lstatSync(`/proc/self/fd/${this.fd}/${stage}`);
+      safe(staged, "file");
+      this.verify(path, old);
+      check();
+      const source = Buffer.from(stage + "\0"), destination = Buffer.from(basename(path) + "\0");
+      if (libc.renameat2(this.fd, source, parent, destination, RENAME_EXCHANGE) !== 0)
+        throw new Error(`atomic exchange failed (requires renameat2 support): ${path}`);
+      fsyncSync(parent); fsyncSync(this.fd); check();
+      // A racing save is now at the stage path. Never unlink it without verification.
+      this.verify(stage, old);
+      const installed = lstatSync(target);
+      if (installed.ino !== staged.ino || installed.dev !== staged.dev)
+        throw new Error(`replacement raced: ${path}`);
+    });
+  }
   move(source: string, target: string, old: Old) {
     this.verify(source, old);
     this.withParent(source, (src, checkSource, srcFd) => this.withParent(target, (dst, checkTarget, dstFd) => {
@@ -199,6 +223,7 @@ async function stage(root: Root, plan: Plan, remote: HttpRemote, master: Uint8Ar
         (existing.mode & 0o777) === (entry.executable ? 0o700 : 0o600); }
       finally { closeSync(fd); }
       if (valid) continue;
+      if (plan.phase === "ready") throw new Error("unexpected contents after staging");
       if (existing.nlink !== 1 || (existing.mode & 0o777) !== 0o600 && (existing.mode & 0o777) !== 0o700)
         throw new Error("staged file conflict");
       root.withParent(name, (path, check, parent) => {
@@ -328,6 +353,19 @@ function oldAt(root: Root, plan: Plan, item: Old): string | null {
   return null;
 }
 
+// Only retain a path when its entire chain of parent identities stays in place.
+function stationaryEntries(plan: Plan) {
+  const desired = new Map(plan.desired.map(e => [e.id, e]));
+  const paths = new Set(["."]);
+  for (const { entry } of [...plan.old].sort((a, b) => a.entry.path.length - b.entry.path.length)) {
+    const next = desired.get(entry.id);
+    if (next?.path === entry.path && next.kind === entry.kind &&
+        next.hydration === "downloaded" && paths.has(dirname(entry.path)))
+      paths.add(entry.path);
+  }
+  return paths;
+}
+
 function verifyRecovery(root: Root, plan: Plan, ignore: IgnoreRules) {
   const paths = manifestPaths(plan.manifest), desired = new Map([...paths].filter(([path]) => path));
   const oldByLocation = new Map<string, Old>();
@@ -335,6 +373,11 @@ function verifyRecovery(root: Root, plan: Plan, ignore: IgnoreRules) {
     const prior = oldByLocation.get(location);
     if (prior && prior.entry.id !== old.entry.id) throw new Error("ambiguous staged descendant");
     oldByLocation.set(location, old);
+  }
+  // Between exchange and archiving, the new-file stage holds the previous inode.
+  for (const old of plan.old) {
+    const stage = plan.stages[old.entry.id];
+    if (stage && plan.phase === "ready") oldByLocation.set(stage, old);
   }
   const staged = new Map(Object.entries(plan.stages).map(([id, path]) => [path, plan.manifest.entries.find(e => e.id === id)!]));
   for (const [path, st] of scan(root, ignore)) {
@@ -392,7 +435,15 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     const work = plan ?? planApply(root, local, manifest, sequence, options.evictIds ?? new Set(), ignore);
     if (plan) {
       if (plan.phase === "staging") verifyBeforeMutation(root, plan, ignore);
-      else verifyRecovery(root, plan, ignore);
+      else {
+        verifyRecovery(root, plan, ignore);
+        for (const old of plan.old) {
+          const stage = plan.stages[old.entry.id];
+          const st = stage && root.at(stage);
+          if (st && String(st.dev) === old.device && String(st.ino) === old.inode)
+            root.move(stage, temp(plan, old.entry.id, "old"), old);
+        }
+      }
     }
     if (plan && options.evictIds && [...options.evictIds].some(id => work.desired.find(e => e.id === id)?.hydration !== "evicted"))
       throw new Error("eviction policy differs from persisted intent");
@@ -439,11 +490,20 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     local.transition("operations", work.operationId, "running");
     const old = work.old.filter(o => o.entry.path);
     const oldById = new Map(old.map(o => [o.entry.id, o]));
-    // Extract files before directories, deepest first; each source is checked by inode and digest.
+    const stationary = stationaryEntries(work);
+    // Only extract entries that must vacate a path or move with an ancestor.
     for (const item of old.filter(o => o.entry.kind === "file")) {
       const tmp = temp(work, item.entry.id, "old");
       const source = oldAt(root, work, item);
       if (source === tmp) continue;
+      if (source === item.entry.path && stationary.has(source)) {
+        const replacement = work.stages[item.entry.id];
+        if (replacement) {
+          root.exchange(replacement, item);
+          root.move(replacement, tmp, item);
+        }
+        continue;
+      }
       if (source) { root.move(source, tmp, item); continue; }
       const current = root.at(item.entry.path);
       if (current) {
@@ -459,6 +519,7 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     for (const item of old.filter(o => o.entry.kind === "directory").sort((a, b) => b.entry.path.length - a.entry.path.length)) {
       const tmp = temp(work, item.entry.id, "old");
       const source = oldAt(root, work, item);
+      if (source === item.entry.path && stationary.has(source)) continue;
       if (source && source !== tmp) root.move(source, tmp, item);
       else if (!source && root.at(item.entry.path)) throw new Error(`unexpected directory during apply recovery: ${item.entry.path}`);
     }

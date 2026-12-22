@@ -231,5 +231,5 @@ export async function verifyReferenceSetMac(envelope: RevisionEnvelope, master: 
   return difference === 0;
 }
 
-export { SyncEngine, type SyncEngineOptions, type SyncJournal, type SyncScanner, type SyncRemote, type ScanPlan, type Head, type HydrationIntent } from "./sync-engine.ts";
+export { SyncEngine, type SyncEngineOptions, type SyncResult, type SyncJournal, type SyncScanner, type SyncRemote, type ScanPlan, type Head, type HydrationIntent } from "./sync-engine.ts";
 export { IGNORE_FILE, IgnoreMatcher } from "./ignore.ts";

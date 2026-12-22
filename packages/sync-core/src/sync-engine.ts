@@ -1,6 +1,7 @@
 import { parseDeviceId, parseVaultId, type AdvanceHeadRequest, type RevisionEnvelope, type VisibleObjectReference } from "@nanosync/protocol";
 import { decryptManifest, type ManifestV1 } from "./manifest.ts";
 import { type HttpRemote, IntegrityError } from "./remote.ts";
+import { textMerger } from "./text-merge.ts";
 import { mergeManifests } from "./merge.ts";
 import { verifyReferenceSetMac, type EncryptedObject } from "./index.ts";
 
@@ -47,7 +48,14 @@ export interface SyncScanner {
   snapshot(): readonly unknown[];
   plan(prior: ManifestV1, revisionId: string, deviceId: string, key: Uint8Array, identityHints?: ManifestV1): Promise<ScanPlan>;
 }
-export type SyncRemote = Pick<HttpRemote, "capabilities" | "head" | "manifest" | "presence" | "upload" | "advance" | "publish">;
+export type SyncRemote = Pick<HttpRemote, "capabilities" | "head" | "manifest" | "presence" |
+  "upload" | "advance" | "publish" | "downloadChunks">;
+export interface SyncResult {
+  revisionId: string;
+  sequence: number;
+  autoMergedFiles?: number;
+  conflictCopies?: number;
+}
 export interface SyncEngineOptions {
   vaultId: string;
   deviceId: string;
@@ -95,7 +103,11 @@ export class SyncEngine {
     this.remote = options.remote;
   }
 
-  async syncOnce(): Promise<{ revisionId: string; sequence: number }> {
+  private autoMergedFiles = 0;
+  private conflictCopies = 0;
+
+  async syncOnce(): Promise<SyncResult> {
+    this.autoMergedFiles = this.conflictCopies = 0;
     // A concurrent publisher may advance the head between the first pass and its
     // final observation. Retry a bounded number of times rather than claim success.
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -108,7 +120,9 @@ export class SyncEngine {
       if (observed.revisionId === applied.revisionId && observed.sequence === applied.sequence &&
           this.local.head("accepted").revisionId === applied.revisionId && !this.local.proposal() &&
           !this.local.pendingApplies().length) {
-        return { revisionId: applied.revisionId, sequence: applied.sequence };
+        return { revisionId: applied.revisionId, sequence: applied.sequence,
+          ...(this.autoMergedFiles && { autoMergedFiles: this.autoMergedFiles }),
+          ...(this.conflictCopies && { conflictCopies: this.conflictCopies }) };
       }
     }
     throw new Error("remote head changed repeatedly during sync");
@@ -224,21 +238,24 @@ export class SyncEngine {
   private async merge(base: Verified, local: Verified, remote: Verified): Promise<{ stale: Verified | null; local: Verified | null }> {
     if (!local.manifest.parents.includes(base.manifest.revisionId) || !remote.manifest.parents.includes(base.manifest.revisionId))
       throw new Error("merge requires a verified common base; manual intervention required");
-    const merged = await mergeManifests(base.manifest, local.manifest, remote.manifest,
-      { revisionId: this.options.randomUUID(), creatingDeviceId: this.device,
-        localCreatedAt: local.revision.createdAt, remoteCreatedAt: remote.revision.createdAt });
     const known = new Map<string, VisibleObjectReference>();
     for (const ref of [...refs(base.revision), ...refs(local.revision), ...refs(remote.revision)]) {
       const existing = known.get(ref.objectId);
       if (existing && JSON.stringify(existing) !== JSON.stringify(ref)) throw new Error("conflicting authenticated chunk metadata");
       known.set(ref.objectId, ref);
     }
+    const text = textMerger(this.remote, this.key, this.vault, known);
+    const merged = await mergeManifests(base.manifest, local.manifest, remote.manifest,
+      { revisionId: this.options.randomUUID(), creatingDeviceId: this.device, mergeText: text.mergeText,
+        localCreatedAt: local.revision.createdAt, remoteCreatedAt: remote.revision.createdAt });
     const required = new Set(merged.manifest.entries.flatMap(e => (e.chunks ?? []).map(c => c.objectId)));
     const result = await this.remote.publish(merged.manifest, [...known.values()].filter(r => required.has(r.objectId)).sort((a, b) => a.objectId.localeCompare(b.objectId)),
-      [], this.key, remote.manifest.revisionId, this.options.now(),
+      text.chunks.values(), this.key, remote.manifest.revisionId, this.options.now(),
       (request, frame) => this.local.freezeProposal(request, frame));
     if (result.status === "accepted" || result.status === "alreadyAccepted") {
       if (result.revisionId !== merged.manifest.revisionId) throw new Error("accepted wrong merge revision");
+      this.autoMergedFiles += text.count;
+      this.conflictCopies += merged.conflicts.filter(c => c.copyId).length;
       this.local.acceptProposal(result.sequence);
       return { stale: null, local: await this.verified(result.revisionId) };
     }

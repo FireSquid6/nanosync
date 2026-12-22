@@ -12,6 +12,7 @@ export interface MergeOptions {
   creatingDeviceId: string;
   localCreatedAt: string;
   remoteCreatedAt: string;
+  mergeText?(base: ManifestEntry, local: ManifestEntry, remote: ManifestEntry): Promise<Pick<ManifestEntry, "size" | "sha256" | "chunks"> | null>;
 }
 export interface MergeResult { manifest: ManifestV1; conflicts: MergeConflict[] }
 
@@ -205,6 +206,11 @@ export async function mergeManifests(baseInput: unknown, localInput: unknown, re
     origins.set(id, rightEdited || rightMoved ? "remote" : "local");
     if (leftEdited && rightEdited && !same(content(left), content(right))) {
       if (left.kind !== "file") throw new Error(`unrepresentable directory edit: ${id}`);
+      const resolved = await options.mergeText?.(old, left, right);
+      if (resolved) {
+        entries.set(id, { ...entries.get(id)!, ...resolved });
+        continue;
+      }
       const copyId = await allocate(`edited/${id}/local`);
       entries.set(copyId, { ...left, id: copyId, parentId: location.parentId, name: location.name,
         conflict: { sourceEntryId: id, sourceRevisionId: local.revisionId } });

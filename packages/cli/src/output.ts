@@ -61,9 +61,11 @@ export class CliOutput {
     else if (!watch || terminalStyle(process.stdout).animation) this.progress(message);
   }
 
-  synced(head: { revisionId: string; sequence: number }) {
+  synced(head: import('@nanosync/sync-core').SyncResult) {
     if (this.json) { this.info(JSON.stringify({ event: 'synced', head })); return; }
     if (head.revisionId !== this.lastRevision || this.lastSyncError) {
+      if (head.autoMergedFiles) this.info(`Automatically merged files: ${head.autoMergedFiles}.`);
+      if (head.conflictCopies) this.info(`Conflict copies to review: ${head.conflictCopies}.`);
       this.info(`Synced revision ${head.revisionId} (sequence ${head.sequence}). Watching for changes…`);
     } else this.stop();
     this.lastRevision = head.revisionId;

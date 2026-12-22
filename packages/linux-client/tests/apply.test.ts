@@ -81,6 +81,31 @@ test("nested download and verified replacement retain identity; old plaintext su
   local.close();
 });
 
+test("replays an atomic exchange before the displaced file was archived", async () => {
+  const { root, local, manifest, remote } = setup();
+  const key = new Uint8Array(32);
+  await applyNewFiles(root, local, remote, manifest, 1, key);
+  const next = parseManifest({ ...manifest, revisionId: nextRev, parents: [rev], entries:
+    manifest.entries.map(e => e.id === fileId ? { ...e, executable: true } : e) });
+  local.recordHead("accepted", { revisionId: nextRev, sequence: 2 });
+  const incoming = { manifest: async () => ({ manifest: next, revision: { references: [] } }),
+    async *downloadChunks() {} } as unknown as HttpRemote;
+  const transition = local.transition.bind(local);
+  local.transition = () => { throw new Error("ready to install"); };
+  await expect(applyNewFiles(root, local, incoming, next, 2, key)).rejects.toThrow("ready to install");
+  local.transition = transition;
+  const pending = local.pendingApplies()[0]!;
+  const stage = join(root, JSON.parse(local.applyPlan(pending.id)!).stages[fileId]);
+  const path = join(root, "note"), installed = statSync(stage).ino;
+  // Construct the exact on-disk state left by RENAME_EXCHANGE.
+  renameSync(path, path + ".old"); renameSync(stage, path); renameSync(path + ".old", stage);
+  await applyNewFiles(root, local, incoming, next, 2, key);
+  expect(statSync(path).ino).toBe(installed);
+  expect(statSync(path).mode & 0o777).toBe(0o700);
+  expect(local.pendingApplies()).toEqual([]);
+  local.close();
+});
+
 test("moves nested directory and file by stable identity, then tombstones and evicts durably", async () => {
   const { root, local, manifest } = setup();
   mkdirSync(join(root, "before")); writeFileSync(join(root, "before/item"), "content");

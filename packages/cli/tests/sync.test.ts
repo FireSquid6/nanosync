@@ -339,6 +339,28 @@ test("fresh client adopts matching nested files and only conflicts on different 
   expect(readdirSync(join(e.secondFiles, "folder"))).toEqual(before);
 });
 
+test("concurrent disjoint text edits merge but binary edits preserve both copies", async () => {
+  const e = await fixture(), a = start(e.a), b = start(e.b);
+  await a.syncOnce(); await b.syncOnce();
+  function write(dir: string, first: string, last: string) {
+    writeFileSync(join(dir, "note.md"), `${first}\r\nunchanged\r\n${last}`, { mode: 0o600 });
+    writeFileSync(join(dir, "binary"), `${first}\n\0\n${last}`, { mode: 0o600 });
+  }
+  write(e.firstFiles, "old", "old");
+  await a.syncOnce(); await b.syncOnce();
+  write(e.firstFiles, "one", "old");
+  write(e.secondFiles, "old", "two");
+  await a.syncOnce();
+  expect(await b.syncOnce()).toMatchObject({ autoMergedFiles: 1, conflictCopies: 1 });
+  await a.syncOnce();
+  for (const dir of [e.firstFiles, e.secondFiles]) {
+    expect(readFileSync(join(dir, "note.md"), "utf8")).toBe("one\r\nunchanged\r\ntwo");
+    const copies = readdirSync(dir).filter(name => name.startsWith("binary"));
+    expect(copies.map(name => readFileSync(join(dir, name), "utf8")).sort()).toEqual(["old\n\0\ntwo", "one\n\0\nold"]);
+  }
+  expect(await b.syncOnce()).not.toHaveProperty("autoMergedFiles");
+});
+
 test("one-shot stale-head sync retains both concurrent edits and retries frozen accepted proposals", async () => {
   const e = await fixture();
   const a = start(e.a), b = start(e.b);
@@ -347,7 +369,9 @@ test("one-shot stale-head sync retains both concurrent edits and retries frozen 
   await a.syncOnce(); await b.syncOnce();
   writeFileSync(join(e.secondFiles, "shared"), "offline");
   writeFileSync(join(e.firstFiles, "shared"), "online");
-  await a.syncOnce(); await b.syncOnce(); await a.syncOnce();
+  await a.syncOnce();
+  expect((await b.syncOnce()).conflictCopies).toBe(1);
+  await a.syncOnce();
   const values = (dir: string) => readdirSync(dir).filter(name => name !== ".nanosync").map(name => readFileSync(join(dir, name), "utf8")).sort();
   expect(values(e.firstFiles)).toEqual(["offline", "online"]);
   expect(values(e.secondFiles)).toEqual(values(e.firstFiles));
@@ -683,6 +707,8 @@ test("merge recovery handles a lost acceptance followed by interrupted filesyste
   await a.syncOnce(); await initial.syncOnce(); await stop(initial);
   writeFileSync(join(e.secondFiles, "shared"), "offline");
   writeFileSync(join(e.firstFiles, "shared"), "online");
+  // Merge inputs are cached before acceptance; force a download during apply.
+  writeFileSync(join(e.firstFiles, "extra"), "uncached", { mode: 0o600 });
   await a.syncOnce();
   let lost = false, interrupted = false;
   const transport: NonNullable<SyncOptions["fetch"]> = async (input, init) => {
@@ -706,7 +732,7 @@ test("merge recovery handles a lost acceptance followed by interrupted filesyste
   finally { pending.close(); }
   await start(e.b).syncOnce();
   expect(readdirSync(e.secondFiles).filter(name => name !== ".nanosync").map(name => readFileSync(join(e.secondFiles, name), "utf8")).sort())
-    .toEqual(["offline", "online"]);
+    .toEqual(["offline", "online", "uncached"]);
   const finished = new ClientLocal(e.b.clientDirectory, e.b.vaultId, e.b.deviceId);
   try { expect(finished.reconciliation()).toBeNull(); expect(finished.pendingApplies()).toEqual([]); expect(finished.proposal()).toBeNull(); }
   finally { finished.close(); }
