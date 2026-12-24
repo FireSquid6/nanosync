@@ -30,7 +30,7 @@ const runtime = install({
   event(json) { void send("progress", json); },
   finish(json) { result = json; },
   fail(error) { result = JSON.stringify({ error }); },
-}, {});
+}, {}, { scanOnDemand: true });
 
 Object.assign(globalThis, {
   async syncVault(context: RunContext) {

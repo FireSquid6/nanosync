@@ -130,8 +130,16 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
             let method = body["method"], let json = body["json"]
         else { return (nil, "Untrusted request") }
         #if DEBUG
+            let started = ProcessInfo.processInfo.systemUptime
             if method != "progress" { trace("Begin \(method)") }
-            defer { if method != "progress" { trace("End \(method)") } }
+            defer {
+                if method == "listDirectory" || method == "digest" {
+                    let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1_000_000
+                    trace("End \(method) \(Int(elapsed)) us")
+                } else if method != "progress" {
+                    trace("End \(method)")
+                }
+            }
         #endif
         do {
             switch method {

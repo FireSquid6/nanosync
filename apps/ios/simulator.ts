@@ -101,6 +101,11 @@ async function run(...cmd: string[]) {
 }
 const sim = (...args: string[]) => run("xcrun", "simctl", ...args);
 
+function timings(trace: string, method: "listDirectory" | "digest") {
+  return Array.from(trace.matchAll(new RegExp(`End ${method} (\\d+) us`, "g")), match => Number(match[1]));
+}
+const total = (times: number[]) => times.reduce((sum, time) => sum + time, 0);
+
 async function exercise(peerOrigin: string, origin: string) {
   const home = await sim("get_app_container", device!, bundle, "data");
   const local = join(home, "Documents", "Fixture");
@@ -110,8 +115,9 @@ async function exercise(peerOrigin: string, origin: string) {
     const report = join(home, "Library/result.json");
     rmSync(report, { force: true });
     writeFileSync(join(home, "Library/fixture.json"), JSON.stringify({ action, ...args }), { mode: 0o600 });
-    await sim("launch", "--console", device!, bundle, "--fixture");
+    const trace = await sim("launch", "--console", device!, bundle, "--fixture");
     const result = JSON.parse(readFileSync(report, "utf8"));
+    result.trace = trace;
     if (result.failure && expectedError) { assert.match(result.failure, expectedError); return result; }
     assert(!result.failure, result.failure);
     const problem = result.vaults[0]?.error;
@@ -234,6 +240,14 @@ async function exercise(peerOrigin: string, origin: string) {
   await other.sync();
   assert(readFileSync(join(other.root, "upload")).equals(upload));
 
+  const noOp = await step("sync");
+  const listings = timings(noOp.trace, "listDirectory");
+  const digests = timings(noOp.trace, "digest");
+  console.log(`iOS no-op: ${listings.length} directory listings (${total(listings)} µs), ` +
+    `${digests.length} file hashes (${total(digests)} µs)`);
+  assert.equal(listings.length, 3, "one listing per directory across the two vaults");
+  assert.equal(digests.length, 4, "one digest per included file");
+
   if (process.env.IOS_DISPOSABLE_TLS === device) {
     await step("pause");
     console.log("iOS: XCUITest dashboard");
@@ -258,7 +272,7 @@ async function exercise(peerOrigin: string, origin: string) {
 
 try {
   await run("bash", "apps/ios/build.sh", output,
-    "SWIFT_ACTIVE_COMPILATION_CONDITIONS=SIMULATOR_TEST", `NANOSYNC_BUNDLE_ID=${bundle}`);
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG SIMULATOR_TEST", `NANOSYNC_BUNDLE_ID=${bundle}`);
   await sim("install", device, join(output, "Build/Products/Debug-iphonesimulator/Nanosync.app"));
   try {
     const fetch = await start();

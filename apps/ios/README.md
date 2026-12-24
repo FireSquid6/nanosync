@@ -56,7 +56,7 @@ bash apps/ios/verify.sh
 IOS_SIMULATOR=YOUR_SIMULATOR_UUID bun apps/ios/simulator.ts
 ```
 
-`verify.sh` creates and removes a disposable iPhone 17e simulator, including its temporary TLS trust entry. It needs Xcode's simulator runtime, Bun and OpenSSL. The test provisions a temporary server with production handlers, an independent mobile-engine peer and a unique fixture app. The `SIMULATOR_TEST` launch driver and interruption hooks are excluded from normal builds. Do not manually set `IOS_DISPOSABLE_TLS` on a personal simulator.
+`verify.sh` creates and removes a disposable iPhone 17e simulator, including its temporary TLS trust entry. It needs Xcode's simulator runtime, Bun and OpenSSL. The test provisions a temporary server with production handlers, an independent mobile-engine peer and a unique fixture app. It reports directory listing and file hashing counts and timings separately for a sync with no changes. The counts are checked; timings are diagnostic, not performance thresholds. The `SIMULATOR_TEST` launch driver and interruption hooks are excluded from normal builds. Do not manually set `IOS_DISPOSABLE_TLS` on a personal simulator.
 
 ## Standalone diagnostic probe
 

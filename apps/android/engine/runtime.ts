@@ -15,7 +15,11 @@ function featureCheck() {
 }
 function hex(bytes: Uint8Array) { return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""); }
 /** Native owns generation cancellation, scoped filesystem/server access and root lock. */
-export function install(host: NativeHost, target: { Nanosync?: unknown; NanosyncBridge?: unknown }) {
+export function install(
+  host: NativeHost,
+  target: { Nanosync?: unknown; NanosyncBridge?: unknown },
+  { scanOnDemand = false } = {},
+) {
   const bridge = new Bridge(host); let running = false;
   target.NanosyncBridge = { complete: (id: string, result: Parameters<Bridge["complete"]>[1]) => bridge.complete(id, result) };
   const run = async (context: RunContext) => {
@@ -50,8 +54,13 @@ export function install(host: NativeHost, target: { Nanosync?: unknown; Nanosync
       key = Uint8Array.from(master.match(/../g)!, pair => parseInt(pair, 16));
       const journal = new Journal(bridge), scanner = new Scanner(bridge, journal);
       await journal.prepareStorage();
-      bridge.progress("scanning", "Scanning local files…");
-      await scanner.refresh();
+      // First sync needs a snapshot before planning; recovery keeps the preflight before replay.
+      const needsPreflight = !journal.head("applied").revisionId || journal.state.applies.length ||
+        journal.state.proposal || journal.state.reconciliation;
+      if (!scanOnDemand || needsPreflight) {
+        bridge.progress("scanning", "Scanning local files…");
+        await scanner.refresh();
+      }
       const remote = new HttpRemote({ baseUrl: context.server.baseUrl, token: context.server.token, vaultId: context.vault.vaultId, fetch: transport, journal });
       const applier = new Applier(bridge, journal, scanner, remote);
       const engine = new SyncEngine({ vaultId: context.vault.vaultId, deviceId: context.server.deviceId, masterKey: key, local: journal, scanner, remote,
@@ -59,7 +68,9 @@ export function install(host: NativeHost, target: { Nanosync?: unknown; Nanosync
         apply: (manifest, sequence, borrowedKey) => applier.apply(manifest, sequence, borrowedKey),
         hydrate: async () => { throw new Error("Android hydration intents unsupported"); },
       });
-      bridge.progress("reconciling", "Comparing with the server and uploading local changes…");
+      bridge.progress("reconciling", scanOnDemand
+        ? "Comparing local files with the server…"
+        : "Comparing with the server and uploading local changes…");
       const result = await engine.syncOnce();
       host.finish(JSON.stringify({ ...result, conflicts: journal.state.conflicts, exclusionsActive: scanner.exclusionsActive, pendingUploads: 0, pendingDownloads: 0 }));
     } catch (error) {
