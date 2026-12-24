@@ -43,6 +43,9 @@ local.properties
 /apps/android/app/src/main/assets/engine.html
 /apps/android/app/src/main/assets/third-party-notices.txt
 
+# Xcode per-user settings
+xcuserdata/
+
 # browser test reports
 test-results/
 playwright-report/
