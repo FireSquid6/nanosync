@@ -52,7 +52,7 @@ pub fn prepare_entry_move(database: nanosync_sqlite.Database, operation: str, he
 }
 
 pub fn resume_journaled_move(database: nanosync_sqlite.Database, operation: str, verified: nanosync_sync.RemoteManifest,
-    source: std.os.DirFd, destination: std.os.DirFd)
+    source: std.os.DirFd, destination: std.os.DirFd, source_reused: bool = false)
     needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
     fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
         std.sys.IoError, nanosync_sync.CryptoError } {
@@ -76,6 +76,14 @@ pub fn resume_journaled_move(database: nanosync_sqlite.Database, operation: str,
     if !install_identity_matches(from, plan.source_device, plan.source_inode) ||
         !install_identity_matches(to, plan.target_device, plan.target_inode) { fail InstallError.Changed }
     let identity = decode_install_identity(plan.device, plan.inode)?
+    if source_reused {
+        // A later journaled install owns the vacated source; never move that new entry on replay.
+        if intent.state != .Running { fail ApplyError.Transition }
+        let installed = destination.fstatat(plan.new_name, std.os.AT_SYMLINK_NOFOLLOW)?
+        verify_movable_entry(destination, plan.new_name, installed, identity, plan.fingerprint, plan.executable, false)?
+        sync_install_dirs(source, destination)?
+        return
+    }
     if intent.state != .Running && (stat_directory_at(source, plan.old_name)?).is_none() { fail ApplyError.Transition }
     start_apply(database, operation)?
     resume_entry_move(source, plan.old_name, destination, plan.new_name, identity, plan.fingerprint, plan.executable,

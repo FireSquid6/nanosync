@@ -101,6 +101,7 @@ pub fn apply_stationary_revision(database: nanosync_sqlite.Database, cache: Cach
     let operation = begin_stationary_apply(database, verified, root, previous, ignore_rules)?
     let ignore = nanosync_sync.IgnoreMatcher.parse(ignore_rules)?
     let children = quarantine_tombstones(database, verified, root, staging, previous, ignore)?
+    for id in apply_renames(database, verified, root, previous, ignore, staging, true)? { children.push(id.clone()) }
     for id in install_entries(database, cache, remote, verified, master, root, staging, previous, ignore)? { children.push(id.clone()) }
     for id in apply_renames(database, verified, root, previous, ignore, staging)? { children.push(id.clone()) }
     let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }

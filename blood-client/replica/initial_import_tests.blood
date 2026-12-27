@@ -1,0 +1,112 @@
+namespace nanosync_replica
+
+priv fn import_limits() -> nanosync_http.Capabilities {
+    nanosync_http.Capabilities { object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+        references: 100, parents: 2, presence_batch: 100, page_size: 100,
+        metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64, web_admin_enabled: false }
+}
+
+test "import conflict moves replay after their source path has been installed again" {
+    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-import-replay")?
+        defer scratch.close_quiet()
+        let root = scratch.join("worktree")?
+        let state = scratch.join("replica")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = std.path.join(root, "test.txt")
+        let copy = std.path.join(root, "local-copy.txt")
+        std.sys.write_text(path, "abc")?
+        let stamp = std.os.lstat(path)?
+        let key: [u8; 32] = [0; 32]
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let offline = nanosync_http.Remote { base_url: "", token: "", vault_id: VAULT }
+        let verified = {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let cache = open_cache(db, state)?
+            let local = cached_text_revision(db, cache, FIRST, VAULT, "abc", key, import_limits())?
+            let incoming = cached_text_revision(db, cache, SECOND, FIRST, "xyz", key, import_limits())?
+            let manifest = incoming.manifest.clone()
+            manifest.entries[1].id = FIRST
+            let retained = local.manifest.entries[1].clone()
+            retained.name = "local-copy.txt"
+            manifest.entries.push(move retained)
+            manifest.entries.sort_unstable_by { a, b => path_order(a.id, b.id) }
+            let references: Vec<nanosync_protocol.ObjectReference> = []
+            for branch in [local.revision.clone(), incoming.revision.clone()] {
+                for reference in branch.references {
+                    if reference.kind == .Chunk { references.push(reference.clone()) }
+                }
+            }
+            let proposal = nanosync_sync.build_proposal(manifest, references, key, FIRST, "2026-01-01T00:00:00.000Z", import_limits())?
+            let request = nanosync_protocol.parse_advance_request(proposal.wire)?
+            let verified = nanosync_sync.RemoteManifest { manifest: move manifest, revision: request.proposed_revision.clone(), sequence: .Some(2) }
+            record_head(db, .Accepted, head(SECOND, 2))?
+            let inventory = verified_inventory(root, local.manifest, read_inventory(db)?, ignore, Set.new())?
+            record_scan(db, inventory.entries, inventory.identities)?
+            let previous = read_inventory(db)?
+            let _ = begin_stationary_apply(db, verified, root, previous, "")?
+            let staging = std.os.DirFd.open_dir_nofollow(state)?
+            defer staging.close() ?? ()
+            assert(apply_renames(db, verified, root, previous, ignore, staging, true)?.len() == 1)
+            std.sys.write_text(path, "unexpected")?
+            let occupied = { install_entries(db, cache, offline, verified, key, root, staging, previous, ignore)?; false } catch {
+                InstallError.Occupied => true,
+                _ => ?,
+            }
+            assert(occupied && std.sys.Fs.read_text(path)? == "unexpected" && std.sys.Fs.read_text(copy)? == "abc")
+            std.sys.Fs.remove(path)?
+            assert(install_entries(db, cache, offline, verified, key, root, staging, previous, ignore)?.len() == 1)
+            assert(std.sys.Fs.read_text(path)? == "xyz" && read_head(db, .Applied)?.sequence == 0)
+            verified
+        }
+        let reopened = open_replica(state, VAULT, DEVICE)?
+        defer reopened.close() ?? ()
+        let cache = open_cache(reopened, state)?
+        let staging = std.os.DirFd.open_dir_nofollow(state)?
+        defer staging.close() ?? ()
+        let held = scratch.join("held-copy")?
+        std.sys.Fs.rename(copy, held)?
+        std.sys.write_text(copy, "changed conflict copy")?
+        let changed = { apply_stationary_revision(reopened, cache, offline, verified, key, root, staging, "")?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(changed && std.sys.Fs.read_text(path)? == "xyz" && read_head(reopened, .Applied)?.sequence == 0)
+        std.sys.Fs.remove(copy)?
+        std.sys.Fs.rename(held, copy)?
+        assert(apply_stationary_revision(reopened, cache, offline, verified, key, root, staging, "")?.len() == 3)
+        assert(read_head(reopened, .Applied)? == head(SECOND, 2) && pending_applies(reopened)?.is_empty())
+        assert(std.sys.Fs.read_text(copy)? == "abc" && std.sys.stat_ino(std.os.lstat(copy)?) == std.sys.stat_ino(stamp))
+        assert(std.sys.Fs.read_text(path)? == "xyz")
+    }
+}
+
+test "import identity aliases require identical content at the same path" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-import-alias")?
+        defer scratch.close_quiet()
+        let root = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.write_text(std.path.join(root, "test.txt"), "abc")?
+        let db = open_replica(scratch.join("replica")?, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, scratch.join("replica")?)?
+        let key: [u8; 32] = [0; 32]
+        let local = cached_text_revision(db, cache, SECOND, FIRST, "abc", key, import_limits())?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let inventory = verified_inventory(root, local.manifest, read_inventory(db)?, ignore, Set.new())?
+        let target = local.manifest.clone()
+        target.entries[1].id = FIRST
+        align_import_inventory(mut inventory, local.manifest, target)?
+        assert(inventory.entries[1].id == FIRST && inventory.identities[1].entry_id == FIRST)
+        let wrong = target.clone()
+        wrong.entries[1].data = nanosync_sync.EntryData.File { size: 0, executable: false, chunks: [],
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+        let unchanged = verified_inventory(root, local.manifest, read_inventory(db)?, ignore, Set.new())?
+        let refused: Option<()> = try align_import_inventory(mut unchanged, local.manifest, wrong)
+        assert(refused.is_none() && unchanged.entries[1].id == DEVICE)
+    }
+}

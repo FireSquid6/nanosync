@@ -26,11 +26,13 @@ pub fn load_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_
         !identity_exists(database, remote.vault_id, local.revision.creating_device_id)? { fail ProposalError.Identity }
     let observed = nanosync_http.get_head(remote)?
     let .Some(head_id) = observed.revision_id else { fail ProposalError.Acceptance }
-    if observed.sequence <= applied.sequence || precedes(observed, read_head(database, .Accepted)?) {
+    if observed.sequence <= applied.sequence || precedes(observed, read_head(database, .Accepted)?) ||
+        precedes(observed, read_head(database, .Observed)?) {
         fail ProposalError.Acceptance
     }
     let current = nanosync_sync.fetch_manifest(remote, head_id, master)?
     if current.sequence != .Some(observed.sequence) { fail ProposalError.Acceptance }
-    let path = nanosync_sync.verify_remote_path(remote, base, current, master, false)?
+    let initial_import = base.sequence == .Some(1) && base.manifest.parents.is_empty() && base.manifest.entries.len() == 1
+    let path = nanosync_sync.verify_remote_path(remote, base, current, master, initial_import)?
     .Some(ReconciliationInputs { base: move base, local: move local, remote: move current, remote_path: move path })
 }

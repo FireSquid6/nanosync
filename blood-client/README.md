@@ -47,7 +47,16 @@ mkdir -p "$out"
 bun blood-client/interop/real-server.ts "$out/nanosync-interop"
 ```
 
-The real-server fixture runs two Blood replicas through a full sync pass: one publishes, the other preserves its stale proposal, publishes a two-parent text merge, and both converge. This is not daemon or scheduler coverage.
+The real-server fixture runs two Blood replicas through a full sync pass: one publishes, the other preserves its stale proposal, publishes a two-parent text merge, and both converge. It also checks first sync of populated folders into an already populated vault: local-only and remote-only files survive, same-path file conflicts retain both contents, and a local file conflicting with a remote directory is preserved under a conflict name. An identical independent import adopts existing identities without replacing local content. Reopened frozen imports reject unexpected local files and changed content before merging, then resume once the original tree is restored. The normal nonempty-directory/dependent-move limits still apply.
+
+To include the opt-in foreground daemon in this disposable fixture:
+
+```sh
+(cd blood-client && nix develop path:. --command blood build nanosync_daemon_preview.main -o "$out/nanosync-daemon-preview")
+bun blood-client/interop/real-server.ts "$out/nanosync-interop" "$out/nanosync-daemon-preview"
+```
+
+This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover.
 
 The real-server fixture requires the resume probe to die by `SIGKILL` after exchanging a replacement file, with SQLite handles still open. A new process verifies the installed file and retained backup before committing and cleaning up. This checks process-crash recovery at that boundary, not power-loss recovery.
 

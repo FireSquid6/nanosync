@@ -11,6 +11,24 @@ pub struct HistoryNode {
 @derive(Copy, Eq)
 pub enum AncestryError { Sequence, FetchMismatch, Limit, NoPath }
 
+// Find the bootstrap root without trusting an unbounded or cyclic parent chain.
+pub fn genesis_node(head: HistoryNode, fetch: str -> HistoryNode fails E) -> HistoryNode
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    let current = head.clone()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    while !current.parents.is_empty() {
+        if seen.get_cloned(current.revision_id).is_some() { fail .NoPath }
+        if seen.len() >= MAX_ANCESTRY_NODES { fail .Limit }
+        seen.insert(current.revision_id.clone(), true)
+        let id = current.parents[0]
+        let parent = fetch(id)?
+        if parent.revision_id != id { fail .FetchMismatch }
+        current = move parent
+    }
+    if current.sequence != .Some(1) { fail .Sequence }
+    current
+}
+
 priv struct Frame {
     node: HistoryNode
     next_parent: u64 = 0

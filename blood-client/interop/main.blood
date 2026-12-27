@@ -671,6 +671,8 @@ pub fn main() -> u8 {
                 return 0
             } else if args.len() == 1 && args[0] == "verify-replacement" {
                 std.json.encode(verify_replacement(std.json.decode<ResumeFixture>(input)?)?)
+            } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback") {
+                std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "publish-edit" || args[0] == "pull-edit" || args[0] == "source-edit" || args[0] == "merge-edit" || args[0] == "schedule-edit") {
                 std.json.encode(sync_edit(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else {
@@ -680,6 +682,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out("$output\n")?
             0
         } catch {
+            nanosync_replica.ApplyError.Conflict => { std.sys.Stdio.eprintln("Interop apply conflict"); 2 },
+            nanosync_replica.ApplyError.UnsupportedLayout => { std.sys.Stdio.eprintln("Interop unsupported layout"); 2 },
+            nanosync_replica.PreflightError.UnexpectedPath { path } => { std.sys.Stdio.eprintln("Interop unexpected path: $path"); 2 },
+            nanosync_replica.PreflightError.MissingPath { path } => { std.sys.Stdio.eprintln("Interop missing path: $path"); 2 },
+            nanosync_replica.InstallError.Changed => { std.sys.Stdio.eprintln("Interop install changed"); 2 },
             _ => {
                 std.sys.Stdio.eprintln("Interop request failed")
                 2

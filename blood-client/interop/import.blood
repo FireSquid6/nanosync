@@ -1,0 +1,69 @@
+namespace nanosync_interop
+
+priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_sqlite.Native,
+        nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError, nanosync_replica.JournalError,
+        nanosync_replica.SchemaError, nanosync_replica.ApplyError, std.sys.IoError, std.os.Errno, std.json.Bad,
+        nanosync_replica.InstallError, nanosync_replica.CacheError, nanosync_sync.IgnoreError, nanosync_replica.ProjectionError,
+        nanosync_replica.PreflightError, nanosync_replica.TreeScanError, nanosync_replica.FileScanError,
+        nanosync_replica.ProposalError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let journal = nanosync_replica.open_replica(fixture.journal_dir, remote.vault_id, fixture.device_id)?
+    defer journal.close() ?? ()
+    let cache = nanosync_replica.open_cache(journal, fixture.journal_dir)?
+    let staging = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+    defer staging.close() ?? ()
+    let rules = "/Nested/wrong-digest.txt"
+    let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
+    let root = fixture.published_worktree
+    if mode == "import-freeze" || mode == "import-rollback" {
+        nanosync_replica.anchor_initial_import(journal, remote, master, root, ignore)?
+        let .Some(.StaleHead { .. }) = nanosync_replica.publish_local_changes(journal, remote, master, root, ignore,
+            fixture.merge_id, "2026-01-04T00:00:00.000Z")? else { return false }
+        if mode == "import-freeze" {
+            return (nanosync_replica.read_head(journal, .Applied)?).sequence == 1 &&
+                (nanosync_replica.read_proposal(journal)?).is_some() && (nanosync_replica.read_reconciliation(journal)?).is_none()
+        }
+        let newer = nanosync_http.get_head(remote)?
+        newer.sequence += 1
+        nanosync_replica.record_head(journal, .Observed, newer)?
+        let merge_id = "123e4567-e89b-42d3-a456-426614174099"
+        let rejected = {
+            let _ = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore, merge_id, "2026-01-04T00:00:00.000Z")?
+            false
+        } catch {
+            nanosync_replica.ProposalError.Acceptance => true,
+            _ => ?,
+        }
+        return rejected && (nanosync_replica.read_head(journal, .Applied)?).sequence == 1 &&
+            (nanosync_replica.read_head(journal, .Accepted)?).sequence == 1 &&
+            (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
+    }
+    let result = {
+        nanosync_replica.sync_replica(journal, cache, remote, master, root, staging, rules,
+            fixture.merge_id, "2026-01-04T00:00:00.000Z")?
+    } catch {
+        nanosync_replica.PreflightError.UnexpectedPath { .. } | nanosync_replica.PreflightError.Content { .. } => {
+            return mode == "import-blocked" && (nanosync_replica.read_head(journal, .Applied)?).sequence == 1 &&
+                (nanosync_replica.read_head(journal, .Accepted)?).sequence == 1 &&
+                (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
+        },
+        _ => ?,
+    }
+    if mode == "import-blocked" || result is .Deferred { .. } { return false }
+    if mode == "import-idle" && !(result is .Unchanged { .. }) { return false }
+    let head = nanosync_replica.read_head(journal, .Applied)?
+    head == nanosync_http.get_head(remote)? && head == nanosync_replica.read_head(journal, .Accepted)? &&
+        (nanosync_replica.read_proposal(journal)?).is_none() && (nanosync_replica.read_reconciliation(journal)?).is_none() &&
+        (nanosync_replica.pending_applies(journal)?).is_empty()
+}

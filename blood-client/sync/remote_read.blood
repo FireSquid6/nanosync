@@ -19,6 +19,23 @@ pub fn verify_remote_path(remote: nanosync_http.Remote, base: RemoteManifest, he
         accepted_only, { id => fetch_history_node(remote, id, master)? })?
 }
 
+// Authenticate the empty bootstrap manifest and an accepted ascending path back to the observed head.
+pub fn fetch_empty_genesis(remote: nanosync_http.Remote, head: RemoteManifest, master: [u8]) -> RemoteManifest
+    needs { nanosync_http.Native, NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { AncestryError, HistoryReadError, std.sys.IoError, nanosync_http.HttpError,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, ManifestWireError, ManifestError,
+        CryptoError, ObjectCryptoError, std.Malformed } {
+    let node = genesis_node(history_node(head.revision, head.sequence), { id => fetch_history_node(remote, id, master)? })?
+    let genesis = fetch_manifest(remote, node.revision_id, master)?
+    if genesis.sequence != .Some(1) || !genesis.manifest.parents.is_empty() || genesis.manifest.entries.len() != 1 {
+        fail HistoryReadError.InvalidRevision
+    }
+    if genesis.revision.revision_id != head.revision.revision_id {
+        let _ = verify_remote_path(remote, genesis, head, master, true)?
+    }
+    genesis
+}
+
 priv fn fetch_history_node(remote: nanosync_http.Remote, id: str, master: [u8]) -> HistoryNode
     needs { nanosync_http.Native, NativeCrypto } fails { HistoryReadError } {
     {

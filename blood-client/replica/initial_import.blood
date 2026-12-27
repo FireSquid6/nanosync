@@ -1,0 +1,31 @@
+namespace nanosync_replica
+
+// A populated first-sync folder is an independent branch, never a replacement for the current vault.
+pub fn anchor_initial_import(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8],
+    root: str, ignore: nanosync_sync.IgnoreMatcher)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ApplyError, JournalError, ProposalError, TreeScanError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
+        std.Malformed, std.json.Bad, std.sys.IoError, std.os.Errno, nanosync_protocol.RevisionError,
+        nanosync_protocol.FrameError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        nanosync_sync.ManifestError, nanosync_sync.ManifestWireError, nanosync_sync.AncestryError,
+        nanosync_sync.HistoryReadError } {
+    verify_replica_vault(database, remote.vault_id)?
+    if (read_head(database, .Applied)?).revision_id.is_some() { return }
+    if (read_head(database, .Accepted)?).revision_id.is_some() || (read_proposal(database)?).is_some() ||
+        (read_reconciliation(database)?).is_some() || !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+    if (scan_tree(root, ignore)?).len() <= 1 { return }
+    if !(read_inventory(database)?).entries.is_empty() { fail ApplyError.Conflict }
+    let current = nanosync_http.get_head(remote)?
+    if precedes(current, read_head(database, .Observed)?) { fail JournalError.RollbackOrFork }
+    let head = fetch_pull_head(remote, current, master)?
+    let genesis = nanosync_sync.fetch_empty_genesis(remote, head, master)?
+    let base = nanosync_protocol.Head { revision_id: .Some(genesis.manifest.revision_id.clone()), sequence: 1 }
+    // Commit both anchors together; a restart must not mistake this for an interrupted remote apply.
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    upsert_head(database, .Observed, current)?
+    upsert_head(database, .Accepted, base)?
+    upsert_head(database, .Applied, base)?
+    database.exec("COMMIT")?
+}

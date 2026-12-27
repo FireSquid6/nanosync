@@ -8,6 +8,7 @@ import { HttpRemote, encryptChunk, encodeManifest } from '../../packages/sync-co
 import { runServer } from '../../packages/cli/src/server.ts';
 import { daemonRequest } from '../../packages/cli/src/daemon-rpc.ts';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
+import { coreImport } from './core-import.ts';
 
 async function loopbackPort(): Promise<number> {
   const listener = createServer();
@@ -30,7 +31,7 @@ async function runProbe(binary: string, input: object, ...args: string[]): Promi
   if (args[0] === 'resume-crash') {
     assert.equal(probe.signalCode, 'SIGKILL');
   } else {
-    assert.equal(status, 0);
+    assert.equal(status, 0, `${args[0] ?? 'exercise'} probe failed`);
   }
   return JSON.parse(result);
 }
@@ -455,7 +456,8 @@ try {
       ready.releaseLock();
     }
   }
-  console.log('Blood replicas converged; the scheduler skipped a full pass on an unchanged head.');
+  await coreImport(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
+  console.log('Blood replicas converged, including populated first sync and durable import recovery; unchanged heads skipped a full pass.');
 } finally {
   try { await server?.stop(); } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

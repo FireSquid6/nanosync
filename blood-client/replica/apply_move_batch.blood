@@ -5,6 +5,7 @@ priv struct ApplyRename {
     pub next: u64
     pub path: str
     pub edited: bool
+    pub before_install: bool
 }
 
 // shortcut: move files and empty directories between stationary parents without path dependencies.
@@ -44,7 +45,7 @@ priv fn plan_apply_renames(previous: Inventory, manifest: nanosync_sync.Manifest
         let path = paths[index]
         if entry.data is .Tombstone { .. } || path == old.path { continue }
         if !stationary.contains(std.path.parent(old.path) ?? "") || !stationary.contains(std.path.parent(path) ?? "") ||
-            ignore.ignores(path, old.kind == .Directory) || old_paths.contains(path) || live_paths.contains(old.path) {
+            ignore.ignores(path, old.kind == .Directory) || old_paths.contains(path) {
             fail ApplyError.UnsupportedLayout
         }
         let edited = if entry.data is .File { sha256, executable, .. } {
@@ -58,13 +59,15 @@ priv fn plan_apply_renames(previous: Inventory, manifest: nanosync_sync.Manifest
             }
             false
         }
-        renames.push(ApplyRename { old: offset, next: index, path: path.clone(), edited })
+        let before_install = live_paths.contains(old.path)
+        if before_install && (edited || old.kind != .File) { fail ApplyError.UnsupportedLayout }
+        renames.push(ApplyRename { old: offset, next: index, path: path.clone(), edited, before_install })
     }
     renames
 }
 
 priv fn apply_renames(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest, root: str,
-    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher, staging: std.os.DirFd) -> Vec<str>
+    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher, staging: std.os.DirFd, before_install: bool = false) -> Vec<str>
     needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
@@ -78,6 +81,7 @@ priv fn apply_renames(database: nanosync_sqlite.Database, verified: nanosync_syn
     }
     let operations: Vec<str> = []
     for rename in plan_apply_renames(previous, verified.manifest, ignore)? {
+        if rename.before_install != before_install { continue }
         let old = previous.entries[rename.old]
         let next = verified.manifest.entries[rename.next]
         let .Some(index) = identities.get_cloned(old.id) else { fail ApplyError.Invalid }
@@ -99,12 +103,28 @@ priv fn apply_renames(database: nanosync_sqlite.Database, verified: nanosync_syn
                 if (read_apply(database, operation)?).is_none() {
                     prepare_entry_move(database, operation, head, source, destination, old, previous.identities[index], next, old.kind == .Directory)?
                 }
-                resume_journaled_move(database, operation, verified, source, destination)?
+                let reused = if before_install { moved_source_reused(database, verified, old.path)? } else { false }
+                resume_journaled_move(database, operation, verified, source, destination, reused)?
             })?
         })?
         operations.push(move operation)
     }
     operations
+}
+
+priv fn moved_source_reused(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest, path: str) -> bool
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    for index in 0..paths.len() {
+        if paths[index] != path || verified.manifest.entries[index].data is .Tombstone { .. } { continue }
+        let operation = install_operation(verified.manifest.revision_id, verified.manifest.entries[index].id)?
+        let .Some(intent) = read_apply(database, operation)? else { return false }
+        verify_install_head(database, intent, verified)?
+        return intent.state == .Running
+    }
+    false
 }
 
 priv fn check_move_parent(parent: std.os.DirFd, path: str, directories: std.SecureMap<str, str>,
