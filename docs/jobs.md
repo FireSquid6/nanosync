@@ -72,7 +72,7 @@ client can request approved jobs. Approving a command that executes a synced scr
 also trusts edits to that script; YAML approval is not a sandbox or a script hash.
 Do not approve commands in vaults whose writers you do not trust.
 
-Run `nanosync client sync --watch` separately on the runner to receive other clients'
+Run `nanosync client daemon` separately with the sync point enabled to receive other clients'
 file changes. File triggers observe regular files in the runner's local vault;
 symlinks are not followed. Paths use `/` and JavaScript regular expressions. Existing
 files at startup do not fire create events. File changes produced by jobs can trigger

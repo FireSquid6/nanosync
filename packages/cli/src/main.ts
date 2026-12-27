@@ -5,13 +5,16 @@ import { existsSync, readdirSync } from 'node:fs';
 import { Command, CommanderError, Option } from 'commander';
 import { parseDeviceId, parseVaultId } from '@nanosync/protocol';
 import { RemoteError } from '@nanosync/sync-core';
-import { api, baseUrl } from './client.ts';
+import { baseUrl } from './client.ts';
+import { daemonRequest, defaultClientDirectory, type DaemonMethod, type DaemonParams, type DaemonResult } from './daemon-rpc.ts';
+import { startDaemon } from './daemon.ts';
+import { installDaemonService } from './daemon-service.ts';
+import { launchDesktop } from './desktop.ts';
 import { privateDirectory, secureCreate, secureRead, secureReplace } from './security.ts';
 import { jobRequest, parseJobs, readJobs, runJobs } from './jobs.ts';
 import { runServer, initializeServerOwner, localAdminReport, withLocalOwner, localOwner } from './server.ts';
-import { SyncRunner } from './sync-runner.ts';
-import { connectRegisteredVault, discoverConnection, records, disconnectConnections, removeServerConnection, withConnectionRegistry } from './connections.ts';
-import { enrollServer, key, server as storedServer, servers, unlockVault, pendingEnrollments, connectionSummary } from './vault-client.ts';
+import { discoverConnection } from './connections.ts';
+import { server as storedServer, servers } from './vault-client.ts';
 import { provisionLocalVault } from './local-provision.ts';
 import { CliError, interactive, text, hidden, choose, acknowledge } from './prompts.ts';
 import { CliOutput, output, withOutput } from './output.ts';
@@ -44,7 +47,13 @@ async function execute(args: string[], presentation: CliOutput): Promise<number>
     flags(program, ...common, ...local, ...clientFlags);
     const opts = (command: Command): Options => command.optsWithGlobals();
     const canPrompt = (command: Command) => interactive(opts(command).nonInteractive);
-    const root = (command: Command) => opts(command).clientDir ?? join(process.env.HOME ?? '', '.nanosync');
+    const root = (command: Command) => opts(command).clientDir ?? defaultClientDirectory();
+    const rpc = <M extends DaemonMethod>(command:Command, method:M, params:DaemonParams<M>, signal?:AbortSignal):Promise<DaemonResult<M>> =>
+      daemonRequest(root(command),method,params,signal,event => {
+        if (event.event === 'progress') presentation.command === 'client sync' ? presentation.syncProgress(event.message,false) : output().progress(event.message);
+        else if (event.event === 'warning') output().warning(event.message);
+        else output().info(event.message);
+      });
     const labels: Record<string, string> = {
       'server-dir': 'Server directory', name: 'Vault name', alias: 'Connection alias', url: 'Server URL',
     };
@@ -65,6 +74,14 @@ async function execute(args: string[], presentation: CliOutput): Promise<number>
         servers(root(command)).map(info => ({ name: `${info.name}: ${info.baseUrl}`, value: info.serverId })),
         canPrompt(command), 'No server connections. Run nanosync client connections add.');
       return storedServer(root(command), choice);
+    }
+    async function selectClientServer(command:Command) {
+      const list = (await rpc(command,'connections.list',{})).connections;
+      const choice = opts(command).server ?? await choose('Choose a server (--server)',
+        list.map(info => ({name:`${info.alias}: ${info.url}`,value:info.serverId})),canPrompt(command),'No server connections. Run nanosync client connections add.');
+      const matches = list.filter(info => [info.serverId,info.alias,info.url].includes(choice));
+      if (matches.length !== 1) throw new CliError('NOT_FOUND','server not found or ambiguous');
+      return matches[0]!;
     }
     async function selectLocalVault(command: Command, directory: string) {
       if (!opts(command).vault && !canPrompt(command)) return parseVaultId(await need(command, 'vault'));
@@ -173,46 +190,66 @@ async function execute(args: string[], presentation: CliOutput): Promise<number>
         result = await localAdminReport(directory, name);
       });
     }
+    flags(program.command('desktop').description('Open the optional desktop client'), ...clientFlags, ...common).action(async (_o,command) => {
+      result = await launchDesktop({clientDirectory:root(command)});
+    });
     const client = flags(program.command('client').description('Local connections, vault bindings and sync'), ...clientFlags, ...common);
+    flags(client.command('daemon').description('Run the headless client daemon'), ...clientFlags, ...common, '--make-systemd').action(async (_o,command) => {
+      if (opts(command).makeSystemd) {
+        result = installDaemonService({stateDir:root(command)});
+        output().info((result as {enableCommand:string}).enableCommand); return;
+      }
+      const running = await startDaemon({directory:root(command)});
+      output().info(`Client daemon listening at ${running.socketPath}`);
+      const controller = new AbortController(), stop = () => controller.abort();
+      process.once('SIGINT',stop); process.once('SIGTERM',stop);
+      try { await new Promise<void>(resolve => controller.signal.addEventListener('abort',() => resolve(),{once:true})); }
+      finally { process.off('SIGINT',stop); process.off('SIGTERM',stop); await running.stop(); }
+      result = {stopped:true};
+    });
+    flags(client.command('status'), ...clientFlags, ...common).action(async (_o,command) => { result = await rpc(command,'status',{}); });
     const connections = flags(client.command('connections'), ...clientFlags, ...common);
     flags(connections.command('view'), ...clientFlags, ...common).action(async (_o, command) => {
-      result = {connections:servers(root(command)).map(connectionSummary), pending:pendingEnrollments(root(command)).map(p => ({alias:p.alias, url:p.url, deviceId:p.deviceId, deviceName:p.name, status:Date.now() >= p.expiresAtMs ? 'expired' : p.status ?? 'pending'}))};
+      result = await rpc(command,'connections.list',{});
     });
     flags(connections.command('add'), ...clientFlags, ...common, '--url <url>', '--alias <alias>', '--device-name <name>', '--password-file <file>', '--wait-ms <milliseconds>', '--fresh')
       .action(async (_o, command) => {
-        const o = opts(command), dir = root(command), url = baseUrl(await need(command, 'url'));
-        const existing = servers(dir).find(s => s.baseUrl === url);
-        if (existing) { result = await enrollServer(dir, url, undefined, '', 0); return; }
-        const pending = pendingEnrollments(dir).find(p => p.url === url);
+        const o = opts(command), url = baseUrl(await need(command, 'url'));
+        const state = await rpc(command,'connections.list',{});
+        const existing = state.connections.find(s => s.url === url);
+        if (existing) { result = existing; return; }
+        const pending = state.pending.find(p => p.url === url);
         const alias = o.alias ?? pending?.alias ?? await need(command, 'alias');
-        const deviceName = o.deviceName ?? pending?.name ?? (canPrompt(command) ? await text('Device display name (--device-name)', true, hostname()) : hostname());
-        const wait = o.waitMs === undefined ? (canPrompt(command) ? Infinity : 0) : Number(o.waitMs);
+        const deviceName = o.deviceName ?? pending?.deviceName ?? (canPrompt(command) ? await text('Device display name (--device-name)', true, hostname()) : hostname());
+        const wait = o.waitMs === undefined ? (canPrompt(command) ? Number.MAX_SAFE_INTEGER : 0) : Number(o.waitMs);
         if (o.waitMs !== undefined && (!Number.isSafeInteger(wait) || wait < 0)) throw new CliError('INVALID_INPUT', '--wait-ms must be a nonnegative integer');
         const controller = new AbortController(), stop = () => controller.abort();
         process.once('SIGINT', stop);
         try {
-          const response = await enrollServer(dir, url, undefined, deviceName, wait, {alias, fresh:o.fresh, signal:controller.signal,
-            password:() => secret(command, 'NANOSYNC_PASSWORD', 'passwordFile', 'Owner password')});
+          const password = pending && !o.fresh ? undefined : await secret(command,'NANOSYNC_PASSWORD','passwordFile','Owner password');
+          const response = await rpc(command,'connections.enroll',{url,alias,deviceName,waitMs:wait,fresh:o.fresh,password},controller.signal);
           result = response;
           if (response.status === 'pending') { exitCode = 3; resultCode = 'PENDING_APPROVAL'; }
           if (response.status === 'denied' || response.status === 'expired') { exitCode = 4; resultCode = response.status === 'denied' ? 'ENROLLMENT_DENIED' : 'ENROLLMENT_EXPIRED'; }
+        } catch (error) {
+          if (controller.signal.aborted) throw new CliError('INTERRUPTED','Enrollment interrupted; retry the same command to resume',130);
+          throw error;
         } finally { process.off('SIGINT', stop); }
       });
     flags(connections.command('remove'), ...clientFlags, ...common, '--server <alias-or-id>', '--force').action(async (_o, command) => {
-      const info = await selectServer(command), dir = root(command);
+      const info = await selectClientServer(command);
       output().warning('Local removal only: remote device access is NOT revoked. Files and remote data are preserved. --force discards pending synchronization state.');
-      removeServerConnection(dir, info.serverId, !!opts(command).force);
-      result = {serverId:info.serverId, removed:true, remotelyRevoked:false};
+      result = await rpc(command,'connections.remove',{server:info.serverId,force:!!opts(command).force});
     });
     const bindings = flags(client.command('vaults'), ...clientFlags, ...common);
     flags(bindings.command('view'), ...clientFlags, ...common).action(async (_o, command) => {
-      const list = servers(root(command)); result = {bindings:records(root(command)).map(c => ({...c, serverAlias:list.find(s => s.serverId === c.serverId)?.name ?? null}))};
+      result = await rpc(command,'points.list',{});
     });
     flags(bindings.command('connect'), ...clientFlags, ...common, '--server <alias-or-id>', '--vault <name-or-uuid>', '--path <directory>', '--confirm-nonempty', '--recovery-file <file>')
       .action(async (_o, command) => {
-        const o = opts(command), dir = root(command), info = await selectServer(command);
+        const o = opts(command), info = await selectClientServer(command);
         output().progress('Loading available vaults…');
-        const list = (await api(info.baseUrl, '/v1/vaults', {}, info.token)).vaults as {vaultId:string;name:string}[];
+        const list = (await rpc(command,'vaults.list',{server:info.serverId})).vaults;
         const choice = o.vault ?? await choose('Choose a vault (--vault)',
           list.map(vault => ({ name: `${vault.name} — ${vault.vaultId}`, value: vault.vaultId })),
           canPrompt(command), 'No vaults available. Ask the server owner to run nanosync server vaults create.');
@@ -222,45 +259,25 @@ async function execute(args: string[], presentation: CliOutput): Promise<number>
         let confirmed = !!o.confirmNonempty;
         if (readdirSync(destination).length && !confirmed) confirmed = !!o.yes || await acknowledge('Existing files will participate in synchronization. Continue?', canPrompt(command));
         if (!confirmed && readdirSync(destination).length) throw new CliError('CANCELLED', 'connection cancelled');
-        const stored = key(dir, info.serverId, vault.vaultId);
-        if (!stored) await unlockVault(dir, info, vault.vaultId, await secret(command, 'NANOSYNC_RECOVERY_SECRET', 'recoveryFile', 'Vault recovery key (unlocks encryption on this device; not your owner password)'));
-        else stored.fill(0);
-        result = connectRegisteredVault(dir, destination, info.serverId, vault.vaultId, info.deviceId, confirmed);
-        if (presentation.json) output().info('Connected; no files transferred. Next: nanosync client sync');
+        if (!vault.unlocked) await rpc(command,'vaults.unlock',{server:info.serverId,vault:vault.vaultId,recoverySecret:await secret(command, 'NANOSYNC_RECOVERY_SECRET', 'recoveryFile', 'Vault recovery key (unlocks encryption on this device; not your owner password)')});
+        result = await rpc(command,'points.connect',{path:destination,server:info.serverId,vault:vault.vaultId,confirmNonempty:confirmed});
+        if (presentation.json) output().info('Connected; automatic synchronization enabled.');
       });
     flags(bindings.command('disconnect'), ...clientFlags, ...common, '--path <directory>', '--force').action(async (_o, command) => {
-      const dir = root(command), binding = discoverConnection(dir, opts(command).path ?? process.cwd(), !!opts(command).force);
       if (opts(command).force) output().warning('Disconnect discards pending synchronization state. Local files and remote data are preserved.');
-      disconnectConnections(dir, [binding], !!opts(command).force); result = {connectionId:binding.connectionId, disconnected:true, filesPreserved:true};
+      result = await rpc(command,'points.disconnect',{path:opts(command).path ?? process.cwd(),force:!!opts(command).force});
     });
-    flags(client.command('sync'), ...clientFlags, ...common, '--path <directory>', '--watch').action(async (_o, command) => {
-      const dir = root(command), binding = discoverConnection(dir, opts(command).path ?? process.cwd()), info = storedServer(dir, binding.serverId);
-      if (binding.deviceId !== info.deviceId) throw new CliError('CONFLICT', 'binding device differs from connection');
-      const master = key(dir, info.serverId, binding.vaultId);
-      if (!master) throw new CliError('INPUT_REQUIRED', 'vault key is missing; reconnect to unlock');
-      let runner: SyncRunner;
-      try { runner = withConnectionRegistry(dir, () => {
-        if (discoverConnection(dir, binding.root).connectionId !== binding.connectionId) throw new CliError('CONFLICT', 'binding changed');
-        storedServer(dir, binding.serverId);
-        return SyncRunner.start({clientDirectory:privateDirectory(join(privateDirectory(join(privateDirectory(dir), 'replicas')), binding.connectionId)),
-          syncDirectory:binding.root, vaultId:binding.vaultId, deviceId:binding.deviceId,
-          masterKey:master, baseUrl:info.baseUrl, token:info.token,
-          onProgress: message => presentation.syncProgress(message, !!opts(command).watch) });
-      }); }
-      finally { master.fill(0); }
-      try {
-        if (!opts(command).watch) result = await runner.syncOnce();
-        else {
-          const controller = new AbortController(), stop = () => controller.abort();
-          process.once('SIGINT', stop); process.once('SIGTERM', stop);
-          try {
-            await runner.watch(controller.signal,
-              head => presentation.synced(head), error => presentation.syncError(error));
-          }
-          finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
-          result = {stopped:true};
-        }
-      } finally { await runner.stop(); }
+    for (const action of ['pause','resume'] as const) {
+      flags(bindings.command(action), ...clientFlags, ...common, '--path <directory>').action(async (_o,command) => {
+        const path = opts(command).path ?? process.cwd();
+        const list = (await rpc(command,'points.list',{})).bindings;
+        const point = list.find(point => point.root === path);
+        if (!point) throw new CliError('NOT_FOUND','sync point not found; specify its root with --path');
+        result = await rpc(command,`points.${action}`,{connectionId:point.connectionId});
+      });
+    }
+    flags(client.command('sync'), ...clientFlags, ...common, '--path <directory>').action(async (_o,command) => {
+      result = await rpc(command,'sync',{path:opts(command).path ?? process.cwd()});
     });
     const job = flags(program.command('job').description('Approve, run and trigger vault jobs'), ...clientFlags, ...common);
     for (const action of ['approve', 'run', 'trigger'] as const) {

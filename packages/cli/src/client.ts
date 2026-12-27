@@ -1,5 +1,8 @@
 import { RemoteError } from "@nanosync/sync-core";
 import { parseAuthToken } from "@nanosync/protocol";
+import { AsyncLocalStorage } from 'node:async_hooks';
+const requestSignal = new AsyncLocalStorage<AbortSignal>();
+export function withClientSignal<T>(signal:AbortSignal, operation:()=>T):T { return requestSignal.run(signal,operation); }
 export function baseUrl(url: string): string {
   const address = /^https?:\/\//.test(url) ? url :
     /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(url) ? `http://${url}` : `https://${url}`;
@@ -25,7 +28,9 @@ export async function api(url: string, path: string, init: RequestInit = {}, tok
   if (init.body && !headers.has("content-type") && !(init.body instanceof Uint8Array)) {
     headers.set("content-type", "application/json");
   }
-  const response = await fetch(`${baseUrl(url)}${path}`, { ...init, headers });
+  const localSignal = requestSignal.getStore();
+  const signal = localSignal && init.signal ? AbortSignal.any([localSignal,init.signal]) : localSignal ?? init.signal;
+  const response = await fetch(`${baseUrl(url)}${path}`, { ...init, headers, signal });
   if (!response.ok) {
     // Reverse proxies need not return protocol JSON. Preserve HTTP classification
     // even for HTML/empty error bodies, without exposing their contents.

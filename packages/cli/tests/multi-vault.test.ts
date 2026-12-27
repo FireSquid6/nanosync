@@ -6,7 +6,7 @@ import { randomUUID, randomBytes } from "node:crypto";
 import { initializeServerOwner, approveLocalDevice, runServer } from "../src/server.ts";
 import { enrollServer, servers, key, unlockVault, type ServerRegistration } from "../src/vault-client.ts";
 import { createConnection, discoverConnection } from "../src/connections.ts";
-import { main } from "../src/main.ts";
+import { main } from "./support/daemon-fixture.ts";
 import { api } from "../src/client.ts";
 
 import { OWNER_GENESIS_AUTHOR_ID, parsePersistedRevisionEnvelope } from '@nanosync/protocol';

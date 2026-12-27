@@ -9,13 +9,14 @@ Local folder A  <-->  Your server  <-->  Local folder B
 
 - **Vault:** an encrypted sync space with its own recovery key.
 - **Connection:** a client's approved identity on a server.
-- **Binding:** a local folder linked to a vault. Binding alone transfers nothing; run sync to exchange files.
+- **Sync point (binding):** a local folder linked to a vault. The Linux daemon keeps enabled sync points up to date.
 
 ## What you can use today
 
 | Tool | What it does |
 | --- | --- |
-| Linux CLI | Runs the server, enrolls devices, and syncs folders. Use `client sync --watch` for foreground sync or supervise it yourself. |
+| Linux CLI | Runs the server, enrolls devices, and manages sync points. Run `client daemon` in the foreground or as a systemd user service. `client sync` requests one pass and waits. |
+| Linux desktop | Uses the same daemon and state as the CLI. Closing the window does not stop sync. |
 | Browser admin | Manages devices and vaults with `--web-ui`. Does not sync files. |
 | [Mobile apps](mobile.md) | Android 12+ and iOS 18+ connect existing vaults to local folders. Manual and best-effort background sync. |
 | [Vault jobs](https://github.com/FireSquid6/nanosync/blob/main/docs/jobs.md) | Run locally approved commands on Linux: manually, on a schedule, or on file changes. Runs as your user, without a sandbox. Only approve jobs in vaults whose writers you trust. |
@@ -23,7 +24,7 @@ Local folder A  <-->  Your server  <-->  Local folder B
 - **Syncs:** regular files, directories, and the owner-executable bit.
 - **Rejects:** included symlinks, hard-linked files, sockets, devices, and FIFOs.
 - **Does not preserve:** other mode bits, ACLs, extended attributes, or sparse layout.
-- **Not available:** published downloads, a desktop GUI, or CLI history, restore, status, conflict-resolution, eviction, and download commands. Planned macOS CLI binaries are not runtime-validated.
+- **Not available:** published downloads or CLI history, restore, conflict-resolution, eviction, and download commands. Planned macOS CLI binaries are not runtime-validated.
 
 ## Sync is not backup
 

@@ -57,7 +57,7 @@ flowchart LR
 
 ## Architectural principles
 
-The version 1 server, Linux adapters, and CLI use Bun and TypeScript. Portable shared code is restricted to Web Crypto and WHATWG interfaces rather than Bun APIs. Native Android UI, scheduling, private journals and shared-folder adapters host the portable engine in a restricted bundled WebView computation worker; see [mobile architecture](mobile.md). The foreground CLI runner is not a separately packaged service, and no desktop UI or startup integration is shipped.
+The version 1 server, Linux adapters, and CLI use Bun and TypeScript. Portable shared code is restricted to Web Crypto and WHATWG interfaces rather than Bun APIs. Native Android UI, scheduling, private journals and shared-folder adapters host the portable engine in a restricted bundled WebView computation worker; see [mobile architecture](mobile.md). On Linux, the headless client daemon owns synchronization. The CLI and optional Electrobun desktop client use its private Unix socket. Systemd user service setup is optional; neither the daemon nor the CLI needs the desktop app.
 
 ### Immutable data, mutable pointers
 
@@ -160,7 +160,7 @@ A reusable library provides primitives for:
 - Revision publication.
 - History inspection and restore planning; an integrator orchestrates publication and filesystem application.
 
-The foreground CLI `sync` command supplies scheduling, single-owner access and recovery sequencing for Linux. Other platforms can integrate the same libraries; starting continuous sync automatically is the user's responsibility.
+The Linux client daemon schedules each sync point and enforces single-owner access. The CLI `sync` command asks it for one pass; the desktop uses the same socket. The daemon can run in the foreground or under a user service manager.
 
 ### Local metadata database
 
@@ -179,7 +179,7 @@ Each device tracks:
 
 Local mutations are journaled before network publication. After a crash, the client can determine whether an operation needs to be scanned again, uploaded, published, or applied locally.
 
-The Bun-specific `@nanosync/client-local` adapter is the first concrete local journal. It lives outside portable `sync-core` and implements its `ChunkJournal` interface. Each directory connection uses a distinct private journal under `~/.nanosync/replicas`, pinned to one vault/device pair; even two connections sharing a credential never share pending proposals or a lock. SQLite records independent monotonic observed/accepted/applied heads, stable entry identities and hydration state, pending operations/transfers/conflicts, watcher suppression, and one immutable encrypted publication proposal. Database writes use immediate transactions, WAL and `synchronous=FULL`; checksummed ordered migrations, schema/integrity checks and identity checks fail closed on reopen. The cache is bounded private plaintext chunk files rather than a large SQLite blob table. The foreground CLI runner serializes each connection and authenticates cached plaintext with the vault master key on read. No local IPC is shipped.
+The Bun-specific `@nanosync/client-local` adapter is the first concrete local journal. It lives outside portable `sync-core` and implements its `ChunkJournal` interface. Each directory connection uses a distinct private journal under `~/.nanosync/replicas`, pinned to one vault/device pair; even two connections sharing a credential never share pending proposals or a lock. SQLite records independent monotonic observed/accepted/applied heads, stable entry identities and hydration state, pending operations/transfers/conflicts, watcher suppression, and one immutable encrypted publication proposal. Database writes use immediate transactions, WAL and `synchronous=FULL`; checksummed ordered migrations, schema/integrity checks and identity checks fail closed on reopen. The cache is bounded private plaintext chunk files rather than a large SQLite blob table. The daemon serializes each connection and authenticates cached plaintext with the vault master key on read. Its private Unix socket exposes client operations, not vault keys.
 
 ## Deployment boundary
 

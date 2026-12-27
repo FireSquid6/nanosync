@@ -10,7 +10,9 @@ nanosync server init --server-dir "$HOME/nanosync-server"
 # Provision locally while the runtime is stopped; save the vault recovery key.
 nanosync server vaults create --server-dir "$HOME/nanosync-server" --name documents
 nanosync server run --server-dir "$HOME/nanosync-server" --web-ui
-# In another terminal/on the client:
+# In another terminal/on the client, leave the daemon running:
+nanosync client daemon
+# From a separate client terminal:
 nanosync client connections add --url https://sync.example.com --alias home
 # On the server, compare the verification code and use the exact printed UUID:
 nanosync server devices approve --device-id UUID
@@ -18,7 +20,6 @@ nanosync server devices approve --device-id UUID
 mkdir -p "$HOME/Sync"
 nanosync client vaults connect --server home --vault documents --path "$HOME/Sync"
 nanosync client sync --path "$HOME/Sync"
-nanosync client sync --watch --path "$HOME/Sync"
 ```
 
 ## Vault jobs
@@ -39,20 +40,23 @@ See [configuration, security, and delivery semantics](../../docs/jobs.md).
 - `server vaults view|create|rename|delete`: creation uses `--name` and optional protected `--recovery-output FILE`. Rename uses `--vault UUID --name NAME`. Delete requires exact name entry interactively, or `--vault UUID --confirm-delete SAME_UUID --non-interactive` in scripts. Neither `--yes` nor `--force` substitutes.
 - `server admin storage|retention-dry-run|gc-dry-run|scan|diagnostics`: local aggregate reports/maintenance, requiring the runtime to be stopped because report setup initializes/recovers object storage. GC remains dry-run; scan processes a bounded batch.
 - `client connections add|remove|view`: add uses `--url`, `--alias`, `--device-name`, `--wait-ms`, `--fresh`, `--password-file`. Alias is unique local selection vocabulary, independent of the owner-visible device name (hostname offered by default). Remove uses `--server ALIAS_OR_ID` and optional `--force`; it never remotely revokes. View omits credentials.
-- `client vaults connect|disconnect|view`: connect uses `--server ALIAS_OR_ID`, `--vault NAME_OR_UUID`, `--path DIRECTORY`, `--confirm-nonempty`, `--recovery-file`. Interactive server/vault choices use maintained selection prompts. Path defaults to CWD. Recovery is requested only when the key is absent. Binding transfers no files. Multiple independent nonoverlapping directory replicas are allowed. Disconnect uses `--path` (CWD default) and optional `--force`, preserving files and remote data.
-- `client sync`: nearest binding at CWD or an ancestor; explicit `--path` and foreground `--watch`. Deleted vaults return `VAULT_DELETED`, stop syncing, and preserve files and cached keys. Disconnect the obsolete binding; reconnect to a separately provisioned vault deliberately.
+- `client vaults connect|disconnect|view`: connect uses `--server ALIAS_OR_ID`, `--vault NAME_OR_UUID`, `--path DIRECTORY`, `--confirm-nonempty`, `--recovery-file`. Interactive server/vault choices use maintained selection prompts. Path defaults to CWD. Recovery is requested only when the key is absent. A newly confirmed binding is enabled for automatic sync; existing bindings start paused on first use of the daemon. Multiple independent nonoverlapping directory replicas are allowed. Disconnect uses `--path` (CWD default) and optional `--force`, preserving files and remote data.
+- `client daemon`: run sync in the foreground for the selected client state directory. `--make-systemd` installs a per-user unit without enabling or starting it; follow the printed `systemctl --user` command if you want it to start at login.
+- `client status`: show the daemon's sync point status, including pause and last success. `client vaults pause|resume --path DIRECTORY` controls automatic sync for a binding.
+- `client sync`: ask the daemon to run a pass and wait for its result, even for a paused sync point. Select the nearest binding from CWD or use `--path`. Deleted vaults report `VAULT_DELETED` and preserve files and cached keys. Disconnect the obsolete binding; reconnect to a separately provisioned vault deliberately.
+- `desktop`: open the optional Linux app. A CLI-only installation reports `desktop app not installed`; its daemon works without any GUI.
 
 All server commands require `--server-dir DIRECTORY` or prompt for it; **no implicit server directory**. Every command accepts `--json --non-interactive --yes`. Non-terminal execution, `TERM=dumb`, and `--non-interactive` never prompt. Interactive server/vault/device selections require an explicit choice even when only one item is available. Server-local rename/delete also offer vault selectors when `--vault` is omitted. All selections have non-secret flags. `--yes` is only an ordinary confirmation, never permission to abandon unsynced work or bypass locks. Client state defaults to `~/.nanosync` (`--client-dir DIRECTORY`). Private state directories must be owned real directories with mode 0700.
 
 Removal refuses attached bindings unless `--force` is explicit. Disconnect checks pending journals and a full, no-follow filesystem inventory/content hash against the last applied state, including edits not yet scanned by sync. Unsynced work requires explicit `--force`; synchronized plaintext can be disconnected without force. Forced operations discard pending sync state and preserve local files. All affected replica locks are acquired in UUID order before mutation. A contended lock leaves every binding intact. A process-identity registry gate serializes bind/repair/disconnect/server removal and sync lock handoff, preventing new bindings from racing credential removal. Force/yes never bypass either gate or a live replica lock. If a bound directory is absent, `client vaults disconnect --path ORIGINAL_PATH --force` or forced server removal can discard its saved binding. Existing replacement directories or symlinks still require a matching valid marker and are not silently accepted.
 
-Sync requests have a 30-second deadline covering the response body. Stopping the runner or interrupting watch mode cancels in-flight requests before releasing the replica lock. Offline reconciliation uses the same 16,384-node bound as history traversal and durably records the original local branch before changing inventory; interrupted merges resume without scanning intermediate merge content as local edits.
+Sync requests have a 30-second deadline covering the response body. Stopping the daemon shuts down its active sync runners before releasing their replica locks. Offline reconciliation uses the same 16,384-node bound as history traversal and durably records the original local branch before changing inventory; interrupted merges resume without scanning intermediate merge content as local edits.
 
 ## Human output (default)
 
 Results, prompts, progress, safety warnings, and command errors use **stdout** by default. Output uses readable headings and labeled details, full copyable identifiers, and actionable empty states. Errors show `Error [CODE]: explanation` without JSON or stack traces; exit codes remain the same as machine mode. Invoking a command group without a subcommand (for example, `nanosync client vaults`) prints that group's help and exits 0. Unknown commands and invalid flags still fail.
 
-Terminal output uses colors and phase spinners during waits. Spinners pause for prompts and stop before persistent messages and on completion/failure. Redirected output stays human-readable but has no colors, animations, or cursor manipulation; it never silently switches to JSON. `NO_COLOR` disables colors, and `TERM=dumb` also disables animation and prompts. Watch mode reports changed revisions and errors/recovery rather than every idle poll. Enrollment approval commands and verification codes remain visible while waiting.
+Terminal output uses colors and phase spinners during waits. Spinners pause for prompts and stop before persistent messages and on completion/failure. Redirected output stays human-readable but has no colors, animations, or cursor manipulation; it never silently switches to JSON. `NO_COLOR` disables colors, and `TERM=dumb` also disables animation and prompts. Enrollment approval commands and verification codes remain visible while waiting.
 
 **Scripts must explicitly use `--json`** for the stable contract below. `--json` only changes presentation: it does not imply `--non-interactive`. JSON-mode prompts and diagnostics stay on stderr so stdout remains machine-readable. Unexpected runtime-level failures may still use stderr in either mode.
 
@@ -68,7 +72,7 @@ Every enrollment HTTP exchange (including initial password login and `--fresh` s
 
 ## Stable machine contract (version 1)
 
-With `--json`, stdout contains one result document: `{ "ok": true, "code": "OK", "data": ... }`. Pending uses code `PENDING_APPROVAL`; terminal enrollment uses `ENROLLMENT_DENIED` or `ENROLLMENT_EXPIRED`. These are successful workflow observations, not thrown errors. Progress, approval instructions, warnings and errors use stderr. Watch progress also uses stderr, leaving a single final stdout result.
+With `--json`, stdout contains one result document: `{ "ok": true, "code": "OK", "data": ... }`. Pending uses code `PENDING_APPROVAL`; terminal enrollment uses `ENROLLMENT_DENIED` or `ENROLLMENT_EXPIRED`. These are successful workflow observations, not thrown errors. Progress, approval instructions, warnings and errors use stderr.
 
 Errors are `{ "ok": false, "code": "CODE", "message": "actionable explanation", "exitCode": N }` on stderr, with no stdout result. Parse codes, not human messages. Local codes include `INPUT_REQUIRED`, `INVALID_INPUT`, `CONFLICT`, `NOT_FOUND`, `CANCELLED`, `CONNECTION_IN_USE`, `OPERATION_FAILED`, `INTERRUPTED`; server protocol codes (including `VAULT_DELETED`, `UNAUTHORIZED`, `FORBIDDEN`) pass through. Help remains text even with `--json`.
 

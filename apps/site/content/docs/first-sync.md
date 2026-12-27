@@ -29,9 +29,19 @@ nanosync server run --server-dir "$DEMO/server" --host 127.0.0.1 --port 7337 \
 
 Leave the server running. `http://127.0.0.1:7337/admin` uses the owner password. This HTTP setup is for local testing only.
 
-## 2. Enroll and approve a client
+## 2. Start the client daemon, then enroll and approve a client
 
-**Terminal B:** paste the demo directory printed in terminal A, then enter the owner password when asked.
+**Terminal B:** paste the demo directory printed in terminal A, then start the daemon:
+
+```sh
+umask 077
+printf 'Demo directory from terminal A: '
+read -r DEMO
+test -d "$DEMO/server" || exit 1
+nanosync client daemon --client-dir "$DEMO/client"
+```
+
+Leave terminal B running. **Terminal C:** paste the same directory, then enter the owner password when asked.
 
 ```sh
 umask 077
@@ -62,6 +72,7 @@ The second `add` resumes the saved request and stores credentials without asking
 
 ## 3. Bind two empty demo folders
 
+In terminal C:
 ```sh
 mkdir "$DEMO/first" "$DEMO/second"
 nanosync client vaults connect --client-dir "$DEMO/client" \
@@ -71,7 +82,7 @@ nanosync client vaults connect --client-dir "$DEMO/client" \
 ```
 
 - Enter the recovery key when asked. Approval grants access; the key unlocks the data.
-- Binding transfers no files. Folders must not overlap or contain private state.
+- New bindings sync automatically. Folders must not overlap or contain private state.
 
 ## 4. Publish and receive a file
 
@@ -82,16 +93,12 @@ nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second"
 cmp "$DEMO/first/hello.txt" "$DEMO/second/hello.txt"
 ```
 
-`cmp` prints nothing when the files match. To keep the second folder syncing in the foreground:
+`cmp` prints nothing when the files match. `client sync` waits for one daemon pass; the daemon continues syncing both folders afterward.
 
-```sh
-nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second" --watch
-```
-
-Only one sync process can own a replica at a time. For another device, enroll separately against the server's HTTPS address, approve its own request, and deliver the recovery key securely. See [Mobile sync](mobile.md) for phones and tablets.
+For another device, enroll separately against the server's HTTPS address, approve its own request, and deliver the recovery key securely. See [Mobile sync](mobile.md) for phones and tablets.
 
 ## Finish safely
 
-- Stop watch mode and the server with Ctrl-C. Remove only the disposable demo directory, after you finish inspecting it.
+- Stop the daemon in terminal B and the server in terminal A with Ctrl-C. Remove only the disposable demo directory, after you finish inspecting it.
 - Before importing real files: take an independent backup and set up [ignore rules](ignore-rules.md). Existing files participate in sync.
 - Before connecting another machine: [configure an HTTPS reverse proxy](server.md#https-reverse-proxy).

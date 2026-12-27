@@ -3,10 +3,8 @@ import AxeBuilder from "@axe-core/playwright";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-let proc: ReturnType<typeof Bun.spawn>, directory: string, url: string;
-const executable = process.env.NANOSYNC_TEST_BINARY
-  ? [process.env.NANOSYNC_TEST_BINARY]
-  : ["bun", "packages/cli/src/main.ts"];
+import { executable, startProcess } from './process.ts';
+let proc: Awaited<ReturnType<typeof startProcess>> | undefined, directory: string, url: string;
 // Assert page isolation as well as the URL: navigation must not just scroll
 // between sections of the old single-page dashboard.
 async function expectAdminPage(page: Page, section: "Clients" | "Vaults" | "Activity") {
@@ -50,30 +48,14 @@ test.beforeEach(async () => {
   if ((await init.exited) !== 0)
     throw new Error(await new Response(init.stderr).text());
   url = "http://127.0.0.1:17943";
-  proc = Bun.spawn(
-    [
-      ...executable,
-      "server",
-      "run",
-      "--server-dir",
-      directory,
-      "--web-ui",
-      "--port",
-      "17943",
-    ],
-    { env, stdout: "pipe", stderr: "pipe" },
-  );
-  for (let i = 0; i < 100; i++) {
-    try {
-      if ((await fetch(url + "/admin")).ok) return;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error("Real server failed to start");
+  proc = await startProcess([
+    'server', 'run', '--server-dir', directory, '--web-ui', '--port', '17943',
+  ], 'Server listening at');
+  expect((await fetch(url + '/admin')).status).toBe(200);
 });
 test.afterEach(async () => {
-  proc?.kill();
-  if (proc) await proc.exited;
+  await proc?.stop();
+  proc = undefined;
   rmSync(directory, { recursive: true, force: true });
 });
 test("protected deep link survives login, refresh and browser history", async ({ page }) => {
@@ -234,7 +216,11 @@ test("approve/deny comparison codes, active/revoked clients and lost creation re
   page,
 }) => {
   const client = mkdtempSync(join(tmpdir(), "nanosync-ui-client-"));
+  const daemons = new Map<string, Awaited<ReturnType<typeof startProcess>>>();
   async function enroll(name: string) {
+    if (!daemons.has(name)) daemons.set(name, await startProcess([
+      'client', 'daemon', '--client-dir', join(client, name),
+    ], 'Client daemon listening at'));
     const child = Bun.spawn(
       [
         ...executable,
@@ -352,6 +338,7 @@ test("approve/deny comparison codes, active/revoked clients and lost creation re
         .then((r) => r.vaults.length),
     ).toBe(1);
   } finally {
+    for (const daemon of daemons.values()) await daemon.stop();
     rmSync(client, { recursive: true, force: true });
   }
 });
@@ -409,33 +396,15 @@ test("exact embedded asset allowlist, security headers and opt-in routing", asyn
     },
   );
   expect(await init.exited).toBe(0);
-  const disabled = Bun.spawn(
-    [
-      ...executable,
-      "server",
-      "run",
-      "--server-dir",
-      disabledDirectory,
-      "--port",
-      "17944",
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
+  const disabled = await startProcess([
+    'server', 'run', '--server-dir', disabledDirectory, '--port', '17944',
+  ], 'Server listening at');
   try {
-    let response: Response | undefined;
-    for (let i = 0; i < 100; i++) {
-      try {
-        response = await fetch("http://127.0.0.1:17944/admin");
-        break;
-      } catch {}
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    expect(response?.status).toBe(404);
+    expect((await fetch('http://127.0.0.1:17944/admin')).status).toBe(404);
     for (const path of [...pages, ...assets, "/admin/api/session"])
       expect((await fetch("http://127.0.0.1:17944" + path)).status).toBe(404);
   } finally {
-    disabled.kill();
-    await disabled.exited;
+    await disabled.stop();
     rmSync(disabledDirectory, { recursive: true, force: true });
   }
 });

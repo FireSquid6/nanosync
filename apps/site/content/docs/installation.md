@@ -19,6 +19,7 @@ nix build .#nanosync
 nix profile install .#nanosync
 ```
 
+- `.#nanosync` is CLI-only. For the Linux desktop app and CLI, install `.#nanosync-desktop` and run `nanosync desktop`. Both use the same client state.
 - Use the packaged launcher, not the internal ELF binary. It sets up the system libraries.
 - Update through Nix, not the release installer. Use `nix develop` for source development.
 
@@ -70,9 +71,22 @@ Next: [connect the mobile app](mobile.md) or [try your first Linux sync](first-s
 - State directories: real, owned by the executing user, mode 0700. Secret files: owned regular files, mode 0600, without symlinks or hard links.
 - Keep state and recovery material outside sync roots. Use the same dedicated, unprivileged OS user for the server and local administration.
 
+## Start the Linux client
+
+Run `nanosync client daemon` in a terminal, or install and start a systemd user service:
+
+```sh
+nanosync client daemon --make-systemd
+systemctl --user enable --now nanosync.service
+```
+
+`--make-systemd` only installs the unit. The desktop app's **Quick Setup** asks before installing, enabling, and starting it. Closing the app leaves sync running. Use `systemctl --user disable --now nanosync.service` to stop the service and prevent startup at login. Setup does not enable running after logout.
+
 ## Existing installations
 
-**No supported migration from legacy commands or setup state.**
+Existing CLI folder bindings start paused on first use of the daemon. Resume them from the desktop or with `nanosync client vaults resume --path DIRECTORY`.
+
+**No supported migration from legacy commands or older setup state.**
 
 1. Preserve old metadata, objects, client state, plaintext files, and recovery keys.
 2. Create fresh server and client directories and explicitly import a separate plaintext copy.
@@ -161,3 +175,7 @@ download_dir=$(mktemp -d) || exit 1
 - Stop on any failure. Publisher-trust limits still apply.
 - Run from `$download_dir` or inspect the destination and its ownership before copying. The example overwrites nothing and creates no installer receipt.
 - Remove the temporary directory yourself when finished.
+
+## Linux desktop download (after assets are published)
+
+Download `nanosync-desktop-linux-x64.tar.gz` and its matching `.sha256` from the same release, verify with `sha256sum -c nanosync-desktop-linux-x64.tar.gz.sha256`, and extract into a new directory you own. Run `bin/nanosync desktop` and keep `bin` and `lib` together. The archive requires GTK/WebKitGTK and X11 or XWayland; the Nix desktop package supplies the library dependencies. The script installer only installs the CLI.

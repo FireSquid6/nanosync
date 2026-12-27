@@ -21,7 +21,7 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 ## Version 1 scope
 
 - One owner and multiple encrypted vaults per server; server-wide device enrollment, per-vault recovery keys.
-- Portable sync core and Linux filesystem/local-state libraries, with foreground one-shot and continuous CLI sync commands. Users choose how to launch continuous sync at startup; no background service or local IPC is shipped.
+- Portable sync core and Linux filesystem/local-state libraries. The client daemon schedules continuous sync, exposes a private local socket, and optionally runs as a systemd user service. The headless CLI and optional Electrobun desktop app use the same daemon.
 - Native Android 12+ multi-server dashboard and shared-folder synchronization, with explicit background controls; see [mobile architecture](mobile.md) and [verification tracking](android-implementation.md).
 - Native [iOS dashboard](../apps/ios/README.md) with Files integration and simulator interoperability checks. Device acceptance remains open.
 - Local server storage behind an abstract `Filesystem` interface.
@@ -41,6 +41,7 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 - [Native Android client](mobile.md)
 - [Android implementation and acceptance](android-implementation.md)
 - [iOS implementation and acceptance](ios-implementation.md)
+- [Linux desktop implementation checklist](desktop-implementation.md)
 - [Decisions and open questions](decisions.md)
 
 ## Terminology

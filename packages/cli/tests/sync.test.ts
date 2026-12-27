@@ -11,7 +11,7 @@ import { CHUNK_SIZE } from "@nanosync/protocol";
 import { bootstrapWorkflow, credentials, joinVault } from "./support/legacy-fixture.ts";
 import { createConnection } from "../src/connections.ts";
 import { privateDirectory, secureCreate } from "../src/security.ts";
-import { main } from "../src/main.ts";
+import { main } from "./support/daemon-fixture.ts";
 import { runServer } from "../src/server.ts";
 import { SyncRunner, type SyncOptions } from "../src/sync-runner.ts";
 
@@ -133,7 +133,6 @@ test("sync reports transfer progress on stderr while preserving JSON stdout", as
 
 test("one-shot CLI sync converges enrolled devices, keeps rename identity, and rejects overlap", async () => {
   const e = await fixture();
-  expect(await main(["client", "sync"])).toBe(2);
   expect(await main(["client", "sync", "--client-dir", e.firstDir, "--path", e.firstDir])).toBe(2);
   expect(await main(["client", "sync", "--client-dir", e.firstDir, "--path", e.firstFiles])).toBe(0);
   expect(await main(["client", "sync", "--client-dir", e.secondDir, "--path", e.secondFiles])).toBe(0);
@@ -509,27 +508,19 @@ test("continuous sync reloads ignore rules and prunes new unsafe directories", a
   } finally { await watching.stop(); await stop(runner); }
 });
 
-test("continuous CLI command runs in the foreground and releases the lock on SIGTERM", async () => {
+test("runner ownership rejects competing daemon sync and removal, then releases on stop", async () => {
   const e = await fixture();
   const lock = join(e.a.clientDirectory, ".sync-owner");
-  const started = Promise.withResolvers<void>(), transport = globalThis.fetch;
-  const requests = spyOn(globalThis, "fetch").mockImplementation(Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
-    started.resolve();
-    return transport(input, init);
-  }, { preconnect: transport.preconnect }));
-  const running = main(["client", "sync", "--watch", "--client-dir", e.firstDir, "--path", e.firstFiles]);
+  const runner = start(e.a);
   try {
-    await started.promise;
     expect(existsSync(lock)).toBe(true);
     expect(await main(["client", "sync", "--client-dir", e.firstDir, "--path", e.firstFiles])).toBe(2);
     expect(await main(["client", "vaults", "disconnect", "--client-dir", e.firstDir, "--path", e.firstFiles, "--force", "--yes"])).toBe(2);
     expect(await main(["client", "connections", "remove", "--client-dir", e.firstDir, "--server", "test", "--force", "--yes"])).toBe(2);
     expect(existsSync(join(e.firstFiles, ".nanosync"))).toBe(true);
-  } finally {
-    process.emit("SIGTERM");
-    try { expect(await running).toBe(0); } finally { requests.mockRestore(); }
-  }
+  } finally { await stop(runner); }
   expect(existsSync(lock)).toBe(false);
+  expect(await main(["client", "sync", "--client-dir", e.firstDir, "--path", e.firstFiles])).toBe(0);
 });
 
 test("continuous sync reports an offline failure then retries until connected", async () => {
