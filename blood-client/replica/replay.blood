@@ -1,0 +1,56 @@
+namespace nanosync_replica
+
+// The caller holds the replica ownership lock. Stale and missing-object replies leave the journal intact.
+pub fn replay_proposal(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8])
+    -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    let .Some(proposal) = read_proposal(database)? else { return .None }
+    let request = proposal.request
+    let revision = request.proposed_revision
+    let .Some(parent) = request.expected_revision_id else { fail ProposalError.Identity }
+    if request.vault_id != remote.vault_id || !revision.parents.contains(parent) { fail ProposalError.Identity }
+    let _ = nanosync_sync.decrypt_manifest(proposal.manifest_frame, nanosync_protocol.encode_revision(revision)?, master, remote.vault_id)?
+    if proposal.accepted_sequence is .Some(sequence) {
+        return .Some(.Accepted { already_accepted: true, revision_id: revision.revision_id.clone(), sequence })
+    }
+    let ids: Vec<str> = [revision.manifest_id.clone()]
+    if !(nanosync_http.missing_objects(remote, .Manifest, ids, 1)?).is_empty() {
+        for reference in revision.references {
+            if reference.object_id != revision.manifest_id { continue }
+            let _ = nanosync_http.upload_frame(remote, reference, proposal.manifest_frame, request.idempotency_key)?
+            break
+        }
+    }
+    let result = nanosync_http.advance_head(remote, proposal.request_json)?
+    if result is .Accepted { sequence, .. } { accept_proposal(database, sequence)? }
+    .Some(move result)
+}
+
+// Call with the reply to the exact frozen proposal while still holding the replica lock.
+// Authentication or transport failures leave the proposal available for another attempt.
+pub fn reconcile_stale_proposal(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8],
+    proposed_id: str, reply: nanosync_protocol.AdvanceResult)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    let .StaleHead { current_revision_id: .Some(current_id) } = reply else { fail ProposalError.Acceptance }
+    let .Some(proposal) = read_proposal(database)? else { fail ProposalError.Missing }
+    let frozen = proposal.request.proposed_revision
+    if proposal.accepted_sequence.is_some() || frozen.revision_id != proposed_id || frozen.vault_id != remote.vault_id ||
+        proposed_id == current_id { fail ProposalError.Acceptance }
+    let applied = read_head(database, .Applied)?
+    let .Some(base) = applied.revision_id else { fail ProposalError.Acceptance }
+    let local = nanosync_sync.fetch_manifest(remote, proposed_id, master)?
+    if local.sequence.is_some() || nanosync_protocol.encode_revision(local.revision)? != nanosync_protocol.encode_revision(frozen)? {
+        fail ProposalError.Acceptance
+    }
+    let current = nanosync_sync.fetch_manifest(remote, current_id, master)?
+    let .Some(sequence) = current.sequence else { fail ProposalError.Acceptance }
+    let head = nanosync_protocol.Head { revision_id: .Some(current_id.clone()), sequence }
+    if precedes(head, applied) || precedes(head, read_head(database, .Accepted)?) { fail ProposalError.Acceptance }
+    retain_stale_branch(database, base, proposed_id)?
+}

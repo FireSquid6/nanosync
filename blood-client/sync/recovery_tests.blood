@@ -1,0 +1,49 @@
+namespace nanosync_sync
+
+priv const TEST_VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const TEST_DISPLAY: str = "777p3-7h37l-47r57-w6x2p-h4xr6-dx653-pm5pv-ot2hh-43s6j-y7c4h-qawzq-rbtq"
+priv const LEGACY_WRAP: str = "{\"version\":1,\"algorithm\":\"A256GCM\",\"nonce\":\"yRnEDNy-l9nACQKd\",\"ciphertext\":\"dLPafARM9I_CJS4MS0cWofcl07YC_5xHREyOHs8o2cLLFrvGmYRCbgtvkXc20M6q\"}"
+
+priv fn test_secret() -> [u8; 32] {
+    let bytes: [u8; 32] = [0; 32]
+    for index in 0..32 { bytes[index] = (255 - index).to_u8() }
+    bytes
+}
+
+test "vault recovery keys match the baseline display and reject alternate encodings" {
+    provide { NativeCrypto } {
+        let secret = test_secret()
+        assert(format_recovery_key(secret)? == TEST_DISPLAY)
+        assert(parse_recovery_key(TEST_DISPLAY)? == secret)
+        assert(!valid_display(std.text.upper(TEST_DISPLAY)))
+        assert(!valid_display(TEST_DISPLAY.replace("-", "")))
+        assert(!valid_display(TEST_DISPLAY.replace("rbtq", "rbtr")))
+        assert(!valid_display(TEST_DISPLAY.replace("rbtq", "rbbq")))
+    }
+}
+
+priv fn valid_display(display: str) -> bool needs { NativeCrypto } {
+    let decoded: Option<[u8; 32]> = try parse_recovery_key(display)
+    decoded.is_some()
+}
+
+test "recovery wrap opens existing TypeScript records only with the right vault and key" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let secret = test_secret()
+        let master: [u8; 32] = [0; 32]
+        for index in 0..32 { master[index] = index.to_u8() }
+        let legacy = nanosync_protocol.parse_recovery_wrap(LEGACY_WRAP)?
+        assert(unwrap_master_key(legacy, secret, TEST_VAULT)?.view_of() == master)
+        let fresh = wrap_master_key(master, secret, TEST_VAULT)?
+        let wire = nanosync_protocol.encode_recovery_wrap(fresh)
+        let parsed = nanosync_protocol.parse_recovery_wrap(wire)?
+        assert(unwrap_master_key(parsed, secret, TEST_VAULT)?.view_of() == master)
+        let wrong_key: Option<Vec<u8>> = try unwrap_master_key(legacy, master, TEST_VAULT)
+        assert(wrong_key.is_none())
+        let wrong_vault: Option<Vec<u8>> = try unwrap_master_key(legacy, secret, "123e4567-e89b-42d3-a456-426614174001")
+        assert(wrong_vault.is_none())
+        assert((try nanosync_protocol.parse_recovery_wrap(LEGACY_WRAP.replace("ACQKd", "ACQKd="))).is_err())
+        assert((try nanosync_protocol.parse_recovery_wrap(LEGACY_WRAP.replace("\"version\":1", "\"version\":2"))).is_err())
+        assert((try nanosync_protocol.parse_recovery_wrap(LEGACY_WRAP.replace("algorithm", "nonce"))).is_err())
+    }
+}

@@ -1,0 +1,88 @@
+namespace nanosync_replica
+
+pub struct Reconciliation {
+    pub base_revision: str
+    pub local_revision: str
+}
+
+pub fn read_reconciliation(database: nanosync_sqlite.Database) -> Option<Reconciliation>
+    needs { nanosync_sqlite.Native } fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    let row = database.prepare("SELECT id,detail FROM operations WHERE kind='merge' AND state<>'done' LIMIT 2")?
+    defer row.finish() ?? ()
+    if !row.next()? { return .None }
+    let id = row.text(0, 36)?
+    let detail = row.text(1, 1024)?
+    let fields = std.json.Cursor.new(detail)
+    let count: u64 = 0
+    while (fields.next_field()?).is_some() {
+        count += 1
+        if count > 2 { fail .Corrupt }
+    }
+    if count != 2 || !fields.at_end() { fail .Corrupt }
+    let root = std.json.Cursor.new(detail)
+    let base_revision = root.field("baseRevision")?.as_str()?
+    let local_revision = root.field("localRevision")?.as_str()?
+    if local_revision != id || !nanosync_protocol.valid_uuid(base_revision) ||
+        !nanosync_protocol.valid_uuid(local_revision) || row.next()? { fail .Corrupt }
+    .Some(Reconciliation { base_revision: move base_revision, local_revision: move local_revision })
+}
+
+// Call after a definitive stale-head reply and authentication of the persisted local branch.
+// Keep the original branch when a later merge proposal also becomes stale.
+pub fn retain_stale_branch(database: nanosync_sqlite.Database, base_revision: str, stale_revision: str)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    if !nanosync_protocol.valid_uuid(base_revision) || !nanosync_protocol.valid_uuid(stale_revision) { fail ProposalError.Identity }
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let .Some(proposal) = read_proposal(database)? else { fail .Missing }
+    if proposal.accepted_sequence.is_some() || proposal.request.proposed_revision.revision_id != stale_revision { fail .Acceptance }
+    let applied = read_head(database, .Applied)?
+    if applied.revision_id != .Some(base_revision.clone()) { fail .Acceptance }
+    if (read_reconciliation(database)?) is .Some(intent) {
+        if intent.base_revision != base_revision { fail .AlreadyFrozen }
+    } else {
+        let write = database.prepare("INSERT INTO operations VALUES(?,'merge',NULL,'running',?)")?
+        defer write.finish() ?? ()
+        write.bind_text(1, stale_revision)?
+        write.bind_text(2, "{\"baseRevision\":\"$base_revision\",\"localRevision\":\"$stale_revision\"}")?
+        if write.next()? { fail .Corrupt }
+    }
+    database.exec("DELETE FROM proposals WHERE id=1; COMMIT")?
+}
+
+pub fn clear_proposal(database: nanosync_sqlite.Database)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    if (read_proposal(database)?) is .Some(proposal) {
+        let applied = read_head(database, .Applied)?
+        if proposal.accepted_sequence != .Some(applied.sequence) ||
+            applied.revision_id != .Some(proposal.request.proposed_revision.revision_id) ||
+            (read_reconciliation(database)?).is_some() { fail .Acceptance }
+    }
+    database.exec("DELETE FROM proposals WHERE id=1; COMMIT")?
+}
+
+pub fn finish_reconciliation(database: nanosync_sqlite.Database)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let .Some(intent) = read_reconciliation(database)? else { fail .Missing }
+    let .Some(proposal) = read_proposal(database)? else { fail .Missing }
+    let applied = read_head(database, .Applied)?
+    if applied.revision_id != .Some(proposal.request.proposed_revision.revision_id) ||
+        proposal.accepted_sequence != .Some(applied.sequence) { fail .Acceptance }
+    {
+        let write = database.prepare("UPDATE operations SET state='done',detail='{}' WHERE id=? AND kind='merge'")?
+        defer write.finish() ?? ()
+        write.bind_text(1, intent.local_revision)?
+        if write.next()? { fail .Corrupt }
+    }
+    database.exec("DELETE FROM proposals WHERE id=1; COMMIT")?
+}

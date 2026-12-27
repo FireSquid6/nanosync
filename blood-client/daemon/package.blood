@@ -1,0 +1,17 @@
+Package {
+    name: "nanosync_daemon"
+    caps: [.Fs, .Random, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["nanosync_control_private", "nanosync_control_peer", "nanosync_rpc_http_body", "nanosync_rpc_http_read", "nanosync_rpc_http_write",
+            "nanosync_foreground_signals", "nanosync_foreground_wait", "nanosync_foreground_stopping",
+            "nanosync_foreground_now", "nanosync_foreground_timestamp"]
+        common: Link { c_sources: ["control_socket.c", "rpc_http.c", "foreground.c"], libs: ["llhttp"] }
+    }
+    deps: [
+        Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Random, .Fs] }
+        Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../http" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../sync" }, allow_ffi: true, caps: [.Random] }
+    ]
+}

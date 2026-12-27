@@ -1,0 +1,35 @@
+namespace nanosync_replica
+
+test "directory install preserves an occupied destination and recognizes the staged inode on replay" {
+    provide { NativeInstall, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-directory-install")?
+        defer scratch.close_quiet()
+        let staging_path = scratch.join("staging")?
+        let worktree = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(staging_path, 0o700)?
+        std.sys.Fs.create_dir_mode(worktree, 0o700)?
+        let staging = std.os.DirFd.open_dir_nofollow(staging_path)?
+        defer staging.close() ?? ()
+        let destination = std.os.DirFd.open_dir_nofollow(worktree)?
+        defer destination.close() ?? ()
+        let expected = stage_directory(staging, "stage")?
+        let target = std.path.join(worktree, "docs")
+        std.sys.Fs.create_dir_mode(target, 0o700)?
+        let original = std.os.lstat(target)?
+        let occupied = { resume_directory_install(staging, "stage", destination, "docs", expected)?; false } catch {
+            InstallError.Occupied => true,
+            _ => ?,
+        }
+        assert(occupied && same_stamp(original, std.os.lstat(target)?))
+        let original_saved = std.path.join(worktree, "original")
+        std.sys.Fs.rename(target, original_saved)?
+        resume_directory_install(staging, "stage", destination, "docs", expected)?
+        assert(!std.sys.Fs.exists(std.path.join(staging_path, "stage"))?)
+        assert(std.sys.stat_ino(std.os.lstat(target)?) == expected.inode)
+        let child = std.path.join(target, "file")
+        std.sys.write_text(child, "kept")?
+        resume_directory_install(staging, "stage", destination, "docs", expected)?
+        assert(std.sys.Fs.read_text(child)? == "kept")
+        assert(std.sys.stat_ino(std.os.lstat(original_saved)?) == std.sys.stat_ino(original))
+    }
+}

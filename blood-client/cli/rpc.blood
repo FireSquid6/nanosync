@@ -1,0 +1,98 @@
+namespace nanosync_cli
+
+pub struct Failure { pub code: str, pub message: str, pub exit_code: u8 = 2 }
+
+priv fn safe_node(path: str, expected: u16) needs { std.os.Libc, std.sys.Fs } fails { Failure, std.os.Errno, std.sys.IoError } {
+    let stat = std.os.lstat(path)?
+    let mode = std.sys.stat_mode(stat)
+    if (mode & 0o170077) != expected || std.os.current_euid() != .Some(std.sys.stat_uid(stat)) || std.sys.Fs.resolve(path)? != path {
+        fail Failure { code: "OPERATION_FAILED", message: "Client directory and daemon socket must be real, private, and owned by you." }
+    }
+}
+
+pub fn unavailable(directory: str) -> Failure {
+    let quoted = std.json.encode(directory)
+    Failure { code: "DAEMON_UNAVAILABLE", message: "Client daemon is not running. Start it with: nanosync client daemon --client-dir $quoted" }
+}
+
+pub fn socket_path(directory: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    let folder = std.path.join(directory, "daemon")
+    let path = std.path.join(folder, "control.sock")
+    if path.len() > 103 {
+        fail Failure { code: "OPERATION_FAILED", message: "Client directory is too long for a Unix socket." }
+    }
+    try {
+        safe_node(directory, 0o040000)?
+        safe_node(folder, 0o040000)?
+        safe_node(path, 0o140000)?
+        path
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { fail unavailable(directory) }
+            fail Failure { code: "OPERATION_FAILED", message: "Cannot inspect the client daemon socket." }
+        }
+        std.sys.IoError { .. } => fail Failure { code: "OPERATION_FAILED", message: "Cannot resolve the client daemon socket." },
+        _ => ?,
+    }
+}
+
+priv const MAX_REPLY: u64 = 1_000_000
+
+pub fn exchange(directory: str, method: str, params: str, machine: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let path = socket_path(directory)?
+    let body = "{\"version\":1,\"method\":${std.json.encode(method)},\"params\":$params}"
+    // shortcut: only requests without secrets use argv; use a private stdin transport before porting enrollment or unlock.
+    let curl = std.sys.command("curl")
+    curl.args = ["-q", "--silent", "--noproxy", "*", "--proto", "=http", "--unix-socket", path,
+        "--connect-timeout", "5", "--max-time", "600", "--header", "Content-Type: application/json",
+        "--data-binary", body, "--write-out", "%{http_code}", "http://localhost/rpc"]
+    let response = std.sys.run_bytes(curl, MAX_REPLY + 3)?
+    if response.truncated { fail Failure { code: "OPERATION_FAILED", message: "Daemon response too large." } }
+    if response.status == (.Code { code: 7 }) { fail unavailable(directory) }
+    if response.status != (.Code { code: 0 }) { fail Failure { code: "OPERATION_FAILED", message: "Daemon request did not complete." } }
+    let text = std.text.from_utf8(response.stdout)?
+    if text.len() < 3 || !text.is_char_boundary(text.len() - 3) { fail invalid_reply() }
+    let end = text.len() - 3
+    let status = text[end..text.len()]
+    let lines = text[0..end]
+    if !lines.ends_with("\n") { fail invalid_reply() }
+    let records = lines.lines()
+    for index in 0..records.len() {
+        let record = std.json.Cursor.new(records[index])
+        record.skip_value()?
+        if !record.at_end() { fail invalid_reply() }
+        let cursor = std.json.Cursor.new(records[index])
+        if index + 1 < records.len() {
+            let event = cursor.field("event")?.as_str()?
+            let message = cursor.field("message")?.as_str()?
+            if event != "info" && event != "progress" && event != "warning" { fail invalid_reply() }
+            let quoted = terminal_string(message)
+            if machine && event == "progress" && method == "sync" {
+                std.sys.Stdio.eprintln("{\"event\":\"sync-progress\",\"message\":$quoted}")
+            } else if !machine || event != "progress" {
+                std.sys.Stdio.eprintln(quoted)
+            }
+        } else {
+            if !cursor.field("ok")?.as_bool()? {
+                let code = cursor.field("code")?.as_str()?
+                let message = cursor.field("message")?.as_str()?
+                let exit_code = cursor.u64_or("exitCode", 2)?
+                if exit_code == 0 || exit_code > 255 { fail invalid_reply() }
+                fail Failure { code: move code, message: move message, exit_code: exit_code.to_u8() }
+            }
+            if status != "200" { fail invalid_reply() }
+            return std.text.from_utf8_slice(cursor.field("result")?.raw()?)?
+        }
+    }
+    fail invalid_reply()
+}
+
+pub fn terminal_string(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    out.to_str() ?? ""
+}
+
+priv fn invalid_reply() -> Failure {
+    Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }
+}

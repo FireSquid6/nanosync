@@ -1,0 +1,46 @@
+namespace nanosync_replica
+
+// The caller has anchored both parents and journaled the old identity and fingerprint.
+// For directories the caller checks the subtree separately before committing the revision.
+pub fn resume_entry_move(source: std.os.DirFd, old_name: str, destination: std.os.DirFd, new_name: str,
+    identity: InstallIdentity, fingerprint: Option<str>, executable: Option<bool> = .None, empty_directory: bool = false)
+    needs { NativeInstall, std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.Malformed, std.sys.IoError, nanosync_sync.CryptoError } {
+    if !nanosync_sync.valid_name(old_name) || !nanosync_sync.valid_name(new_name) ||
+        (empty_directory && (fingerprint.is_some() || executable.is_some())) { fail .UnsafeDestination }
+    let from = source.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let to = destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(from) || !safe_scan_directory(to) ||
+        (old_name == new_name && same_install_directory(from, to)) { fail .UnsafeDestination }
+    if (stat_directory_at(source, old_name)?) is .Some(stamp) {
+        verify_movable_entry(source, old_name, stamp, identity, fingerprint, executable, empty_directory)?
+        rename_install(source, old_name, destination, new_name, false)?
+    }
+    let installed = destination.fstatat(new_name, std.os.AT_SYMLINK_NOFOLLOW)?
+    verify_movable_entry(destination, new_name, installed, identity, fingerprint, executable, empty_directory)?
+    if (stat_directory_at(source, old_name)?).is_some() { fail .Changed }
+    sync_install_dirs(source, destination)?
+}
+
+priv fn verify_movable_entry(parent: std.os.DirFd, name: str, stamp: std.sys.CStat,
+    identity: InstallIdentity, fingerprint: Option<str>, executable: Option<bool>, empty_directory: bool)
+    needs { std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    if std.sys.stat_dev(stamp) != identity.device || std.sys.stat_ino(stamp) != identity.inode { fail .Changed }
+    if executable is .Some(mode) && ((std.sys.stat_mode(stamp) & 0o100) != 0) != mode { fail .Changed }
+    if fingerprint is .Some(hash) {
+        if !nanosync_protocol.valid_hex256(hash) { fail .UnsafeDestination }
+        verify_exchange_content(parent, name, stamp, hash)?
+    } else {
+        if !safe_scan_directory(stamp) { fail .Changed }
+        let directory = parent.open_dir_at_nofollow(name)?
+        defer directory.close() ?? ()
+        if empty_directory {
+            verify_empty_directory(directory, stamp)?
+            if !same_stamp(stamp, parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+            return
+        }
+        if !same_install_directory(stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) ||
+            !same_install_directory(stamp, parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    }
+}

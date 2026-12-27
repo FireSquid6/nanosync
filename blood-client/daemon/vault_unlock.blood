@@ -1,0 +1,79 @@
+namespace nanosync_daemon
+
+priv struct UnlockRequest {
+    pub server: str
+    pub vault: str
+    pub recovery_secret: str
+}
+
+priv fn unlock_registered_vault(client: str, request: UnlockRequest)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_replica.NativeInstall }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad,
+        nanosync_http.HttpError, nanosync_sync.CryptoError, nanosync_sync.RecoveryError, nanosync_sync.ObjectCryptoError, nanosync_protocol.WrapError } {
+    let vault = request.vault
+    if !nanosync_protocol.valid_uuid(vault) { fail .Invalid }
+    let registry = ensure_state_directory(client, "registry-lock")?
+    with_daemon_owner(registry, { =>
+        let server = select_registration(client, request.server)?
+        let secret = nanosync_sync.parse_recovery_key(request.recovery_secret)?
+        defer std.mem.volatile_zero(mut secret)
+        let reply = nanosync_http.get(registration_url(server, "/v1/recovery-wrap"), server.token, vault, 4096)?
+        if reply.status != 200 || !reply.json { fail nanosync_http.HttpError.UnexpectedResponse }
+        let envelope = std.json.Cursor.new(reply.bytes)
+        let seen: Set<str> = Set.new()
+        while (envelope.next_field()?) is .Some(field) {
+            if !seen.insert(rpc_field_name(field.key_raw)?) { fail Error.Invalid }
+        }
+        if !envelope.at_end() || seen.len() != 2 { fail Error.Invalid }
+        let record = std.json.Cursor.new(reply.bytes)
+        if record.field("protocolVersion")?.as_u64()? != 1 { fail Error.Invalid }
+        let wrapped = nanosync_protocol.parse_recovery_wrap(record.field("recoveryWrap")?.raw()?)?
+        let master = nanosync_sync.unwrap_master_key(wrapped, secret, vault)?
+        defer {
+            let bytes = master.items.slice_mut(0, master.len())
+            std.mem.volatile_zero(mut bytes)
+        }
+        store_unlocked_key(client, server.id, vault, master)?
+    })?
+}
+
+priv fn store_unlocked_key(client: str, server: str, vault: str, master: [u8])
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_replica.NativeInstall }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = ensure_state_directory(client, "keys")?
+    let keys = open_schedule_directory(path)?
+    defer keys.close() ?? ()
+    let name = "$server-$vault.json"
+    if with_vault_key(client, server, vault, { existing =>
+        if existing != master { fail Error.Duplicate }
+    })? {
+        keys.sync()?
+        return
+    }
+    let key = std.enc.hex_str(master)
+    create_private_record(keys, path, name, "{\"version\":1,\"serverId\":\"$server\",\"vaultId\":\"$vault\",\"masterKey\":\"$key\"}")?
+}
+
+priv fn create_private_record(keys: std.os.DirFd, path: str, name: str, contents: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_replica.NativeInstall }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let staged = ".nanosync-stage-$suffix"
+    let file = keys.open_at_bytes(staged, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.os.close_quiet(move file)
+    errdefer keys.unlink_at(staged, 0) ?? ()
+    std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+    std.sys.Fs.write_all(file, contents)?
+    std.sys.Fs.sync(file, .Stable)?
+    let parent = keys.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_schedule_stamp(parent, std.os.lstat(path)?) || std.sys.Fs.resolve(path)? != path { fail ScheduleFileError.Unsafe }
+    provide { std.mem.Arena } {
+        let source = std.ffi.CStr.from_str(staged)?
+        let destination = std.ffi.CStr.from_str(name)?
+        let fd = keys.borrow_dir().raw_fd()
+        let code = nanosync_replica.NativeInstall.rename(fd, source, fd, destination, 0)
+        if code != 0 { fail std.os.Errno { code } }
+    }
+    keys.sync()?
+}

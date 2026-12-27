@@ -1,0 +1,60 @@
+namespace nanosync_daemon
+
+priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: str, params: str)
+    needs { NativeForeground, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, std.os.Errno, std.json.Bad, std.Malformed } {
+    let path = std.json.Cursor.new(params).field("path")?.as_str()?
+    let binding: Option<Binding> = try binding_at_path(client, path)
+    let .Some(point) = binding else {
+        write_rpc_failure(peer, "OPERATION_FAILED", "No matching .nanosync connection found")?
+        return
+    }
+    let token = scheduler.sync_now(point.connection_id, NativeForeground.now()) catch {
+        Error.Unknown | Error.Removing => {
+            write_rpc_failure(peer, "OPERATION_FAILED", "unknown sync point")?
+            return
+        },
+        _ => ?,
+    }
+    let .Some(result) = drive_foreground_actions(mut scheduler, client, .Some(token))? else {
+        if NativeForeground.stopping() != 0 {
+            write_rpc_failure(peer, "DAEMON_STOPPING", "Client daemon is stopping")?
+        } else { write_rpc_failure(peer, "OPERATION_FAILED", SYNC_ERROR)? }
+        return
+    }
+    let revision = std.json.encode(result.revision_id)
+    write_control_reply(peer, "{\"ok\":true,\"result\":{\"revisionId\":$revision,\"sequence\":${result.sequence}}}\n")?
+}
+
+priv fn binding_at_path(client: str, requested: str) -> Binding
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let absolute = if requested.starts_with("/") { requested.clone() }
+        else { std.path.join(std.sys.Fs.resolve(".")?, requested) }
+    let path = std.path.normalize(absolute)
+    if std.sys.Fs.resolve(path)? != path || (std.sys.stat_mode(std.os.lstat(path)?) & 0o170000) != 0o040000 {
+        fail .Invalid
+    }
+    let bindings = read_bindings(client)?
+    let directory = path.clone()
+    while true {
+        let marker = std.path.join(directory, ".nanosync")
+        if marker != client {
+            let present = { std.os.lstat(marker)?; true } catch {
+                std.os.Errno { code } if code == std.os.ENOENT => false,
+                _ => ?,
+            }
+            if present {
+                let .Some(binding) = bindings.find { entry => entry.root == directory } else { fail .Unknown }
+                let _ = read_bound_ignore_rules(client, binding)?
+                return binding.clone()
+            }
+        }
+        let next = std.path.parent(directory) catch { NotFound { .. } => fail Error.Unknown }
+        if next == directory { fail .Unknown }
+        directory = move next
+    }
+    fail .Unknown
+}

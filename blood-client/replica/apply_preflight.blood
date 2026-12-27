@@ -1,0 +1,71 @@
+namespace nanosync_replica
+
+pub enum PreflightError { UnexpectedPath { path: str }, MissingPath { path: str }, Identity { path: str }, Content { path: str }, Changed }
+
+// Read-only check. Mutating operations must still recheck identities at their own syscall boundary.
+pub fn verify_apply_inventory(root: str, inventory: Inventory, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ScannedPath>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError } {
+    let paths = scan_tree(root, ignore)?
+    let root_stamp = paths[0].stamp
+    let by_id: Map<str, u64> = Map.new()
+    for index in 0..inventory.identities.len() {
+        by_id.insert(inventory.identities[index].entry_id.clone(), index)
+    }
+    let previous: Vec<InventoryEntry> = []
+    for entry in inventory.entries {
+        if entry.kind == .Tombstone || entry.evicted || ignore.ignores(entry.path, entry.kind == .Directory) { continue }
+        previous.push(entry.clone())
+    }
+    previous.sort_unstable_by { a, b => path_order(a.path, b.path) }
+    let ordered = paths.clone()
+    ordered.sort_unstable_by { a, b => path_order(a.path, b.path) }
+    let index: u64 = 0
+    for actual in ordered {
+        if actual.path.is_empty() && (previous.is_empty() || !previous[0].path.is_empty()) { continue }
+        if index >= previous.len() || actual.path < previous[index].path {
+            fail .UnexpectedPath { path: actual.path.clone() }
+        }
+        let expected = previous[index]
+        if expected.path < actual.path { fail .MissingPath { path: expected.path.clone() } }
+        let .Some(identity_index) = by_id.lookup(expected.id) else { fail .Identity { path: actual.path.clone() } }
+        let identity = inventory.identities[identity_index]
+        if actual.kind != expected.kind || identity.device != "${std.sys.stat_dev(actual.stamp)}" ||
+            identity.inode != "${std.sys.stat_ino(actual.stamp)}" { fail .Identity { path: actual.path.clone() } }
+        if actual.kind == .File {
+            let .Some(fingerprint) = expected.fingerprint else { fail .Content { path: actual.path.clone() } }
+            verify_preflight_file(root, root_stamp, actual, fingerprint, expected.executable)?
+        }
+        index += 1
+    }
+    if index < previous.len() { fail .MissingPath { path: previous[index].path.clone() } }
+    verify_scan_still_current(root, ignore, paths)?
+    paths
+}
+
+priv fn verify_scan_still_current(root: str, ignore: nanosync_sync.IgnoreMatcher, paths: Vec<ScannedPath>)
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames }
+    fails { PreflightError, TreeScanError, std.sys.IoError, std.os.Errno } {
+    let current = scan_tree(root, ignore)?
+    if current.len() != paths.len() { fail PreflightError.Changed }
+    for offset in 0..paths.len() {
+        if paths[offset].path != current[offset].path || !same_stamp(paths[offset].stamp, current[offset].stamp) {
+            fail PreflightError.Changed
+        }
+    }
+}
+
+priv fn path_order(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a == b { .Equal } else { .Greater }
+}
+
+priv fn verify_preflight_file(root: str, root_stamp: std.sys.CStat, actual: ScannedPath, fingerprint: str, mode: Option<bool>)
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError } {
+    let file = open_scanned_file(root, root_stamp, actual)?
+    defer std.sys.Fs.close(move file) ?? ()
+    let executable = (std.sys.stat_mode(actual.stamp) & 0o100) != 0
+    if mode is .Some(prior_mode) && executable != prior_mode { fail .Content { path: actual.path.clone() } }
+    if hash_installed_file(file, std.sys.stat_size(actual.stamp).to_u64())? != fingerprint ||
+        !same_stamp(actual.stamp, file.fstat()?) { fail .Content { path: actual.path.clone() } }
+}

@@ -1,0 +1,29 @@
+namespace nanosync_http
+
+priv const FIXTURE_REVISION: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const FIXTURE_OBJECT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn fixture_revision() -> str {
+    "{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"$FIXTURE_VAULT\",\"revisionId\":\"$FIXTURE_REVISION\",\"parents\":[],\"creatingDeviceId\":\"$FIXTURE_VAULT\",\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"encryptedManifestObjectId\":\"$FIXTURE_OBJECT\",\"references\":[{\"objectId\":\"$FIXTURE_OBJECT\",\"objectType\":\"manifest\",\"ciphertextChecksum\":\"$FIXTURE_OBJECT\",\"ciphertextLength\":109,\"objectFormatVersion\":1}],\"referenceSetMac\":\"$FIXTURE_OBJECT\"}"
+}
+
+test "revision reply preserves the envelope and checks exact remote identity" {
+    let payload = fixture_revision()
+    let reply = "{\"protocolVersion\":1,\"revision\":$payload,\"sequence\":null}"
+    let prepared = decode_revision_reply(reply, FIXTURE_VAULT, FIXTURE_REVISION)?
+    assert(prepared.sequence.is_none())
+    assert(std.text.from_utf8(prepared.envelope)? == payload)
+    let accepted = decode_revision_reply(reply.replace("null", "18"), FIXTURE_VAULT, FIXTURE_REVISION)?
+    assert(accepted.sequence == .Some(18))
+    assert(invalid_revision(reply, FIXTURE_REVISION, FIXTURE_REVISION))
+    assert(invalid_revision(reply, FIXTURE_VAULT, FIXTURE_VAULT))
+    assert(invalid_revision(reply.replace("null", "0"), FIXTURE_VAULT, FIXTURE_REVISION))
+    assert(invalid_revision(reply.replace("null", "1.5"), FIXTURE_VAULT, FIXTURE_REVISION))
+    assert(invalid_revision(reply.replace("sequence", "protocolVersion"), FIXTURE_VAULT, FIXTURE_REVISION))
+    assert(invalid_revision("$reply {}", FIXTURE_VAULT, FIXTURE_REVISION))
+}
+
+priv fn invalid_revision(bytes: [u8], vault: str, id: str) -> bool {
+    let reply: Option<RevisionReply> = try decode_revision_reply(bytes, vault, id)
+    reply.is_none()
+}

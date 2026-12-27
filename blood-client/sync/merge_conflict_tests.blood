@@ -1,0 +1,25 @@
+namespace nanosync_sync
+
+test "conflict identities match the baseline and skip already reserved IDs" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+        let seed = "edited/123e4567-e89b-42d3-a456-426614174004/local"
+        let identity = MergeIdentity { vault: ROOT, base: FIRST, local: SECOND, remote: ABSENT }
+        let first = allocate_conflict_id(identity, seed, mut reserved)?
+        assert(first == "ed7d2e93-9b61-4282-a173-e4eec95e7929")
+        let next = allocate_conflict_id(identity, seed, mut reserved)?
+        assert(next == "920e8d4a-d24d-4a7e-bd7e-3228d57127f7")
+    }
+}
+
+test "conflict filenames preserve short extensions and truncate only at UTF-8 boundaries" {
+    let entry = file(FIRST, "report.txt", 4, 4)
+    let timestamp = "2026-01-02T03:04:05.006Z"
+    let suffix = " (conflict 123e4567 20260102T030405006Z 123e4567 123e4567-1).txt"
+    assert(conflict_name(entry, SECOND, ABSENT, timestamp, 1)? == "report$suffix")
+    let stem = ""
+    for _ in 0..120 { stem.push("é") }
+    entry.name = "$stem.txt"
+    let name = conflict_name(entry, SECOND, ABSENT, timestamp, 1)?
+    assert(name.ends_with(suffix) && valid_name(name) && name.len() >= 254 && name.len() <= 255)
+}

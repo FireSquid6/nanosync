@@ -1,0 +1,71 @@
+namespace nanosync_daemon
+
+@derive(Copy)
+pub enum OwnershipError { Busy, Unsafe }
+
+priv const OWNER_NAME: str = ".sync-owner"
+
+// shortcut: an existing record is never reclaimed here; crash recovery needs a verified stale-owner path.
+pub fn with_daemon_owner(root: str, run: () -> () fails E)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, E } {
+    let directory = open_schedule_directory(root)?
+    defer directory.close() ?? ()
+    let stat = std.sys.Fs.read_text("/proc/self/stat") catch {
+        std.Malformed { .. } => fail OwnershipError.Unsafe,
+        _ => ?,
+    }
+    let record = proc_owner_record(stat)?
+    let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let staged = ".sync-owner-${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    let file = directory.open_at_bytes(staged, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.os.close_quiet(move file)
+    let staging_exists = true
+    defer { if staging_exists { directory.unlink_at(staged, 0) ?? () } }
+    std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+    std.sys.Fs.write_all(file, record)?
+    std.sys.Fs.sync(file, .Stable)?
+    let original = file.fstat()?
+    check_schedule_directory(root, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    directory.link_at_bytes(staged, directory, OWNER_NAME, 0) catch {
+        std.os.Errno { code } if code == std.os.EEXIST => fail OwnershipError.Busy,
+        _ => ?,
+    }
+    errdefer release_owner(directory, original) ?? ()
+    directory.unlink_at(staged, 0)?
+    staging_exists = false
+    directory.sync()?
+    let current = directory.fstatat(OWNER_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_owner_inode(original, current) || std.sys.stat_nlink(current) != 1 { fail OwnershipError.Unsafe }
+    check_schedule_directory(root, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    run()?
+    release_owner(directory, original)?
+}
+
+priv fn release_owner(directory: std.os.DirFd, expected: std.sys.CStat)
+    needs { std.os.Libc } fails { OwnershipError, std.os.Errno } {
+    let current = directory.fstatat(OWNER_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_owner_inode(expected, current) { fail .Unsafe }
+    directory.unlink_at(OWNER_NAME, 0)?
+    directory.sync()?
+}
+
+priv fn same_owner_inode(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b) &&
+        (std.sys.stat_mode(b) & 0o177777) == 0o100600 && std.sys.stat_uid(a) == std.sys.stat_uid(b)
+}
+
+priv fn proc_owner_record(text: str) -> str fails { OwnershipError } {
+    let start = text.find(" (") catch { NotFound { .. } => fail OwnershipError.Unsafe }
+    let end = text.len()
+    while end > start + 2 && !(text.byte(end - 2) == ')' && text.byte(end - 1) == ' ') { end -= 1 }
+    if end <= start + 2 { fail .Unsafe }
+    let pid = text[0..start]
+    let fields = text[end..text.len()].trim().split(" ")
+    if fields.len() <= 19 { fail .Unsafe }
+    let ticks = fields[19]
+    let number = std.num.parse_u64(pid) catch { _ => fail OwnershipError.Unsafe }
+    let starttime = std.num.parse_u64(ticks) catch { _ => fail OwnershipError.Unsafe }
+    if number == 0 || number > 2_147_483_647 || starttime == 0 || "$number" != pid || "$starttime" != ticks { fail .Unsafe }
+    "$pid:$ticks\n"
+}

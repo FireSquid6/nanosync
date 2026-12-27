@@ -1,0 +1,35 @@
+namespace nanosync_replica
+
+test "apply intent binds the accepted head and recovers a prepared plan after reopen" {
+    provide { nanosync_sqlite.Native, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-intent")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let plan = "{\"path\":\"Étage/report.txt\"}"
+        {
+            let db = open_replica(root, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let unaccepted: Option<()> = try prepare_apply(db, SECOND, head(FIRST, 2))
+            assert(unaccepted.is_none())
+            record_head(db, .Accepted, head(FIRST, 2))?
+            prepare_apply(db, SECOND, head(FIRST, 2))?
+            prepare_apply(db, SECOND, head(FIRST, 2))?
+            assert(pending_applies(db)?.len() == 1)
+            start_apply(db, SECOND)?
+            update_apply_plan(db, SECOND, plan)?
+        }
+        let db = open_replica(root, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let pending = pending_applies(db)?
+        assert(pending.len() == 1)
+        assert(pending[0].state == .Running && pending[0].head == head(FIRST, 2))
+        assert(pending[0].plan == .Some(plan))
+        start_apply(db, SECOND)?
+        let lost: Option<()> = try prepare_apply(db, SECOND, head(FIRST, 2))
+        assert(lost.is_none())
+        assert(read_head(db, .Applied)?.sequence == 0)
+        db.exec("UPDATE operations SET detail='{}' WHERE kind='apply'")?
+        let corrupt: Option<Vec<ApplyIntent>> = try pending_applies(db)
+        assert(corrupt.is_none())
+    }
+}

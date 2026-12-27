@@ -1,0 +1,122 @@
+namespace nanosync_replica
+
+priv struct ApplyRename {
+    pub old: u64
+    pub next: u64
+    pub path: str
+    pub edited: bool
+}
+
+// shortcut: move files and empty directories between stationary parents without path dependencies.
+priv fn plan_apply_renames(previous: Inventory, manifest: nanosync_sync.Manifest, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ApplyRename>
+    needs { nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sync.ManifestError } {
+    let paths = nanosync_sync.materialized_paths(manifest)?
+    let old_paths: Set<str> = Set.new()
+    let live_paths: Set<str> = Set.new()
+    let old_parents: Set<str> = Set.new()
+    let live_parents: Set<str> = Set.new()
+    let stationary: Set<str> = Set.new()
+    let _ = stationary.insert("")
+    for old in previous.entries {
+        if old.kind != .Tombstone {
+            if !old.evicted { let _ = old_paths.insert(old.path.clone()) }
+            if !old.path.is_empty() { let _ = old_parents.insert(std.path.parent(old.path) ?? "") }
+        }
+        if old.kind == .Directory && !ignore.ignores(old.path, true) &&
+            nanosync_sync.entry_index(manifest.entries, old.id) is .Some(index) &&
+            manifest.entries[index].data is .Directory && paths[index] == old.path {
+            let _ = stationary.insert(old.path.clone())
+        }
+    }
+    for index in 0..paths.len() {
+        if !(manifest.entries[index].data is .Tombstone { .. }) {
+            let path = paths[index]
+            let _ = live_paths.insert(path.clone())
+            if !path.is_empty() { let _ = live_parents.insert(std.path.parent(path) ?? "") }
+        }
+    }
+    let renames: Vec<ApplyRename> = []
+    for offset in 0..previous.entries.len() {
+        let old = previous.entries[offset]
+        if old.kind == .Tombstone || ignore.ignores(old.path, old.kind == .Directory) { continue }
+        let .Some(index) = nanosync_sync.entry_index(manifest.entries, old.id) else { fail ApplyError.UnsupportedLayout }
+        let entry = manifest.entries[index]
+        let path = paths[index]
+        if entry.data is .Tombstone { .. } || path == old.path { continue }
+        if !stationary.contains(std.path.parent(old.path) ?? "") || !stationary.contains(std.path.parent(path) ?? "") ||
+            ignore.ignores(path, old.kind == .Directory) || old_paths.contains(path) || live_paths.contains(old.path) {
+            fail ApplyError.UnsupportedLayout
+        }
+        let edited = if entry.data is .File { sha256, executable, .. } {
+            if old.kind != .File || old.evicted || old.fingerprint.is_none() || old.executable.is_none() {
+                fail ApplyError.UnsupportedLayout
+            }
+            old.fingerprint != .Some(sha256.clone()) || old.executable != .Some(executable)
+        } else {
+            if old.kind != .Directory || old_parents.contains(old.path) || live_parents.contains(path) {
+                fail ApplyError.UnsupportedLayout
+            }
+            false
+        }
+        renames.push(ApplyRename { old: offset, next: index, path: path.clone(), edited })
+    }
+    renames
+}
+
+priv fn apply_renames(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest, root: str,
+    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher, staging: std.os.DirFd) -> Vec<str>
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let head = read_head(database, .Accepted)?
+    let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..previous.identities.len() { identities.insert(previous.identities[index].entry_id.clone(), index) }
+    let directories: std.SecureMap<str, str> = std.SecureMap.new()?
+    for old in previous.entries {
+        if old.kind == .Directory { directories.insert(old.path.clone(), old.id.clone()) }
+    }
+    let operations: Vec<str> = []
+    for rename in plan_apply_renames(previous, verified.manifest, ignore)? {
+        let old = previous.entries[rename.old]
+        let next = verified.manifest.entries[rename.next]
+        let .Some(index) = identities.get_cloned(old.id) else { fail ApplyError.Invalid }
+        if rename.edited {
+            // The install batch has already authenticated and installed the replacement.
+            let install = install_operation(verified.manifest.revision_id, next.id)?
+            let .Some(intent) = read_apply(database, install)? else { fail ApplyError.Missing }
+            if intent.state != .Running || intent.head != head { fail ApplyError.Conflict }
+            let removal = removal_operation(verified.manifest.revision_id, old.id)?
+            quarantine_apply_entry(database, removal, verified, root, staging, old, previous.identities[index], false)?
+            operations.push(move removal)
+            continue
+        }
+        let operation = apply_operation_id("move", verified.manifest.revision_id, next.id)?
+        with_worktree_parent(root, old.path, { source =>
+            with_worktree_parent(root, rename.path, { destination =>
+                check_move_parent(source, old.path, directories, identities, previous)?
+                check_move_parent(destination, rename.path, directories, identities, previous)?
+                if (read_apply(database, operation)?).is_none() {
+                    prepare_entry_move(database, operation, head, source, destination, old, previous.identities[index], next, old.kind == .Directory)?
+                }
+                resume_journaled_move(database, operation, verified, source, destination)?
+            })?
+        })?
+        operations.push(move operation)
+    }
+    operations
+}
+
+priv fn check_move_parent(parent: std.os.DirFd, path: str, directories: std.SecureMap<str, str>,
+    identities: std.SecureMap<str, u64>, previous: Inventory)
+    needs { std.os.Libc } fails { ApplyError, InstallError, std.os.Errno } {
+    let name = std.path.parent(path) ?? ""
+    let .Some(id) = directories.get_view(name) else {
+        if name.is_empty() { return }
+        fail ApplyError.Invalid
+    }
+    let .Some(index) = identities.get_cloned(id) else { fail ApplyError.Invalid }
+    let expected = previous.identities[index]
+    let actual = parent.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !install_identity_matches(actual, expected.device, expected.inode) { fail InstallError.Changed }
+}

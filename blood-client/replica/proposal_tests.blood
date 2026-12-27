@@ -1,0 +1,79 @@
+namespace nanosync_replica
+
+priv const OBJECT_ID: str = "abababababababababababababababababababababababababababababababab"
+priv const FRAME_CHECKSUM: str = "053a3e256aaa373068dd16926a936f017fc25d3bb1904603ed0e787b3e1ee52b"
+priv const FRAME: str = "4e534f424a30303100010001020c0000123e4567e89b42d3a456426614174000abababababababababababababababababababababababababababababababab000000000000000100000000000000010000000000000000000000000000000000000000000000000000000000"
+
+priv fn legacy_request() -> str {
+    let mac = "0000000000000000000000000000000000000000000000000000000000000000"
+    "{\"protocolVersion\":1,\"vaultId\":\"$VAULT\",\"expectedRevisionId\":null,\"proposedRevision\":{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"$VAULT\",\"revisionId\":\"$FIRST\",\"parents\":[\"$DEVICE\"],\"creatingDeviceId\":\"$DEVICE\",\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"encryptedManifestObjectId\":\"$OBJECT_ID\",\"references\":[{\"objectId\":\"$OBJECT_ID\",\"objectType\":\"manifest\",\"ciphertextChecksum\":\"$FRAME_CHECKSUM\",\"ciphertextLength\":109,\"objectFormatVersion\":1}],\"referenceSetMac\":\"$mac\"},\"idempotencyKey\":\"proposal-key\"}"
+}
+
+test "reconciliation preserves the original branch through stale proposal replacement" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        bind_identity(db, VAULT, DEVICE)?
+        record_head(db, .Accepted, head(DEVICE, 1))?
+        record_head(db, .Applied, head(DEVICE, 1))?
+        let wire = legacy_request()
+        let frame = std.enc.hex_decode_vec(FRAME)?
+        freeze_proposal(db, wire, frame)?
+        let unsafe: Option<()> = try clear_proposal(db)
+        assert(unsafe.is_none())
+        db.exec("CREATE TRIGGER reject_retirement BEFORE DELETE ON proposals BEGIN SELECT raise(ABORT,'injected'); END")?
+        let failed: Option<()> = try retain_stale_branch(db, DEVICE, FIRST)
+        assert(failed.is_none() && (read_reconciliation(db)?).is_none() && (read_proposal(db)?).is_some())
+        db.exec("DROP TRIGGER reject_retirement")?
+        retain_stale_branch(db, DEVICE, FIRST)?
+        let later_stale = "123e4567-e89b-42d3-a456-426614174009"
+        freeze_proposal(db, wire.replace(FIRST, later_stale), frame)?
+        retain_stale_branch(db, DEVICE, later_stale)?
+        assert((read_proposal(db)?).is_none())
+        let .Some(branch) = read_reconciliation(db)? else { assert(false); return }
+        assert(branch.local_revision == FIRST && branch.base_revision == DEVICE)
+        freeze_proposal(db, wire.replace(FIRST, SECOND), frame)?
+        accept_proposal(db, 2)?
+        let premature: Option<()> = try finish_reconciliation(db)
+        let discard: Option<()> = try clear_proposal(db)
+        assert(premature.is_none() && discard.is_none())
+        record_head(db, .Applied, head(SECOND, 2))?
+        let bypass: Option<()> = try clear_proposal(db)
+        assert(bypass.is_none())
+        finish_reconciliation(db)?
+        assert((read_reconciliation(db)?).is_none() && (read_proposal(db)?).is_none())
+    }
+}
+
+test "frozen proposal retains the legacy journal bytes and accepts only one sequence" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        bind_identity(db, VAULT, DEVICE)?
+        let legacy = legacy_request()
+        let frame = std.enc.hex_decode_vec(FRAME)?
+        freeze_proposal(db, " $legacy\n", frame)?
+        freeze_proposal(db, legacy, frame)?
+        let .Some(prepared) = read_proposal(db)? else { assert(false); return }
+        assert(prepared.request_json == legacy && prepared.manifest_frame == frame && prepared.accepted_sequence.is_none())
+        {
+            let row = db.prepare("SELECT digest FROM proposals")?
+            defer row.finish() ?? ()
+            assert(row.next()? && row.text(0, 64)? == "6621a666976482dd4646e895819eeed42cfd331b4bdbbff859b70a6a826415d4")
+        }
+        let replaced: Option<()> = try freeze_proposal(db, legacy.replace("proposal-key", "replacement"), frame)
+        assert(replaced.is_none())
+        accept_proposal(db, 3)?
+        accept_proposal(db, 3)?
+        let changed: Option<()> = try accept_proposal(db, 4)
+        assert(changed.is_none())
+        assert(read_head(db, .Accepted)? == head(FIRST, 3))
+        let .Some(accepted) = read_proposal(db)? else { assert(false); return }
+        assert(accepted.accepted_sequence == .Some(3))
+        db.exec("UPDATE proposals SET manifest=zeroblob(109)")?
+        let invalid: Option<Option<Proposal>> = try read_proposal(db)
+        assert(invalid.is_none())
+    }
+}

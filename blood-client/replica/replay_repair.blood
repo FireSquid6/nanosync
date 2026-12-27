@@ -1,0 +1,30 @@
+namespace nanosync_replica
+
+// Repair only objects named by the server for the authenticated frozen proposal. A cache miss
+// leaves the proposal pending for the scanner to supply the original content.
+pub fn replay_cached_proposal(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    master: [u8], caps: nanosync_http.Capabilities) -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        CacheError, OpenError, std.sys.IoError, std.os.Errno } {
+    let .Some(result) = replay_proposal(database, remote, master)? else { return .None }
+    let .MissingObjects { object_ids } = result else { return .Some(result) }
+    let .Some(proposal) = read_proposal(database)? else { fail ProposalError.Missing }
+    let revision = proposal.request.proposed_revision
+    for id in object_ids {
+        if id == revision.manifest_id { continue } // replay checks manifest presence again
+        let index = chunk_reference_index(revision.references, id)?
+        let reference = revision.references[index]
+        let .Some(bytes) = cache_get(database, cache, remote.vault_id, reference)? else { return .Some(result) }
+        defer wipe_chunk(mut bytes)
+        let repaired = nanosync_sync.encrypt_chunk(bytes, master, remote.vault_id)?
+        if repaired.reference.object_id != reference.object_id || repaired.reference.checksum != reference.checksum ||
+            repaired.reference.ciphertext_length != reference.ciphertext_length { return .Some(result) }
+        let length = std.num.min(id.len(), caps.idempotency_key_length)
+        let _ = nanosync_http.upload_frame(remote, reference, repaired.frame, id[0..length])?
+    }
+    replay_proposal(database, remote, master)?
+}

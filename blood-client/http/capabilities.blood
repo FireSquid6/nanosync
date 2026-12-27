@@ -1,0 +1,79 @@
+namespace nanosync_http
+
+pub struct Capabilities {
+    pub object_types: Vec<nanosync_protocol.ObjectKind>
+    pub object_bytes: u64
+    pub references: u64
+    pub parents: u64
+    pub presence_batch: u64
+    pub page_size: u64
+    pub metadata_bytes: u64
+    pub idempotency_key_length: u64
+    pub web_admin_enabled: bool
+}
+
+pub fn get_capabilities(remote: Remote) -> Capabilities needs { Native } fails { HttpError, std.Malformed } {
+    let url = remote_url(remote, "/v1/capabilities")?
+    let reply = check_json(get(url, "", "", nanosync_protocol.MAX_JSON_METADATA_BYTES)?)?
+    decode_capabilities(reply.bytes) catch { std.json.Bad { .. } => fail .UnexpectedResponse, _ => ? }
+}
+
+priv fn decode_capabilities(bytes: [u8]) -> Capabilities fails { HttpError, std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    require_members(root, 6)?
+    for key in ["protocolVersions", "revisionFormatVersions", "objectFormatVersions"] {
+        let values = root.field(key)?
+        let .Some(version) = values.next_elem()? else { fail .UnexpectedResponse }
+        if version.as_f64()? != 1.0 { fail .UnexpectedResponse }
+        if (values.next_elem()?).is_some() { fail .UnexpectedResponse }
+    }
+    let types = root.field("objectTypes")?
+    let object_types: Vec<nanosync_protocol.ObjectKind> = []
+    let previous = ""
+    while (types.next_elem()?) is .Some(item) {
+        let name = item.as_str()?
+        if name <= previous { fail .UnexpectedResponse }
+        let kind: nanosync_protocol.ObjectKind = match name {
+            "chunk" => .Chunk,
+            "manifest" => .Manifest,
+            "revision-private" => .RevisionPrivate,
+            _ => fail .UnexpectedResponse,
+        }
+        object_types.push(kind)
+        previous = move name
+    }
+    if !object_types.contains(.Chunk) || !object_types.contains(.Manifest) { fail .UnexpectedResponse }
+
+    let web = root.field("webAdministration")?
+    let admin_enabled = web.field("enabled")?.as_bool()?
+    let admin_url = web.get_field("url")?
+    if admin_url is .Some(link) && (!admin_enabled || link.as_str()?.is_empty()) { fail .UnexpectedResponse }
+    require_members(std.json.Cursor.new(web.raw()?), if admin_url.is_some() { 2 } else { 1 })?
+    let limits = root.field("limits")?
+    require_members(std.json.Cursor.new(limits.raw()?), 8)?
+    let chunk_size = capability_limit(limits, "chunkSizeBytes", nanosync_protocol.CHUNK_SIZE)?
+    let object_bytes = capability_limit(limits, "maximumObjectCiphertextBytes", nanosync_protocol.MAX_OBJECT_BYTES)?
+    let idempotency_key_length = capability_limit(limits, "maximumIdempotencyKeyLength", 128)?
+    if chunk_size != nanosync_protocol.CHUNK_SIZE || object_bytes < chunk_size + 108 || idempotency_key_length < 32 {
+        fail .UnexpectedResponse
+    }
+    Capabilities {
+        object_types: move object_types,
+        object_bytes,
+        idempotency_key_length,
+        references: capability_limit(limits, "maximumReferencesPerRevision", nanosync_protocol.MAX_REFERENCES)?,
+        parents: capability_limit(limits, "maximumParents", 2)?,
+        presence_batch: capability_limit(limits, "maximumPresenceQuery", nanosync_protocol.MAX_PRESENCE_QUERY)?,
+        page_size: capability_limit(limits, "maximumPageSize", 1000)?,
+        metadata_bytes: capability_limit(limits, "maximumJsonMetadataBytes", nanosync_protocol.MAX_JSON_METADATA_BYTES)?,
+        web_admin_enabled: admin_enabled,
+    }
+}
+
+priv fn capability_limit(root: std.json.Cursor, key: str, maximum: u64) -> u64 fails { HttpError, std.json.Bad } {
+    let number = root.field(key)?.as_f64()?
+    if number < 1.0 || number > maximum.to_f64() { fail .UnexpectedResponse }
+    let integer = number.to_u64()
+    if integer.to_f64() != number { fail .UnexpectedResponse }
+    integer
+}

@@ -1,0 +1,60 @@
+namespace nanosync_protocol
+
+priv const ERROR_CODES: [str; 20] = [
+    "MALFORMED_REQUEST", "UNSUPPORTED_PROTOCOL_VERSION", "UNSUPPORTED_FORMAT_VERSION",
+    "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "VAULT_DELETED", "CONFLICT",
+    "IDEMPOTENCY_KEY_REUSE", "BODY_LIMIT_EXCEEDED", "OBJECT_LIMIT_EXCEEDED",
+    "REFERENCE_LIMIT_EXCEEDED", "CHECKSUM_MISMATCH", "LENGTH_MISMATCH", "RATE_LIMITED",
+    "STALE_HEAD", "MISSING_OBJECTS", "INVALID_REVISION", "INTERNAL", "UNAVAILABLE",
+]
+
+pub struct ErrorEnvelope {
+    pub code: str
+    pub message: str
+    pub retry_after_seconds: Option<u64>
+}
+
+@derive(Copy)
+pub enum ErrorEnvelopeError { InvalidShape, UnsupportedVersion, UnknownCode, InvalidMessage, InvalidRetry, Limit }
+
+pub fn parse_error_envelope(bytes: [u8]) -> ErrorEnvelope fails { ErrorEnvelopeError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    parse_error(bytes) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+priv fn parse_error(bytes: [u8]) -> ErrorEnvelope fails { ErrorEnvelopeError, std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let optional = root.get_field("retryAfterSeconds")?
+    let required_count: u64 = if optional.is_some() { 4 } else { 3 }
+    let fields = std.json.Cursor.new(bytes)
+    let count: u64 = 0
+    while (fields.next_field()?).is_some() {
+        count += 1
+        if count > required_count { fail .InvalidShape }
+    }
+    if count != required_count || !fields.at_end() { fail .InvalidShape }
+    if root.field("protocolVersion")?.as_f64()? != 1.0 { fail .UnsupportedVersion }
+    let code = root.field("code")?.as_str()?
+    let known = for allowed in ERROR_CODES {
+        if code == allowed { break true }
+    } else { false }
+    if !known { fail .UnknownCode }
+    let message_value = root.field("message")?
+    let message_reader = std.json.Pull.with_surrogates(message_value.raw()?, .Reject)
+    let message = message_reader.read_str()?
+    if message.is_empty() || message.len() > 512 { fail .InvalidMessage }
+    for scalar in message.chars() {
+        if scalar < 0x20 || (scalar >= 0x7f && scalar <= 0x9f) { fail .InvalidMessage }
+    }
+    let retry_after_seconds: Option<u64> = if optional is .Some(cursor) {
+        let retry = cursor.as_f64()?
+        if retry < 0.0 || retry > 86400.0 { fail .InvalidRetry }
+        let seconds = retry.to_u64()
+        if seconds.to_f64() != retry { fail .InvalidRetry }
+        .Some(seconds)
+    } else { .None }
+    ErrorEnvelope { code: move code, message: move message, retry_after_seconds }
+}

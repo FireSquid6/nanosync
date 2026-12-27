@@ -1,0 +1,63 @@
+namespace nanosync_daemon
+
+// The host owns the replica lock and handles non-I/O actions. Take the completion timestamp after I/O.
+pub fn dispatch_replica_action(mut scheduler: Scheduler, action: Action, connection_id: str,
+    database: nanosync_sqlite.Database, cache: nanosync_replica.Cache, remote: nanosync_http.Remote,
+    master: [u8], root: str, staging: std.os.DirFd, ignore_rules: str, revision_id: str, created_at: str,
+    now: () -> u64)
+    needs { ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error } {
+    match action {
+        .Head { connection_id: id, token } => {
+            if id != connection_id { fail .Invalid }
+            check_dispatch_token(scheduler, id, token, false)?
+            let reply: Option<Head> = try probe_remote_head(remote)
+            complete_head_dispatch(mut scheduler, id, token, reply, now())?
+        },
+        .Run { connection_id: id, token } => {
+            if id != connection_id { fail .Invalid }
+            check_dispatch_token(scheduler, id, token, true)?
+            let reply: Option<nanosync_replica.SyncPassResult> = try nanosync_replica.sync_replica(database, cache, remote,
+                master, root, staging, ignore_rules, revision_id, created_at)
+            complete_run_dispatch(mut scheduler, id, token, reply, now())?
+        },
+        _ => fail .Invalid,
+    }
+}
+
+// Head polling reads current registration state but never opens the replica or vault key.
+pub fn dispatch_bound_head(mut scheduler: Scheduler, action: Action, client: str, now: () -> u64)
+    needs { nanosync_http.Native, std.os.Libc, std.sys.Fs } fails { Error } {
+    let .Head { connection_id, token } = action else { fail .Invalid }
+    check_dispatch_token(scheduler, connection_id, token, false)?
+    let reply: Option<Head> = try {
+        let bindings = read_bindings(client)?
+        let .Some(binding) = bindings.find { entry => entry.connection_id == connection_id } else { fail Error.Unknown }
+        let remote = read_bound_remote(client, binding)?
+        probe_remote_head(remote)?
+    }
+    complete_head_dispatch(mut scheduler, connection_id, token, reply, now())?
+}
+
+priv fn complete_run_dispatch(mut scheduler: Scheduler, id: str, token: u64,
+    reply: Option<nanosync_replica.SyncPassResult>, now: u64) needs { ScheduleStore } fails { Error } {
+    let head = match reply {
+        .Some(.Applied { head }) | .Some(.Unchanged { head }) => head.clone(),
+        _ => { scheduler.operation_failed(id, token, now)?; return },
+    }
+    let .Some(revision) = head.revision_id else { scheduler.operation_failed(id, token, now)?; return }
+    scheduler.run_done(id, token, SyncResult { revision_id: revision.clone(), sequence: head.sequence }, now)?
+}
+
+priv fn probe_remote_head(remote: nanosync_http.Remote) -> Head needs { nanosync_http.Native }
+    fails { nanosync_http.HttpError, std.Malformed, nanosync_protocol.RevisionError } {
+    let head = nanosync_http.get_head(remote)?
+    Head { revision_id: head.revision_id.clone(), sequence: head.sequence }
+}
+
+priv fn complete_head_dispatch(mut scheduler: Scheduler, id: str, token: u64, reply: Option<Head>, now: u64)
+    fails { Error } {
+    if reply is .Some(head) { scheduler.head_done(id, token, head, now)? }
+    else { scheduler.operation_failed(id, token, now)? }
+}

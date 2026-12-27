@@ -1,0 +1,58 @@
+namespace nanosync_protocol
+
+// Replica journals persist this TypeScript JSON.stringify field order, not JCS order.
+pub fn encode_advance_request(request: AdvanceRequest) -> str fails { RevisionError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protocolVersion\":1,\"vaultId\":")
+    std.json.push_str(mut out, request.vault_id)
+    out.push_str(",\"expectedRevisionId\":")
+    if request.expected_revision_id is .Some(id) { std.json.push_str(mut out, id) } else { out.push_str("null") }
+    out.push_str(",\"proposedRevision\":")
+    encode_proposed(mut out, request.proposed_revision)
+    out.push_str(",\"idempotencyKey\":")
+    std.json.push_str(mut out, request.idempotency_key)
+    out.push_byte('}')
+    text(out)?
+}
+
+pub fn encode_revision(revision: Revision) -> str fails { RevisionError } {
+    let out = std.bytes.Bytes.new()
+    encode_proposed(mut out, revision)
+    text(out)?
+}
+
+priv fn encode_proposed(mut out: std.bytes.Bytes, revision: Revision) {
+    out.push_str("{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":")
+    std.json.push_str(mut out, revision.vault_id)
+    out.push_str(",\"revisionId\":")
+    std.json.push_str(mut out, revision.revision_id)
+    out.push_str(",\"parents\":[")
+    for index in 0..revision.parents.len() {
+        if index > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, revision.parents[index])
+    }
+    out.push_str("],\"creatingDeviceId\":")
+    std.json.push_str(mut out, revision.creating_device_id)
+    out.push_str(",\"createdAt\":")
+    std.json.push_str(mut out, revision.created_at)
+    out.push_str(",\"encryptedManifestObjectId\":")
+    std.json.push_str(mut out, revision.manifest_id)
+    out.push_str(",\"references\":[")
+    for index in 0..revision.references.len() {
+        if index > 0 { out.push_byte(',') }
+        let item = revision.references[index]
+        out.push_str("{\"objectId\":")
+        std.json.push_str(mut out, item.object_id)
+        out.push_str(",\"objectType\":")
+        let name = match item.kind { .Chunk => "chunk", .Manifest => "manifest", .RevisionPrivate => "revision-private" }
+        std.json.push_str(mut out, name)
+        out.push_str(",\"ciphertextChecksum\":")
+        std.json.push_str(mut out, item.checksum)
+        out.push_str(",\"ciphertextLength\":")
+        out.push_u64(item.ciphertext_length)
+        out.push_str(",\"objectFormatVersion\":1}")
+    }
+    out.push_str("],\"referenceSetMac\":")
+    std.json.push_str(mut out, revision.reference_set_mac)
+    out.push_byte('}')
+}

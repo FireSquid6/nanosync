@@ -1,0 +1,226 @@
+namespace nanosync_sync
+
+pub const MAX_MANIFEST_ENTRIES: u64 = 20_000
+pub const MAX_FILE_BYTES: u64 = 50_000_000_000
+pub const MAX_MATERIALIZED_PATH_BYTES: u64 = 4096
+
+@derive(Eq)
+pub struct Chunk {
+    pub object_id: str
+    pub length: u64
+}
+
+@derive(Copy, Eq)
+pub enum FileKind { Directory, File }
+
+@derive(Eq)
+pub enum EntryData {
+    Directory,
+    File { size: u64, sha256: str, executable: bool, chunks: Vec<Chunk> },
+    Tombstone { deleted_kind: FileKind },
+}
+
+@derive(Eq)
+pub struct Conflict {
+    pub source_entry_id: str
+    pub source_revision_id: str
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub id: str
+    pub parent_id: Option<str>
+    pub name: str
+    pub data: EntryData
+    pub conflict: Option<Conflict> = .None
+}
+
+pub struct Manifest {
+    pub vault_id: str
+    pub revision_id: str
+    pub parents: Vec<str>
+    pub creating_device_id: str
+    pub entries: Vec<Entry>
+}
+
+@derive(Copy, Eq)
+pub enum ManifestError { EntryCount, EntryOrder, Identity, Root, Name, Parent, DuplicateName, Cycle, FileContent, Conflict, References, PathLength }
+
+@derive(Copy, Eq)
+priv enum Visit { New, Active, Done }
+
+// `name_key` verifies NFC and supplies the locale-neutral Unicode lowercase collision key.
+pub fn validate_tree(manifest: Manifest, name_key: str -> Option<str>) fails { ManifestError } {
+    let entries = manifest.entries
+    if entries.is_empty() || entries.len() > MAX_MANIFEST_ENTRIES { fail .EntryCount }
+    validate_identity(manifest)?
+    let roots: u64 = 0
+    let sibling_keys: Vec<str> = []
+    let parent_indexes: Vec<Option<u64>> = []
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        if !nanosync_protocol.valid_uuid(entry.id) { fail .Identity }
+        if index > 0 && entry.id <= entries[index - 1].id { fail .EntryOrder }
+    }
+    for entry in entries {
+        validate_entry_content(entry)?
+        if entry.parent_id is .Some(parent_id) {
+            let .Some(parent) = entry_index(entries, parent_id) else { fail .Parent }
+            if !(entries[parent].data is .Directory) { fail .Parent }
+            if !valid_name(entry.name) { fail .Name }
+            let .Some(key) = name_key(entry.name) else { fail .Name }
+            sibling_keys.push("$parent_id/$key")
+            parent_indexes.push(.Some(parent))
+        } else {
+            if !entry.name.is_empty() || !(entry.data is .Directory) { fail .Root }
+            roots += 1
+            parent_indexes.push(.None)
+        }
+    }
+    if roots != 1 { fail .Root }
+    sibling_keys.sort()
+    for index in 1..sibling_keys.len() {
+        if sibling_keys[index] == sibling_keys[index - 1] { fail .DuplicateName }
+    }
+    validate_acyclic(parent_indexes)?
+}
+
+pub fn validate_manifest_references(manifest: Manifest, revision: nanosync_protocol.Revision) fails { ManifestError } {
+    if manifest.vault_id != revision.vault_id || manifest.revision_id != revision.revision_id ||
+        manifest.creating_device_id != revision.creating_device_id || manifest.parents != revision.parents { fail .References }
+    let chunks: Vec<Chunk> = []
+    for entry in manifest.entries {
+        if entry.data is .File { chunks: parts, .. } {
+            for part in parts { chunks.push(part.clone()) }
+        }
+    }
+    chunks.sort_unstable_by { left, right =>
+        if left.object_id < right.object_id { .Less }
+        else if left.object_id == right.object_id { .Equal }
+        else { .Greater }
+    }
+    let offset: u64 = 0
+    let has_manifest = false
+    for reference in revision.references {
+        if reference.object_id == revision.manifest_id {
+            if has_manifest || reference.kind != .Manifest { fail .References }
+            has_manifest = true
+        } else {
+            if offset >= chunks.len() || reference.kind != .Chunk { fail .References }
+            let chunk = chunks[offset]
+            if chunk.length == 0 || chunk.length > nanosync_protocol.CHUNK_SIZE ||
+                reference.object_id != chunk.object_id || reference.ciphertext_length != chunk.length + 96 { fail .References }
+            offset += 1
+            while offset < chunks.len() && chunks[offset].object_id == chunk.object_id {
+                if chunks[offset].length != chunk.length { fail .References }
+                offset += 1
+            }
+        }
+    }
+    if !has_manifest || offset != chunks.len() { fail .References }
+}
+
+priv fn validate_identity(manifest: Manifest) fails { ManifestError } {
+    if !nanosync_protocol.valid_uuid(manifest.vault_id) || !nanosync_protocol.valid_uuid(manifest.revision_id) ||
+        !nanosync_protocol.valid_uuid(manifest.creating_device_id) || manifest.parents.len() > 2 { fail .Identity }
+    for index in 0..manifest.parents.len() {
+        let id = manifest.parents[index]
+        if !nanosync_protocol.valid_uuid(id) || id == manifest.revision_id || (index > 0 && id <= manifest.parents[index - 1]) {
+            fail .Identity
+        }
+    }
+}
+
+// Paths are relative to the replica root, in manifest entry order, including tombstones.
+pub fn materialized_paths(manifest: Manifest) -> Vec<str> needs { UnicodeNames } fails { ManifestError } {
+    validate_tree(manifest, unicode_name_key)?
+    let entries = manifest.entries
+    let paths = Vec.filled(entries.len(), "")
+    let chain: Vec<u64> = []
+    for start in 0..entries.len() {
+        let index = start
+        while paths[index].is_empty() {
+            let .Some(parent_id) = entries[index].parent_id else { break }
+            let .Some(parent) = entry_index(entries, parent_id) else { fail .Parent }
+            chain.push(index)
+            index = parent
+        }
+        while !chain.is_empty() {
+            let child = chain.pop() catch { NotFound { .. } => fail .Parent }
+            let prefix = paths[index]
+            let name = entries[child].name
+            let path = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+            if path.len() > MAX_MATERIALIZED_PATH_BYTES { fail .PathLength }
+            paths[child] = move path
+            index = child
+        }
+    }
+    paths
+}
+
+pub fn entry_index(entries: Vec<Entry>, id: str) -> Option<u64> {
+    let left: u64 = 0
+    let right = entries.len()
+    while left < right {
+        let middle = left + (right - left) / 2
+        let found = entries[middle].id
+        if found == id { return .Some(middle) }
+        if found < id { left = middle + 1 } else { right = middle }
+    }
+    .None
+}
+
+priv fn validate_acyclic(parents: Vec<Option<u64>>) fails { ManifestError } {
+    let state = Vec.filled(parents.len(), Visit.New)
+    let chain: Vec<u64> = []
+    for start in 0..parents.len() {
+        let current = start
+        while state[current] != .Done {
+            if state[current] == .Active { fail .Cycle }
+            state[current] = .Active
+            chain.push(current)
+            let .Some(parent) = parents[current] else { break }
+            current = parent
+        }
+        for index in chain { state[index] = .Done }
+        chain.clear()
+    }
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.ends_with(".") || name.ends_with(" ") { return false }
+    for scalar in name.chars() {
+        if scalar <= 0x1f || (scalar >= 0x7f && scalar <= 0x9f) { return false }
+        if scalar == '/' || scalar == '\\' || scalar == ':' || scalar == '*' || scalar == '?' ||
+            scalar == '"' || scalar == '<' || scalar == '>' || scalar == '|' { return false }
+    }
+    let end = name.find(".") ?? name.len()
+    let base = std.text.ascii_lower_str(name[0..end].clone())
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return false }
+    if base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) {
+        let digit = base.byte(3)
+        if digit >= '1' && digit <= '9' { return false }
+    }
+    true
+}
+
+priv fn validate_entry_content(entry: Entry) fails { ManifestError } {
+    if entry.conflict is .Some(conflict) {
+        if (entry.data is .Tombstone { .. }) || conflict.source_entry_id == entry.id ||
+            !nanosync_protocol.valid_uuid(conflict.source_entry_id) || !nanosync_protocol.valid_uuid(conflict.source_revision_id) {
+            fail .Conflict
+        }
+    }
+    if entry.data is .File { size, sha256, chunks, .. } {
+        let chunk_size = nanosync_protocol.CHUNK_SIZE
+        if size > MAX_FILE_BYTES || !nanosync_protocol.valid_hex256(sha256) { fail .FileContent }
+        let expected = (size + chunk_size - 1) / chunk_size
+        if chunks.len() != expected { fail .FileContent }
+        if size == 0 && sha256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" { fail .FileContent }
+        for index in 0..chunks.len() {
+            let chunk = chunks[index]
+            let length = if index + 1 == expected { size - index * chunk_size } else { chunk_size }
+            if chunk.length != length || !nanosync_protocol.valid_hex256(chunk.object_id) { fail .FileContent }
+        }
+    }
+}

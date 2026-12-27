@@ -1,0 +1,50 @@
+namespace nanosync_daemon
+
+priv fn list_vaults_json(client: str, choice: str) -> str
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, nanosync_http.HttpError } {
+    let server = select_registration(client, choice)?
+    let response = nanosync_http.get(registration_url(server, "/v1/vaults"), server.token, "", 1_000_000)?
+    if response.status != 200 || !response.json { fail nanosync_http.HttpError.UnexpectedResponse }
+    let text = std.text.from_utf8(response.bytes)?
+    let envelope = std.json.Cursor.new(text)
+    envelope.skip_value()?
+    if !envelope.at_end() { fail .Invalid }
+    let record = std.json.Cursor.new(text)
+    if record.field("protocolVersion")?.as_u64()? != 1 { fail .Invalid }
+    let vaults = record.field("vaults")?
+    let seen: Set<str> = Set.new()
+    let summaries: Vec<str> = []
+    while (vaults.next_elem()?) is .Some(vault) {
+        let id = vault.field("vaultId")?.as_str()?
+        let name = vault.field("name")?.as_str()?
+        if !nanosync_protocol.valid_uuid(id) || !seen.insert(id.clone()) { fail .Invalid }
+        let unlocked = with_vault_key(client, server.id, id, { _ => () })?
+        summaries.push("{\"vaultId\":\"$id\",\"name\":${std.json.encode(name)},\"unlocked\":$unlocked}")
+    }
+    "{\"vaults\":[${std.text.join(summaries, ",") }]}"
+}
+
+priv fn select_registration(client: str, choice: str) -> Registration
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let matches: Vec<Option<Registration>> = read_connection_records<Option<Registration>, Error>(client, false, { text, id =>
+        let record = decode_registration(text, id) catch { _ => fail Error.Invalid }
+        if choice == record.id || choice == record.alias || choice == record.url { .Some(move record) } else { .None }
+    })?
+    let selected: Option<Registration> = .None
+    for candidate in matches {
+        if candidate is .Some(record) {
+            if selected.is_some() { fail .Duplicate }
+            selected = .Some(record.clone())
+        }
+    }
+    let .Some(server) = selected else { fail .Unknown }
+    server
+}
+
+priv fn registration_url(server: Registration, path: str) -> str {
+    let url = server.url
+    let end = if url.ends_with("/") { url.len() - 1 } else { url.len() }
+    "${url[0..end]}$path"
+}

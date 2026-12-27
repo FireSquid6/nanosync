@@ -1,0 +1,30 @@
+namespace nanosync_sync
+
+test "initial import can merge across verified intermediate heads but rejects a broken path" {
+    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+        let base = fixture([root()])
+        base.parents = []
+        let local = fixture([root(), file(SECOND, "local.txt", 4, 4)])
+        local.revision_id = SECOND
+        local.parents = [base.revision_id.clone()]
+        let remote = fixture([root(), file(ABSENT, "remote.txt", 6, 6)])
+        remote.revision_id = ABSENT
+        let intermediate = "123e4567-e89b-42d3-a456-426614174007"
+        remote.parents = [intermediate.clone()]
+        let path: Vec<HistoryNode> = [
+            HistoryNode { revision_id: intermediate.clone(), parents: [base.revision_id.clone()], sequence: .Some(2) },
+            HistoryNode { revision_id: ABSENT, parents: [intermediate.clone()], sequence: .Some(3) },
+        ]
+        let output = MergeRevision { id: "123e4567-e89b-42d3-a456-426614174006", device: ROOT,
+            local_time: "2026-01-02T03:04:05.006Z", remote_time: "2026-01-02T03:04:05.006Z" }
+        let merged = merge_initial_import_trees(base, local, remote, path, .Some(3), output)?
+        assert(merged.manifest.parents == [SECOND, ABSENT])
+        assert(merged.manifest.entries == [root(), local.entries[1].clone(), remote.entries[1].clone()])
+        path[0].parents = [ROOT]
+        let broken = { merge_initial_import_trees(base, local, remote, path, .Some(3), output)?; false } catch {
+            TreeMergeError.Ancestry => true,
+            _ => ?,
+        }
+        assert(broken)
+    }
+}

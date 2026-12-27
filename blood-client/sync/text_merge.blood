@@ -1,0 +1,157 @@
+namespace nanosync_sync
+
+// LCS tie-breaking and diff3 region rules follow node-diff3 4.0.0 (../licenses/node-diff3.md).
+@derive(Copy)
+priv struct LineMatch { base_end: u64, side_end: u64, previous: u64 }
+
+@derive(Copy)
+priv struct TextHunk { start: u64, end: u64, side_start: u64, side_end: u64, remote: bool }
+
+// Inputs come from text_merge_lines; None means preserve both versions as a conflict.
+pub fn merge_text_lines(base: Vec<str>, local: Vec<str>, remote: Vec<str>) -> Option<str>
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    if !bounded_merge_lines(base) || !bounded_merge_lines(local) || !bounded_merge_lines(remote) { return .None }
+    let interned: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let original = intern_lines(base, mut interned)
+    let left = intern_lines(local, mut interned)
+    let right = intern_lines(remote, mut interned)
+    let hunks: Vec<TextHunk> = []
+    text_hunks(original, left, false, mut hunks)
+    text_hunks(original, right, true, mut hunks)
+    hunks.sort_unstable_by { a, b =>
+        if a.start < b.start || (a.start == b.start && !a.remote && b.remote) { .Less }
+        else if a.start == b.start && a.remote == b.remote { .Equal }
+        else { .Greater }
+    }
+    let merged = ""
+    let cursor: u64 = 0
+    let index: u64 = 0
+    while index < hunks.len() {
+        let first = hunks[index]
+        let stop = first.end
+        let begin = index
+        index += 1
+        while index < hunks.len() && hunks[index].start <= stop {
+            stop = std.num.max(stop, hunks[index].end)
+            index += 1
+        }
+        append_text_lines(mut merged, base, cursor, first.start)
+        if index == begin + 1 {
+            let side = if first.remote { remote } else { local }
+            append_text_lines(mut merged, side, first.side_start, first.side_end)
+        } else {
+            let group = hunks[begin..index]
+            let a = render_text_region(original, left, group, first.start, stop, false)
+            let b = render_text_region(original, right, group, first.start, stop, true)
+            if a != b { return .None }
+            // Render the matching region using the local side's original text.
+            let offset = first.start
+            for hunk in group {
+                if hunk.remote { continue }
+                append_text_lines(mut merged, base, offset, hunk.start)
+                append_text_lines(mut merged, local, hunk.side_start, hunk.side_end)
+                offset = hunk.end
+            }
+            append_text_lines(mut merged, base, offset, stop)
+        }
+        cursor = stop
+    }
+    append_text_lines(mut merged, base, cursor, base.len())
+    .Some(move merged)
+}
+
+priv fn bounded_merge_lines(lines: Vec<str>) -> bool {
+    if lines.len() > MAX_TEXT_MERGE_LINES { return false }
+    let size: u64 = 0
+    for line in lines {
+        if line.len() > MAX_TEXT_MERGE_BYTES - size { return false }
+        size += line.len()
+    }
+    true
+}
+
+priv fn intern_lines(lines: Vec<str>, mut interned: std.SecureMap<str, u64>) -> Vec<u64> {
+    let indices: Vec<u64> = Vec.with_capacity(lines.len())
+    for line in lines {
+        if interned.get_cloned(line) is .Some(index) { indices.push(index) } else {
+            let index = interned.len()
+            interned.insert(line.clone(), index)
+            indices.push(index)
+        }
+    }
+    indices
+}
+
+priv fn append_text_lines(mut output: str, lines: Vec<str>, start: u64, end: u64) {
+    for index in start..end { output.push(lines[index]) }
+}
+
+priv fn render_text_region(base: Vec<u64>, side: Vec<u64>, hunks: [TextHunk], start: u64, end: u64, remote: bool) -> Vec<u64> {
+    let output: Vec<u64> = []
+    let cursor = start
+    for hunk in hunks {
+        if hunk.remote != remote { continue }
+        for index in cursor..hunk.start { output.push(base[index]) }
+        for index in hunk.side_start..hunk.side_end { output.push(side[index]) }
+        cursor = hunk.end
+    }
+    for index in cursor..end { output.push(base[index]) }
+    output
+}
+
+priv fn text_hunks(base: Vec<u64>, side: Vec<u64>, remote: bool, mut output: Vec<TextHunk>) {
+    let matches: Vec<LineMatch> = [LineMatch { base_end: 0, side_end: 0, previous: 0 }]
+    let prefix: u64 = 0
+    while prefix < base.len() && prefix < side.len() && base[prefix] == side[prefix] {
+        matches.push(LineMatch { base_end: prefix + 1, side_end: prefix + 1, previous: prefix })
+        prefix += 1
+    }
+    let candidates: Vec<u64> = [prefix]
+    let taken = Vec.filled(side.len() + 1, false)
+    taken[prefix] = true
+    for i in prefix..base.len() {
+        let rank: u64 = 0
+        let pending = candidates[0]
+        // Delay replacing each frontier until no other match in this row can use it.
+        for j in prefix..side.len() {
+            let end = j + 1
+            if base[i] != side[j] || taken[end] || end <= matches[candidates[rank]].side_end { continue }
+            let low = rank + 1
+            let high = candidates.len()
+            while low < high {
+                let middle = low + (high - low) / 2
+                if matches[candidates[middle]].side_end < end { low = middle + 1 } else { high = middle }
+            }
+            let previous = candidates[low - 1]
+            set_line_candidate(mut candidates, mut taken, matches, rank, pending)
+            rank = low
+            pending = matches.len()
+            matches.push(LineMatch { base_end: i + 1, side_end: end, previous })
+            if rank == candidates.len() { break }
+        }
+        set_line_candidate(mut candidates, mut taken, matches, rank, pending)
+    }
+    let node = candidates[candidates.len() - 1]
+    let base_stop = base.len()
+    let side_stop = side.len()
+    loop {
+        let item = matches[node]
+        if item.base_end != base_stop || item.side_end != side_stop {
+            output.push(TextHunk { start: item.base_end, end: base_stop,
+                side_start: item.side_end, side_end: side_stop, remote })
+        }
+        if node == 0 { break }
+        base_stop = item.base_end - 1
+        side_stop = item.side_end - 1
+        node = item.previous
+    }
+}
+
+priv fn set_line_candidate(mut candidates: Vec<u64>, mut taken: Vec<bool>, matches: Vec<LineMatch>, rank: u64, node: u64) {
+    if rank == candidates.len() { candidates.push(node) } else {
+        if candidates[rank] == node { return }
+        taken[matches[candidates[rank]].side_end] = false
+        candidates[rank] = node
+    }
+    taken[matches[node].side_end] = true
+}

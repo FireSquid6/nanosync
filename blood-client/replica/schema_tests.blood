@@ -1,0 +1,41 @@
+namespace nanosync_replica
+
+test "replica upgrades the original migration ledger without rewriting existing heads" {
+    provide { nanosync_sqlite.Native } {
+        let database = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        database.exec(SCHEMA[0])?
+        database.exec("INSERT INTO migrations VALUES(1,'868c3b2e551239be99807a74b2b554748c62853f42a96a21cb54973e9ca724ff'); PRAGMA user_version=1")?
+        database.exec("INSERT INTO heads VALUES('observed','123e4567-e89b-42d3-a456-426614174000',12)")?
+        migrate(database)?
+        assert(read_version(database)? == 7)
+        let head = database.prepare("SELECT sequence FROM heads WHERE kind='observed'")?
+        defer head.finish() ?? ()
+        assert(head.next()? && head.integer(0)? == 12)
+        assert(!head.next()?)
+        migrate(database)?
+    }
+}
+
+test "replica rejects foreign schemas, future versions and altered ledgers before writing" {
+    provide { nanosync_sqlite.Native } {
+        let database = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        database.exec("CREATE TABLE unexpected(value INTEGER)")?
+        assert(rejects(database))
+        assert(read_version(database)? == 0)
+        database.exec("DROP TABLE unexpected; PRAGMA user_version=8")?
+        assert(rejects(database))
+        assert(read_version(database)? == 8)
+        database.exec("PRAGMA user_version=0")?
+        migrate(database)?
+        database.exec("UPDATE migrations SET checksum='altered' WHERE version=1")?
+        assert(rejects(database))
+        assert(read_version(database)? == 7)
+    }
+}
+
+priv fn rejects(database: nanosync_sqlite.Database) -> bool needs { nanosync_sqlite.Native } {
+    let outcome: Option<()> = try migrate(database)
+    outcome.is_none()
+}

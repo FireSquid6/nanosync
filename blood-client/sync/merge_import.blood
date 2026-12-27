@@ -1,0 +1,67 @@
+namespace nanosync_sync
+
+// Walk the validated local tree parent-first. Look up exact remote paths one component at a time
+// so a moved ancestor never aliases its children, even when its identity is unchanged.
+priv fn normalize_imports(base: Manifest, local: Manifest, remote: Manifest) -> Manifest
+    needs { std.sys.Random } fails { ManifestError, std.sys.IoError } {
+    let locations: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let remote_root: u64 = 0
+    for index in 0..remote.entries.len() {
+        let entry = remote.entries[index]
+        if entry.parent_id is .Some(parent) {
+            locations.insert("$parent/${entry.name}", index)
+        } else { remote_root = index }
+    }
+    let peers: Vec<Option<u64>> = Vec.filled(local.entries.len(), .None)
+    let visited = Vec.filled(local.entries.len(), false)
+    let aliases: std.SecureMap<str, str> = std.SecureMap.new()?
+    let chain: Vec<u64> = []
+    for start in 0..local.entries.len() {
+        let index = start
+        while !visited[index] {
+            let .Some(parent_id) = local.entries[index].parent_id else {
+                peers[index] = .Some(remote_root)
+                visited[index] = true
+                break
+            }
+            chain.push(index)
+            let .Some(parent) = entry_index(local.entries, parent_id) else { fail .Parent }
+            index = parent
+        }
+        while !chain.is_empty() {
+            let child = chain.pop() catch { NotFound { .. } => fail .Parent }
+            let entry = local.entries[child]
+            if peers[index] is .Some(remote_parent) {
+                let key = "${remote.entries[remote_parent].id}/${entry.name}"
+                peers[child] = locations.get_cloned(key)
+                if peers[child] is .Some(other_index) {
+                    let other = remote.entries[other_index]
+                    let parent_id = local.entries[index].id
+                    let normalized_parent = aliases.get_cloned(parent_id) ?? parent_id.clone()
+                    if can_alias_import(base, local, remote, entry, other, normalized_parent) {
+                        aliases.insert(entry.id.clone(), other.id.clone())
+                    }
+                }
+            }
+            visited[child] = true
+            index = child
+        }
+    }
+    let normalized = local.clone()
+    for entry in mut normalized.entries {
+        if aliases.get_cloned(entry.id) is .Some(id) { entry.id = move id }
+        if entry.parent_id is .Some(parent) && aliases.get_cloned(parent) is .Some(id) {
+            entry.parent_id = .Some(move id)
+        }
+    }
+    normalized.entries.sort_unstable_by { a, b => if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+    normalized
+}
+
+priv fn can_alias_import(base: Manifest, local: Manifest, remote: Manifest, entry: Entry, other: Entry,
+    parent: str) -> bool {
+    !(entry.data is .Tombstone { .. }) && entry.data == other.data && entry.conflict == other.conflict &&
+        other.parent_id == .Some(parent.clone()) && entry_index(base.entries, entry.id).is_none() &&
+        entry_index(base.entries, other.id).is_none() && entry_index(remote.entries, entry.id).is_none() &&
+        entry_index(local.entries, other.id).is_none()
+}

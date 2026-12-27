@@ -1,0 +1,111 @@
+namespace nanosync_sync
+
+priv struct DirectoryMerge {
+    required: std.SecureMap<str, bool>
+    copies: std.SecureMap<str, str>
+}
+
+priv fn merge_deleted_directory(old: Entry, left: Entry, right: Entry, identity: MergeIdentity,
+    mut directories: DirectoryMerge, mut reserved: std.SecureMap<str, bool>,
+    mut candidates: Vec<MergeCandidate>, mut notices: Vec<MergeNotice>)
+    needs { NativeCrypto } fails { TreeMergeError, ConflictAllocationError, CryptoError } {
+    for side in [left.clone(), right.clone()] {
+        if !(side.data is .Tombstone { deleted_kind: .Directory }) &&
+            (!(side.data is .Directory) || side.conflict != old.conflict) { fail .DivergentIdentity }
+    }
+    let left_deleted = left.data is .Tombstone { .. }
+    let deleted = if left_deleted { left.clone() } else { right.clone() }
+    candidates.push(MergeCandidate { entry: move deleted, remote_origin: !left_deleted })
+    if directories.required.get_cloned(old.id).is_none() { return }
+    let source = if left_deleted { "remote" } else { "local" }
+    let copy = if left_deleted { right.clone() } else { left.clone() }
+    copy.id = allocate_conflict_id(identity, "deleted/${old.id}/$source", mut reserved)?
+    copy.conflict = .Some(Conflict { source_entry_id: old.id.clone(),
+        source_revision_id: if left_deleted { identity.remote.clone() } else { identity.local.clone() } })
+    directories.copies.insert(old.id.clone(), copy.id.clone())
+    notices.push(.DirectoryDelete { entry_id: old.id.clone(), copy_id: copy.id.clone() })
+    candidates.push(MergeCandidate { entry: move copy, remote_origin: left_deleted })
+}
+
+// Appended tombstones and rescue directories are checked by the same loop as existing entries.
+// Final manifest validation rejects cycles after parent remapping.
+priv fn resolve_directory_parents(base: Manifest, identity: MergeIdentity, mut directories: DirectoryMerge,
+    mut reserved: std.SecureMap<str, bool>, mut candidates: Vec<MergeCandidate>, mut notices: Vec<MergeNotice>)
+    needs { NativeCrypto, std.sys.Random }
+    fails { ManifestError, ConflictAllocationError, CryptoError, std.sys.IoError } {
+    let by_id: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..candidates.len() { by_id.insert(candidates[index].entry.id.clone(), index) }
+    let index: u64 = 0
+    while index < candidates.len() {
+        let current = index
+        index += 1
+        let .Some(parent) = candidates[current].entry.parent_id.clone() else { continue }
+        if directories.copies.get_cloned(parent) is .Some(copy_id) {
+            candidates[current].entry.parent_id = .Some(move copy_id)
+            continue
+        }
+        let parent_index = if by_id.get_cloned(parent) is .Some(found) { found } else {
+            let .Some(prior_index) = entry_index(base.entries, parent) else { fail .Parent }
+            let prior = base.entries[prior_index]
+            if !(prior.data is .Directory) || prior.parent_id.is_none() { fail .Parent }
+            let position = candidates.len()
+            if position >= MAX_MANIFEST_ENTRIES { fail .EntryCount }
+            let tombstone = Entry { id: prior.id.clone(), name: prior.name.clone(), parent_id: prior.parent_id.clone(),
+                data: .Tombstone { deleted_kind: .Directory } }
+            candidates.push(MergeCandidate { entry: move tombstone, remote_origin: true })
+            by_id.insert(parent.clone(), position)
+            position
+        }
+        let previous = candidates[parent_index].entry
+        if previous.data is .Directory { continue }
+        if !(previous.data is .Tombstone { deleted_kind: .Directory }) || previous.parent_id.is_none() { fail .Parent }
+        let copy = Entry {
+            id: allocate_conflict_id(identity, "rescue/$parent", mut reserved)?, name: previous.name.clone(),
+            parent_id: previous.parent_id.clone(), data: .Directory,
+            conflict: .Some(Conflict { source_entry_id: parent.clone(), source_revision_id: identity.remote.clone() }),
+        }
+        if candidates.len() >= MAX_MANIFEST_ENTRIES { fail .EntryCount }
+        by_id.insert(copy.id.clone(), candidates.len())
+        directories.copies.insert(parent.clone(), copy.id.clone())
+        candidates[current].entry.parent_id = .Some(copy.id.clone())
+        notices.push(.DirectoryDelete { entry_id: move parent, copy_id: copy.id.clone() })
+        candidates.push(MergeCandidate { entry: move copy, remote_origin: true })
+    }
+}
+
+priv fn changed_ancestors(base: Manifest, branch: Manifest) -> std.SecureMap<str, bool>
+    needs { std.sys.Random } fails { std.sys.IoError, ManifestError } {
+    let changed: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for entry in branch.entries {
+        if entry_index(base.entries, entry.id) is .Some(index) && entry == base.entries[index] { continue }
+        let parent = entry.parent_id.clone()
+        while parent is .Some(id) {
+            if changed.get_cloned(id).is_some() { break }
+            changed.insert(id.clone(), true)
+            let .Some(index) = entry_index(branch.entries, id) else { fail .Parent }
+            parent = branch.entries[index].parent_id.clone()
+        }
+    }
+    changed
+}
+
+priv fn directory_rescues(base: Manifest, left: Manifest, right: Manifest) -> DirectoryMerge
+    needs { std.sys.Random } fails { std.sys.IoError, ManifestError } {
+    let changed_left = changed_ancestors(base, left)?
+    let changed_right = changed_ancestors(base, right)?
+    let required: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for old in base.entries {
+        if !(old.data is .Directory) { continue }
+        let .Some(a) = entry_index(left.entries, old.id) else { continue }
+        let .Some(b) = entry_index(right.entries, old.id) else { continue }
+        let local = left.entries[a]
+        let remote = right.entries[b]
+        if (local.data is .Tombstone { deleted_kind: .Directory } && remote.data is .Directory &&
+            (remote != old || changed_right.get_cloned(old.id).is_some())) ||
+            (remote.data is .Tombstone { deleted_kind: .Directory } && local.data is .Directory &&
+            (local != old || changed_left.get_cloned(old.id).is_some())) {
+            required.insert(old.id.clone(), true)
+        }
+    }
+    DirectoryMerge { required: move required, copies: std.SecureMap.new()? }
+}

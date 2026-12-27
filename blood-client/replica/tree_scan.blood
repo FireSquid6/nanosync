@@ -1,0 +1,129 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub enum TreeScanError { UnsafeRoot, UnsafeEntry, Changed, AmbiguousName, Limit, Cycle }
+
+pub struct ScannedPath {
+    pub path: str
+    pub kind: EntryKind
+    pub stamp: std.sys.CStat
+}
+
+// Linux inventory pass. Open file content against these stamps in a separate pass.
+pub fn scan_tree(root: str, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ScannedPath>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames }
+    fails { TreeScanError, std.sys.IoError, std.os.Errno } {
+    if !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root { fail .UnsafeRoot }
+    let expected = std.os.lstat(root)?
+    if !safe_scan_directory(expected) { fail .UnsafeRoot }
+    let directory = std.os.DirFd.open_dir_nofollow(root)?
+    defer directory.close() ?? ()
+    let paths: Vec<ScannedPath> = []
+    let ancestors: Set<str> = Set.new()
+    walk_tree(directory, "", expected, ignore, mut paths, mut ancestors)?
+    if !same_stamp(expected, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
+    paths
+}
+
+// Reopen a file from the inventory without following symlinks in any relative component.
+pub fn open_scanned_file(root: str, root_stamp: std.sys.CStat, file: ScannedPath) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc }
+    fails { TreeScanError, std.sys.IoError, std.os.Errno } {
+    if !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root { fail .UnsafeRoot }
+    if file.kind != .File || !safe_scan_file(file.stamp) || file.path.len() > nanosync_sync.MAX_MATERIALIZED_PATH_BYTES {
+        fail .UnsafeEntry
+    }
+    let parts = file.path.split("/")
+    for part in parts {
+        if !nanosync_sync.valid_name(part) { fail .UnsafeEntry }
+    }
+    let directory = std.os.DirFd.open_dir_nofollow(root)?
+    defer directory.close() ?? ()
+    let current = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(current) || !same_stamp(current, root_stamp) { fail .Changed }
+    let opened = reopen_file(directory, parts, 0, file.stamp)?
+    errdefer std.sys.Fs.close(move opened) ?? ()
+    if !same_stamp(current, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
+    opened
+}
+
+priv fn reopen_file(directory: std.os.DirFd, parts: Vec<str>, index: u64, expected: std.sys.CStat) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Fs } fails { TreeScanError, std.os.Errno } {
+    let name = parts[index]
+    let before = directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    if index + 1 == parts.len() {
+        if !safe_scan_file(before) || !same_stamp(expected, before) { fail .Changed }
+        let flags = std.sys.open_flags(.ReadNonBlockNoFollow)
+        let opened = directory.open_at_bytes(name, flags, 0)?
+        errdefer std.sys.Fs.close(move opened) ?? ()
+        if !same_stamp(before, opened.fstat()?) || !same_stamp(before, directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) {
+            fail .Changed
+        }
+        return opened
+    }
+    if !safe_scan_directory(before) { fail .UnsafeEntry }
+    let child = directory.open_dir_at_nofollow(name)?
+    defer child.close() ?? ()
+    if !same_stamp(before, child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    let opened = reopen_file(child, parts, index + 1, expected)?
+    errdefer std.sys.Fs.close(move opened) ?? ()
+    if !same_stamp(before, directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    opened
+}
+
+priv fn safe_scan_directory(stat: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(stat) & 0o170000) == 0o040000 && owned(stat)
+}
+
+priv fn walk_tree(directory: std.os.DirFd, prefix: str, expected: std.sys.CStat,
+    ignore: nanosync_sync.IgnoreMatcher, mut paths: Vec<ScannedPath>, mut ancestors: Set<str>)
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames }
+    fails { TreeScanError, std.sys.IoError, std.os.Errno } {
+    let current = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(current) || !same_stamp(current, expected) { fail .Changed }
+    let identity = "${std.sys.stat_dev(current)}:${std.sys.stat_ino(current)}"
+    if !ancestors.insert(identity.clone()) { fail .Cycle }
+    push_scanned_path(mut paths, prefix, .Directory, current)?
+
+    // The lossless listing API takes a path; /proc anchors it to the open Linux descriptor.
+    let fd = directory.borrow_dir().raw_fd()
+    let listing = std.sys.Fs.list_lossless("/proc/self/fd/$fd")?
+    if !listing.invalid.is_empty() { fail .UnsafeEntry }
+    let entries = listing.entries
+    entries.sort_unstable_by { left, right =>
+        if left.name < right.name { .Less } else if left.name == right.name { .Equal } else { .Greater }
+    }
+    let folded: Vec<str> = []
+    for entry in entries {
+        let name = entry.name
+        let path = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        if ignore.ignores(path) { continue }
+        if !nanosync_sync.valid_name(name) { fail .UnsafeEntry }
+        let .Some(key) = nanosync_sync.unicode_name_key(name) else { fail .UnsafeEntry }
+        if path.len() > nanosync_sync.MAX_MATERIALIZED_PATH_BYTES { fail .Limit }
+        folded.push(move key)
+        let stat = directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+        if (std.sys.stat_mode(stat) & 0o170000) == 0o040000 {
+            if ignore.ignores(path, true) { continue }
+            if !safe_scan_directory(stat) { fail .UnsafeEntry }
+            let child = directory.open_dir_at_nofollow(name)?
+            defer child.close() ?? ()
+            walk_tree(child, path, stat, ignore, mut paths, mut ancestors)?
+        } else {
+            if !safe_scan_file(stat) { fail .UnsafeEntry }
+            push_scanned_path(mut paths, path, .File, stat)?
+        }
+    }
+    folded.sort()
+    for index in 1..folded.len() {
+        if folded[index] == folded[index - 1] { fail .AmbiguousName }
+    }
+    if !same_stamp(current, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    let _ = ancestors.remove(identity)
+}
+
+priv fn push_scanned_path(mut paths: Vec<ScannedPath>, path: str, kind: EntryKind, stamp: std.sys.CStat)
+    fails { TreeScanError } {
+    if paths.len() >= nanosync_sync.MAX_MANIFEST_ENTRIES { fail .Limit }
+    paths.push(ScannedPath { path: path.clone(), kind, stamp })
+}

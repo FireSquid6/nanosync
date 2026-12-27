@@ -1,0 +1,26 @@
+namespace nanosync_replica
+
+// The entry index belongs to a manifest authenticated by fetch_manifest.
+pub fn read_text_merge_input(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, index: u64, master: [u8]) -> Option<Vec<str>>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.sys.IoError,
+        std.os.Errno, std.Malformed, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    if verified.manifest.vault_id != remote.vault_id || index >= verified.manifest.entries.len() {
+        fail nanosync_sync.ManifestError.References
+    }
+    let .File { size, sha256, chunks, .. } = verified.manifest.entries[index].data else { return .None }
+    if size > nanosync_sync.MAX_TEXT_MERGE_BYTES { return .None }
+    if size == 0 { return .Some([]) }
+    if chunks.len() != 1 || chunks[0].length != size { fail nanosync_sync.ManifestError.FileContent }
+    let ref_index = chunk_reference_index(verified.revision.references, chunks[0].object_id)?
+    let reference = verified.revision.references[ref_index]
+    let bytes = read_chunk_cached(database, cache, remote, reference, master)?
+    defer wipe_chunk(mut bytes)
+    if bytes.len() != size || std.enc.hex_str(nanosync_sync.sha256(bytes)?) != sha256 {
+        fail nanosync_sync.ManifestError.FileContent
+    }
+    nanosync_sync.text_merge_lines(bytes)
+}

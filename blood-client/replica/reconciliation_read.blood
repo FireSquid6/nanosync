@@ -1,0 +1,36 @@
+namespace nanosync_replica
+
+pub struct ReconciliationInputs {
+    pub base: nanosync_sync.RemoteManifest
+    pub local: nanosync_sync.RemoteManifest
+    pub remote: nanosync_sync.RemoteManifest
+    pub remote_path: Vec<nanosync_sync.HistoryNode>
+}
+
+// Reload the durable branch after restart. The merge runner must still match the local branch
+// against the live tree before changing the inventory.
+pub fn load_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8])
+    -> Option<ReconciliationInputs>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Random }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        nanosync_sync.AncestryError, nanosync_sync.HistoryReadError, std.sys.IoError } {
+    let .Some(intent) = read_reconciliation(database)? else { return .None }
+    let applied = read_head(database, .Applied)?
+    if applied.revision_id != .Some(intent.base_revision.clone()) { fail ProposalError.Acceptance }
+    let base = nanosync_sync.fetch_manifest(remote, intent.base_revision, master)?
+    if base.sequence != .Some(applied.sequence) { fail ProposalError.Acceptance }
+    let local = nanosync_sync.fetch_manifest(remote, intent.local_revision, master)?
+    if local.sequence.is_some() || !local.manifest.parents.contains(intent.base_revision) ||
+        !identity_exists(database, remote.vault_id, local.revision.creating_device_id)? { fail ProposalError.Identity }
+    let observed = nanosync_http.get_head(remote)?
+    let .Some(head_id) = observed.revision_id else { fail ProposalError.Acceptance }
+    if observed.sequence <= applied.sequence || precedes(observed, read_head(database, .Accepted)?) {
+        fail ProposalError.Acceptance
+    }
+    let current = nanosync_sync.fetch_manifest(remote, head_id, master)?
+    if current.sequence != .Some(observed.sequence) { fail ProposalError.Acceptance }
+    let path = nanosync_sync.verify_remote_path(remote, base, current, master, false)?
+    .Some(ReconciliationInputs { base: move base, local: move local, remote: move current, remote_path: move path })
+}

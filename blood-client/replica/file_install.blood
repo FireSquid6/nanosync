@@ -1,0 +1,169 @@
+namespace nanosync_replica
+
+pub extern service NativeInstall {
+    fn rename(source_dir: i32, source: std.ffi.CStr, destination_dir: i32, destination: std.ffi.CStr,
+        exchange: i32) -> i32 = "nanosync_install_rename"
+}
+
+@derive(Copy)
+pub enum InstallError { UnsafeStage, UnsafeDestination, Occupied, Changed }
+
+@derive(Copy)
+pub struct InstallIdentity {
+    pub device: u64
+    pub inode: u64
+}
+
+// The caller holds the replica lock and has anchored both directories. If a sync fails after
+// rename, the destination may already exist; do not roll back by deleting it.
+pub fn install_new_file(staging: std.os.DirFd, stage: str, expected: std.sys.CStat,
+    destination: std.os.DirFd, leaf: str)
+    needs { NativeInstall, std.os.Libc } fails { InstallError, std.os.Errno, std.Malformed } {
+    if !nanosync_sync.valid_name(leaf) { fail .UnsafeDestination }
+    check_install_staging(staging, stage)?
+    verify_install_stage(staging, stage, expected)?
+    rename_install(staging, stage, destination, leaf, false)?
+    sync_install_dirs(staging, destination)?
+}
+
+// The caller has journaled both identities and anchored the directories. Keep the displaced
+// file in staging even if verification fails after the exchange.
+pub fn exchange_installed_file(staging: std.os.DirFd, stage: str, incoming: std.sys.CStat,
+    destination: std.os.DirFd, leaf: str, prior: std.sys.CStat, fingerprint: str, executable: Option<bool> = .None)
+    needs { NativeInstall, std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.Malformed, std.sys.IoError, nanosync_sync.CryptoError } {
+    if !nanosync_sync.valid_name(leaf) || !nanosync_protocol.valid_hex256(fingerprint) { fail .UnsafeDestination }
+    check_install_staging(staging, stage)?
+    if std.sys.stat_dev(incoming) == std.sys.stat_dev(prior) && std.sys.stat_ino(incoming) == std.sys.stat_ino(prior) {
+        fail .UnsafeStage
+    }
+    let current = destination.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_stamp(current, prior) { fail .Changed }
+    verify_exchange_content(destination, leaf, current, fingerprint, executable)?
+    verify_install_stage(staging, stage, incoming)?
+    rename_install(staging, stage, destination, leaf, true)?
+    sync_install_dirs(staging, destination)?
+    let displaced = staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_rename_stamp(displaced, prior) { fail .Changed }
+    verify_exchange_content(staging, stage, displaced, fingerprint, executable)?
+    if !same_rename_stamp(destination.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?, incoming) { fail .Changed }
+}
+
+priv fn verify_exchange_content(directory: std.os.DirFd, name: str, stamp: std.sys.CStat, fingerprint: str,
+    executable: Option<bool> = .None)
+    needs { std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    if !safe_scan_file(stamp) || (executable is .Some(mode) && ((std.sys.stat_mode(stamp) & 0o100) != 0) != mode) { fail .Changed }
+    let input = directory.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close(move input) ?? ()
+    if !same_stamp(stamp, input.fstat()?) || hash_installed_file(input, std.sys.stat_size(stamp).to_u64())? != fingerprint ||
+        !same_stamp(stamp, input.fstat()?) || !same_stamp(stamp, directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) {
+        fail .Changed
+    }
+}
+
+priv fn verify_install_stage(staging: std.os.DirFd, stage: str, expected: std.sys.CStat)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    let current = staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
+    let mode = std.sys.stat_mode(current) & 0o177777
+    if !safe_scan_file(current) || (mode != 0o100600 && mode != 0o100700) || !same_stamp(current, expected) {
+        fail .UnsafeStage
+    }
+}
+
+priv fn rename_install(staging: std.os.DirFd, stage: str, destination: std.os.DirFd, leaf: str, exchange: bool)
+    needs { NativeInstall } fails { InstallError, std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let source_name = std.ffi.CStr.from_str(stage)?
+        let destination_name = std.ffi.CStr.from_str(leaf)?
+        let code = NativeInstall.rename(staging.borrow_dir().raw_fd(), source_name,
+            destination.borrow_dir().raw_fd(), destination_name, if exchange { 1 } else { 0 })
+        if code == std.os.EEXIST { fail .Occupied }
+        if code != 0 { fail std.os.Errno { code } }
+    }
+}
+
+priv fn check_install_staging(staging: std.os.DirFd, stage: str)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    let parent = staging.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !nanosync_sync.valid_name(stage) || (std.sys.stat_mode(parent) & 0o170077) != 0o040000 || !owned(parent) {
+        fail .UnsafeStage
+    }
+}
+
+priv fn sync_install_dirs(staging: std.os.DirFd, destination: std.os.DirFd)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    destination.sync()?
+    staging.sync()?
+}
+
+// Run only for a journaled install whose rename may already have succeeded.
+// The identity comes from the verified stage; length, mode and digest come from the authenticated manifest.
+pub fn confirm_installed_file(staging: std.os.DirFd, stage: str, destination: std.os.DirFd, leaf: str,
+    identity: InstallIdentity, data: nanosync_sync.EntryData)
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs, std.os.Libc }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    if !nanosync_sync.valid_name(leaf) { fail .UnsafeDestination }
+    check_install_staging(staging, stage)?
+    let stage_exists = { staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => false,
+        _ => ?,
+    }
+    if stage_exists { fail .UnsafeStage }
+    verify_installed_file(destination, leaf, identity, data)?
+    sync_install_dirs(staging, destination)?
+}
+
+// Recovery after an exchange only succeeds if both journaled files are in their new locations.
+// Leave both files in place for the caller to commit the apply journal before cleanup.
+pub fn confirm_file_exchange(staging: std.os.DirFd, stage: str, destination: std.os.DirFd, leaf: str,
+    incoming: InstallIdentity, data: nanosync_sync.EntryData, prior: InstallIdentity, fingerprint: str, executable: Option<bool> = .None)
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs, std.os.Libc }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    if !nanosync_sync.valid_name(leaf) || !nanosync_protocol.valid_hex256(fingerprint) { fail .UnsafeDestination }
+    check_install_staging(staging, stage)?
+    if incoming.device == prior.device && incoming.inode == prior.inode { fail .UnsafeStage }
+    let displaced = staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.sys.stat_dev(displaced) != prior.device || std.sys.stat_ino(displaced) != prior.inode { fail .Changed }
+    verify_exchange_content(staging, stage, displaced, fingerprint, executable)?
+    verify_installed_file(destination, leaf, incoming, data)?
+    if !same_stamp(displaced, staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    sync_install_dirs(staging, destination)?
+}
+
+priv fn verify_installed_file(destination: std.os.DirFd, leaf: str, identity: InstallIdentity,
+    data: nanosync_sync.EntryData)
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs, std.os.Libc }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let .File { size, sha256, executable, .. } = data else { fail .UnsafeDestination }
+    if size > nanosync_sync.MAX_FILE_BYTES || !nanosync_protocol.valid_hex256(sha256) { fail .UnsafeDestination }
+    let before = destination.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    let mode: u32 = if executable { 0o100700 } else { 0o100600 }
+    if !safe_scan_file(before) || std.sys.stat_dev(before) != identity.device || std.sys.stat_ino(before) != identity.inode ||
+        std.sys.stat_size(before) != size.to_i64() || (std.sys.stat_mode(before) & 0o177777) != mode { fail .Changed }
+    let input = destination.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close(move input) ?? ()
+    if !same_stamp(before, input.fstat()?) { fail .Changed }
+    if hash_installed_file(input, size)? != sha256 { fail .Changed }
+    std.sys.Fs.sync(input, .Stable)?
+    if !same_stamp(before, input.fstat()?) || !same_stamp(before, destination.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) {
+        fail .Changed
+    }
+}
+
+priv fn hash_installed_file(input: std.os.Fd, size: u64) -> str
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs } fails { InstallError, std.sys.IoError, nanosync_sync.CryptoError } {
+    let digest = nanosync_sync.Sha256.start()?
+    defer digest.close()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    let remaining = size
+    while remaining > 0 {
+        let count = std.sys.Fs.read_some_max(input, mut buffer, std.num.min(remaining, 65536))?
+        if count == 0 { fail .Changed }
+        digest.update(buffer)?
+        buffer.clear()
+        remaining -= count
+    }
+    if std.sys.Fs.read_some_max(input, mut buffer, 1)? != 0 { fail .Changed }
+    std.enc.hex_str(digest.finish()?)
+}

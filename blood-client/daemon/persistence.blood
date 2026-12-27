@@ -1,0 +1,66 @@
+namespace nanosync_daemon
+
+pub fn valid_connection_id(id: str) -> bool {
+    !id.is_empty() && id != "__proto__" && id != "constructor" && id != "prototype"
+}
+
+/// Exact legacy object shape, bounded to the legacy one-megabyte UTF-8 limit.
+pub fn decode_schedule(text: str) -> Vec<Saved> fails { Error } {
+    if text.len() > 1_000_000 { fail .Invalid }
+    decode_saved(text) catch {
+        std.json.Bad { .. } => fail .Invalid,
+        std.Malformed { .. } => fail .Invalid,
+        _ => ?,
+    }
+}
+
+priv fn decode_saved(text: str) -> Vec<Saved> fails { Error, std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(text)
+    let result: Vec<Saved> = []
+    while (root.next_field()?) is .Some(field) {
+        let raw = std.text.from_utf8_slice(field.key_raw)?
+        let id = std.json.decode<str>("\"$raw\"")?
+        // Reject dangerous and duplicate keys rather than depending on JS object semantics.
+        if !valid_connection_id(id) { fail .Invalid }
+        for item in result { if item.connection_id == id { fail .Invalid } }
+        let value = field.value
+        let paused: Option<bool> = .None
+        let last_success: Option<u64> = .None
+        let seen_success = false
+        while (value.next_field()?) is .Some(member) {
+            let key_raw = std.text.from_utf8_slice(member.key_raw)?
+            let key = std.json.decode<str>("\"$key_raw\"")?
+            match key {
+                "paused" => {
+                    if paused.is_some() { fail .Invalid }
+                    paused = .Some(member.value.as_bool()?)
+                },
+                "lastSuccess" => {
+                    if seen_success { fail .Invalid }
+                    seen_success = true
+                    if (try member.value.as_null()).is_err() {
+                        let number = member.value.as_f64()?
+                        if number < 0.0 || number > 9_007_199_254_740_991.0 || number.floor() != number { fail .Invalid }
+                        last_success = .Some(number.to_u64())
+                    }
+                },
+                _ => fail .Invalid,
+            }
+        }
+        let .Some(is_paused) = paused else { fail .Invalid }
+        if !seen_success { fail .Invalid }
+        result.push(Saved { connection_id: id, paused: is_paused, last_success })
+    }
+    if !root.at_end() { fail .Invalid }
+    result
+}
+
+pub fn encode_schedule(saved: Vec<Saved>) -> str {
+    let entries: Vec<str> = []
+    for item in saved {
+        let key = std.json.encode(item.connection_id)
+        let success = if item.last_success is .Some(at) { "$at" } else { "null" }
+        entries.push("$key:{\"paused\":${item.paused},\"lastSuccess\":$success}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}

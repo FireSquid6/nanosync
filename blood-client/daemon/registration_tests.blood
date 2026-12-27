@@ -1,0 +1,36 @@
+namespace nanosync_daemon
+
+test "bound remote loads a private registration and rejects device or endpoint mismatches" {
+    provide { nanosync_http.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-registration")?
+        defer scratch.close_quiet()
+        let dir = scratch.join("servers")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let id = "123e4567-e89b-42d3-a456-426614174001"
+        let vault = "123e4567-e89b-42d3-a456-426614174002"
+        let device = "123e4567-e89b-42d3-a456-426614174003"
+        let binding = Binding { connection_id: id.clone(), root: "/missing", server_id: id.clone(), vault_id: vault.clone(), device_id: device.clone() }
+        let token = "0123456789012345678901234567890123456789012"
+        let url = "http://127.0.0.1:1234"
+        let text = "{\"version\":1,\"serverId\":\"$id\",\"deviceId\":\"$device\",\"name\":\"local\",\"baseUrl\":\"$url\",\"token\":\"$token\"}"
+        let path = std.path.join(dir, "$id.json")
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+            defer std.os.close_quiet(move file)
+            std.sys.Fs.write_all(file, text)?
+        }
+        let remote = read_bound_remote(scratch.path(), binding)?
+        assert(remote.base_url == url && remote.vault_id == vault && remote.token == token)
+        let wrong: Option<nanosync_http.Remote> = try decode_bound_remote(binding, text.replace(device, vault))
+        assert(wrong.is_none())
+        for invalid in ["http://example.test", "https://user@example.test", "https://example.test?", "https://example.test#fragment"] {
+            let refused: Option<nanosync_http.Remote> = try decode_bound_remote(binding, text.replace(url, invalid))
+            assert(refused.is_none())
+        }
+        let saved = scratch.join("saved")?
+        std.sys.Fs.rename(path, saved)?
+        std.sys.Fs.symlink(saved, path)?
+        let refused: Option<nanosync_http.Remote> = try read_bound_remote(scratch.path(), binding)
+        assert(refused.is_none())
+    }
+}

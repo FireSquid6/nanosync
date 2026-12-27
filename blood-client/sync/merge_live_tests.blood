@@ -1,0 +1,30 @@
+namespace nanosync_sync
+
+test "entry merge combines a local move with a remote content edit" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let base = file(FIRST, "before.txt", 4, 4)
+        let local = base.clone()
+        local.name = "after.txt"
+        let remote = file(FIRST, "before.txt", 5, 5)
+        let identity = MergeIdentity { vault: ROOT, base: FIRST, local: SECOND, remote: ABSENT }
+        let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+        let merged = merge_live_entry(base, local, remote, identity, mut reserved, no_text_merge)?
+        assert(merged.entry.name == "after.txt" && merged.entry.data == remote.data)
+        assert(merged.remote_origin && !merged.location_conflict && merged.content_copy.is_none())
+    }
+}
+
+test "entry merge keeps the remote location and preserves incompatible local edits as a copy" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let base = file(FIRST, "before.txt", 4, 4)
+        let local = file(FIRST, "left.txt", 5, 5)
+        let remote = file(FIRST, "right.txt", 6, 6)
+        let identity = MergeIdentity { vault: ROOT, base: FIRST, local: SECOND, remote: ABSENT }
+        let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+        let merged = merge_live_entry(base, local, remote, identity, mut reserved, no_text_merge)?
+        assert(merged.entry.name == "right.txt" && merged.entry.data == remote.data && merged.location_conflict)
+        let .Some(copy) = merged.content_copy else { assert(false); return }
+        assert(copy.id != FIRST && copy.name == "right.txt" && copy.data == local.data)
+        assert(copy.conflict == .Some(Conflict { source_entry_id: FIRST, source_revision_id: SECOND }))
+    }
+}

@@ -1,0 +1,29 @@
+namespace nanosync_http
+
+priv const OTHER_OBJECT: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn presence_reply(objects: str) -> str {
+    "{\"protocolVersion\":1,\"objectType\":\"chunk\",\"objects\":$objects}"
+}
+
+test "presence batches sort and deduplicate IDs and require an exact ordered answer" {
+    let input: Vec<str> = [OTHER_OBJECT, FIXTURE_OBJECT, OTHER_OBJECT]
+    let ids = ordered_unique(input)?
+    assert(ids == [FIXTURE_OBJECT, OTHER_OBJECT])
+    let wire = presence_body("chunk", ids)
+    assert(nanosync_protocol.parse_presence_request(wire)?.object_ids == ids)
+    let found = "{\"objectId\":\"$FIXTURE_OBJECT\",\"present\":true}"
+    let absent = "{\"objectId\":\"$OTHER_OBJECT\",\"present\":false}"
+    assert(decode_presence(presence_reply("[$found,$absent]"), "chunk", ids)? == [OTHER_OBJECT])
+    assert(rejects_presence(presence_reply("[$absent,$found]"), ids))
+    assert(rejects_presence(presence_reply("[$found]"), ids))
+    assert(rejects_presence(presence_reply("[$found,$absent,$absent]"), ids))
+    assert(rejects_presence(presence_reply("[$found,${absent.replace("present", "objectId")}]"), ids))
+    assert(rejects_presence(presence_reply("[$found,${absent.replace("false", "0")}]"), ids))
+    assert(rejects_presence(presence_reply("[$found,$absent]").replace("chunk", "manifest"), ids))
+}
+
+priv fn rejects_presence(bytes: [u8], ids: Vec<str>) -> bool {
+    let result: Option<Vec<str>> = try decode_presence(bytes, "chunk", ids)
+    result.is_none()
+}

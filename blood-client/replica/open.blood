@@ -1,0 +1,76 @@
+namespace nanosync_replica
+
+@derive(Copy)
+pub enum OpenError { UnsafePath, Settings }
+
+// The caller holds the per-replica ownership lock before opening the journal.
+pub fn open_replica(directory: str, vault: str, device: str) -> nanosync_sqlite.Database
+    needs { std.sys.Fs, std.os.Libc, nanosync_sqlite.Native }
+    fails { OpenError, JournalError, SchemaError, std.sys.IoError, std.os.Errno, nanosync_sqlite.SqlError, std.Malformed } {
+    if !nanosync_protocol.valid_uuid(vault) || !nanosync_protocol.valid_uuid(device) { fail JournalError.Identity }
+    if directory.is_empty() || directory.contains("\0") { fail .UnsafePath }
+    let root = if directory.starts_with("/") { std.path.normalize(directory) } else {
+        std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, directory))
+    }
+    private_directory(root)?
+    private_directory(std.path.join(root, "chunks"))?
+    let path = std.path.join(root, "local.sqlite")
+    check_sidecars(path)?
+    if !private_file_exists(path)? {
+        let opened = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+        defer std.sys.Fs.close(move opened) ?? ()
+        std.sys.Fs.sync(opened, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    }
+    if !private_file_exists(path)? { fail .UnsafePath }
+    let database = nanosync_sqlite.Database.open_existing(path)?
+    errdefer database.close() ?? ()
+    database.exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?
+    if !settings_ok(database)? { fail .Settings }
+    migrate(database)?
+    bind_identity(database, vault, device)?
+    check_sidecars(path)?
+    database
+}
+
+priv fn private_directory(path: str) needs { std.sys.Fs, std.os.Libc } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+    let stat = std.os.lstat(path)?
+    if (std.sys.stat_mode(stat) & 0o170077) != 0o040000 || !owned(stat) || std.sys.Fs.resolve(path)? != path {
+        fail .UnsafePath
+    }
+}
+
+priv fn owned(stat: std.sys.CStat) -> bool {
+    std.os.current_euid() == .Some(std.sys.stat_uid(stat))
+}
+
+priv fn private_file_exists(path: str) -> bool needs { std.os.Libc } fails { OpenError, std.os.Errno } {
+    let stat = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return false,
+        _ => ?,
+    }
+    if !safe_file(stat) { fail .UnsafePath }
+    true
+}
+
+priv fn safe_file(stat: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(stat) & 0o170177) == 0o100000 && owned(stat) && std.sys.stat_nlink(stat) == 1
+}
+
+priv fn check_sidecars(path: str) needs { std.os.Libc } fails { OpenError, std.os.Errno } {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = private_file_exists("$path$suffix")?
+    }
+}
+
+priv fn settings_ok(database: nanosync_sqlite.Database) -> bool needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let foreign = database.prepare("PRAGMA foreign_keys")?
+    defer foreign.finish() ?? ()
+    let sync = database.prepare("PRAGMA synchronous")?
+    defer sync.finish() ?? ()
+    let journal = database.prepare("PRAGMA journal_mode")?
+    defer journal.finish() ?? ()
+    foreign.next()? && foreign.integer(0)? == 1 && sync.next()? && sync.integer(0)? == 2 &&
+        journal.next()? && journal.text(0, 8)? == "wal"
+}

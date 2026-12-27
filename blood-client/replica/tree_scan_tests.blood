@@ -1,0 +1,80 @@
+namespace nanosync_replica
+
+test "tree scan walks nested entries and skips ignored symlinks and directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-scan")?
+        defer scratch.close_quiet()
+        std.sys.Fs.create_dir_mode(scratch.join("docs")?, 0o700)?
+        std.sys.write_text(scratch.join("docs/file")?, "content")?
+        std.sys.Fs.create_dir_mode(scratch.join("excluded")?, 0o700)?
+        std.sys.Fs.symlink(scratch.join("absent")?, scratch.join("excluded/unsafe")?)?
+        let link = scratch.join("local-link")?
+        std.sys.Fs.symlink(scratch.join("absent")?, link)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("excluded/\n/local-link")?
+        let paths = scan_tree(scratch.path(), ignore)?
+        assert(paths.len() == 3 && paths[0].path == "" && paths[0].kind == .Directory)
+        assert(paths[1].path == "docs" && paths[1].kind == .Directory)
+        assert(paths[2].path == "docs/file" && paths[2].kind == .File && std.sys.stat_size(paths[2].stamp) == 7)
+        let unignored = nanosync_sync.IgnoreMatcher.parse("excluded/")?
+        let outcome: Option<Vec<ScannedPath>> = try scan_tree(scratch.path(), unignored)
+        assert(outcome.is_none())
+    }
+}
+
+test "inventory files reopen by descriptor and reject replacement or symlinked parents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-reopen")?
+        defer scratch.close_quiet()
+        let nested = scratch.join("nested")?
+        let file = scratch.join("nested/file")?
+        std.sys.Fs.create_dir_mode(nested, 0o700)?
+        std.sys.write_text(file, "old")?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let paths = scan_tree(scratch.path(), ignore)?
+        {
+            let opened = open_scanned_file(scratch.path(), paths[0].stamp, paths[2])?
+            defer std.sys.Fs.close(move opened) ?? ()
+            assert(same_stamp(opened.fstat()?, paths[2].stamp))
+        }
+        std.sys.Fs.rename(file, scratch.join("nested/old")?)?
+        std.sys.write_text(file, "new")?
+        let replaced = check_reopen(scratch.path(), paths[0].stamp, paths[2]) catch {
+            TreeScanError.Changed => false,
+            _ => ?,
+        }
+        assert(!replaced)
+
+        let current = scan_tree(scratch.path(), ignore)?
+        let saved = scratch.join("saved")?
+        std.sys.Fs.rename(nested, saved)?
+        std.sys.Fs.symlink(saved, nested)?
+        let root_now = std.os.lstat(scratch.path())?
+        let followed = check_reopen(scratch.path(), root_now, current[2]) catch {
+            TreeScanError.UnsafeEntry => false,
+            _ => ?,
+        }
+        assert(!followed)
+    }
+}
+
+priv fn check_reopen(root: str, stamp: std.sys.CStat, file: ScannedPath) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { TreeScanError, std.sys.IoError, std.os.Errno } {
+    let opened = open_scanned_file(root, stamp, file)?
+    std.sys.Fs.close(move opened)?
+    true
+}
+
+test "tree scan refuses case-colliding sibling names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-collision")?
+        defer scratch.close_quiet()
+        std.sys.write_text(scratch.join("Report")?, "upper")?
+        std.sys.write_text(scratch.join("report")?, "lower")?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let rejected = { scan_tree(scratch.path(), ignore)?; false } catch {
+            TreeScanError.AmbiguousName => true,
+            _ => ?,
+        }
+        assert(rejected)
+    }
+}

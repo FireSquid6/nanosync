@@ -1,0 +1,55 @@
+namespace nanosync_sync
+
+priv struct LiveMerge {
+    entry: Entry
+    content_copy: Option<Entry>
+    location_conflict: bool
+    remote_origin: bool
+}
+
+priv fn no_text_merge(_base: Entry, _local: Entry, _remote: Entry) -> Option<EntryData> { .None }
+
+// Both branches retain the identity. The tree merge assigns collision-free names after choosing parents.
+priv fn merge_live_entry(base: Entry, local: Entry, remote: Entry, identity: MergeIdentity,
+    mut reserved: std.SecureMap<str, bool>, resolve_text: (Entry, Entry, Entry) -> Option<EntryData> fails E) -> LiveMerge
+    needs { NativeCrypto } fails { ManifestError, ConflictAllocationError, CryptoError, E } {
+    if base.id != local.id || base.id != remote.id { fail ManifestError.Identity }
+    if base.conflict != local.conflict || base.conflict != remote.conflict { fail ManifestError.Conflict }
+    if !(base.data is .File { .. } && local.data is .File { .. } && remote.data is .File { .. }) &&
+        !(base.data is .Directory && local.data is .Directory && remote.data is .Directory) {
+        fail ManifestError.FileContent
+    }
+    let left_moved = !same_entry_location(base, local)
+    let right_moved = !same_entry_location(base, remote)
+    let left_edited = base.data != local.data
+    let right_edited = base.data != remote.data
+    let location = if right_moved { remote } else { local }
+    let main = if right_edited { remote.clone() } else { local.clone() }
+    main.name = location.name.clone()
+    main.parent_id = location.parent_id.clone()
+    let location_conflict = left_moved && right_moved && !same_entry_location(local, remote)
+    let remote_origin = right_moved || right_edited || (!left_moved && !left_edited)
+    let content_copy: Option<Entry> = if left_edited && right_edited && local.data != remote.data {
+        if resolve_text(base, local, remote)? is .Some(data) {
+            if !(main.data is .File { executable: prior, .. } && data is .File { executable, .. } && prior == executable) {
+                fail ManifestError.FileContent
+            }
+            main.data = data.clone()
+            return LiveMerge { entry: move main, content_copy: .None, location_conflict, remote_origin }
+        }
+        let copy = local.clone()
+        copy.id = allocate_conflict_id(identity, "edited/${base.id}/local", mut reserved)?
+        copy.name = main.name.clone()
+        copy.parent_id = main.parent_id.clone()
+        copy.conflict = .Some(Conflict { source_entry_id: base.id.clone(), source_revision_id: identity.local.clone() })
+        .Some(move copy)
+    } else { .None }
+    LiveMerge {
+        entry: move main, content_copy: move content_copy,
+        location_conflict, remote_origin,
+    }
+}
+
+priv fn same_entry_location(left: Entry, right: Entry) -> bool {
+    left.parent_id == right.parent_id && left.name == right.name
+}

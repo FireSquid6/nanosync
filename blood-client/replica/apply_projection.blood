@@ -1,0 +1,90 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub enum ProjectionError { RootChanged, KindChanged, IgnoredMove, InvalidEviction, Inventory }
+
+pub struct ApplyProjection {
+    pub desired: Vec<InventoryEntry>
+    pub stages: Vec<u64>
+}
+
+// Inventory-only planning. The executor must still verify on-disk identities and contents before mutation.
+pub fn project_apply(manifest: nanosync_sync.Manifest, previous: Vec<InventoryEntry>,
+    ignore: nanosync_sync.IgnoreMatcher, evict: Set<str>) -> ApplyProjection
+    needs { nanosync_sync.UnicodeNames } fails { ProjectionError, nanosync_sync.ManifestError } {
+    let paths = nanosync_sync.materialized_paths(manifest)?
+    let old_by_id: Map<str, u64> = Map.new()
+    let ignored: Set<str> = Set.new()
+    let desired: Vec<InventoryEntry> = []
+    let stages: Vec<u64> = []
+    let occupied: Set<str> = Set.new()
+    for index in 0..previous.len() {
+        let entry = previous[index]
+        if old_by_id.contains(entry.id) { fail .Inventory }
+        old_by_id.insert(entry.id.clone(), index)
+        if entry.path.is_empty() && (entry.kind != .Directory || !is_manifest_root(manifest, entry.id)) {
+            fail .RootChanged
+        }
+        if ignore.ignores(entry.path, entry.kind == .Directory) {
+            let _ = ignored.insert(entry.id.clone())
+            if !occupied.insert(entry.path.clone()) { fail .Inventory }
+            desired.push(entry.clone())
+        }
+    }
+    let evictions: u64 = 0
+    for index in 0..manifest.entries.len() {
+        let entry = manifest.entries[index]
+        let path = paths[index]
+        let kind = inventory_kind(entry.data)
+        let excluded = ignore.ignores(path, kind == .Directory)
+        if ignored.contains(entry.id) {
+            if kind != .Tombstone && !excluded { fail .IgnoredMove }
+            continue
+        }
+        if excluded { continue }
+        let prior = old_by_id.lookup(entry.id)
+        if prior is .Some(old_index) && !compatible_kind(previous[old_index].kind, entry.data) { fail .KindChanged }
+        let planned = InventoryEntry {
+            id: entry.id.clone(), path: path.clone(), kind, revision: .Some(manifest.revision_id.clone()),
+        }
+        if entry.data is .File { sha256, executable, .. } {
+            planned.fingerprint = .Some(sha256.clone())
+            planned.executable = .Some(executable)
+            if evict.contains(entry.id) {
+                let .Some(old_index) = prior else { fail .InvalidEviction }
+                if previous[old_index].evicted { fail .InvalidEviction }
+                planned.evicted = true
+                evictions += 1
+            } else if prior is .Some(old_index) {
+                let old = previous[old_index]
+                planned.evicted = old.evicted
+                if !old.evicted && (old.fingerprint != planned.fingerprint || old.executable != planned.executable) {
+                    stages.push(index)
+                }
+            } else { stages.push(index) }
+        }
+        if !occupied.insert(path.clone()) { fail .Inventory }
+        desired.push(move planned)
+    }
+    if evictions != evict.len() { fail .InvalidEviction }
+    ApplyProjection { desired: move desired, stages: move stages }
+}
+
+priv fn is_manifest_root(manifest: nanosync_sync.Manifest, id: str) -> bool {
+    for entry in manifest.entries {
+        if entry.parent_id.is_none() { return entry.id == id }
+    }
+    false
+}
+
+priv fn inventory_kind(data: nanosync_sync.EntryData) -> EntryKind {
+    match data { .Directory => .Directory, .File { .. } => .File, .Tombstone { .. } => .Tombstone }
+}
+
+priv fn compatible_kind(old: EntryKind, data: nanosync_sync.EntryData) -> bool {
+    if old == inventory_kind(data) { return true }
+    if data is .Tombstone { deleted_kind } {
+        return (old == .Directory && deleted_kind == .Directory) || (old == .File && deleted_kind == .File)
+    }
+    false
+}

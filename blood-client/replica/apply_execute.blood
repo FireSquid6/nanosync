@@ -1,0 +1,159 @@
+namespace nanosync_replica
+
+@derive(std.Json)
+priv struct StationaryApplyPlan {
+    pub format: str
+    pub root: str
+    pub root_device: str
+    pub root_inode: str
+    pub ignore_rules: str
+    @std.Json(omit_empty)
+    pub children: Option<Vec<str>> = .None
+}
+
+// The replica lock spans this preflight, all mutations, and the verified commit.
+pub fn begin_stationary_apply(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest,
+    root: str, previous: Inventory, ignore_rules: str) -> str
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, ProjectionError, PreflightError, TreeScanError, InstallError,
+        nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno, std.sys.IoError,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError, nanosync_sync.IgnoreError } {
+    prepare_stationary_apply(database, verified, root, previous, ignore_rules, .None)?
+}
+
+priv fn prepare_stationary_apply(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest,
+    root: str, previous: Inventory, ignore_rules: str, accept_from: Option<nanosync_protocol.Head>) -> str
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, ProjectionError, PreflightError, TreeScanError, InstallError,
+        nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno, std.sys.IoError,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError, nanosync_sync.IgnoreError } {
+    let head = if accept_from.is_some() {
+        let .Some(sequence) = verified.sequence else { fail ApplyError.Conflict }
+        nanosync_protocol.Head { revision_id: .Some(verified.manifest.revision_id.clone()), sequence }
+    } else { read_head(database, .Accepted)? }
+    if head.revision_id != .Some(verified.manifest.revision_id.clone()) || verified.sequence != .Some(head.sequence) ||
+        read_head(database, .Applied)?.sequence >= head.sequence { fail ApplyError.Conflict }
+    if !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root { fail TreeScanError.UnsafeRoot }
+    let before = std.os.lstat(root)?
+    if !safe_scan_directory(before) { fail TreeScanError.UnsafeRoot }
+    let ignore = nanosync_sync.IgnoreMatcher.parse(ignore_rules)?
+    let evict: Set<str> = Set.new()
+    let _ = project_apply(verified.manifest, previous.entries, ignore, evict)?
+    let _ = plan_apply_renames(previous, verified.manifest, ignore)?
+    let plan = StationaryApplyPlan { format: "blood-stationary-apply-v1", root: root.clone(),
+        root_device: "${std.sys.stat_dev(before)}", root_inode: "${std.sys.stat_ino(before)}", ignore_rules: ignore_rules.clone() }
+    let wire = std.json.encode(plan)
+    let operation = apply_operation_id("stationary", verified.manifest.revision_id, verified.manifest.vault_id)?
+    if (read_apply(database, operation)?) is .Some(intent) {
+        if accept_from.is_some() { fail ApplyError.Conflict }
+        let saved = decode_stationary_plan(intent)?
+        saved.children = .None
+        if std.json.encode(saved) != wire { fail ApplyError.Conflict }
+        verify_install_head(database, intent, verified)?
+    } else {
+        if !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+        let paths = verify_apply_inventory(root, previous, ignore)?
+        if !same_install_directory(before, paths[0].stamp) { fail TreeScanError.Changed }
+        if accept_from is .Some(anchor) {
+            accept_remote_apply(database, anchor, head, operation, wire, verified.manifest.vault_id)?
+        } else {
+            let intent = ApplyIntent { id: operation.clone(), head: head.clone(), state: .Pending, plan: .None }
+            verify_install_head(database, intent, verified)?
+            prepare_apply(database, operation, head, .Some(wire))?
+        }
+    }
+    start_apply(database, operation)?
+    operation
+}
+
+// Commit the preflighted intent and accepted head together so a restart can always resume it.
+priv fn accept_remote_apply(database: nanosync_sqlite.Database, anchor: nanosync_protocol.Head,
+    head: nanosync_protocol.Head, operation: str, wire: str, vault: str)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    validate_head(head)?
+    validate_plan(.Some(wire.clone()))?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    verify_replica_vault(database, vault)?
+    if head.sequence <= anchor.sequence || head.revision_id.is_none() || read_head(database, .Accepted)? != anchor ||
+        read_head(database, .Applied)? != anchor || read_head(database, .Observed)? != head ||
+        !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+    upsert_head(database, .Accepted, head)?
+    insert_apply_intent(database, operation, head, .Some(wire.clone()))?
+    database.exec("COMMIT")?
+}
+
+// shortcut: eviction, moves of nonempty directories, and dependent moves still need an apply strategy.
+pub fn apply_stationary_revision(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, master: [u8], root: str, staging: std.os.DirFd, ignore_rules: str) -> Vec<str>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, ProjectionError, PreflightError, TreeScanError, InstallError, CacheError, OpenError,
+        nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno, std.sys.IoError, nanosync_http.HttpError,
+        nanosync_protocol.FrameError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError,
+        nanosync_sync.IgnoreError } {
+    if remote.vault_id != verified.manifest.vault_id { fail ApplyError.Conflict }
+    let applied = read_head(database, .Applied)?
+    if applied.revision_id == .Some(verified.manifest.revision_id.clone()) && verified.sequence == .Some(applied.sequence) {
+        return clean_stationary_revision(database, applied, verified.manifest.vault_id, staging)?
+    }
+    let previous = read_inventory(database)?
+    let operation = begin_stationary_apply(database, verified, root, previous, ignore_rules)?
+    let ignore = nanosync_sync.IgnoreMatcher.parse(ignore_rules)?
+    let children = quarantine_tombstones(database, verified, root, staging, previous, ignore)?
+    for id in install_entries(database, cache, remote, verified, master, root, staging, previous, ignore)? { children.push(id.clone()) }
+    for id in apply_renames(database, verified, root, previous, ignore, staging)? { children.push(id.clone()) }
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let plan = decode_stationary_plan(intent)?
+    if plan.children is .Some(saved) {
+        let expected = saved.clone()
+        let actual = children.clone()
+        expected.sort()
+        actual.sort()
+        if expected != actual { fail ApplyError.Conflict }
+    } else {
+        plan.children = .Some(children.clone())
+        update_apply_plan(database, operation, std.json.encode(plan))?
+    }
+    let operations: Vec<str> = [move operation]
+    for id in children { operations.push(id.clone()) }
+    let evict: Set<str> = Set.new()
+    finish_verified_apply(database, operations, root, verified, ignore, evict)?
+    clean_stationary_revision(database, intent.head, verified.manifest.vault_id, staging)?
+}
+
+// May be retried after commit, without trying to reconstruct the pre-apply inventory.
+pub fn clean_stationary_revision(database: nanosync_sqlite.Database, head: nanosync_protocol.Head,
+    vault: str, staging: std.os.DirFd) -> Vec<str>
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(revision) = head.revision_id else { fail ApplyError.Invalid }
+    let id = apply_operation_id("stationary", revision, vault)?
+    let .Some(intent) = read_apply(database, id)? else { fail ApplyError.Missing }
+    if intent.state != .Done || intent.head != head { fail ApplyError.Transition }
+    let plan = decode_stationary_plan(intent)?
+    let .Some(children) = plan.children else { fail ApplyError.Invalid }
+    let operations: Vec<str> = [move id]
+    for operation in children {
+        let .Some(child) = read_apply(database, operation)? else { fail ApplyError.Missing }
+        if child.state != .Done || child.head != head { fail ApplyError.Conflict }
+        let .Some(wire) = child.plan else { fail ApplyError.Invalid }
+        let format = std.json.Cursor.new(wire).field("format")?.as_str()?
+        match format {
+            "blood-remove-directory-v1" | "blood-remove-file-v1" => clean_committed_removal(database, operation, staging)?,
+            "blood-replace-file-v1" => clean_committed_replacement(database, operation, staging)?,
+            "blood-new-file-v1" | "blood-new-directory-v1" | "blood-move-v1" => (),
+            _ => fail ApplyError.Invalid,
+        }
+        operations.push(operation.clone())
+    }
+    operations
+}
+
+priv fn decode_stationary_plan(intent: ApplyIntent) -> StationaryApplyPlan fails { ApplyError, std.json.Bad } {
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<StationaryApplyPlan>(wire)?
+    if plan.format != "blood-stationary-apply-v1" || std.json.encode(plan) != wire { fail ApplyError.Invalid }
+    plan
+}

@@ -1,0 +1,42 @@
+namespace nanosync_sync
+
+pub const MAX_TEXT_MERGE_BYTES: u64 = 256 * 1024
+priv const MAX_TEXT_MERGE_LINES: u64 = 2048
+
+@derive(Copy)
+pub struct TextMergeBudget { priv remaining: u64 }
+
+pub fn TextMergeBudget.start() -> TextMergeBudget { TextMergeBudget { remaining: 8 * 1024 * 1024 } }
+
+pub fn TextMergeBudget.allow(mut budget: TextMergeBudget, base: EntryData, local: EntryData, remote: EntryData) -> bool {
+    let .File { size: base_size, executable: mode, .. } = base else { return false }
+    let .File { size: local_size, executable: local_mode, .. } = local else { return false }
+    let .File { size: remote_size, executable: remote_mode, .. } = remote else { return false }
+    if local_mode != mode || remote_mode != mode || base_size > MAX_TEXT_MERGE_BYTES ||
+        local_size > MAX_TEXT_MERGE_BYTES || remote_size > MAX_TEXT_MERGE_BYTES { return false }
+    let cost = base_size + local_size + remote_size
+    if cost > budget.remaining { return false }
+    budget.remaining -= cost
+    true
+}
+
+// Retain line terminators and a leading BOM, exactly as the TypeScript decoder does.
+pub fn text_merge_lines(bytes: [u8]) -> Option<Vec<str>> {
+    if bytes.len() > MAX_TEXT_MERGE_BYTES { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        if (byte < 32 && byte != '\n' && byte != '\r' && byte != '\t') || byte == 127 { return .None }
+        if byte != '\n' { continue }
+        if lines.len() >= MAX_TEXT_MERGE_LINES { return .None }
+        lines.push(text[start..index + 1].clone())
+        start = index + 1
+    }
+    if start < bytes.len() {
+        if lines.len() >= MAX_TEXT_MERGE_LINES { return .None }
+        lines.push(text[start..bytes.len()].clone())
+    }
+    .Some(move lines)
+}

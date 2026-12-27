@@ -1,0 +1,83 @@
+namespace nanosync_daemon
+
+pub extern service NativeForeground {
+    fn signals() -> i32 = "nanosync_foreground_signals"
+    fn wait(listener: i32) -> i32 = "nanosync_foreground_wait"
+    fn stopping() -> i32 = "nanosync_foreground_stopping"
+    fn now() -> u64 = "nanosync_foreground_now"
+    fn timestamp(mut output: [u8]) -> i32 = "nanosync_foreground_timestamp"
+}
+
+// shortcut: one synchronous worker; active sync and socket I/O drain before shutdown.
+pub fn foreground(client: str)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { OwnershipError, ScheduleFileError, Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let signals = NativeForeground.signals()
+    if signals != 0 { fail std.os.Errno { code: signals } }
+    let root = ensure_state_directory(client, "daemon")?
+    provide { ScheduleStore.File(client) } {
+        with_owned_control_listener(root, { listener =>
+            let scheduler = load_bound_scheduler(client, 5000, NativeForeground.now())?
+            std.sys.Stdio.write_out("ready\n")?
+            while NativeForeground.stopping() == 0 {
+                scheduler.tick(NativeForeground.now())?
+                let _ = drive_foreground_actions(mut scheduler, client, .None)?
+                let ready = NativeForeground.wait(listener.borrow().raw_fd())
+                if ready == 2 { break }
+                if ready < 0 { fail std.os.Errno { code: -ready } }
+                if ready == 1 { serve_foreground_peer(listener, mut scheduler, client)? }
+            }
+        })?
+    }
+}
+
+priv fn drive_foreground_actions(mut scheduler: Scheduler, client: str, waiting: Option<u64>) -> Option<SyncResult>
+    needs { NativeForeground, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let result: Option<SyncResult> = .None
+    while NativeForeground.stopping() == 0 {
+        let actions = scheduler.take_actions()
+        if actions.is_empty() { break }
+        for action in actions {
+            if NativeForeground.stopping() != 0 { break }
+            match action {
+                .Head { .. } => dispatch_bound_head(mut scheduler, action, client, { => NativeForeground.now() })?,
+                .Run { .. } => {
+                    let bytes: Vec<u8> = Vec.filled(25, 0)
+                    if NativeForeground.timestamp(mut bytes.items.slice_mut(0, 25)) != 1 { fail Error.Invalid }
+                    let timestamp = std.text.from_utf8_slice(bytes[0..24])?
+                    let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+                    let revision = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+                    dispatch_bound_run(mut scheduler, action, client, revision, timestamp, { => NativeForeground.now() })?
+                },
+                .Resolve { token, result: synced } if waiting == .Some(token) => { result = .Some(synced.clone()) },
+                _ => (),
+            }
+        }
+    }
+    result
+}
+
+priv fn serve_foreground_peer(listener: std.os.Fd, mut scheduler: Scheduler, client: str)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let peer = accept_control_peer(listener) catch {
+        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EACCES || code == std.os.ECONNABORTED => return,
+        _ => ?,
+    }
+    defer std.os.close_quiet(move peer)
+    {
+        let .Some(request) = receive_scheduler_request(peer)? else { return }
+        if request.method == .Sync { run_foreground_sync(peer, mut scheduler, client, request.params)? }
+        else { dispatch_scheduler_request(peer, mut scheduler, NativeForeground.now(), client, request)? }
+    } catch {
+        std.os.Errno { code } if code == std.os.EPIPE || code == std.os.ECONNRESET || code == std.os.ETIMEDOUT => return,
+        _ => ?,
+    }
+}

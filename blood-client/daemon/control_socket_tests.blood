@@ -1,0 +1,32 @@
+namespace nanosync_daemon
+
+test "control listener accepts a local peer and does not replace an occupied path" {
+    provide { NativeControl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-ctl")?
+        defer scratch.close_quiet()
+        let root = scratch.join("d")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = std.path.join(root, "control.sock")
+        with_control_listener(root, { listener =>
+            assert((std.sys.stat_mode(std.os.lstat(path)?) & 0o177777) == 0o140600)
+            let refused = { with_control_listener(root, { _ => () })?; false } catch {
+                std.os.Errno { code } if code == std.os.EADDRINUSE => true,
+                _ => ?,
+            }
+            assert(refused)
+            let client = std.os.unix_connect(path)?
+            defer std.os.close_quiet(move client)
+            let peer = accept_control_peer(listener)?
+            defer std.os.close_quiet(move peer)
+        })?
+        assert(!std.sys.Fs.exists(path)?)
+        let target = scratch.join("keep")?
+        std.sys.write_text(target, "unchanged")?
+        std.sys.Fs.symlink(target, path)?
+        let refused = { with_control_listener(root, { _ => () })?; false } catch {
+            std.os.Errno { code } if code == std.os.EADDRINUSE => true,
+            _ => ?,
+        }
+        assert(refused && std.sys.Fs.read_text(path)? == "unchanged")
+    }
+}

@@ -1,0 +1,54 @@
+# Nanosync in Blood (Linux preview)
+
+These opt-in clients speak to the existing Nanosync daemon. They use the same client directory, socket protocol, and vault state. The TypeScript server, daemon, sync engine, release builds, and default commands are unchanged. No migration or re-enrollment is needed for existing clients.
+
+The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
+
+## Build and run
+
+Use Blood **0.0.23**, Clang 16+, and curl with Unix-socket support. The native desktop has a separate [Nix development shell](desktop/flake.nix) for graphics dependencies.
+
+```sh
+out="$PWD/dist/blood"
+mkdir -p "$out"
+(cd blood-client/cli && blood build -o "$out/nanosync")
+(cd blood-client/desktop && nix develop path:. --command blood build -o "$out/nanosync-desktop")
+```
+
+Start the existing daemon as usual. Set `NANOSYNC_LEGACY_CLI` to the absolute path of the existing CLI executable to run commands that are not ported. Do not point it at the preview binary itself. For example, using an installed legacy CLI:
+
+```sh
+export NANOSYNC_LEGACY_CLI=/absolute/path/to/existing/nanosync
+"$out/nanosync" client daemon                             # foreground; use another terminal below
+"$out/nanosync" client status --json
+nix develop path:./blood-client/desktop --command "$out/nanosync" desktop
+```
+
+The native desktop shows servers, pending enrollment, and sync points; it can sync, pause, and resume an existing point. Setup and recovery remain CLI workflows. Opening or closing the window does not manage the daemon.
+
+Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select another already configured state directory. The launcher finds `nanosync-desktop` beside the preview CLI executable. JSON successes go to stdout and errors to stderr. For human CLI output, the preview prints formatted JSON rather than the legacy tables.
+
+The Blood CLI directly implements `desktop`, `client status`, `client connections view`, `client connections remove --server`, `client vaults view`, `client vaults pause`, `client vaults resume`, `client vaults disconnect`, and `client sync`. The remaining command families (including enrollment, vault setup, server administration, and jobs) still execute the existing CLI. Do not pass credentials as command-line arguments.
+
+## Checks
+
+```sh
+(cd blood-client && nix develop path:. --command sh -ec 'blood test; blood check; blood lint')
+(cd blood-client/cli && blood test && blood check && blood lint)
+bash blood-client/test-cli.sh "$out/nanosync" "$NANOSYNC_LEGACY_CLI"
+```
+
+To exercise the Blood transport against a disposable TypeScript server (requires the baseline Bun 1.4.2 environment and workspace dependencies):
+
+```sh
+out="$PWD/dist/blood"
+mkdir -p "$out"
+(cd blood-client && nix develop path:. --command blood build nanosync_interop.main -o "$out/nanosync-interop")
+bun blood-client/interop/real-server.ts "$out/nanosync-interop"
+```
+
+The real-server fixture runs two Blood replicas through a full sync pass: one publishes, the other preserves its stale proposal, publishes a two-parent text merge, and both converge. This is not daemon or scheduler coverage.
+
+The real-server fixture requires the resume probe to die by `SIGKILL` after exchanging a replacement file, with SQLite handles still open. A new process verifies the installed file and retained backup before committing and cleaning up. This checks process-crash recovery at that boundary, not power-loss recovery.
+
+The Blood core development shell supplies libunistring for manifest NFC validation and locale-independent lowercase, OpenSSL for cryptographic operations, and SQLite for the storage adapter. The separate CLI interoperability script requires `jq` and starts a real existing daemon in a disposable private directory. It compares JSON replies and exercises daemon-unavailable and unsafe-socket errors without touching real client state.

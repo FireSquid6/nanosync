@@ -1,0 +1,155 @@
+namespace nanosync_sync
+
+pub const MAX_MANIFEST_BYTES: u64 = 4_194_304
+
+@derive(Copy)
+pub enum ManifestWireError { Shape, Version, Limit, Noncanonical }
+
+pub fn decode_manifest(bytes: [u8]) -> Manifest needs { UnicodeNames } fails { ManifestWireError, ManifestError } {
+    if bytes.len() == 0 || bytes.len() > MAX_MANIFEST_BYTES { fail .Limit }
+    let manifest = read_manifest(std.json.Cursor.new(bytes)) catch {
+        std.json.Bad { .. } => fail .Shape,
+        _ => ?,
+    }
+    validate_tree(manifest) { name => unicode_name_key(name) }?
+    let encoded = emit_manifest(manifest)?
+    if encoded.view_of() != bytes { fail .Noncanonical }
+    manifest
+}
+
+pub fn encode_manifest(manifest: Manifest) -> std.bytes.Bytes needs { UnicodeNames } fails { ManifestWireError, ManifestError } {
+    validate_tree(manifest) { name => unicode_name_key(name) }?
+    emit_manifest(manifest)?
+}
+
+priv fn read_manifest(root: std.json.Cursor) -> Manifest fails { ManifestWireError, std.json.Bad } {
+    let version = root.field("version")?.as_u64()?
+    if version != 1 { fail .Version }
+    let vault_id = root.field("vaultId")?.as_str()?
+    let revision_id = root.field("revisionId")?.as_str()?
+    let creating_device_id = root.field("creatingDeviceId")?.as_str()?
+    let parent_values = root.field("parents")?
+    let parents: Vec<str> = []
+    while (parent_values.next_elem()?) is .Some(parent) {
+        if parents.len() == 2 { fail .Limit }
+        parents.push(parent.as_str()?)
+    }
+    let entry_values = root.field("entries")?
+    let entries: Vec<Entry> = []
+    while (entry_values.next_elem()?) is .Some(entry) {
+        if entries.len() == MAX_MANIFEST_ENTRIES { fail .Limit }
+        entries.push(read_entry(entry)?)
+    }
+    Manifest { vault_id: move vault_id, revision_id: move revision_id, creating_device_id: move creating_device_id, parents: move parents, entries: move entries }
+}
+
+priv fn read_entry(root: std.json.Cursor) -> Entry fails { ManifestWireError, std.json.Bad } {
+    let id = root.field("id")?.as_str()?
+    let parent = root.field("parentId")?
+    let parent_id: Option<str> = if (parent.kind()?) is .Null { .None } else { .Some(parent.as_str()?) }
+    let name = root.field("name")?.as_str()?
+    let data: EntryData = match root.field("kind")?.as_str()? {
+        "directory" => .Directory,
+        "file" => read_file(root)?,
+        "tombstone" => {
+            let deleted_kind: FileKind = match root.field("deletedKind")?.as_str()? {
+                "directory" => .Directory,
+                "file" => .File,
+                _ => fail .Shape,
+            }
+            .Tombstone { deleted_kind }
+        }
+        _ => fail .Shape,
+    }
+    let conflict: Option<Conflict> = if (root.get_field("conflict")?) is .Some(lineage) {
+        .Some(Conflict { source_entry_id: lineage.field("sourceEntryId")?.as_str()?, source_revision_id: lineage.field("sourceRevisionId")?.as_str()? })
+    } else { .None }
+    Entry { id: move id, name: move name, parent_id: move parent_id, data: move data, conflict: move conflict }
+}
+
+priv fn read_file(root: std.json.Cursor) -> EntryData fails { ManifestWireError, std.json.Bad } {
+    let size = root.field("size")?.as_u64()?
+    if size > MAX_FILE_BYTES { fail .Limit }
+    let width = nanosync_protocol.CHUNK_SIZE
+    let expected = (size + width - 1) / width
+    let executable = root.field("executable")?.as_bool()?
+    let sha256 = root.field("sha256")?.as_str()?
+    let pieces = root.field("chunks")?
+    let chunks: Vec<Chunk> = []
+    while (pieces.next_elem()?) is .Some(piece) {
+        if chunks.len() >= expected { fail .Limit }
+        chunks.push(Chunk { object_id: piece.field("objectId")?.as_str()?, length: piece.field("length")?.as_u64()? })
+    }
+    .File { size, executable, sha256: move sha256, chunks: move chunks }
+}
+
+// Re-encoding enforces exact field names, key and entry order, escaping and canonical numbers.
+priv fn emit_manifest(manifest: Manifest) -> std.bytes.Bytes fails { ManifestWireError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"creatingDeviceId\":")
+    std.json.push_str(mut out, manifest.creating_device_id)
+    out.push_str(",\"entries\":[")
+    for index in 0..manifest.entries.len() {
+        if index > 0 { out.push_byte(',') }
+        emit_entry(mut out, manifest.entries[index])
+        if out.len() > MAX_MANIFEST_BYTES { fail .Limit }
+    }
+    out.push_str("],\"parents\":[")
+    for index in 0..manifest.parents.len() {
+        if index > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, manifest.parents[index])
+    }
+    out.push_str("],\"revisionId\":")
+    std.json.push_str(mut out, manifest.revision_id)
+    out.push_str(",\"vaultId\":")
+    std.json.push_str(mut out, manifest.vault_id)
+    out.push_str(",\"version\":1}")
+    if out.len() > MAX_MANIFEST_BYTES { fail .Limit }
+    out
+}
+
+priv fn emit_entry(mut out: std.bytes.Bytes, entry: Entry) {
+    out.push_byte('{')
+    if entry.data is .File { chunks, .. } {
+        out.push_str("\"chunks\":[")
+        for index in 0..chunks.len() {
+            if index > 0 { out.push_byte(',') }
+            let chunk = chunks[index]
+            out.push_str("{\"length\":")
+            out.push_u64(chunk.length)
+            out.push_str(",\"objectId\":")
+            std.json.push_str(mut out, chunk.object_id)
+            out.push_byte('}')
+        }
+        out.push_str("],")
+    }
+    if entry.conflict is .Some(lineage) {
+        out.push_str("\"conflict\":{\"sourceEntryId\":")
+        std.json.push_str(mut out, lineage.source_entry_id)
+        out.push_str(",\"sourceRevisionId\":")
+        std.json.push_str(mut out, lineage.source_revision_id)
+        out.push_str("},")
+    }
+    if entry.data is .Tombstone { deleted_kind } {
+        out.push_str(if deleted_kind == .Directory { "\"deletedKind\":\"directory\"," } else { "\"deletedKind\":\"file\"," })
+    }
+    if entry.data is .File { executable, .. } {
+        out.push_str(if executable { "\"executable\":true," } else { "\"executable\":false," })
+    }
+    out.push_str("\"id\":")
+    std.json.push_str(mut out, entry.id)
+    out.push_str(",\"kind\":")
+    let kind = match entry.data { .Directory => "directory", .File { .. } => "file", .Tombstone { .. } => "tombstone" }
+    std.json.push_str(mut out, kind)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, entry.name)
+    out.push_str(",\"parentId\":")
+    if entry.parent_id is .Some(parent) { std.json.push_str(mut out, parent) } else { out.push_str("null") }
+    if entry.data is .File { size, sha256, .. } {
+        out.push_str(",\"sha256\":")
+        std.json.push_str(mut out, sha256)
+        out.push_str(",\"size\":")
+        out.push_u64(size)
+    }
+    out.push_byte('}')
+}

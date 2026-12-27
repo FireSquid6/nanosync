@@ -1,0 +1,15 @@
+Package {
+    name: "nanosync_replica"
+    caps: [.Random, .Fs]
+    ffi: Ffi {
+        symbols: ["nanosync_install_rename"]
+        common: Link { c_sources: ["install.c"] }
+    }
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../http" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../sync" }, allow_ffi: true, caps: [.Random] }
+    ]
+}

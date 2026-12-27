@@ -1,0 +1,57 @@
+namespace nanosync_replica
+
+// Use the preflight inventory from before this apply, including on restart. Return the
+// operation IDs for the whole-tree commit; neither advance Applied nor discard backups here.
+pub fn quarantine_tombstones(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest,
+    root: str, staging: std.os.DirFd, previous: Inventory, ignore: nanosync_sync.IgnoreMatcher) -> Vec<str>
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..previous.identities.len() {
+        let id = previous.identities[index].entry_id
+        if (identities.get_cloned(id)).is_some() { fail ApplyError.Invalid }
+        identities.insert(id.clone(), index)
+    }
+    let targets: Vec<u64> = []
+    for index in 0..previous.entries.len() {
+        let old = previous.entries[index]
+        if old.path.is_empty() || old.evicted || old.kind == .Tombstone || ignore.ignores(old.path, old.kind == .Directory) { continue }
+        let .Some(next) = nanosync_sync.entry_index(verified.manifest.entries, old.id) else { continue }
+        if verified.manifest.entries[next].data is .Tombstone { deleted_kind } {
+            if ((old.kind == .Directory) != (deleted_kind == .Directory)) ||
+                (identities.get_cloned(old.id)).is_none() { fail ApplyError.Invalid }
+            targets.push(index)
+        }
+    }
+    // A descendant always has a longer path than its parent.
+    targets.sort_unstable_by { a, b =>
+        let from = previous.entries[a].path
+        let to = previous.entries[b].path
+        if from.len() > to.len() { .Less } else if from.len() < to.len() { .Greater } else { path_order(from, to) }
+    }
+    let operations: Vec<str> = []
+    for index in targets {
+        let old = previous.entries[index]
+        let .Some(found) = identities.get_cloned(old.id) else { fail ApplyError.Invalid }
+        let operation = removal_operation(verified.manifest.revision_id, old.id)?
+        quarantine_tombstoned_entry(database, operation, verified, root, staging, old, previous.identities[found])?
+        operations.push(move operation)
+    }
+    operations
+}
+
+priv fn removal_operation(revision: str, entry: str) -> str
+    needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    apply_operation_id("remove", revision, entry)?
+}
+
+priv fn apply_operation_id(kind: str, revision: str, entry: str) -> str
+    needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    let bytes = nanosync_sync.sha256("nanosync/v1/apply/$kind/$revision/$entry")?
+    bytes[6] = (bytes[6] & 15) | 128
+    bytes[8] = (bytes[8] & 63) | 128
+    let hex = std.enc.hex_str(bytes[0..16])
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

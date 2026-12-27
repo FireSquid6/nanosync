@@ -1,0 +1,17 @@
+namespace nanosync_http
+
+test "capability negotiation rejects unsupported versions and limits before sync" {
+    let wire = "{\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\"],\"webAdministration\":{\"enabled\":false},\"limits\":{\"maximumObjectCiphertextBytes\":4194412,\"maximumReferencesPerRevision\":100,\"maximumParents\":2,\"maximumPresenceQuery\":20,\"maximumPageSize\":100,\"maximumJsonMetadataBytes\":65536,\"maximumIdempotencyKeyLength\":64,\"chunkSizeBytes\":4194304}}"
+    let caps = decode_capabilities(wire)?
+    assert(caps.presence_batch == 20 && caps.references == 100 && !caps.web_admin_enabled)
+    assert(bad_caps(wire.replace("[1]", "[1,2]")))
+    assert(bad_caps(wire.replace("\"chunk\",\"manifest\"", "\"manifest\",\"chunk\"")))
+    assert(bad_caps(wire.replace("4194412", "4194411")))
+    assert(bad_caps(wire.replace("Length\":64", "Length\":31")))
+    assert(bad_caps(wire.replace("Query\":20", "Query\":1001")))
+}
+
+priv fn bad_caps(wire: str) -> bool {
+    let result: Option<Capabilities> = try decode_capabilities(wire)
+    result.is_none()
+}

@@ -1,0 +1,54 @@
+namespace nanosync_replica
+
+// Resolve the destination from the authenticated manifest, not from an external pathname.
+// An already completed rename is retained if a parent moved during the operation.
+pub fn resume_worktree_install(database: nanosync_sqlite.Database, operation: str, verified: nanosync_sync.RemoteManifest,
+    staging: std.os.DirFd, root: str)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<FileInstallPlan>(wire)?
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, plan.entry_id) else { fail ApplyError.Invalid }
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    with_worktree_parent(root, paths[index], { parent => resume_entry_install(database, operation, verified, staging, parent)? })?
+}
+
+priv fn with_worktree_parent(root: str, path: str, run: std.os.DirFd -> () fails E)
+    needs { std.os.Libc, std.sys.Fs, nanosync_sync.UnicodeNames }
+    fails { InstallError, std.os.Errno, std.sys.IoError, E } {
+    if path.is_empty() || !valid_path(path) || !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root {
+        fail InstallError.UnsafeDestination
+    }
+    let before = std.os.lstat(root)?
+    let anchor = std.os.DirFd.open_dir_nofollow(root)?
+    defer anchor.close() ?? ()
+    let current = anchor.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_install_directory(before, current) { fail InstallError.Changed }
+    let parts = path.split("/")
+    with_parent_beneath(anchor, parts, 0, run)?
+    if !same_install_directory(before, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail InstallError.Changed }
+}
+
+priv fn with_parent_beneath(parent: std.os.DirFd, parts: Vec<str>, index: u64, run: std.os.DirFd -> () fails E)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno, E } {
+    if index + 1 == parts.len() {
+        run(parent)?
+        return
+    }
+    let name = parts[index]
+    let before = parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(before) { fail InstallError.UnsafeDestination }
+    let child = parent.open_dir_at_nofollow(name)?
+    defer child.close() ?? ()
+    if !same_install_directory(before, child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+    with_parent_beneath(child, parts, index + 1, run)?
+    if !same_install_directory(before, parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+}
+
+priv fn same_install_directory(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    safe_scan_directory(a) && safe_scan_directory(b) && std.sys.stat_dev(a) == std.sys.stat_dev(b) &&
+        std.sys.stat_ino(a) == std.sys.stat_ino(b) && std.sys.stat_mode(a) == std.sys.stat_mode(b)
+}

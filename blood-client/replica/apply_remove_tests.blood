@@ -1,0 +1,141 @@
+namespace nanosync_replica
+
+test "nested tombstones quarantine child before parent and replay after restart" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } { check_quarantine(false)? }
+}
+
+test "directory tombstone refuses nonempty directories before and after quarantine" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } { check_quarantine(true)? }
+}
+
+priv fn check_quarantine(directory: bool)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+        std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc }
+    fails { ApplyError, JournalError, InstallError, SchemaError, nanosync_sqlite.SqlError, OpenError,
+        std.Malformed, std.json.Bad, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.IgnoreError, ProjectionError,
+        PreflightError, TreeScanError } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-remove")?
+        defer scratch.close_quiet()
+        let db_path = scratch.join("replica")?
+        let root = scratch.join("worktree")?
+        let stage_path = scratch.join("stage")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.create_dir_mode(stage_path, 0o700)?
+        let staging = std.os.DirFd.open_dir_nofollow(stage_path)?
+        defer staging.close() ?? ()
+        let parent = std.path.join(root, "parent")
+        let relative = if directory { "old.txt" } else { "parent/old.txt" }
+        if !directory { std.sys.Fs.create_dir_mode(parent, 0o700)? }
+        let path = std.path.join(root, relative)
+        if directory { std.sys.Fs.create_dir_mode(path, 0o700)? } else { std.sys.write_text(path, "abc")? }
+        let stamp = std.os.lstat(path)?
+        let identity = FileIdentity { entry_id: DEVICE, device: "${std.sys.stat_dev(stamp)}", inode: "${std.sys.stat_ino(stamp)}" }
+        let old = InventoryEntry { id: DEVICE, path: relative.clone(), kind: if directory { .Directory } else { .File },
+            executable: if directory { .None } else { .Some(false) },
+            fingerprint: if directory { .None } else { .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") } }
+        let entries: Vec<nanosync_sync.Entry> = [
+            nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },
+            nanosync_sync.Entry { id: DEVICE, parent_id: .Some(VAULT), name: "old.txt", data: .Tombstone { deleted_kind: if directory { .Directory } else { .File } } },
+        ]
+        let previous = Inventory { entries: [old.clone()], identities: [identity.clone()] }
+        if !directory {
+            entries.push(nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "parent", data: .Tombstone { deleted_kind: .Directory } })
+            let stamp = std.os.lstat(parent)?
+            previous.entries.push(InventoryEntry { id: FIRST, path: "parent", kind: .Directory })
+            previous.identities.push(FileIdentity { entry_id: FIRST, device: "${std.sys.stat_dev(stamp)}", inode: "${std.sys.stat_ino(stamp)}" })
+        }
+        let manifest = nanosync_sync.Manifest {
+            vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE, entries: move entries,
+        }
+        let limits = nanosync_http.Capabilities {
+            object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+            references: 100, parents: 2, presence_batch: 100, page_size: 100,
+            metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+            web_admin_enabled: false,
+        }
+        let key: [u8; 32] = [0; 32]
+        let proposal = nanosync_sync.build_proposal(manifest, [], key, FIRST, "2026-01-01T00:00:00.000Z", limits)?
+        let request = nanosync_protocol.parse_advance_request(proposal.wire)?
+        let revision = request.proposed_revision
+        let decoded = nanosync_sync.decrypt_manifest(proposal.manifest_object.frame, nanosync_protocol.encode_revision(revision)?, key, VAULT)?
+        let verified = nanosync_sync.RemoteManifest { manifest: move decoded, revision: revision.clone(), sequence: .Some(2) }
+        let operation = removal_operation(SECOND, DEVICE)?
+        let saved = std.path.join(stage_path, operation)
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let operations: Vec<str> = [operation.clone()]
+        if !directory { operations.push(removal_operation(SECOND, FIRST)?) }
+        {
+            let db = open_replica(db_path, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            record_head(db, .Accepted, head(SECOND, 2))?
+            let child = std.path.join(path, "untracked")
+            if directory { std.sys.write_text(child, "keep")? } else { set_test_file_mode(path, 0o700)? }
+            let refused = { quarantine_tombstones(db, verified, root, staging, previous, ignore)?; false } catch {
+                InstallError.Changed => true,
+                _ => ?,
+            }
+            assert(refused && !std.sys.Fs.exists(saved)?)
+            if directory {
+                assert(std.sys.Fs.read_text(child)? == "keep")
+                std.sys.Fs.remove(child)?
+            } else {
+                assert(std.sys.Fs.read_text(path)? == "abc")
+                set_test_file_mode(path, 0o600)?
+            }
+            assert(quarantine_tombstones(db, verified, root, staging, previous, ignore)? == operations)
+        }
+        if !directory { assert(!std.sys.Fs.exists(parent)?) }
+        let db = open_replica(db_path, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        if directory {
+            let child = std.path.join(saved, "late-edit")
+            std.sys.write_text(child, "keep")?
+            let refused = { quarantine_tombstones(db, verified, root, staging, previous, ignore)?; false } catch {
+                InstallError.Changed => true,
+                _ => ?,
+            }
+            assert(refused && std.sys.Fs.read_text(child)? == "keep")
+            std.sys.Fs.remove(child)?
+        }
+        assert(quarantine_tombstones(db, verified, root, staging, previous, ignore)? == operations)
+        assert(!std.sys.Fs.exists(path)?)
+        if !directory { assert(std.sys.Fs.read_text(saved)? == "abc") }
+        assert(std.sys.stat_ino(std.os.lstat(saved)?) == std.sys.stat_ino(stamp))
+        assert(read_head(db, .Applied)?.sequence == 0 && pending_applies(db)?.len() == operations.len())
+        let premature = { clean_committed_removal(db, operation, staging)?; false } catch {
+            ApplyError.Transition => true,
+            _ => ?,
+        }
+        assert(premature && std.sys.Fs.exists(saved)?)
+        let evict: Set<str> = Set.new()
+        finish_verified_apply(db, operations, root, verified, ignore, evict)?
+        assert(read_head(db, .Applied)? == head(SECOND, 2))
+        let edited = if directory { std.path.join(saved, "keep") } else { saved.clone() }
+        if directory { std.sys.write_text(edited, "xyz")? } else { overwrite_test_file(edited, "xyz")? }
+        let changed = { clean_committed_removal(db, operation, staging)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(changed && std.sys.Fs.read_text(edited)? == "xyz")
+        if directory { std.sys.Fs.remove(edited)? } else { overwrite_test_file(saved, "abc")? }
+        for id in operations { clean_committed_removal(db, id, staging)? }
+        clean_committed_removal(db, operation, staging)?
+        assert(!std.sys.Fs.exists(saved)?)
+}
+
+priv fn overwrite_test_file(path: str, bytes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+priv fn set_test_file_mode(path: str, mode: u32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.os.fchmod(file.borrow().raw_fd(), mode)?
+}

@@ -1,0 +1,113 @@
+namespace nanosync_replica
+
+@derive(std.Json)
+priv struct RemovalPlan {
+    pub format: str
+    pub entry_id: str
+    pub path: str
+    pub device: str
+    pub inode: str
+    @std.Json(omit_empty)
+    pub fingerprint: Option<str> = .None
+    @std.Json(omit_empty)
+    pub executable: Option<bool> = .None
+    pub source_device: str
+    pub source_inode: str
+    pub stage_device: str
+    pub stage_inode: str
+    @std.Json(omit_empty)
+    pub quarantined: Option<bool> = .None
+}
+
+// Run under the replica lock using the preflight inventory. Retain the quarantined entry until apply commits.
+pub fn quarantine_tombstoned_entry(database: nanosync_sqlite.Database, operation: str,
+    verified: nanosync_sync.RemoteManifest, root: str, staging: std.os.DirFd, old: InventoryEntry, identity: FileIdentity)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, old.id) else { fail ApplyError.Invalid }
+    let .Tombstone { deleted_kind } = verified.manifest.entries[index].data else { fail ApplyError.Invalid }
+    quarantine_apply_entry(database, operation, verified, root, staging, old, identity, deleted_kind == .Directory)?
+}
+
+priv fn quarantine_apply_entry(database: nanosync_sqlite.Database, operation: str,
+    verified: nanosync_sync.RemoteManifest, root: str, staging: std.os.DirFd, old: InventoryEntry, identity: FileIdentity, directory: bool)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    if old.evicted || old.id != identity.entry_id { fail ApplyError.Invalid }
+    if directory {
+        if old.kind != .Directory || old.fingerprint.is_some() || old.executable.is_some() { fail ApplyError.Invalid }
+    } else {
+        let .Some(fingerprint) = old.fingerprint else { fail ApplyError.Invalid }
+        if old.kind != .File || old.executable.is_none() || !nanosync_protocol.valid_hex256(fingerprint) { fail ApplyError.Invalid }
+    }
+    let .Some(sequence) = verified.sequence else { fail ApplyError.Invalid }
+    let head = nanosync_protocol.Head { sequence, revision_id: .Some(verified.manifest.revision_id.clone()) }
+    let leaf = std.path.file_name(old.path) catch { NotFound { .. } => fail ApplyError.Invalid }
+    if !nanosync_protocol.valid_uuid(operation) { fail ApplyError.Invalid }
+    let entry = decode_install_identity(identity.device, identity.inode)?
+    check_install_staging(staging, operation)?
+    let to = staging.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let plan = RemovalPlan {
+        format: if directory { "blood-remove-directory-v1" } else { "blood-remove-file-v1" },
+        entry_id: old.id.clone(), path: old.path.clone(), device: identity.device.clone(), inode: identity.inode.clone(),
+        fingerprint: old.fingerprint.clone(), executable: old.executable, source_device: "", source_inode: "",
+        stage_device: "${std.sys.stat_dev(to)}", stage_inode: "${std.sys.stat_ino(to)}",
+    }
+    if (read_apply(database, operation)?) is .Some(saved) {
+        let .Some(wire) = saved.plan else { fail ApplyError.Invalid }
+        let decoded = std.json.decode<RemovalPlan>(wire)?
+        if decoded.quarantined == .Some(true) {
+            verify_install_head(database, saved, verified)?
+            plan.source_device = decoded.source_device.clone()
+            plan.source_inode = decoded.source_inode.clone()
+            plan.quarantined = .Some(true)
+            if saved.state != .Running || std.json.encode(plan) != wire { fail ApplyError.Conflict }
+            let stamp = staging.fstatat(operation, std.os.AT_SYMLINK_NOFOLLOW)?
+            verify_movable_entry(staging, operation, stamp, entry, old.fingerprint, old.executable, directory)?
+            return
+        }
+    }
+    with_worktree_parent(root, old.path, { source =>
+        let from = source.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if same_install_directory(from, to) { fail InstallError.UnsafeStage }
+        let plan = plan.clone()
+        plan.source_device = "${std.sys.stat_dev(from)}"
+        plan.source_inode = "${std.sys.stat_ino(from)}"
+        let wire = std.json.encode(plan)
+        if (read_apply(database, operation)?).is_none() { prepare_apply(database, operation, head, .Some(wire.clone()))? }
+        let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+        if intent.plan != .Some(wire) { fail ApplyError.Conflict }
+        verify_install_head(database, intent, verified)?
+        if intent.state != .Running && (stat_directory_at(source, leaf)?).is_none() { fail ApplyError.Transition }
+        start_apply(database, operation)?
+        resume_entry_move(source, leaf, staging, operation, entry, old.fingerprint, old.executable, directory)?
+    })?
+    // Checkpoint only after the rename is durable and the source path has been revalidated.
+    let .Some(saved) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let .Some(wire) = saved.plan else { fail ApplyError.Invalid }
+    let confirmed = std.json.decode<RemovalPlan>(wire)?
+    confirmed.quarantined = .Some(true)
+    update_apply_plan(database, operation, std.json.encode(confirmed))?
+}
+
+// Under the replica lock, clean up only the original entry in the journaled private staging directory.
+pub fn clean_committed_removal(database: nanosync_sqlite.Database, operation: str, staging: std.os.DirFd)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    if intent.state != .Done { fail ApplyError.Transition }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<RemovalPlan>(wire)?
+    if std.json.encode(plan) != wire { fail ApplyError.Invalid }
+    let directory = plan.format == "blood-remove-directory-v1"
+    if directory {
+        if plan.fingerprint.is_some() || plan.executable.is_some() { fail ApplyError.Invalid }
+    } else if plan.format != "blood-remove-file-v1" || plan.fingerprint.is_none() || plan.executable.is_none() {
+        fail ApplyError.Invalid
+    }
+    let entry = decode_install_identity(plan.device, plan.inode)?
+    clean_apply_stage(staging, operation, plan.stage_device, plan.stage_inode, entry, plan.fingerprint, plan.executable, directory)?
+}

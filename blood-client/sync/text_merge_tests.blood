@@ -1,0 +1,18 @@
+namespace nanosync_sync
+
+test "three-way text merge matches baseline for distinct, adjacent and identical edits" {
+    provide { std.sys.Random.Live } {
+        assert(merge_text_lines(["a\r\n", "b\r\n", "c"], ["x\r\n", "b\r\n", "c"], ["a\r\n", "b\r\n", "y"])? == .Some("x\r\nb\r\ny"))
+        assert(merge_text_lines(["a\n", "b\n", "c\n"], ["x\n", "b\n", "c\n"], ["a\n", "y\n", "c\n"])?.is_none())
+        assert(merge_text_lines(["a\n", "b\n"], ["a\n", "x\n", "b\n"], ["a\n", "x\n", "b\n"])? == .Some("a\nx\nb\n"))
+        assert(merge_text_lines([], ["left"], ["right"])?.is_none())
+    }
+}
+
+test "three-way text merge keeps baseline tie-breaking on repeated lines" {
+    provide { std.sys.Random.Live } {
+        let base: Vec<str> = ["a\n", "b\n", "a\n", "b\n", "q\n"]
+        assert(merge_text_lines(base, ["a\n", "a\n", "b\n", "q\n"], ["a\n", "b\n", "a\n", "b\n", "z\n"])? == .Some("a\na\nb\nz\n"))
+        assert(merge_text_lines(["a\n", "b\n", "a\n", "b\n"], ["b\n", "a\n", "b\n"], ["a\n", "b\n", "a\n"])? == .Some("b\na\n"))
+    }
+}

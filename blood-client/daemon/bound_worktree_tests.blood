@@ -1,0 +1,36 @@
+namespace nanosync_daemon
+
+test "bound worktree checks its private marker before reading ignore controls" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-worktree")?
+        defer scratch.close_quiet()
+        let client = scratch.join("client")?
+        let root = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(client, 0o700)?
+        std.sys.Fs.create_dir_mode(root, 0o755)?
+        let id = "123e4567-e89b-42d3-a456-426614174001"
+        let other = "123e4567-e89b-42d3-a456-426614174002"
+        let binding = Binding { connection_id: id.clone(), root: root.clone(), server_id: other.clone(), vault_id: other.clone(), device_id: other.clone() }
+        let missing: Option<str> = try read_bound_ignore_rules(client, binding)
+        assert(missing.is_none())
+        let path = std.path.join(root, ".nanosync")
+        {
+            let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+            defer std.os.close_quiet(move file)
+            std.sys.Fs.write_all(file, "{\"version\":1,\"connectionId\":\"$id\"}\n")?
+        }
+        assert(read_bound_ignore_rules(client, binding)? == "")
+        let wrong = binding.clone()
+        wrong.connection_id = other.clone()
+        let mismatched: Option<str> = try read_bound_ignore_rules(client, wrong)
+        assert(mismatched.is_none())
+        let ignore = std.path.join(root, ".nanosyncignore")
+        std.sys.write_text(ignore, "cache/\n*.tmp\n")?
+        assert(read_bound_ignore_rules(client, binding)? == "cache/\n*.tmp\n")
+        let outside = scratch.join("outside")?
+        std.sys.Fs.rename(ignore, outside)?
+        std.sys.Fs.symlink(outside, ignore)?
+        let rejected: Option<str> = try read_bound_ignore_rules(client, binding)
+        assert(rejected.is_none() && std.sys.Fs.read_text(outside)? == "cache/\n*.tmp\n")
+    }
+}

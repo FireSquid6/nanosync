@@ -1,0 +1,124 @@
+namespace nanosync_replica
+
+priv const MAX_APPLY_PLAN: u64 = 8_000_000
+
+@derive(Copy, Eq)
+pub enum ApplyState { Pending, Running, Blocked, Done }
+
+pub struct ApplyIntent {
+    pub id: str
+    pub head: nanosync_protocol.Head
+    pub state: ApplyState
+    pub plan: Option<str>
+}
+
+@derive(Copy)
+pub enum ApplyError { Invalid, Missing, Conflict, Transition, UnsupportedLayout }
+
+pub fn prepare_apply(database: nanosync_sqlite.Database, id: str, head: nanosync_protocol.Head, plan: Option<str> = .None)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    if !nanosync_protocol.valid_uuid(id) || head.revision_id.is_none() { fail .Invalid }
+    validate_head(head)?
+    validate_plan(plan)?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    if read_head(database, .Accepted)? != head { fail .Conflict }
+    if (read_apply(database, id)?) is .Some(existing) {
+        if existing.head != head || existing.plan != plan { fail .Conflict }
+    } else {
+        insert_apply_intent(database, id, head, plan)?
+    }
+    database.exec("COMMIT")?
+}
+
+priv fn insert_apply_intent(database: nanosync_sqlite.Database, id: str, head: nanosync_protocol.Head, plan: Option<str>)
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let write = database.prepare("INSERT INTO operations VALUES(?,'apply',NULL,'pending',?)")?
+    defer write.finish() ?? ()
+    write.bind_text(1, id)?
+    write.bind_text(2, apply_detail(head, plan)?)?
+    if write.next()? { fail .Invalid }
+}
+
+pub fn read_apply(database: nanosync_sqlite.Database, id: str) -> Option<ApplyIntent>
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    if !nanosync_protocol.valid_uuid(id) { fail .Invalid }
+    let row = database.prepare("SELECT state,detail FROM operations WHERE id=? AND kind='apply'")?
+    defer row.finish() ?? ()
+    row.bind_text(1, id)?
+    if !row.next()? { return .None }
+    .Some(decode_apply(id, row.text(0, 16)?, row.text(1, MAX_APPLY_PLAN * 6 + 256)?)?)
+}
+
+pub fn pending_applies(database: nanosync_sqlite.Database) -> Vec<ApplyIntent>
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    let row = database.prepare("SELECT id,state,detail FROM operations WHERE kind='apply' AND state<>'done' ORDER BY id")?
+    defer row.finish() ?? ()
+    let intents: Vec<ApplyIntent> = []
+    while row.next()? {
+        intents.push(decode_apply(row.text(0, 36)?, row.text(1, 16)?, row.text(2, MAX_APPLY_PLAN * 6 + 256)?)?)
+    }
+    intents
+}
+
+pub fn start_apply(database: nanosync_sqlite.Database, id: str)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let .Some(intent) = read_apply(database, id)? else { fail .Missing }
+    if intent.state != .Pending && intent.state != .Running { fail .Transition }
+    set_apply_value(database, "UPDATE operations SET state='running' WHERE id=?1 AND kind='apply'", id, .None)?
+    database.exec("COMMIT")?
+}
+
+pub fn update_apply_plan(database: nanosync_sqlite.Database, id: str, plan: str)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    let next: Option<str> = .Some(plan.clone())
+    validate_plan(next)?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let .Some(intent) = read_apply(database, id)? else { fail .Missing }
+    if intent.state != .Pending && intent.state != .Running { fail .Transition }
+    let detail = apply_detail(intent.head, next)?
+    set_apply_value(database, "UPDATE operations SET detail=?2 WHERE id=?1 AND kind='apply'", id, .Some(move detail))?
+    database.exec("COMMIT")?
+}
+
+priv fn set_apply_value(database: nanosync_sqlite.Database, sql: str, id: str, value: Option<str>)
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare(sql)?
+    defer row.finish() ?? ()
+    row.bind_text(1, id)?
+    if value is .Some(text) { row.bind_text(2, text)? }
+    if row.next()? { fail .Invalid }
+}
+
+priv fn decode_apply(id: str, state: str, detail: str) -> ApplyIntent fails { ApplyError, JournalError, std.json.Bad } {
+    if !nanosync_protocol.valid_uuid(id) { fail .Invalid }
+    let root = std.json.Cursor.new(detail)
+    let revision_id = root.field("revision")?.as_str()?
+    let sequence = root.field("sequence")?.as_u64()?
+    let head = nanosync_protocol.Head { revision_id: .Some(move revision_id), sequence }
+    validate_head(head)?
+    let plan = root.opt_str("plan")?
+    validate_plan(plan)?
+    if apply_detail(head, plan)? != detail { fail .Invalid }
+    let current: ApplyState = match state {
+        "pending" => .Pending,
+        "running" => .Running,
+        "blocked" => .Blocked,
+        "done" => .Done,
+        _ => fail .Invalid,
+    }
+    ApplyIntent { id: id.clone(), head: move head, state: current, plan: move plan }
+}
+
+priv fn validate_plan(plan: Option<str>) fails { ApplyError } {
+    if plan is .Some(text) && (text.is_empty() || text.len() > MAX_APPLY_PLAN) { fail .Invalid }
+}
+
+priv fn apply_detail(head: nanosync_protocol.Head, plan: Option<str>) -> str fails { ApplyError } {
+    let .Some(revision) = head.revision_id else { fail .Invalid }
+    let prefix = "{\"revision\":${std.json.encode(revision)},\"sequence\":${head.sequence}"
+    if plan is .Some(value) { "$prefix,\"plan\":${std.json.encode(value)}}" } else { "$prefix}" }
+}

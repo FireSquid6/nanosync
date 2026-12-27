@@ -1,0 +1,53 @@
+namespace nanosync_daemon
+
+priv layer ScheduleStore.Uncertain: ScheduleStore {
+    fn save(text: str) fails { Error } { fail .PersistenceUncertain }
+}
+
+test "scheduler reloads its committed pause and success from the legacy file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-persist")?
+        defer scratch.close_quiet()
+        let root = scratch.join("daemon")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let scheduler = Scheduler.new(load_schedule_file(root)?, 100, true)?
+        provide { ScheduleStore.File(root) } {
+            scheduler.add("point", true, 100)?
+            let _ = scheduler.take_actions()
+            scheduler.run_done("point", 1, result(1), 100)?
+            scheduler.pause("point")?
+        }
+        let restarted = Scheduler.new(load_schedule_file(root)?, 100, true)?
+        provide { ScheduleStore.File(root) } { restarted.add("point", true, 200)? }
+        let status = restarted.status("point")?
+        assert(status.paused && status.last_success == .Some(100) && restarted.take_actions().is_empty())
+    }
+}
+
+test "indeterminate schedule writes cannot resolve full sync or restore removed points" {
+    let scheduler = fixture(true, true)?
+    let _ = scheduler.take_actions()
+    provide { ScheduleStore.Uncertain } {
+        let uncertain = { scheduler.run_done("point", 1, result(1), 100)?; false } catch {
+            Error.PersistenceUncertain => true,
+            _ => ?,
+        }
+        assert(uncertain && scheduler.take_actions().is_empty())
+        assert(scheduler.status("point")?.last_success.is_none())
+    }
+    let removable = fixture(false, true)?
+    removable.begin_remove(["point"])?
+    let _ = removable.take_actions()
+    provide { ScheduleStore.Uncertain } {
+        let uncertain = { removable.remove_done(true)?; false } catch {
+            Error.PersistenceUncertain => true,
+            _ => ?,
+        }
+        assert(uncertain)
+    }
+    let unavailable = { removable.sync_now("point", 200)?; false } catch {
+        Error.Removing => true,
+        _ => ?,
+    }
+    assert(unavailable)
+}

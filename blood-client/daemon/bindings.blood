@@ -1,0 +1,70 @@
+namespace nanosync_daemon
+
+pub struct Binding {
+    pub connection_id: str
+    pub root: str
+    pub server_id: str
+    pub vault_id: str
+    pub device_id: str
+}
+
+// List saved bindings without resolving their worktrees: missing roots remain visible for recovery.
+pub fn read_bindings(client: str) -> Vec<Binding>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let parent = open_schedule_directory(client)?
+    defer parent.close() ?? ()
+    let dir = parent.open_dir_at_nofollow("connections") catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return [],
+        _ => ?,
+    }
+    defer dir.close() ?? ()
+    let path = std.path.join(client, "connections")
+    let stamp = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_schedule_directory(path, stamp)?
+    let raw = dir.borrow_dir().raw_fd()
+    let listing = std.sys.Fs.list_lossless("/proc/self/fd/$raw")?
+    if !listing.invalid.is_empty() { fail .Invalid }
+    let entries = listing.entries
+    entries.sort_unstable_by { a, b => if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } }
+    let result: Vec<Binding> = []
+    for entry in entries {
+        let name = entry.name
+        if name.len() != 41 || !name.ends_with(".json") || !name.is_char_boundary(36) { fail .Invalid }
+        let id = name[0..36].clone()
+        if !nanosync_protocol.valid_uuid(id) { fail .Invalid }
+        let .Some(text) = read_private_state(dir, name, 2048)? else { fail ScheduleFileError.Unsafe }
+        result.push(decode_binding(text, id)?)
+    }
+    if !same_schedule_stamp(stamp, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
+    check_schedule_directory(path, stamp)?
+    result
+}
+
+// The caller holds daemon ownership, and must dispatch any work queued for previously enabled bindings.
+pub fn load_bound_scheduler(client: str, poll_ms: u64, now: u64) -> Scheduler
+    needs { ScheduleStore, std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bindings = read_bindings(client)?
+    let scheduler = Scheduler.new(load_schedule_file(client)?, poll_ms, true)?
+    for binding in bindings { scheduler.add(binding.connection_id, false, now)? }
+    scheduler
+}
+
+priv fn decode_binding(text: str, id: str) -> Binding fails { Error, std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) {
+        if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !fields.at_end() || seen.len() != 6 { fail .Invalid }
+    let value = std.json.Cursor.new(text)
+    if value.field("version")?.as_f64()? != 1.0 || value.field("connectionId")?.as_str()? != id { fail .Invalid }
+    let root = value.field("root")?.as_str()?
+    let server = value.field("serverId")?.as_str()?
+    let vault = value.field("vaultId")?.as_str()?
+    let device = value.field("deviceId")?.as_str()?
+    if !root.starts_with("/") || root.contains("\0") || std.path.normalize(root) != root ||
+        !nanosync_protocol.valid_uuid(server) || !nanosync_protocol.valid_uuid(vault) || !nanosync_protocol.valid_uuid(device) { fail .Invalid }
+    Binding { connection_id: id.clone(), root: move root, server_id: move server, vault_id: move vault, device_id: move device }
+}

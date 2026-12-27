@@ -1,0 +1,59 @@
+namespace nanosync_replica
+
+priv const SNAPSHOT_HASH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn file_entry(id: str, path: str) -> InventoryEntry {
+    InventoryEntry { id: id.clone(), path: path.clone(), kind: .File, fingerprint: .Some(SNAPSHOT_HASH) }
+}
+
+test "apply commits a path swap, file identities, suppression and applied head in one transaction" {
+    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        db.exec("PRAGMA foreign_keys=ON")?
+        migrate(db)?
+        record_scan(db, [file_entry(FIRST, "one"), file_entry(SECOND, "two")], [])?
+        let applied = head(FIRST, 1)
+        record_head(db, .Accepted, applied)?
+        prepare_apply(db, DEVICE, applied)?
+        start_apply(db, DEVICE)?
+        let entries: Vec<InventoryEntry> = [file_entry(FIRST, "two"), file_entry(SECOND, "one")]
+        let invalid: Option<()> = try finish_apply(db, [DEVICE], applied, entries, [FileIdentity { entry_id: VAULT, device: "1", inode: "2" }])
+        assert(invalid.is_none())
+        assert(read_head(db, .Applied)?.sequence == 0)
+        assert(path_for(db, FIRST)? == "one")
+        assert(pending_applies(db)?.len() == 1)
+        finish_apply(db, [DEVICE], applied, entries, [FileIdentity { entry_id: SECOND, device: "1", inode: "2" }])?
+        assert(path_for(db, FIRST)? == "two" && path_for(db, SECOND)? == "one")
+        assert(read_head(db, .Applied)? == applied && pending_applies(db)?.is_empty())
+        let inventory = read_inventory(db)?
+        assert(inventory.entries.len() == 2 && inventory.entries[0].id == SECOND && inventory.entries[0].path == "one")
+        assert(inventory.entries[0].fingerprint == .Some(SNAPSHOT_HASH) && inventory.entries[0].executable.is_none())
+        assert(inventory.identities.len() == 1 && inventory.identities[0].entry_id == SECOND && inventory.identities[0].inode == "2")
+        let rows = db.prepare("SELECT path,fingerprint,operation_id FROM suppression ORDER BY path")?
+        defer rows.finish() ?? ()
+        assert(rows.next()? && rows.text(0, 16)? == "one" && rows.text(1, 64)? == SNAPSHOT_HASH && rows.text(2, 36)? == DEVICE)
+        assert(rows.next()? && rows.text(0, 16)? == "two" && !rows.next()?)
+    }
+}
+
+test "inventory rejects unsafe stored paths before apply planning" {
+    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        record_scan(db, [file_entry(FIRST, "file")], [])?
+        db.exec("UPDATE entries SET path='../outside'")?
+        let invalid: Option<Inventory> = try read_inventory(db)
+        assert(invalid.is_none())
+    }
+}
+
+priv fn path_for(db: nanosync_sqlite.Database, id: str) -> str
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = db.prepare("SELECT path FROM entries WHERE id=?")?
+    defer row.finish() ?? ()
+    row.bind_text(1, id)?
+    assert(row.next()?)
+    row.text(0, 4096)?
+}

@@ -1,0 +1,85 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub enum HeadKind { Observed, Accepted, Applied }
+
+@derive(Copy)
+pub enum JournalError { Identity, Head, RollbackOrFork, HeadOrder }
+
+pub fn bind_identity(database: nanosync_sqlite.Database, vault: str, device: str)
+    needs { nanosync_sqlite.Native } fails { JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    if !nanosync_protocol.valid_uuid(vault) || !nanosync_protocol.valid_uuid(device) { fail .Identity }
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    if !identity_exists(database, vault, device)? {
+        let insert = database.prepare("INSERT INTO identity VALUES(1,?,?)")?
+        defer insert.finish() ?? ()
+        insert.bind_text(1, vault)?
+        insert.bind_text(2, device)?
+        if insert.next()? { fail .Identity }
+    }
+    database.exec("COMMIT")?
+}
+
+priv fn identity_exists(database: nanosync_sqlite.Database, vault: str, device: str) -> bool
+    needs { nanosync_sqlite.Native } fails { JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("SELECT vault,device FROM identity WHERE singleton=1")?
+    defer row.finish() ?? ()
+    if !row.next()? { return false }
+    if row.text(0, 36)? != vault || row.text(1, 36)? != device { fail .Identity }
+    true
+}
+
+pub fn read_head(database: nanosync_sqlite.Database, kind: HeadKind) -> nanosync_protocol.Head
+    needs { nanosync_sqlite.Native } fails { JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("SELECT revision,sequence FROM heads WHERE kind=?")?
+    defer row.finish() ?? ()
+    row.bind_text(1, kind_text(kind))?
+    if !row.next()? { return nanosync_protocol.Head { revision_id: .None, sequence: 0 } }
+    let number = row.integer(1)?
+    if number < 0 { fail .Head }
+    let revision_id: Option<str> = if row.is_null(0)? { .None } else { .Some(row.text(0, 36)?) }
+    let head = nanosync_protocol.Head { revision_id: move revision_id, sequence: number.to_u64() }
+    validate_head(head)?
+    head
+}
+
+pub fn record_head(database: nanosync_sqlite.Database, kind: HeadKind, head: nanosync_protocol.Head)
+    needs { nanosync_sqlite.Native } fails { JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    validate_head(head)?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let previous = read_head(database, kind)?
+    if precedes(head, previous) { fail .RollbackOrFork }
+    let wrong_order = match kind {
+        .Observed => precedes(head, read_head(database, .Accepted)?),
+        .Accepted => precedes(head, read_head(database, .Applied)?),
+        .Applied => precedes(read_head(database, .Accepted)?, head),
+    }
+    if wrong_order { fail .HeadOrder }
+    if head.sequence > previous.sequence { upsert_head(database, kind, head)? }
+    database.exec("COMMIT")?
+}
+
+priv fn upsert_head(database: nanosync_sqlite.Database, kind: HeadKind, head: nanosync_protocol.Head)
+    needs { nanosync_sqlite.Native } fails { JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    let insert = database.prepare("INSERT INTO heads VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET revision=excluded.revision,sequence=excluded.sequence")?
+    defer insert.finish() ?? ()
+    insert.bind_text(1, kind_text(kind))?
+    if head.revision_id is .Some(id) { insert.bind_text(2, id)? } else { insert.bind_null(2)? }
+    insert.bind_int(3, head.sequence.to_i64())?
+    if insert.next()? { fail .Head }
+}
+
+priv fn validate_head(head: nanosync_protocol.Head) fails { JournalError } {
+    if head.sequence > 9_007_199_254_740_991 || (head.sequence == 0) != head.revision_id.is_none() { fail .Head }
+    if head.revision_id is .Some(id) && !nanosync_protocol.valid_uuid(id) { fail .Head }
+}
+
+priv fn precedes(head: nanosync_protocol.Head, anchor: nanosync_protocol.Head) -> bool {
+    head.sequence < anchor.sequence || (head.sequence == anchor.sequence && head.revision_id != anchor.revision_id)
+}
+
+priv fn kind_text(kind: HeadKind) -> str {
+    match kind { .Observed => "observed", .Accepted => "accepted", .Applied => "applied" }
+}

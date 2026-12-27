@@ -1,0 +1,23 @@
+namespace nanosync_http
+
+priv const FIXTURE_TOKEN: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+priv const FIXTURE_VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+
+test "native transport rejects non-HTTP URLs, URL credentials and unsafe headers before transfer" {
+    provide { Native } {
+        assert(rejected("file:///etc/passwd", "", "")?)
+        assert(rejected("http://user:pass@localhost/v1/head", FIXTURE_TOKEN, FIXTURE_VAULT)?)
+        assert(rejected("http://localhost/v1/head?query=forbidden", "", "")?)
+        assert(rejected("http://localhost/v1/head#forbidden", "", "")?)
+        assert(rejected("http://localhost/v1/head", "bad\r\nheader", "")?)
+        assert(rejected("http://localhost/v1/head", "", FIXTURE_VAULT)?)
+    }
+}
+
+priv fn rejected(url: str, token: str, vault: str) -> bool needs { Native } fails { HttpError, std.Malformed } {
+    get(url, token, vault, 2048) catch {
+        HttpError.Input => return true,
+        _ => ?,
+    }
+    false
+}

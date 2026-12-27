@@ -1,0 +1,75 @@
+namespace nanosync_replica
+
+priv fn mark_local_deletions(mut manifest: nanosync_sync.Manifest, paths: Vec<str>, previous: Inventory,
+    missing: Vec<u64>, snapshot: Vec<ScannedPath>, expected_paths: std.SecureMap<str, u64>)
+    needs { std.sys.Random } fails { ApplyError, std.sys.IoError } {
+    if missing.is_empty() { return }
+    let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..previous.identities.len() { identities.insert(previous.identities[index].entry_id.clone(), index) }
+    let scanned: Set<str> = Set.new()
+    for entry in snapshot {
+        let _ = scanned.insert("${std.sys.stat_dev(entry.stamp)}:${std.sys.stat_ino(entry.stamp)}")
+        if entry.kind != .Directory { continue }
+        let .Some(slot) = expected_paths.get_cloned(entry.path) else { continue }
+        let .Some(index) = identities.get_cloned(manifest.entries[slot].id) else { fail ApplyError.UnsupportedLayout }
+        let expected = previous.identities[index]
+        if !install_identity_matches(entry.stamp, expected.device, expected.inode) { fail ApplyError.Conflict }
+    }
+    for index in missing {
+        let old = manifest.entries[index]
+        let .Some(offset) = identities.get_cloned(old.id) else { fail ApplyError.UnsupportedLayout }
+        let expected = previous.identities[offset]
+        if scanned.contains("${expected.device}:${expected.inode}") || paths[index].is_empty() {
+            fail ApplyError.UnsupportedLayout
+        }
+        let kind: nanosync_sync.FileKind = if old.data is .Directory { .Directory } else { .File }
+        manifest.entries[index].data = .Tombstone { deleted_kind: kind }
+        manifest.entries[index].conflict = .None
+    }
+}
+
+// Tombstones retain their IDs, but only live directories can parent manifest entries.
+priv fn archive_local_tombstones(mut entries: Vec<nanosync_sync.Entry>)
+    needs { nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sync.ManifestError } {
+    let occupied: Set<str> = Set.new()
+    for entry in entries {
+        if entry.data is .Tombstone { .. } { continue }
+        let .Some(parent) = entry.parent_id else { continue }
+        let .Some(index) = nanosync_sync.entry_index(entries, parent) else { fail nanosync_sync.ManifestError.Parent }
+        if !(entries[index].data is .Directory) { fail ApplyError.UnsupportedLayout }
+        let .Some(key) = nanosync_sync.unicode_name_key(entry.name) else { fail nanosync_sync.ManifestError.Name }
+        if !occupied.insert("$parent/$key") { fail nanosync_sync.ManifestError.DuplicateName }
+    }
+    for index in 0..entries.len() {
+        let entry = entries[index].clone()
+        if !(entry.data is .Tombstone { .. }) { continue }
+        let .Some(original_parent) = entry.parent_id else { fail nanosync_sync.ManifestError.Parent }
+        let parent = original_parent.clone()
+        while true {
+            let .Some(ancestor) = nanosync_sync.entry_index(entries, parent) else { fail nanosync_sync.ManifestError.Parent }
+            if entries[ancestor].data is .Directory { break }
+            let .Some(next) = entries[ancestor].parent_id else { fail nanosync_sync.ManifestError.Parent }
+            parent = next.clone()
+        }
+        let .Some(key) = nanosync_sync.unicode_name_key(entry.name) else { fail nanosync_sync.ManifestError.Name }
+        if parent == original_parent && occupied.insert("$parent/$key") { continue }
+        let name = archived_tombstone_name(entry, parent, mut occupied)?
+        entries[index].parent_id = .Some(move parent)
+        entries[index].name = move name
+    }
+}
+
+priv fn archived_tombstone_name(entry: nanosync_sync.Entry, parent: str, mut occupied: Set<str>) -> str
+    needs { nanosync_sync.UnicodeNames } fails { nanosync_sync.ManifestError } {
+    for attempt in 0..32 {
+        let number = if attempt == 0 { "" } else { "-$attempt" }
+        let suffix = " (deleted ${entry.id}$number)"
+        let end = entry.name.floor_char_boundary(std.num.min(entry.name.len(), 255 - suffix.len()))
+        let stem_end = end
+        while stem_end > 0 && (entry.name.byte(stem_end - 1) == '.' || entry.name.byte(stem_end - 1) == ' ') { stem_end -= 1 }
+        let stem = if stem_end == 0 { "entry" } else { entry.name[0..stem_end].clone() }
+        let name = "$stem$suffix"
+        if nanosync_sync.unicode_name_key(name) is .Some(key) && occupied.insert("$parent/$key") { return name }
+    }
+    fail .DuplicateName
+}

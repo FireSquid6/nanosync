@@ -1,0 +1,60 @@
+namespace nanosync_replica
+
+pub struct ReconciliationMerge {
+    pub tree: nanosync_sync.TreeMerge
+    pub chunks: Vec<nanosync_sync.EncryptedObject>
+}
+
+// Plan the merge without publishing. The caller must still validate the live local tree.
+pub fn merge_reconciliation(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    inputs: ReconciliationInputs, master: [u8], revision_id: str, device: str) -> ReconciliationMerge
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_sync.TreeMergeError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        nanosync_sync.ConflictAllocationError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
+        std.sys.IoError, std.os.Errno, std.Malformed, nanosync_protocol.FrameError } {
+    let budget = nanosync_sync.TextMergeBudget.start()
+    let chunks: Vec<nanosync_sync.EncryptedObject> = []
+    let emitted: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let output = nanosync_sync.MergeRevision { id: revision_id.clone(), device: device.clone(),
+        local_time: inputs.local.revision.created_at.clone(), remote_time: inputs.remote.revision.created_at.clone() }
+    if inputs.base.sequence == .Some(1) && inputs.base.manifest.parents.is_empty() && inputs.base.manifest.entries.len() == 1 {
+        let tree = nanosync_sync.merge_initial_import_trees(inputs.base.manifest, inputs.local.manifest,
+            inputs.remote.manifest, inputs.remote_path, inputs.remote.sequence, output)?
+        return ReconciliationMerge { tree: move tree, chunks: [] }
+    }
+    let tree = nanosync_sync.merge_direct_trees(inputs.base.manifest, inputs.local.manifest, inputs.remote.manifest, output,
+        { base, local, incoming =>
+            if !budget.allow(base.data, local.data, incoming.data) { return .None }
+            let .Some(before) = merge_input_by_id(database, cache, remote, inputs.base, base.id, master)? else { return .None }
+            let .Some(left) = merge_input_by_id(database, cache, remote, inputs.local, local.id, master)? else { return .None }
+            let .Some(right) = merge_input_by_id(database, cache, remote, inputs.remote, incoming.id, master)? else { return .None }
+            let .Some(text) = nanosync_sync.merge_text_lines(before, left, right)? else { return .None }
+            let .File { executable, .. } = incoming.data else { fail nanosync_sync.ManifestError.FileContent }
+            let parts: Vec<nanosync_sync.Chunk> = []
+            if !text.is_empty() {
+                let encrypted = nanosync_sync.encrypt_chunk(text, master, remote.vault_id)?
+                let id = encrypted.reference.object_id
+                parts.push(nanosync_sync.Chunk { object_id: id.clone(), length: text.len() })
+                if emitted.get_cloned(id).is_none() {
+                    emitted.insert(id.clone(), true)
+                    chunks.push(move encrypted)
+                }
+            }
+            .Some(nanosync_sync.EntryData.File { size: text.len(), executable, chunks: move parts,
+                sha256: std.enc.hex_str(nanosync_sync.sha256(text)?) })
+        })?
+    ReconciliationMerge { tree: move tree, chunks: move chunks }
+}
+
+priv fn merge_input_by_id(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, id: str, master: [u8]) -> Option<Vec<str>>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.sys.IoError,
+        std.os.Errno, std.Malformed, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, id) else { fail nanosync_sync.ManifestError.References }
+    read_text_merge_input(database, cache, remote, verified, index, master)?
+}

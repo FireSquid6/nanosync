@@ -1,0 +1,108 @@
+namespace nanosync_protocol
+
+priv const VAULT: str = "123e4567-e89b-12d3-a456-426614174000"
+priv const REVISION: str = "123e4567-e89b-12d3-a456-426614174001"
+priv const PARENT: str = "123e4567-e89b-12d3-a456-426614174002"
+priv const DEVICE: str = "123e4567-e89b-12d3-a456-426614174003"
+priv const MANIFEST: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const CHUNK: str = "0000000000000000000000000000000000000000000000000000000000000000"
+priv const CHECKSUM: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const MAC: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn reference(kind: str, id: str, length: u64) -> str {
+    "{\"objectId\":\"$id\",\"objectType\":\"$kind\",\"ciphertextChecksum\":\"$CHECKSUM\",\"ciphertextLength\":$length,\"objectFormatVersion\":1}"
+}
+
+priv fn revision(parents: str, references: str) -> str {
+    "{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"$VAULT\",\"revisionId\":\"$REVISION\",\"parents\":$parents,\"creatingDeviceId\":\"$DEVICE\",\"createdAt\":\"2026-09-28T12:34:56.000Z\",\"encryptedManifestObjectId\":\"$MANIFEST\",\"referenceSetMac\":\"$MAC\",\"references\":$references}"
+}
+
+test "revision and advance request decode the legacy v1 fixture" {
+    let refs = "[${reference("chunk", CHUNK, 117)},${reference("manifest", MANIFEST, 199)}]"
+    let wire = revision("[\"$PARENT\"]", refs)
+    let parsed = parse_revision(wire)?
+    assert(parsed.vault_id == VAULT && parsed.revision_id == REVISION)
+    assert(parsed.parents == [PARENT] && parsed.creating_device_id == DEVICE)
+    assert(parsed.references.len() == 2 && parsed.references[0].ciphertext_length == 117)
+    assert(parsed.references[1].kind == .Manifest && parsed.manifest_id == MANIFEST)
+    assert(parsed.reference_set_mac == MAC)
+    let advance = "{\"protocolVersion\":1,\"expectedRevisionId\":\"$PARENT\",\"vaultId\":\"$VAULT\",\"idempotencyKey\":\"one\",\"proposedRevision\":$wire}"
+    let request = parse_advance_request(advance)?
+    assert(request.expected_revision_id == .Some(PARENT) && request.proposed_revision.revision_id == REVISION)
+    let without_head = advance.replace("\"expectedRevisionId\":\"$PARENT\"", "\"expectedRevisionId\":null")
+    assert(parse_advance_request(without_head)?.expected_revision_id.is_none())
+    assert((try parse_advance_request(advance.replace("\"vaultId\":\"$VAULT\",\"idempotencyKey\"", "\"vaultId\":\"$DEVICE\",\"idempotencyKey\""))).is_err())
+    assert((try parse_advance_request(advance.replace("\"one\"", "\"no spaces\""))).is_err())
+}
+
+test "canonical revision and request identity match the TypeScript wire bytes" {
+    let refs = "[${reference("chunk", CHUNK, 117)},${reference("manifest", MANIFEST, 199)}]"
+    let parents = "[\"$PARENT\"]"
+    let wire = revision(parents, refs)
+    let expected = "{\"createdAt\":\"2026-09-28T12:34:56.000Z\",\"creatingDeviceId\":\"$DEVICE\",\"encryptedManifestObjectId\":\"$MANIFEST\",\"parents\":$parents,\"protocolVersion\":1,\"referenceSetMac\":\"$MAC\",\"references\":[{\"ciphertextChecksum\":\"$CHECKSUM\",\"ciphertextLength\":117,\"objectFormatVersion\":1,\"objectId\":\"$CHUNK\",\"objectType\":\"chunk\"},{\"ciphertextChecksum\":\"$CHECKSUM\",\"ciphertextLength\":199,\"objectFormatVersion\":1,\"objectId\":\"$MANIFEST\",\"objectType\":\"manifest\"}],\"revisionFormatVersion\":1,\"revisionId\":\"$REVISION\",\"vaultId\":\"$VAULT\"}"
+    assert(canonical_revision(wire)? == expected)
+    assert(canonical_revision(" \n${wire.replace(":117", ":1.17e2")}\n")? == expected)
+    let genesis = revision("[]", refs)
+    assert(canonical_persisted_revision(genesis)? == expected.replace(parents, "[]"))
+    assert((try canonical_revision(genesis)).is_err())
+    let request = "{\"protocolVersion\":1,\"expectedRevisionId\":null,\"vaultId\":\"$VAULT\",\"idempotencyKey\":\"one\",\"proposedRevision\":$wire}"
+    let identity = "{\"expectedRevisionId\":null,\"proposedRevision\":$expected,\"protocolVersion\":1,\"vaultId\":\"$VAULT\"}"
+    assert(canonical_advance_identity(request)? == identity)
+    assert(canonical_advance_identity(request.replace("\"one\"", "\"two\""))? == identity)
+}
+
+test "head response ties status to the revision ID and sequence" {
+    let wire = "{\"protocolVersion\":1,\"status\":\"head\",\"revisionId\":\"$REVISION\",\"sequence\":17}"
+    let head = parse_head(wire)?
+    assert(head.revision_id == .Some(REVISION) && head.sequence == 17)
+    let empty = "{\"protocolVersion\":1,\"status\":\"initializedWithoutHead\",\"revisionId\":null,\"sequence\":0}"
+    assert(parse_head(empty)?.revision_id.is_none())
+    assert((try parse_head(wire.replace(":17", ":0"))).is_err())
+    assert((try parse_head(wire.replace(":17", ":9007199254740992"))).is_err())
+    assert((try parse_head(wire.replace("\"$REVISION\"", "null"))).is_err())
+    assert((try parse_head(empty.replace(":0", ":17"))).is_err())
+    assert((try parse_head(wire.replace("sequence", "status"))).is_err())
+}
+
+test "advance results keep their exact status schemas and bounds" {
+    let accepted = "{\"status\":\"accepted\",\"revisionId\":\"$REVISION\",\"sequence\":17}"
+    let result = parse_advance_result(accepted.replace("accepted", "alreadyAccepted"))?
+    let .Accepted { already_accepted, revision_id, sequence } = result else { assert(false); return }
+    assert(already_accepted && revision_id == REVISION && sequence == 17)
+    let stale = parse_advance_result("{\"status\":\"staleHead\",\"currentRevisionId\":null}")?
+    assert(stale is .StaleHead { current_revision_id: .None })
+    let missing = "{\"status\":\"missingObjects\",\"objectIds\":[\"$CHUNK\",\"$MANIFEST\"]}"
+    assert(parse_advance_result(missing)? is .MissingObjects { .. })
+    assert((try parse_advance_result(missing.replace("$CHUNK", "$MANIFEST"))).is_err())
+    let invalid = "{\"status\":\"invalidRevision\",\"reasonCode\":\"INVALID_REVISION\"}"
+    assert(parse_advance_result(invalid)? is .InvalidRevision { .. })
+    assert((try parse_advance_result(invalid.replace("INVALID_REVISION", "not valid"))).is_err())
+    assert((try parse_advance_result(accepted.replace(":17", ":0"))).is_err())
+    assert((try parse_advance_result(accepted.replace("sequence", "status"))).is_err())
+}
+
+test "revision rejects invalid graph, references, dates and closed-schema violations" {
+    let manifest = reference("manifest", MANIFEST, 199)
+    let chunk = reference("chunk", CHUNK, 117)
+    let parents = "[\"$PARENT\"]"
+    let refs = "[$chunk,$manifest]"
+    let wire = revision(parents, refs)
+    assert((try parse_revision(revision("[]", refs))).is_err())
+    assert(parse_persisted_revision(revision("[]", refs))?.parents.is_empty())
+    assert((try parse_revision(revision("[\"$REVISION\"]", refs))).is_err())
+    assert((try parse_revision(revision("[\"$PARENT\",\"$PARENT\"]", refs))).is_err())
+    assert((try parse_revision(revision(parents, "[$manifest,$chunk]"))).is_err())
+    assert((try parse_revision(revision(parents, "[$chunk,$chunk,$manifest]"))).is_err())
+    assert((try parse_revision(revision(parents, "[$chunk]"))).is_err())
+    assert((try parse_revision(wire.replace("199", "108"))).is_err())
+    assert((try parse_revision(wire.replace("117", "4194401"))).is_err())
+    assert((try parse_revision(wire.replace("199", "109.25"))).is_err())
+    assert((try parse_revision(wire.replace("ciphertextChecksum", "objectFormatVersion"))).is_err())
+    assert((try parse_revision(wire.replace("createdAt", "unknown"))).is_err())
+    assert((try parse_revision(wire.replace("2026-09-28", "2026-02-29"))).is_err())
+    assert((try parse_revision(wire.replace("12:34:56", "24:00:00"))).is_err())
+    assert((try parse_revision(wire.replace("12:34:56", "12:34:60"))).is_err())
+    assert(parse_revision(wire.replace("2026-09-28", "9999-12-31"))?.created_at.starts_with("9999"))
+    assert(parse_revision(wire.replace("2026-09-28", "0000-02-29"))?.created_at.starts_with("0000"))
+    assert((try parse_revision("$wire null")).is_err())
+}

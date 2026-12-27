@@ -1,0 +1,73 @@
+namespace nanosync_replica
+
+test "file and empty directory moves preserve their inodes across whole-tree recovery" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+        nanosync_http.Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-rename")?
+        defer scratch.close_quiet()
+        let root = scratch.join("worktree")?
+        let state = scratch.join("replica")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let from = std.path.join(root, "from")
+        std.sys.Fs.create_dir_mode(from, 0o700)?
+        let directory = std.os.lstat(from)?
+        let empty_before = std.path.join(root, "empty-before")
+        let empty_after = std.path.join(root, "empty-after")
+        std.sys.Fs.create_dir_mode(empty_before, 0o700)?
+        let empty_stamp = std.os.lstat(empty_before)?
+        let before = std.path.join(from, "old.txt")
+        let after = std.path.join(root, "test.txt")
+        std.sys.write_text(before, "abc")?
+        let stamp = std.os.lstat(before)?
+        let old = InventoryEntry { id: DEVICE, path: "from/old.txt", kind: .File, executable: .Some(false),
+            fingerprint: .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") }
+        let identity = FileIdentity { entry_id: DEVICE, device: "${std.sys.stat_dev(stamp)}", inode: "${std.sys.stat_ino(stamp)}" }
+        let key: [u8; 32] = [0; 32]
+        let verified = {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let cache = open_cache(db, state)?
+            let limits = nanosync_http.Capabilities {
+                object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+                references: 100, parents: 2, presence_batch: 100, page_size: 100,
+                metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64, web_admin_enabled: false,
+            }
+            let entry = nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "from", data: .Directory }
+            let renamed = nanosync_sync.Entry { id: SECOND, parent_id: .Some(VAULT), name: "empty-after", data: .Directory }
+            let revision = cached_text_revision(db, cache, SECOND, FIRST, "abc", key, limits, [entry.clone(), renamed.clone()])?
+            revision.sequence = .Some(2)
+            record_head(db, .Accepted, head(SECOND, 2))?
+            let prior_dir = InventoryEntry { id: FIRST, path: "from", kind: .Directory }
+            let dir_id = FileIdentity { entry_id: FIRST, device: "${std.sys.stat_dev(directory)}", inode: "${std.sys.stat_ino(directory)}" }
+            let empty = InventoryEntry { id: SECOND, path: "empty-before", kind: .Directory }
+            let empty_id = FileIdentity { entry_id: SECOND, device: "${std.sys.stat_dev(empty_stamp)}", inode: "${std.sys.stat_ino(empty_stamp)}" }
+            record_scan(db, [old.clone(), move prior_dir, move empty], [identity.clone(), move dir_id, move empty_id])?
+            let previous = read_inventory(db)?
+            let _ = begin_stationary_apply(db, revision, root, previous, "")?
+            let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+            let staging = std.os.DirFd.open_dir_nofollow(state)?
+            defer staging.close() ?? ()
+            let unexpected = std.path.join(empty_before, "unexpected")
+            std.sys.write_text(unexpected, "keep")?
+            let refused = { apply_renames(db, revision, root, previous, ignore, staging)?; false } catch {
+                InstallError.Changed => true,
+                _ => ?,
+            }
+            assert(refused && std.sys.Fs.read_text(unexpected)? == "keep" && !std.sys.Fs.exists(empty_after)?)
+            std.sys.Fs.remove(unexpected)?
+            assert(apply_renames(db, revision, root, previous, ignore, staging)?.len() == 2)
+            assert(read_head(db, .Applied)?.sequence == 0 && !std.sys.Fs.exists(before)?)
+            revision
+        }
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, state)?
+        let stage = std.os.DirFd.open_dir_nofollow(state)?
+        defer stage.close() ?? ()
+        let offline = nanosync_http.Remote { base_url: "", token: "", vault_id: VAULT }
+        assert(apply_stationary_revision(db, cache, offline, verified, key, root, stage, "")?.len() == 3)
+        assert(read_head(db, .Applied)? == head(SECOND, 2) && pending_applies(db)?.is_empty())
+        assert(std.sys.Fs.read_text(after)? == "abc" && std.sys.stat_ino(std.os.lstat(after)?) == std.sys.stat_ino(stamp))
+        assert(!std.sys.Fs.exists(empty_before)? && std.sys.stat_ino(std.os.lstat(empty_after)?) == std.sys.stat_ino(empty_stamp))
+    }
+}

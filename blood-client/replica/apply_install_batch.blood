@@ -1,0 +1,84 @@
+namespace nanosync_replica
+
+pub fn install_operation(revision: str, entry: str) -> str
+    needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    apply_operation_id("install", revision, entry)?
+}
+
+// Install new entries and changed files, exchanging only when the path stays the same. The caller holds the replica lock
+// and commits the returned operations together with the rest of the verified worktree.
+priv fn install_entries(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, master: [u8], root: str, staging: std.os.DirFd,
+    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher) -> Vec<str>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, CacheError, OpenError, nanosync_sqlite.SqlError,
+        std.Malformed, std.json.Bad, std.os.Errno, std.sys.IoError, nanosync_http.HttpError,
+        nanosync_protocol.FrameError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    let head = read_head(database, .Accepted)?
+    if head.revision_id != .Some(verified.manifest.revision_id.clone()) || verified.sequence != .Some(head.sequence) ||
+        verified.manifest.vault_id != remote.vault_id || read_head(database, .Applied)?.sequence >= head.sequence {
+        fail ApplyError.Conflict
+    }
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    let entries = verified.manifest.entries
+    let known: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for offset in 0..previous.entries.len() { known.insert(previous.entries[offset].id.clone(), offset) }
+    let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for offset in 0..previous.identities.len() { identities.insert(previous.identities[offset].entry_id.clone(), offset) }
+    let targets: Vec<u64> = []
+    let replacements: Map<u64, PriorInstallFile> = Map.new()
+    for index in 0..entries.len() {
+        let entry = entries[index]
+        if paths[index].is_empty() || entry.data is .Tombstone { .. } ||
+            ignore.ignores(paths[index], entry.data is .Directory) { continue }
+        if known.get_cloned(entry.id) is .Some(offset) {
+            let old = previous.entries[offset]
+            let .File { sha256, executable, .. } = entry.data else { continue }
+            if old.kind != .File || old.evicted { continue }
+            if old.fingerprint == .Some(sha256.clone()) && old.executable == .Some(executable) { continue }
+            if old.path != paths[index] {
+                targets.push(index)
+                continue
+            }
+            let .Some(fingerprint) = old.fingerprint else { fail ApplyError.Invalid }
+            let .Some(mode) = old.executable else { fail ApplyError.Invalid }
+            let .Some(found) = identities.get_cloned(entry.id) else { fail ApplyError.Invalid }
+            let id = previous.identities[found]
+            replacements.insert(index, PriorInstallFile { device: id.device.clone(), inode: id.inode.clone(),
+                fingerprint: fingerprint.clone(), executable: .Some(mode) })
+        }
+        targets.push(index)
+    }
+    targets.sort_unstable_by { a, b =>
+        let left = paths[a]
+        let right = paths[b]
+        if left.len() < right.len() { .Less } else if left.len() > right.len() { .Greater } else { path_order(left, right) }
+    }
+    let operations: Vec<str> = []
+    for index in targets {
+        let entry = entries[index]
+        let operation = install_operation(verified.manifest.revision_id, entry.id)?
+        let prior = replacements.lookup(index)
+        with_worktree_parent(root, paths[index], { parent =>
+            if (read_apply(database, operation)?) is .Some(intent) {
+                let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+                let plan = std.json.decode<FileInstallPlan>(wire)?
+                if plan.entry_id != entry.id || plan.prior != prior { fail ApplyError.Conflict }
+            } else {
+                if prior.is_none() && (stat_directory_at(parent, entry.name)?).is_some() { fail InstallError.Occupied }
+                // An interrupted unjournaled write cannot block a retry with a fresh private stage.
+                let suffix = std.enc.hex_str(std.sys.Random.bytes(16)?)
+                let stage = "install-$suffix"
+                let stamp = if entry.data is .Directory {
+                    let _ = stage_directory(staging, stage)?
+                    staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?
+                } else { stage_file(database, cache, remote, verified, index, master, staging, stage)? }
+                prepare_entry_install(database, operation, head, staging, stage, stamp, parent, entry, prior)?
+            }
+            resume_entry_install(database, operation, verified, staging, parent)?
+        })?
+        operations.push(move operation)
+    }
+    operations
+}

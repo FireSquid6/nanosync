@@ -1,0 +1,23 @@
+namespace nanosync_replica
+
+test "remote acceptance rolls back when its apply intent cannot be recorded" {
+    provide { nanosync_sqlite.Native } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        bind_identity(db, VAULT, DEVICE)?
+        let anchor = head(FIRST, 1)
+        let target = head(SECOND, 2)
+        record_head(db, .Accepted, anchor)?
+        record_head(db, .Applied, anchor)?
+        record_head(db, .Observed, target)?
+        db.exec("CREATE TRIGGER reject_apply BEFORE INSERT ON operations BEGIN SELECT raise(ABORT,'injected'); END")?
+        let rejected: Option<()> = try accept_remote_apply(db, anchor, target, FIRST, "{}", VAULT)
+        assert(rejected.is_none() && read_head(db, .Accepted)? == anchor && (pending_applies(db)?).is_empty())
+        db.exec("DROP TRIGGER reject_apply")?
+        accept_remote_apply(db, anchor, target, FIRST, "{}", VAULT)?
+        let pending = pending_applies(db)?
+        assert(read_head(db, .Accepted)? == target && read_head(db, .Applied)? == anchor)
+        assert(pending.len() == 1 && pending[0].head == target && pending[0].state == .Pending)
+    }
+}

@@ -1,0 +1,50 @@
+namespace nanosync_sync
+
+@derive(Copy)
+pub enum ConflictAllocationError { Identity, Name, Limit }
+
+priv struct MergeIdentity {
+    vault: str
+    base: str
+    local: str
+    remote: str
+}
+
+priv fn allocate_conflict_id(identity: MergeIdentity, seed: str, mut reserved: std.SecureMap<str, bool>) -> str
+    needs { NativeCrypto } fails { ConflictAllocationError, CryptoError } {
+    let prefix = "nanosync/v1/merge/${identity.vault}/${identity.base}/${identity.local}/${identity.remote}"
+    for attempt in 0..32 {
+        let bytes = sha256("$prefix/$seed/$attempt")?
+        bytes[6] = (bytes[6] & 15) | 64
+        bytes[8] = (bytes[8] & 63) | 128
+        let hex = std.enc.hex_str(bytes[0..16])
+        let id = "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+        if (reserved.get_cloned(id)).is_none() {
+            reserved.insert(id.clone(), true)
+            return id
+        }
+    }
+    fail .Limit
+}
+
+priv fn conflict_name(entry: Entry, device: str, revision: str, created_at: str, attempt: u64) -> str
+    fails { ConflictAllocationError } {
+    if !nanosync_protocol.valid_uuid(device) || !nanosync_protocol.valid_uuid(revision) ||
+        !nanosync_protocol.valid_uuid(entry.id) || !nanosync_protocol.valid_timestamp(created_at) { fail .Identity }
+    if !valid_name(entry.name) || attempt < 1 || attempt > 32 { fail .Name }
+    let stamp = created_at.replace("-", "").replace(":", "").replace(".", "")
+    let suffix = " (conflict ${device[0..8]} $stamp ${revision[0..8]} ${entry.id[0..8]}-$attempt)"
+    let dot: u64 = 0
+    if entry.data is .File { .. } {
+        for index in 1..entry.name.len() {
+            if entry.name.byte(index) == '.' { dot = index }
+        }
+    }
+    let split = if dot > 0 && entry.name.len() - dot < 48 { dot } else { entry.name.len() }
+    let tail = entry.name[split..entry.name.len()]
+    let max_stem = 255 - suffix.len() - tail.len()
+    let end = entry.name.floor_char_boundary(std.num.min(split, max_stem))
+    while end > 0 && (entry.name.byte(end - 1) == '.' || entry.name.byte(end - 1) == ' ') { end -= 1 }
+    let stem = if end == 0 { "entry" } else { entry.name[0..end].clone() }
+    "$stem$suffix$tail"
+}

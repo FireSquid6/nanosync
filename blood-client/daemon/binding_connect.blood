@@ -1,0 +1,73 @@
+namespace nanosync_daemon
+
+priv struct ConnectRequest {
+    pub server: str
+    pub vault: str
+    pub path: str
+    pub confirm_nonempty: bool
+}
+
+priv fn connect_binding(client: str, request: ConnectRequest) -> Binding
+    needs { nanosync_http.Native, nanosync_replica.NativeInstall, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let created: Option<Binding> = .None
+    with_daemon_owner(registry, { =>
+        let server = select_registration(client, request.server)?
+        if !with_vault_key(client, server.id, request.vault, { _ => () })? { fail Error.Unknown }
+        let absolute = if request.path.starts_with("/") { request.path.clone() }
+            else { std.path.join(std.sys.Fs.resolve(".")?, request.path) }
+        let root = std.path.normalize(absolute)
+        if paths_overlap(root, client) || std.sys.Fs.resolve(root)? != root { fail ScheduleFileError.Unsafe }
+        let worktree = std.os.DirFd.open_dir_nofollow(root)?
+        defer worktree.close() ?? ()
+        let stamp = worktree.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) ||
+            !same_schedule_stamp(stamp, std.os.lstat(root)?) { fail ScheduleFileError.Unsafe }
+        check_binding_overlap(client, root)?
+        let raw = worktree.borrow_dir().raw_fd()
+        let entries = std.sys.Fs.list_lossless("/proc/self/fd/$raw")?
+        if !request.confirm_nonempty && (!entries.entries.is_empty() || !entries.invalid.is_empty()) { fail Error.Invalid }
+        let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+        let id = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+        let binding = Binding { connection_id: id.clone(), root: root.clone(), server_id: server.id.clone(),
+            vault_id: request.vault.clone(), device_id: server.device.clone() }
+        let path = ensure_state_directory(client, "connections")?
+        let directory = open_schedule_directory(path)?
+        defer directory.close() ?? ()
+        if std.sys.stat_dev(stamp) != std.sys.stat_dev(directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) ||
+            !same_schedule_stamp(stamp, worktree.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
+        // Record first: a crash can leave an orphan but never a marker without a saved binding.
+        create_private_record(directory, path, "$id.json", binding_record_json(binding))?
+        create_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"$id\"}")?
+        created = .Some(move binding)
+    })?
+    let .Some(binding) = created else { fail .Invalid }
+    binding
+}
+
+priv fn paths_overlap(left: str, right: str) -> bool {
+    left == right || left == "/" || right == "/" || left.starts_with("$right/") || right.starts_with("$left/")
+}
+
+priv fn check_binding_overlap(client: str, root: str)
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for binding in read_bindings(client)? {
+        if paths_overlap(binding.root, root) { fail .Duplicate }
+    }
+    let current = root.clone()
+    while true {
+        let marker = std.path.join(current, ".nanosync")
+        if marker != client {
+            let found = { std.os.lstat(marker)?; true } catch {
+                std.os.Errno { code } if code == std.os.ENOENT => false,
+                _ => ?,
+            }
+            if found { fail .Duplicate }
+        }
+        let parent = std.path.parent(current) ?? current.clone()
+        if parent == current { return }
+        current = move parent
+    }
+}

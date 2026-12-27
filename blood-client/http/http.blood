@@ -1,0 +1,113 @@
+namespace nanosync_http
+
+@repr(C)
+@derive(Copy)
+priv struct NativeResponse {
+    pub written: u64 = 0
+    pub status: i32 = 0
+    pub json: i32 = 0
+}
+
+pub shareable extern service Native {
+    priv fn valid_base(url: std.ffi.CStr) -> i32 = "nanosync_http_valid_base"
+    priv fn request(url: std.ffi.CStr, authorization: std.ffi.CStr, vault: std.ffi.CStr, timeout_ms: u32,
+        payload: [u8], kind: std.ffi.CStr, checksum: std.ffi.CStr, expected_size: u64, idempotency: std.ffi.CStr,
+        mut out: [u8], mut response: NativeResponse) -> i32 = "nanosync_http_request"
+}
+
+pub struct Response {
+    pub status: i32
+    pub json: bool
+    pub bytes: Vec<u8>
+}
+
+pub enum HttpError { Input, Limit, Transport { code: i32 }, UnexpectedResponse, Remote { status: i32, body: nanosync_protocol.ErrorEnvelope } }
+
+pub fn get(url: str, token: str, vault: str, limit: u64, timeout_ms: u32 = 30_000) -> Response
+    needs { Native } fails { HttpError, std.Malformed } {
+    transfer(url, token, vault, limit, timeout_ms, [])?
+}
+
+priv struct ObjectTransfer { kind: str = "", checksum: str = "", size: u64 = 0, idempotency: str = "" }
+
+priv fn transfer(url: str, token: str, vault: str, limit: u64, timeout_ms: u32, payload: [u8], expected: ObjectTransfer = ObjectTransfer {}) -> Response
+    needs { Native } fails { HttpError, std.Malformed } {
+    if payload.len() > nanosync_protocol.MAX_JSON_METADATA_BYTES { fail .Limit }
+    if url.is_empty() || url.len() > 8192 || timeout_ms == 0 || timeout_ms > 120_000 { fail .Input }
+    if !token.is_empty() && !valid_token(token) { fail .Input }
+    if !vault.is_empty() && (!nanosync_protocol.valid_uuid(vault) || token.is_empty()) { fail .Input }
+    if limit == 0 || limit > nanosync_protocol.MAX_JSON_METADATA_BYTES { fail .Limit }
+    let authorization = if token.is_empty() { "" } else { "Authorization: Bearer $token" }
+    let vault_header = if vault.is_empty() { "" } else { "X-Nanosync-Vault-Id: $vault" }
+    let metadata = NativeResponse {}
+    let body: Vec<u8> = Vec.filled(limit, 0)
+    let code = provide { std.mem.Arena } {
+        let c_url = std.ffi.CStr.from_str(url)?
+        let c_auth = std.ffi.CStr.from_str(authorization)?
+        let c_vault = std.ffi.CStr.from_str(vault_header)?
+        let buffer = body.items.slice_mut(0, limit)
+        let kind = std.ffi.CStr.from_str(expected.kind)?
+        let checksum = std.ffi.CStr.from_str(expected.checksum)?
+        let idempotency = std.ffi.CStr.from_str(expected.idempotency)?
+        Native.request(c_url, c_auth, c_vault, timeout_ms, payload, kind, checksum, expected.size, idempotency, mut buffer, mut metadata)
+    }
+    if code == -2 { fail .Input }
+    if code == -3 { fail .Limit }
+    if code == -4 { fail .UnexpectedResponse }
+    if code != 0 { fail .Transport { code } }
+    if metadata.written > limit || metadata.status < 100 || metadata.status > 599 { fail .UnexpectedResponse }
+    body.truncate(metadata.written)
+    Response { status: metadata.status, json: metadata.json == 1, bytes: move body }
+}
+
+pub struct Remote {
+    pub base_url: str
+    pub token: str
+    pub vault_id: str
+}
+
+pub fn get_head(remote: Remote) -> nanosync_protocol.Head
+    needs { Native } fails { HttpError, std.Malformed, nanosync_protocol.RevisionError } {
+    let url = remote_url(remote, "/v1/head")?
+    let reply = check_json(get(url, remote.token, remote.vault_id, 2048)?)?
+    nanosync_protocol.parse_head(reply.bytes)?
+}
+
+priv fn remote_url(remote: Remote, path: str) -> str fails { HttpError } {
+    let base_url = remote.base_url
+    if base_url.is_empty() || !valid_token(remote.token) || !nanosync_protocol.valid_uuid(remote.vault_id) ||
+        base_url.contains("?") || base_url.contains("#") { fail .Input }
+    let length = base_url.len() - (if base_url.ends_with("/") { 1 } else { 0 })
+    "${base_url[0..length]}$path"
+}
+
+priv fn check_json(move reply: Response) -> Response fails { HttpError } {
+    if !reply.json { fail .UnexpectedResponse }
+    if reply.status == 200 { return move reply }
+    remote_failure(reply)?
+}
+
+priv fn remote_failure<T>(reply: Response) -> T fails { HttpError } {
+    if !reply.json || reply.bytes.len() > 2048 { fail .UnexpectedResponse }
+    let error = nanosync_protocol.parse_error_envelope(reply.bytes) catch { _ => fail HttpError.UnexpectedResponse }
+    fail .Remote { status: reply.status, body: move error }
+}
+
+pub fn valid_registered_endpoint(url: str, token: str) -> bool needs { Native } {
+    if url.len() > 8192 || url.contains("\0") || url.contains("?") || url.contains("#") ||
+        !(url.starts_with("https://") || url.starts_with("http://")) || !valid_token(token) { return false }
+    provide { std.mem.Arena } {
+        let address = std.ffi.CStr.from_str(url) catch { std.Malformed { .. } => return false }
+        Native.valid_base(address) == 1
+    }
+}
+
+priv fn valid_token(token: str) -> bool {
+    if token.len() != 43 { return false }
+    for i in 0..token.len() {
+        let byte = token.byte(i)
+        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_') { return false }
+    }
+    true
+}

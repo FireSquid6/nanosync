@@ -1,0 +1,44 @@
+namespace nanosync_replica
+
+test "apply preflight rejects an in-place edit and an unexpected local file" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-preflight")?
+        defer scratch.close_quiet()
+        let file = scratch.join("file")?
+        std.sys.write_text(file, "abc")?
+        let stamp = std.os.lstat(file)?
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        let entry = InventoryEntry {
+            id: FIRST, path: "file", kind: .File,
+            fingerprint: .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        }
+        let identity = FileIdentity {
+            entry_id: FIRST, device: "${std.sys.stat_dev(stamp)}", inode: "${std.sys.stat_ino(stamp)}",
+        }
+        record_scan(db, [entry], [identity])?
+        let inventory = read_inventory(db)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        assert(verify_apply_inventory(scratch.path(), inventory, ignore)?.len() == 2)
+        let unexpected = scratch.join("extra")?
+        std.sys.write_text(unexpected, "keep me")?
+        let extra_rejected = { verify_apply_inventory(scratch.path(), inventory, ignore)?; false } catch {
+            PreflightError.UnexpectedPath { path } => path == "extra",
+            _ => ?,
+        }
+        assert(extra_rejected && std.sys.Fs.read_text(unexpected)? == "keep me")
+        std.sys.Fs.remove(unexpected)?
+        {
+            let fd = std.sys.Fs.open(file, .WriteOnlyNoFollow)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, "xyz")?
+        }
+        let edit_rejected = { verify_apply_inventory(scratch.path(), inventory, ignore)?; false } catch {
+            PreflightError.Content { path } => path == "file",
+            _ => ?,
+        }
+        assert(edit_rejected && std.sys.Fs.read_text(file)? == "xyz")
+    }
+}

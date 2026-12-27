@@ -1,0 +1,261 @@
+namespace nanosync_daemon
+
+priv layer ScheduleStore.Accept: ScheduleStore {
+    fn save(text: str) fails { Error } { let _ = decode_schedule(text)? }
+}
+
+priv layer ScheduleStore.Refuse: ScheduleStore {
+    fn save(text: str) fails { Error } { fail .Persistence }
+}
+
+priv fn head(sequence: u64) -> Head { Head { revision_id: .Some("revision"), sequence } }
+priv fn result(sequence: u64) -> SyncResult { SyncResult { revision_id: "revision", sequence } }
+
+priv fn fixture(enabled: bool, head_enabled: bool) -> Scheduler fails { Error } {
+    provide { ScheduleStore.Accept } {
+        let scheduler = Scheduler.new("{}", 100, head_enabled)?
+        scheduler.add("point", enabled, 100)?
+        scheduler
+    }
+}
+
+priv fn complete(mut scheduler: Scheduler, token: u64, sequence: u64, now: u64) fails { Error } {
+    provide { ScheduleStore.Accept } { scheduler.run_done("point", token, result(sequence), now)? }
+}
+
+test "unchanged head skips persistence until changed head or recovery boundary" {
+    let scheduler = fixture(true, true)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 1 }])
+    complete(mut scheduler, 1, 1, 100)?
+    let _ = scheduler.take_actions()
+    let before = scheduler.snapshot()
+    scheduler.tick(199)?
+    assert(scheduler.take_actions().is_empty())
+    scheduler.tick(200)?
+    assert(scheduler.take_actions() == [.Head { connection_id: "point", token: 2 }])
+    scheduler.head_done("point", 2, head(1), 200)?
+    assert(scheduler.take_actions() == [.Resolve { token: 2, result: result(1) }])
+    assert(scheduler.snapshot() == before && scheduler.status("point")?.last_success == .Some(100))
+    scheduler.tick(300)?
+    let _ = scheduler.take_actions()
+    scheduler.head_done("point", 3, head(2), 300)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 3 }])
+    complete(mut scheduler, 3, 2, 300)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(60_299)?
+    assert(scheduler.take_actions() == [.Head { connection_id: "point", token: 4 }])
+    scheduler.head_done("point", 4, head(2), 60_299)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(60_399)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 5 }])
+}
+
+test "failed full scan clears skip authority while failed head retains it" {
+    let scheduler = fixture(true, true)?
+    let _ = scheduler.take_actions()
+    complete(mut scheduler, 1, 1, 100)?
+    let _ = scheduler.take_actions()
+    let manual = scheduler.sync_now("point", 100)?
+    scheduler.operation_failed("point", manual, 100)?
+    assert(scheduler.status("point")?.error == .Some(SYNC_ERROR))
+    let _ = scheduler.take_actions()
+    scheduler.tick(200)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 3 }])
+    complete(mut scheduler, 3, 1, 200)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(300)?
+    let _ = scheduler.take_actions()
+    scheduler.operation_failed("point", 4, 300)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(400)?
+    assert(scheduler.take_actions() == [.Head { connection_id: "point", token: 5 }])
+    scheduler.head_done("point", 5, head(1), 400)?
+    assert(scheduler.status("point")?.error.is_none())
+}
+
+test "paused manual requests coalesce and watcher hints cannot downgrade them" {
+    let scheduler = fixture(false, true)?
+    assert(scheduler.take_actions().is_empty())
+    scheduler.changed("point", 100)?
+    scheduler.tick(100)?
+    assert(scheduler.take_actions().is_empty())
+    let first = scheduler.sync_now("point", 100)?
+    let second = scheduler.sync_now("point", 100)?
+    assert(scheduler.sync_now("point", 100)? == second && first != second)
+    assert(scheduler.status("point")?.state == .Running)
+    let _ = scheduler.take_actions()
+    complete(mut scheduler, first, 1, 200)?
+    assert(scheduler.take_actions() == [.Resolve { token: first, result: result(1) }, .Run { connection_id: "point", token: second }])
+    let third = scheduler.sync_now("point", 200)?
+    complete(mut scheduler, second, 2, 200)?
+    let _ = scheduler.take_actions()
+    complete(mut scheduler, third, 3, 200)?
+    assert(scheduler.status("point")?.state == .Paused)
+}
+
+test "pause drops automatic follow-up but preserves upgraded manual follow-up" {
+    provide { ScheduleStore.Accept } {
+        let scheduler = fixture(true, false)?
+        let _ = scheduler.take_actions()
+        scheduler.changed("point", 100)?
+        scheduler.pause("point")?
+        assert(scheduler.take_actions() == [.Reject { token: 2, reason: .Paused }])
+        complete(mut scheduler, 1, 1, 100)?
+        assert(scheduler.take_actions() == [.Resolve { token: 1, result: result(1) }])
+        scheduler.resume("point", 100)?
+        scheduler.changed("point", 100)?
+        let manual = scheduler.sync_now("point", 100)?
+        scheduler.changed("point", 100)?
+        scheduler.pause("point")?
+        let _ = scheduler.take_actions()
+        complete(mut scheduler, 3, 2, 100)?
+        assert(scheduler.take_actions() == [.Resolve { token: 3, result: result(2) }, .Run { connection_id: "point", token: manual }])
+    }
+}
+
+test "watcher and manual during unchanged head force one full follow-up" {
+    let scheduler = fixture(true, true)?
+    complete(mut scheduler, 1, 1, 100)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(200)?
+    scheduler.changed("point", 200)?
+    let manual = scheduler.sync_now("point", 200)?
+    let _ = scheduler.take_actions()
+    scheduler.head_done("point", 2, head(1), 200)?
+    assert(scheduler.take_actions() == [.Resolve { token: 2, result: result(1) }, .Run { connection_id: "point", token: manual }])
+}
+
+test "restart never authorizes head skip from persisted success" {
+    let scheduler = fixture(true, true)?
+    complete(mut scheduler, 1, 1, 100)?
+    let restarted = Scheduler.new(scheduler.snapshot(), 100, true)?
+    provide { ScheduleStore.Accept } { restarted.add("point", false, 200)? }
+    assert(restarted.take_actions() == [.Run { connection_id: "point", token: 1 }])
+    assert(!restarted.status("point")?.paused && restarted.status("point")?.last_success == .Some(100))
+}
+
+test "persistence refusal is transactional and a failed success write forces retry" {
+    let scheduler = fixture(false, true)?
+    provide { ScheduleStore.Refuse } {
+        assert((try scheduler.resume("point", 100)).is_err())
+        assert(scheduler.status("point")?.paused)
+        assert((try scheduler.add("other", true, 100)).is_err())
+        assert(scheduler.list()?.len() == 1)
+        let token = scheduler.sync_now("point", 100)?
+        let _ = scheduler.take_actions()
+        scheduler.run_done("point", token, result(1), 100)?
+        assert(scheduler.take_actions() == [.Reject { token, reason: .Failed }])
+        assert(scheduler.status("point")?.last_success.is_none())
+    }
+    provide { ScheduleStore.Accept } { scheduler.resume("point", 100)? }
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 2 }])
+    provide { ScheduleStore.Refuse } {
+        assert((try scheduler.pause("point")).is_err())
+        assert(!scheduler.status("point")?.paused)
+    }
+}
+
+test "failure isolates points and starts queued retry without leaking error text" {
+    provide { ScheduleStore.Accept } {
+        let scheduler = fixture(false, false)?
+        scheduler.add("healthy", false, 100)?
+        let first = scheduler.sync_now("point", 100)?
+        let retry = scheduler.sync_now("point", 100)?
+        let healthy = scheduler.sync_now("healthy", 100)?
+        let _ = scheduler.take_actions()
+        scheduler.operation_failed("point", first, 100)?
+        assert(scheduler.take_actions() == [.Reject { token: first, reason: .Failed }, .Run { connection_id: "point", token: retry }])
+        scheduler.run_done("healthy", healthy, result(1), 100)?
+        complete(mut scheduler, retry, 2, 100)?
+        assert(scheduler.status("point")?.error.is_none())
+    }
+}
+
+test "batch removal validates atomically drains all work and refusal restores availability" {
+    provide { ScheduleStore.Accept } {
+        let scheduler = fixture(false, false)?
+        scheduler.add("second", true, 100)?
+        assert((try scheduler.begin_remove(["point", "unknown"])).is_err())
+        let active = scheduler.sync_now("point", 100)?
+        let queued = scheduler.sync_now("point", 100)?
+        let _ = scheduler.take_actions()
+        scheduler.begin_remove(["point", "second", "point"])?
+        assert(scheduler.take_actions() == [.Reject { token: queued, reason: .Removing }])
+        assert((try scheduler.sync_now("point", 100)).is_err())
+        assert((try scheduler.resume("second", 100)).is_err())
+        assert((try scheduler.remove_done(true)).is_err())
+        complete(mut scheduler, active, 1, 100)?
+        assert(scheduler.take_actions() == [.Resolve { token: active, result: result(1) }])
+        scheduler.run_done("second", 1, result(2), 100)?
+        assert(scheduler.take_actions() == [.Resolve { token: 1, result: result(2) }, .RemoveReady])
+        scheduler.remove_done(false)?
+        assert(scheduler.list()?.len() == 2 && decode_schedule(scheduler.snapshot())?.len() == 2)
+        let next = scheduler.sync_now("point", 100)?
+        complete(mut scheduler, next, 3, 100)?
+        let _ = scheduler.take_actions()
+        scheduler.begin_remove(["point", "second"])?
+        assert(scheduler.take_actions() == [.RemoveReady])
+        scheduler.remove_done(true)?
+        assert(scheduler.list()?.is_empty() && scheduler.snapshot() == "{}")
+    }
+}
+
+test "removal persistence failure preserves all saved points" {
+    let scheduler = fixture(false, false)?
+    scheduler.begin_remove(["point"])?
+    provide { ScheduleStore.Refuse } { assert((try scheduler.remove_done(true)).is_err()) }
+    assert(scheduler.list()?.len() == 1)
+    assert(scheduler.sync_now("point", 100)? == 1)
+}
+
+test "shutdown drops queued work cancels and waits for cancellation and operation separately" {
+    let scheduler = fixture(true, true)?
+    let queued = scheduler.sync_now("point", 100)?
+    let _ = scheduler.take_actions()
+    scheduler.stop()
+    assert(scheduler.take_actions() == [.Reject { token: queued, reason: .Stopped }, .Cancel { connection_id: "point", token: 1 }])
+    scheduler.tick(500)?
+    assert((try scheduler.sync_now("point", 500)).is_err())
+    provide { ScheduleStore.Accept } { assert((try scheduler.add("late", true, 500)).is_err()) }
+    scheduler.operation_failed("point", 1, 500)?
+    assert(scheduler.take_actions() == [.Reject { token: 1, reason: .Failed }])
+    assert(scheduler.status("point")?.last_success.is_none())
+    scheduler.cancel_done("point", 1, false)?
+    assert(scheduler.take_actions() == [.Stopped { cancellation_failed: true }])
+    scheduler.stop()
+    assert(scheduler.take_actions().is_empty())
+    assert(!decode_schedule(scheduler.snapshot())?[0].paused)
+}
+
+test "pause removal and stop during head lookup never launch a changed full scan" {
+    for mode in 0..3 {
+        let scheduler = fixture(true, true)?
+        complete(mut scheduler, 1, 1, 100)?
+        let _ = scheduler.take_actions()
+        scheduler.tick(200)?
+        provide { ScheduleStore.Accept } {
+            if mode == 0 { scheduler.pause("point")? }
+            else if mode == 1 { scheduler.begin_remove(["point"])? }
+            else { scheduler.stop(); scheduler.cancel_done("point", 2, true)? }
+        }
+        let _ = scheduler.take_actions()
+        scheduler.head_done("point", 2, head(2), 200)?
+        let actions = scheduler.take_actions()
+        assert(actions[0] == .Resolve { token: 2, result: result(1) })
+        for action in actions { assert(!(action is .Run { .. })) }
+        assert((try scheduler.head_done("point", 2, head(2), 200)).is_err())
+    }
+}
+
+test "invalid configuration IDs and stale completions do not mutate scheduling" {
+    assert((try Scheduler.new("{}", 99, false)).is_err())
+    let scheduler = fixture(false, false)?
+    provide { ScheduleStore.Accept } {
+        for id in ["", "__proto__", "constructor", "prototype"] { assert((try scheduler.add(id, true, 100)).is_err()) }
+        assert((try scheduler.add("point", true, 100)).is_err())
+    }
+    let token = scheduler.sync_now("point", 100)?
+    assert((try scheduler.head_done("point", token, head(1), 100)).is_err())
+    assert((try scheduler.operation_failed("point", token + 1, 100)).is_err())
+    assert(scheduler.status("point")?.running)
+}

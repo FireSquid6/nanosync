@@ -1,0 +1,8 @@
+Package {
+    name: "nanosync_sqlite"
+    caps: []
+    ffi: Ffi {
+        symbols: ["nanosync_sqlite_open", "nanosync_sqlite_exec", "nanosync_sqlite_prepare", "nanosync_sqlite_bind_text", "nanosync_sqlite_bind_blob", "nanosync_sqlite_copy_column", "sqlite3_column_bytes", "sqlite3_column_count", "sqlite3_close_v2", "sqlite3_finalize", "sqlite3_step", "sqlite3_column_int64", "sqlite3_column_type", "sqlite3_bind_int64", "sqlite3_bind_null"]
+        common: Link { c_sources: ["sqlite.c"], libs: ["sqlite3"] }
+    }
+}

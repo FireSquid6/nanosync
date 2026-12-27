@@ -1,0 +1,83 @@
+namespace nanosync_cli
+
+pub struct Invocation {
+    pub words: Vec<str> = []
+    pub directory: Option<str> = .None
+    pub path: Option<str> = .None
+    pub server: Option<str> = .None
+    pub force: bool = false
+    pub machine: bool = false
+    pub supported: bool = true
+}
+
+pub fn parse(args: Vec<str>) -> Invocation {
+    let result = Invocation {}
+    let i: u64 = 0
+    let options = true
+    let noninteractive = false
+    let yes = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !options {
+            result.words.push(arg.clone())
+        } else if arg == "--" {
+            options = false
+        } else if arg == "--json" {
+            result.supported = result.supported && !result.machine
+            result.machine = true
+        } else if arg == "--non-interactive" {
+            result.supported = result.supported && !noninteractive
+            noninteractive = true
+        } else if arg == "--yes" {
+            result.supported = result.supported && !yes
+            yes = true
+        } else if arg == "--force" {
+            result.supported = result.supported && !result.force
+            result.force = true
+        } else if arg == "--client-dir" || arg == "--path" || arg == "--server" {
+            if i == args.len() || args[i].starts_with("--") {
+                result.supported = false
+                continue
+            }
+            let value = args[i].clone()
+            i += 1
+            if arg == "--path" {
+                result.supported = result.supported && result.path.is_none()
+                result.path = .Some(move value)
+            } else if arg == "--server" {
+                result.supported = result.supported && result.server.is_none()
+                result.server = .Some(move value)
+            } else {
+                result.supported = result.supported && result.directory.is_none()
+                result.directory = .Some(move value)
+            }
+        } else if arg.starts_with("-") {
+            result.supported = false
+        } else {
+            result.words.push(arg.clone())
+        }
+    }
+    result
+}
+
+pub fn method(args: Invocation) -> str {
+    if !args.supported { return "" }
+    let command = std.text.join(args.words, " ")
+    if args.words.len() == 3 && command == "client connections remove" && args.path.is_none() && args.server.is_some() {
+        return "connections.remove"
+    }
+    if args.server.is_some() { return "" }
+    if args.words.len() == 3 && command == "client vaults disconnect" { return "points.disconnect" }
+    if args.force { return "" }
+    if args.path.is_none() {
+        if args.words.len() == 1 && command == "desktop" { return "desktop" }
+        if args.words.len() == 2 && command == "client status" { return "status" }
+        if args.words.len() == 3 && command == "client connections view" { return "connections.list" }
+        if args.words.len() == 3 && command == "client vaults view" { return "points.list" }
+    }
+    if args.words.len() == 2 && command == "client sync" { return "sync" }
+    if args.words.len() == 3 && command == "client vaults pause" { return "points.pause" }
+    if args.words.len() == 3 && command == "client vaults resume" { return "points.resume" }
+    ""
+}

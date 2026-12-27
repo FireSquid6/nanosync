@@ -1,0 +1,197 @@
+namespace nanosync_replica
+
+pub const DEFAULT_CACHE_BYTES: u64 = 268_435_456
+priv const CHUNK_OVERHEAD: u64 = 96
+
+@derive(Copy)
+pub enum CacheError { Reference, Length, Budget, UnexpectedFile }
+
+pub struct Cache {
+    priv directory: str
+    priv limit: u64
+}
+
+// Open and use the cache while holding the same replica lock as its database.
+pub fn open_cache(database: nanosync_sqlite.Database, root: str, limit: u64 = DEFAULT_CACHE_BYTES) -> Cache
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    if limit < nanosync_protocol.CHUNK_SIZE || limit > 50_000_000_000 { fail .Budget }
+    if !root.starts_with("/") || root.contains("\0") { fail OpenError.UnsafePath }
+    let directory = std.path.join(root, "chunks")
+    private_directory(directory)?
+    let cache = Cache { directory: move directory, limit }
+    repair_cache(database, cache)?
+    cache
+}
+
+priv struct CachedChunk { checksum: str, ciphertext_length: u64, length: u64 }
+
+pub fn cache_get(database: nanosync_sqlite.Database, cache: Cache, vault: str, reference: nanosync_protocol.ObjectReference) -> Option<Vec<u8>>
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let length = validate_chunk_reference(database, vault, reference)?
+    let .Some(row) = chunk_row(database, reference.object_id)? else { return .None }
+    if row.checksum != reference.checksum || row.ciphertext_length != reference.ciphertext_length || row.length != length { fail .Reference }
+    let path = std.path.join(cache.directory, reference.object_id)
+    let plaintext = read_chunk(path, length)?
+    if plaintext.is_none() { delete_row(database, reference.object_id)? }
+    plaintext
+}
+
+pub fn cache_put(database: nanosync_sqlite.Database, cache: Cache, vault: str, reference: nanosync_protocol.ObjectReference, plaintext: [u8])
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let length = validate_chunk_reference(database, vault, reference)?
+    if plaintext.len() != length { fail .Length }
+    if (chunk_row(database, reference.object_id)?) is .Some(row) &&
+        (row.checksum != reference.checksum || row.ciphertext_length != reference.ciphertext_length || row.length != length) { fail .Reference }
+    let path = std.path.join(cache.directory, reference.object_id)
+    let _ = private_file_exists(path)?
+    publish_chunk(cache.directory, path, plaintext)?
+    if !private_file_exists(path)? { fail OpenError.UnsafePath }
+    {
+        let insert = database.prepare("INSERT INTO chunks VALUES(?,?,?,?,(SELECT coalesce(max(accessed),0)+1 FROM chunks)) ON CONFLICT(object_id) DO UPDATE SET accessed=excluded.accessed")?
+        defer insert.finish() ?? ()
+        insert.bind_text(1, reference.object_id)?
+        insert.bind_text(2, reference.checksum)?
+        insert.bind_int(3, reference.ciphertext_length.to_i64())?
+        insert.bind_int(4, length.to_i64())?
+        if insert.next()? { fail .Reference }
+    }
+    trim_cache(database, cache)?
+}
+
+priv fn publish_chunk(directory: str, target: str, plaintext: [u8])
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let stage = std.path.join(directory, ".stage-$suffix")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 0o600)?
+    errdefer std.sys.Fs.remove(stage) ?? ()
+    {
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd, plaintext)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(stage, target)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+}
+
+priv fn validate_chunk_reference(database: nanosync_sqlite.Database, vault: str, reference: nanosync_protocol.ObjectReference) -> u64
+    needs { nanosync_sqlite.Native } fails { CacheError, nanosync_sqlite.SqlError, std.Malformed } {
+    if !nanosync_protocol.valid_uuid(vault) || reference.kind != .Chunk || !nanosync_protocol.valid_hex256(reference.object_id) ||
+        !nanosync_protocol.valid_hex256(reference.checksum) || reference.ciphertext_length <= CHUNK_OVERHEAD ||
+        reference.ciphertext_length > nanosync_protocol.CHUNK_SIZE + CHUNK_OVERHEAD { fail .Reference }
+    let identity = database.prepare("SELECT vault FROM identity WHERE singleton=1")?
+    defer identity.finish() ?? ()
+    if !identity.next()? || identity.text(0, 36)? != vault { fail .Reference }
+    reference.ciphertext_length - CHUNK_OVERHEAD
+}
+
+priv fn read_chunk(path: str, length: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.os.Libc } fails { OpenError, std.sys.IoError, std.os.Errno } {
+    if !private_file_exists(path)? { return .None }
+    let handle = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close(move handle) ?? ()
+    let stat = handle.fstat()?
+    if !safe_file(stat) { fail .UnsafePath }
+    if std.sys.stat_size(stat) != length.to_i64() { return .None }
+    let out = std.bytes.Bytes.with_capacity(length)
+    while out.len() < length {
+        let remaining = length - out.len()
+        let read = std.sys.Fs.read_some_max(handle, mut out, remaining)?
+        if read == 0 { return .None }
+    }
+    if std.sys.Fs.read_some_max(handle, mut out, 1)? != 0 { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn chunk_row(database: nanosync_sqlite.Database, id: str) -> Option<CachedChunk>
+    needs { nanosync_sqlite.Native } fails { CacheError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("SELECT checksum,ciphertext_length,plaintext_length FROM chunks WHERE object_id=?")?
+    defer row.finish() ?? ()
+    row.bind_text(1, id)?
+    if !row.next()? { return .None }
+    let checksum = row.text(0, 64)?
+    let cipher = row.integer(1)?
+    let size = row.integer(2)?
+    if size < 1 || size > nanosync_protocol.CHUNK_SIZE.to_i64() || cipher != size + CHUNK_OVERHEAD.to_i64() ||
+        !nanosync_protocol.valid_hex256(checksum) { fail .Reference }
+    .Some(CachedChunk { checksum: move checksum, ciphertext_length: cipher.to_u64(), length: size.to_u64() })
+}
+
+priv fn repair_cache(database: nanosync_sqlite.Database, cache: Cache)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let listing = std.sys.Fs.list_lossless(cache.directory)?
+    if !listing.invalid.is_empty() { fail .UnexpectedFile }
+    for entry in listing.entries {
+        let path = std.path.join(cache.directory, entry.name)
+        if !private_file_exists(path)? { continue }
+        if entry.name.starts_with(".stage-") {
+            std.sys.Fs.remove(path)?
+            continue
+        }
+        if !nanosync_protocol.valid_hex256(entry.name) { fail .UnexpectedFile }
+        let stat = std.os.lstat(path)?
+        if !safe_file(stat) { fail OpenError.UnsafePath }
+        let row = chunk_row(database, entry.name)?
+        if row is .Some(chunk) && std.sys.stat_size(stat) == chunk.length.to_i64() { continue }
+        std.sys.Fs.remove(path)?
+        if row.is_some() { delete_row(database, entry.name)? }
+    }
+    let missing: Vec<str> = []
+    {
+        let rows = database.prepare("SELECT object_id FROM chunks")?
+        defer rows.finish() ?? ()
+        while rows.next()? {
+            let id = rows.text(0, 64)?
+            if !nanosync_protocol.valid_hex256(id) { fail .Reference }
+            if !private_file_exists(std.path.join(cache.directory, id))? { missing.push(move id) }
+        }
+    }
+    for id in missing { delete_row(database, id)? }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cache.directory))?
+    trim_cache(database, cache)?
+}
+
+priv fn trim_cache(database: nanosync_sqlite.Database, cache: Cache)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let used: u64 = {
+        let total = database.prepare("SELECT coalesce(sum(plaintext_length),0) FROM chunks")?
+        defer total.finish() ?? ()
+        if !total.next()? { fail .Budget }
+        let value = total.integer(0)?
+        if value < 0 { fail .Budget }
+        value.to_u64()
+    }
+    if used <= cache.limit { return }
+    let victims: Vec<str> = []
+    {
+        let ordered = database.prepare("SELECT object_id,plaintext_length FROM chunks ORDER BY accessed,object_id")?
+        defer ordered.finish() ?? ()
+        while used > cache.limit && ordered.next()? {
+            let id = ordered.text(0, 64)?
+            let size = ordered.integer(1)?
+            if !nanosync_protocol.valid_hex256(id) || size < 1 || size.to_u64() > used { fail .Reference }
+            used -= size.to_u64()
+            victims.push(move id)
+        }
+    }
+    for id in victims {
+        let path = std.path.join(cache.directory, id)
+        if private_file_exists(path)? {
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cache.directory))?
+        }
+        delete_row(database, id)?
+    }
+}
+
+priv fn delete_row(database: nanosync_sqlite.Database, id: str)
+    needs { nanosync_sqlite.Native } fails { CacheError, nanosync_sqlite.SqlError, std.Malformed } {
+    let query = database.prepare("DELETE FROM chunks WHERE object_id=?")?
+    defer query.finish() ?? ()
+    query.bind_text(1, id)?
+    if query.next()? { fail .Reference }
+}

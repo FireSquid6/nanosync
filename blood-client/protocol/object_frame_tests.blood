@@ -1,0 +1,48 @@
+namespace nanosync_protocol
+
+priv fn fixture(kind: u8, nonce: u8, plaintext: u64, encrypted: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("NSOBJ001")
+    bytes.push_u16_be(1)
+    bytes.push_u16_be(1)
+    bytes.push_byte(kind)
+    bytes.push_byte(nonce)
+    bytes.push_u16_be(0)
+    let uuid = std.enc.hex_decode_vec("123e4567e89b42d3a456426614174000") ?? []
+    bytes.push_bytes(uuid)
+    for _ in 0..32 { bytes.push_byte(0x11) }
+    bytes.push_u64_be(plaintext)
+    bytes.push_u64_be(encrypted)
+    bytes
+}
+
+test "v1 object frames retain wire identity and full length" {
+    let chunk = parse_object_header(fixture(1, 0, 1, 1))?
+    assert(chunk.kind == .Chunk)
+    assert(chunk.vault_id == "123e4567-e89b-42d3-a456-426614174000")
+    assert(chunk.object_id == "1111111111111111111111111111111111111111111111111111111111111111")
+    assert(chunk.plaintext_length == 1)
+    assert(chunk.complete_length == 97)
+    let manifest = parse_object_header(fixture(2, 12, 20, 20))?
+    assert(manifest.kind == .Manifest)
+    assert(manifest.nonce_length == 12)
+    assert(manifest.complete_length == 128)
+    assert(parse_object_header(fixture(3, 12, 1, 1))?.kind == .RevisionPrivate)
+}
+
+test "malformed frames are rejected before reading a body" {
+    assert((try parse_object_header(fixture(1, 12, 1, 1))).is_err())
+    assert((try parse_object_header(fixture(99, 0, 1, 1))).is_err())
+    assert((try parse_object_header(fixture(1, 0, 1, 2))).is_err())
+    assert((try parse_object_header(fixture(1, 0, 0, 0))).is_err())
+    assert((try parse_object_header(fixture(1, 0, CHUNK_SIZE + 1, CHUNK_SIZE + 1))).is_err())
+    assert((try parse_object_header(fixture(2, 12, MAX_OBJECT_BYTES, MAX_OBJECT_BYTES))).is_err())
+    assert((try parse_object_header(fixture(2, 12, std.u64.MAX, std.u64.MAX))).is_err())
+    assert((try parse_object_header([])).is_err())
+    let bytes = fixture(1, 0, 1, 1)
+    bytes.put_u16_be(14, 1)
+    assert((try parse_object_header(bytes)).is_err())
+    bytes.put_u16_be(14, 0)
+    bytes.put_u16_be(22, 0)
+    assert((try parse_object_header(bytes)).is_err())
+}

@@ -1,0 +1,97 @@
+namespace nanosync_daemon
+
+priv layer EdgeStore.Accept: ScheduleStore {
+    fn save(text: str) fails { Error } { let _ = decode_schedule(text)? }
+}
+
+priv layer EdgeStore.Refuse: ScheduleStore {
+    fn save(text: str) fails { Error } { fail .Persistence }
+}
+
+test "head revision change with unchanged sequence forces scan and recovery is due exactly at sixty seconds" {
+    let scheduler = fixture(true, true)?
+    complete(mut scheduler, 1, 1, 100)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(200)?
+    let _ = scheduler.take_actions()
+    scheduler.head_done("point", 2, Head { revision_id: .Some("different"), sequence: 1 }, 200)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 2 }])
+    complete(mut scheduler, 2, 1, 200)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(60_200)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 3 }])
+}
+
+test "full result counters survive unchanged head resolution without rewriting success time" {
+    let scheduler = fixture(true, true)?
+    let full = SyncResult { revision_id: "revision", sequence: 1, auto_merged_files: .Some(3), conflict_copies: .Some(2) }
+    provide { EdgeStore.Accept } { scheduler.run_done("point", 1, full, 100)? }
+    let _ = scheduler.take_actions()
+    scheduler.tick(200)?
+    let _ = scheduler.take_actions()
+    scheduler.head_done("point", 2, head(1), 200)?
+    assert(scheduler.take_actions() == [.Resolve { token: 2, result: full }])
+    assert(scheduler.status("point")?.last_success == .Some(100))
+}
+
+test "headless polling always runs and resume is idempotent when already enabled" {
+    let scheduler = fixture(true, false)?
+    provide { EdgeStore.Accept } { scheduler.resume("point", 100)? }
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 1 }])
+    complete(mut scheduler, 1, 1, 100)?
+    let _ = scheduler.take_actions()
+    scheduler.tick(200)?
+    assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 2 }])
+}
+
+test "shutdown can acknowledge cancellation first then drain a successful full pass" {
+    let scheduler = fixture(true, true)?
+    let _ = scheduler.take_actions()
+    scheduler.stop()
+    assert(scheduler.take_actions() == [.Cancel { connection_id: "point", token: 1 }])
+    scheduler.cancel_done("point", 1, true)?
+    assert(scheduler.take_actions().is_empty())
+    complete(mut scheduler, 1, 1, 200)?
+    assert(scheduler.take_actions() == [.Resolve { token: 1, result: result(1) }, .Stopped { cancellation_failed: false }])
+    assert(scheduler.status("point")?.last_success == .Some(200))
+    assert(!decode_schedule(scheduler.snapshot())?[0].paused)
+    assert((try scheduler.cancel_done("point", 1, true)).is_err())
+}
+
+test "removal cannot orphan a pending shutdown cancellation acknowledgment" {
+    let scheduler = fixture(true, true)?
+    let _ = scheduler.take_actions()
+    scheduler.begin_remove(["point"])?
+    scheduler.stop()
+    let _ = scheduler.take_actions()
+    scheduler.operation_failed("point", 1, 100)?
+    assert(scheduler.take_actions() == [.Reject { token: 1, reason: .Failed }, .RemoveReady])
+    provide { EdgeStore.Accept } { assert((try scheduler.remove_done(true)).is_err()) }
+    scheduler.cancel_done("point", 1, true)?
+    assert(scheduler.take_actions() == [.Stopped { cancellation_failed: false }])
+    provide { EdgeStore.Accept } { scheduler.remove_done(true)? }
+    assert(scheduler.list()?.is_empty())
+}
+
+test "paused success and pause settings survive restart without scheduling work" {
+    let scheduler = fixture(false, true)?
+    let manual = scheduler.sync_now("point", 100)?
+    complete(mut scheduler, manual, 1, 250)?
+    let restarted = Scheduler.new(scheduler.snapshot(), 100, true)?
+    provide { EdgeStore.Accept } { restarted.add("point", true, 300)? }
+    assert(restarted.take_actions().is_empty())
+    assert(restarted.status("point")?.paused && restarted.status("point")?.last_success == .Some(250))
+}
+
+test "queued retry starts after persistence failure and succeeds without retained skip authority" {
+    let scheduler = fixture(true, true)?
+    complete(mut scheduler, 1, 1, 100)?
+    let manual = scheduler.sync_now("point", 100)?
+    let retry = scheduler.sync_now("point", 100)?
+    let _ = scheduler.take_actions()
+    provide { EdgeStore.Refuse } { scheduler.run_done("point", manual, result(1), 200)? }
+    assert(scheduler.take_actions() == [.Reject { token: manual, reason: .Failed }, .Run { connection_id: "point", token: retry }])
+    assert(scheduler.status("point")?.last_success == .Some(100))
+    complete(mut scheduler, retry, 1, 200)?
+    assert(scheduler.status("point")?.error.is_none())
+}

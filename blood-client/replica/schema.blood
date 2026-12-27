@@ -1,0 +1,93 @@
+namespace nanosync_replica
+
+priv const SCHEMA: [str; 7] = [
+    "\nCREATE TABLE migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL) STRICT;\nCREATE TABLE identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), vault TEXT NOT NULL, device TEXT NOT NULL) STRICT;\nCREATE TABLE heads(kind TEXT PRIMARY KEY CHECK(kind IN ('observed','accepted','applied')), revision TEXT, sequence INTEGER NOT NULL CHECK(sequence>=0), CHECK((sequence=0 AND revision IS NULL) OR (sequence>0 AND revision IS NOT NULL))) STRICT;\nCREATE TABLE entries(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN ('file','directory','tombstone')), fingerprint TEXT, hydration TEXT NOT NULL CHECK(hydration IN ('downloaded','evicted')), revision TEXT) STRICT;\nCREATE TABLE operations(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('scan','evict','download','apply','publish','merge')), entry_id TEXT, state TEXT NOT NULL CHECK(state IN ('pending','running','done','blocked')), detail TEXT NOT NULL DEFAULT '{}', FOREIGN KEY(entry_id) REFERENCES entries(id)) STRICT;\nCREATE TABLE transfers(id TEXT PRIMARY KEY, object_id TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('upload','download')), state TEXT NOT NULL CHECK(state IN ('pending','running','done','blocked')), attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0)) STRICT;\nCREATE TABLE conflicts(id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, source_revision TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('open','resolved')), FOREIGN KEY(entry_id) REFERENCES entries(id)) STRICT;\nCREATE TABLE proposals(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL, manifest BLOB NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('prepared','accepted')), accepted_sequence INTEGER, CHECK((state='prepared' AND accepted_sequence IS NULL) OR (state='accepted' AND accepted_sequence>0))) STRICT;\nCREATE TABLE chunks(object_id TEXT PRIMARY KEY, checksum TEXT NOT NULL, ciphertext_length INTEGER NOT NULL, plaintext_length INTEGER NOT NULL CHECK(plaintext_length BETWEEN 1 AND 4194304), accessed INTEGER NOT NULL CHECK(accessed>=0)) STRICT;\n",
+    "CREATE TABLE suppression(path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, operation_id TEXT NOT NULL, FOREIGN KEY(operation_id) REFERENCES operations(id)) STRICT;",
+    "CREATE TABLE file_identity(entry_id TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL, FOREIGN KEY(entry_id) REFERENCES entries(id)) STRICT;",
+    "CREATE TABLE hydration(id TEXT PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES entries(id), revision TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>0), direction TEXT NOT NULL CHECK(direction IN ('evict','download')), root_device TEXT NOT NULL, root_inode TEXT NOT NULL, file_device TEXT, file_inode TEXT, CHECK((direction='evict' AND file_device IS NOT NULL AND file_inode IS NOT NULL) OR (direction='download' AND file_device IS NULL AND file_inode IS NULL))) STRICT;",
+    "CREATE TABLE restores(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision TEXT NOT NULL, base_revision TEXT NOT NULL) STRICT;",
+    "CREATE TABLE ignored_entries(entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE) STRICT;",
+    "ALTER TABLE entries ADD COLUMN executable INTEGER CHECK(executable IN (0,1));",
+]
+
+// Ledger bytes from fe20891: SHA-256 of the decimal version, a NUL, and the exact SQL above.
+priv const CHECKSUMS: [str; 7] = [
+    "868c3b2e551239be99807a74b2b554748c62853f42a96a21cb54973e9ca724ff",
+    "166b06406a62545172e6dfd22ef919c346f793ee12ce1de9af40a34bf370ffae",
+    "3b391eb9a2b303965391cda7c067e0c103edb334c6012bcd1b32adf984cd56d8",
+    "eb764c1b7ebb8f35e457680e5fae450ea8502239302172a943863d6feb6dbbe4",
+    "b858df9ef3e0740689e011cb4495ba4db3e1fa9423e216231fa0d08fd2bccc9d",
+    "917559098c507f7e65fa27a14775a7b704b39ff2f145b59c306d1adfa0115e6c",
+    "109d5fe391677878a644596d8dd53d9b8c8c651b36a6588acdbe075cd8609177",
+]
+
+@derive(Copy)
+pub enum SchemaError { Version, Ledger, Schema, Integrity }
+
+// The caller must already hold the replica lock and have validated the database path and sidecars.
+pub fn migrate(database: nanosync_sqlite.Database) needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let raw = read_version(database)?
+    if raw < 0 || raw.to_u64() > SCHEMA.len() { fail .Version }
+    let version = raw.to_u64()
+    let expected = nanosync_sqlite.Database.open_existing(":memory:")?
+    defer expected.close() ?? ()
+    for index in 0..version { expected.exec(SCHEMA[index])? }
+    compare_schema(database, expected)?
+    if version != 0 { validate_ledger(database, version)? }
+    for index in version..SCHEMA.len() {
+        let next = index + 1
+        database.exec(SCHEMA[index])?
+        expected.exec(SCHEMA[index])?
+        write_ledger(database, next, CHECKSUMS[index])?
+        database.exec("PRAGMA user_version=$next")?
+    }
+    compare_schema(database, expected)?
+    validate_ledger(database, SCHEMA.len())?
+    integrity_check(database)?
+    database.exec("COMMIT")?
+}
+
+priv fn read_version(database: nanosync_sqlite.Database) -> i64 needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    let query = database.prepare("PRAGMA user_version")?
+    defer query.finish() ?? ()
+    if !query.next()? { fail .Version }
+    query.integer(0)?
+}
+
+priv fn compare_schema(database: nanosync_sqlite.Database, expected: nanosync_sqlite.Database) needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    let sql = "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY type,name"
+    let actual = database.prepare(sql)?
+    defer actual.finish() ?? ()
+    let baseline = expected.prepare(sql)?
+    defer baseline.finish() ?? ()
+    while baseline.next()? {
+        if !actual.next()? || baseline.text(0, 64)? != actual.text(0, 64)? ||
+            baseline.text(1, 256)? != actual.text(1, 256)? || baseline.text(2, 4096)? != actual.text(2, 4096)? { fail .Schema }
+    }
+    if actual.next()? { fail .Schema }
+}
+
+priv fn validate_ledger(database: nanosync_sqlite.Database, version: u64) needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    let rows = database.prepare("SELECT version,checksum FROM migrations ORDER BY version")?
+    defer rows.finish() ?? ()
+    for index in 0..version {
+        if !rows.next()? || rows.integer(0)? != (index + 1).to_i64() || rows.text(1, 64)? != CHECKSUMS[index] { fail .Ledger }
+    }
+    if rows.next()? { fail .Ledger }
+}
+
+priv fn write_ledger(database: nanosync_sqlite.Database, version: u64, checksum: str) needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("INSERT INTO migrations VALUES(?,?)")?
+    defer row.finish() ?? ()
+    row.bind_int(1, version.to_i64())?
+    row.bind_text(2, checksum)?
+    if row.next()? { fail .Ledger }
+}
+
+priv fn integrity_check(database: nanosync_sqlite.Database) needs { nanosync_sqlite.Native } fails { SchemaError, nanosync_sqlite.SqlError, std.Malformed } {
+    let check = database.prepare("PRAGMA integrity_check")?
+    defer check.finish() ?? ()
+    if !check.next()? || check.text(0, 2)? != "ok" || check.next()? { fail .Integrity }
+}

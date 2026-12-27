@@ -1,0 +1,190 @@
+namespace nanosync_replica
+
+@derive(std.Json, Eq)
+pub struct PriorInstallFile {
+    pub device: str
+    pub inode: str
+    pub fingerprint: str
+    @std.Json(omit_empty)
+    pub executable: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct FileInstallPlan {
+    pub format: str
+    pub entry_id: str
+    pub stage: str
+    pub leaf: str
+    pub stage_device: str
+    pub stage_inode: str
+    pub target_device: str
+    pub target_inode: str
+    pub file_device: str
+    pub file_inode: str
+    @std.Json(omit_empty)
+    pub prior: Option<PriorInstallFile> = .None
+}
+
+// Keep the replica lock across staging, journaling and mutation. This records one install, not
+// completion of an entire revision. Call finish_apply only after verifying the entire tree.
+pub fn prepare_entry_install(database: nanosync_sqlite.Database, operation: str, head: nanosync_protocol.Head,
+    staging: std.os.DirFd, stage: str, stamp: std.sys.CStat, destination: std.os.DirFd, entry: nanosync_sync.Entry,
+    prior: Option<PriorInstallFile> = .None)
+    needs { nanosync_sqlite.Native, std.os.Libc }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let format = install_format(entry.data, prior)?
+    if !nanosync_protocol.valid_uuid(entry.id) || !nanosync_sync.valid_name(entry.name) {
+        fail ApplyError.Invalid
+    }
+    check_install_staging(staging, stage)?
+    if entry.data is .Directory {
+        if !private_install_directory(stamp) || !same_stamp(stamp, staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?) {
+            fail InstallError.UnsafeStage
+        }
+    } else { verify_install_stage(staging, stage, stamp)? }
+    let source = staging.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let target = destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(target) { fail InstallError.UnsafeDestination }
+    if prior is .Some(old) {
+        let current = destination.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW)?
+        if !safe_scan_file(current) || !install_identity_matches(current, old.device, old.inode) ||
+            !nanosync_protocol.valid_hex256(old.fingerprint) { fail InstallError.Changed }
+    }
+    let plan = FileInstallPlan {
+        format: move format, entry_id: entry.id.clone(), stage: stage.clone(), leaf: entry.name.clone(),
+        stage_device: "${std.sys.stat_dev(source)}", stage_inode: "${std.sys.stat_ino(source)}",
+        target_device: "${std.sys.stat_dev(target)}", target_inode: "${std.sys.stat_ino(target)}",
+        file_device: "${std.sys.stat_dev(stamp)}", file_inode: "${std.sys.stat_ino(stamp)}", prior: prior.clone(),
+    }
+    staging.sync()?
+    prepare_apply(database, operation, head, .Some(std.json.encode(plan)))?
+}
+
+// The caller supplies the authenticated manifest for this head and opens the journaled directories
+// without following links. Recovery does not remove or overwrite an unexpected destination.
+pub fn resume_entry_install(database: nanosync_sqlite.Database, operation: str, verified: nanosync_sync.RemoteManifest,
+    staging: std.os.DirFd, destination: std.os.DirFd)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<FileInstallPlan>(wire)?
+    if std.json.encode(plan) != wire { fail ApplyError.Conflict }
+    verify_install_head(database, intent, verified)?
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, plan.entry_id) else { fail ApplyError.Invalid }
+    let entry = verified.manifest.entries[index]
+    if entry.name != plan.leaf || !nanosync_sync.valid_name(plan.leaf) || plan.format != install_format(entry.data, plan.prior)? {
+        fail ApplyError.Invalid
+    }
+    check_install_staging(staging, plan.stage)?
+    let source = staging.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let target = destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(target) || !install_identity_matches(source, plan.stage_device, plan.stage_inode) ||
+        !install_identity_matches(target, plan.target_device, plan.target_inode) { fail InstallError.Changed }
+    let identity = decode_install_identity(plan.file_device, plan.file_inode)?
+    if plan.prior is .Some(prior) {
+        resume_file_replacement(database, intent, plan, prior, identity, entry.data, staging, destination)?
+        return
+    }
+    let source_stat = stat_directory_at(staging, plan.stage)?
+    if source_stat.is_none() && intent.state != .Running { fail ApplyError.Transition }
+    start_apply(database, operation)?
+    if entry.data is .Directory {
+        resume_directory_install(staging, plan.stage, destination, plan.leaf, identity)?
+        return
+    }
+    if source_stat is .Some(stamp) {
+        if !install_identity_matches(stamp, plan.file_device, plan.file_inode) { fail InstallError.Changed }
+        verify_installed_file(staging, plan.stage, identity, entry.data)?
+        install_new_file(staging, plan.stage, stamp, destination, plan.leaf)?
+    }
+    confirm_installed_file(staging, plan.stage, destination, plan.leaf, identity, entry.data)?
+}
+
+priv fn verify_install_head(database: nanosync_sqlite.Database, intent: ApplyIntent, verified: nanosync_sync.RemoteManifest)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    if intent.head.revision_id != .Some(verified.manifest.revision_id.clone()) || verified.sequence != .Some(intent.head.sequence) ||
+        read_head(database, .Accepted)? != intent.head || read_head(database, .Applied)?.sequence >= intent.head.sequence {
+        fail ApplyError.Conflict
+    }
+    verify_replica_vault(database, verified.manifest.vault_id)?
+}
+
+priv fn verify_replica_vault(database: nanosync_sqlite.Database, vault: str)
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let replica = database.prepare("SELECT vault FROM identity WHERE singleton=1")?
+    defer replica.finish() ?? ()
+    if !replica.next()? || replica.text(0, 36)? != vault { fail ApplyError.Conflict }
+}
+
+priv fn install_format(data: nanosync_sync.EntryData, prior: Option<PriorInstallFile>) -> str fails { ApplyError } {
+    if data is .File { .. } { return if prior.is_some() { "blood-replace-file-v1" } else { "blood-new-file-v1" } }
+    if data is .Directory && prior.is_none() { return "blood-new-directory-v1" }
+    fail .Invalid
+}
+
+priv fn decode_install_identity(device_text: str, inode_text: str) -> InstallIdentity fails { ApplyError } {
+    let device = std.num.parse_u64(device_text) catch { _ => fail ApplyError.Invalid }
+    let inode = std.num.parse_u64(inode_text) catch { _ => fail ApplyError.Invalid }
+    if "$device" != device_text || "$inode" != inode_text { fail ApplyError.Invalid }
+    InstallIdentity { device, inode }
+}
+
+priv fn resume_file_replacement(database: nanosync_sqlite.Database, intent: ApplyIntent, plan: FileInstallPlan,
+    prior: PriorInstallFile, incoming: InstallIdentity, data: nanosync_sync.EntryData,
+    staging: std.os.DirFd, destination: std.os.DirFd)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let old = decode_install_identity(prior.device, prior.inode)?
+    if !nanosync_protocol.valid_hex256(prior.fingerprint) || (old.device == incoming.device && old.inode == incoming.inode) {
+        fail ApplyError.Invalid
+    }
+    let staged = staging.fstatat(plan.stage, std.os.AT_SYMLINK_NOFOLLOW)?
+    if install_identity_matches(staged, plan.file_device, plan.file_inode) {
+        let previous = destination.fstatat(plan.leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+        if !install_identity_matches(previous, prior.device, prior.inode) { fail InstallError.Changed }
+        verify_installed_file(staging, plan.stage, incoming, data)?
+        start_apply(database, intent.id)?
+        exchange_installed_file(staging, plan.stage, staged, destination, plan.leaf, previous, prior.fingerprint, prior.executable)?
+    } else if intent.state != .Running {
+        fail ApplyError.Transition
+    }
+    confirm_file_exchange(staging, plan.stage, destination, plan.leaf, incoming, data, old, prior.fingerprint, prior.executable)?
+}
+
+// Under the replica lock; never discard a displaced file before the whole-tree commit.
+pub fn clean_committed_replacement(database: nanosync_sqlite.Database, operation: str, staging: std.os.DirFd)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    if intent.state != .Done { fail ApplyError.Transition }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<FileInstallPlan>(wire)?
+    let .Some(prior) = plan.prior else { fail ApplyError.Invalid }
+    if std.json.encode(plan) != wire || plan.format != "blood-replace-file-v1" { fail ApplyError.Invalid }
+    let identity = decode_install_identity(prior.device, prior.inode)?
+    let incoming = decode_install_identity(plan.file_device, plan.file_inode)?
+    if identity.device == incoming.device && identity.inode == incoming.inode { fail ApplyError.Invalid }
+    clean_apply_stage(staging, plan.stage, plan.stage_device, plan.stage_inode, identity, .Some(prior.fingerprint.clone()), prior.executable, false)?
+}
+
+priv fn clean_apply_stage(staging: std.os.DirFd, name: str, device: str, inode: str, identity: InstallIdentity,
+    fingerprint: Option<str>, executable: Option<bool>, directory: bool)
+    needs { nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    check_install_staging(staging, name)?
+    let stage = staging.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !install_identity_matches(stage, device, inode) { fail InstallError.Changed }
+    if (stat_directory_at(staging, name)?) is .Some(stamp) {
+        verify_movable_entry(staging, name, stamp, identity, fingerprint, executable, directory)?
+        staging.unlink_at(name, if directory { std.os.AT_REMOVEDIR } else { 0 })?
+    }
+    staging.sync()?
+}
+
+priv fn install_identity_matches(stat: std.sys.CStat, device: str, inode: str) -> bool {
+    "${std.sys.stat_dev(stat)}" == device && "${std.sys.stat_ino(stat)}" == inode
+}

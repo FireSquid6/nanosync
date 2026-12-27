@@ -1,0 +1,43 @@
+namespace nanosync_daemon
+
+pub extern service NativeRpcHttp {
+    priv fn body(input: [u8], mut output: [u8]) -> i32 = "nanosync_rpc_http_body"
+    priv fn read(fd: i32, timeout_ms: u32, max_wire: u64, mut output: [u8]) -> i32 = "nanosync_rpc_http_read"
+    priv fn write(fd: i32, timeout_ms: u32, response: [u8]) -> i32 = "nanosync_rpc_http_write"
+}
+
+priv const RPC_WIRE_LIMIT: u64 = 65_536
+priv const RPC_REPLY_LIMIT: u64 = 1_000_000
+
+priv fn write_control_reply(peer: std.os.Fd, body: str) needs { NativeRpcHttp } fails { Error, std.os.Errno } {
+    if body.len() > RPC_REPLY_LIMIT { fail .Invalid }
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let error = NativeRpcHttp.write(peer.borrow().raw_fd(), 10_000, response)
+    if error != 0 { fail std.os.Errno { code: error } }
+}
+
+pub fn decode_rpc_http(frame: [u8]) -> RpcRequest needs { NativeRpcHttp } fails { Error } {
+    if frame.is_empty() || frame.len() > RPC_WIRE_LIMIT { fail .Invalid }
+    let body: Vec<u8> = Vec.filled(RPC_BODY_LIMIT, 0)
+    let size = NativeRpcHttp.body(frame, mut body.items.slice_mut(0, RPC_BODY_LIMIT))
+    if size < 0 || size.to_u64() > RPC_BODY_LIMIT { fail .Invalid }
+    decode_rpc_request(body[0..size.to_u64()])?
+}
+
+// The caller closes this connection after its single RPC response.
+pub fn read_control_request(peer: std.os.Fd, timeout_ms: u32 = 10_000) -> RpcRequest
+    needs { NativeControl, NativeRpcHttp } fails { Error, std.os.Errno } {
+    if timeout_ms == 0 || timeout_ms > 15_000 { fail .Invalid }
+    let fd = peer.borrow().raw_fd()
+    let status = NativeControl.check_peer(fd)
+    if status != 0 { fail std.os.Errno { code: status } }
+    let body: Vec<u8> = Vec.filled(RPC_BODY_LIMIT, 0)
+    let size = NativeRpcHttp.read(fd, timeout_ms, RPC_WIRE_LIMIT, mut body.items.slice_mut(0, RPC_BODY_LIMIT))
+    defer {
+        let bytes = body.items.slice_mut(0, RPC_BODY_LIMIT)
+        std.mem.volatile_zero(mut bytes)
+    }
+    if size < 0 { fail std.os.Errno { code: -size } }
+    if size.to_u64() > RPC_BODY_LIMIT { fail .Invalid }
+    decode_rpc_request(body[0..size.to_u64()])?
+}

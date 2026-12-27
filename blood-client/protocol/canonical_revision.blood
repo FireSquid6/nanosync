@@ -1,0 +1,85 @@
+namespace nanosync_protocol
+
+pub fn canonical_revision(bytes: [u8]) -> str fails { RevisionError } {
+    let revision = parse_revision(bytes)?
+    canonical_revision_text(revision)?
+}
+
+pub fn canonical_persisted_revision(bytes: [u8]) -> str fails { RevisionError } {
+    let revision = parse_persisted_revision(bytes)?
+    canonical_revision_text(revision)?
+}
+
+pub fn canonical_advance_identity(bytes: [u8]) -> str fails { RevisionError } {
+    let request = parse_advance_request(bytes)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"expectedRevisionId\":")
+    if request.expected_revision_id is .Some(id) { std.json.push_str(mut out, id) } else { out.push_str("null") }
+    out.push_str(",\"proposedRevision\":")
+    append_revision(mut out, request.proposed_revision, true)
+    out.push_str(",\"protocolVersion\":1,\"vaultId\":")
+    std.json.push_str(mut out, request.vault_id)
+    out.push_byte('}')
+    text(out)?
+}
+
+priv fn canonical_revision_text(revision: Revision) -> str fails { RevisionError } {
+    let out = std.bytes.Bytes.new()
+    append_revision(mut out, revision, true)
+    text(out)?
+}
+
+pub fn revision_mac_input(revision: Revision) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("nanosync/v1/reference-set-mac")
+    out.push_byte(0)
+    append_revision(mut out, revision, false)
+    out
+}
+
+priv fn text(out: std.bytes.Bytes) -> str fails { RevisionError } {
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidValue }
+}
+
+// Field names below are already in JCS order; parsed values contain only ASCII strings and safe integers.
+priv fn append_revision(mut out: std.bytes.Bytes, revision: Revision, include_mac: bool) {
+    out.push_str("{\"createdAt\":")
+    std.json.push_str(mut out, revision.created_at)
+    out.push_str(",\"creatingDeviceId\":")
+    std.json.push_str(mut out, revision.creating_device_id)
+    out.push_str(",\"encryptedManifestObjectId\":")
+    std.json.push_str(mut out, revision.manifest_id)
+    out.push_str(",\"parents\":[")
+    for index in 0..revision.parents.len() {
+        if index != 0 { out.push_byte(',') }
+        std.json.push_str(mut out, revision.parents[index])
+    }
+    out.push_str("],\"protocolVersion\":1")
+    if include_mac {
+        out.push_str(",\"referenceSetMac\":")
+        std.json.push_str(mut out, revision.reference_set_mac)
+    }
+    out.push_str(",\"references\":[")
+    for index in 0..revision.references.len() {
+        if index != 0 { out.push_byte(',') }
+        append_reference(mut out, revision.references[index])
+    }
+    out.push_str("],\"revisionFormatVersion\":1,\"revisionId\":")
+    std.json.push_str(mut out, revision.revision_id)
+    out.push_str(",\"vaultId\":")
+    std.json.push_str(mut out, revision.vault_id)
+    out.push_byte('}')
+}
+
+priv fn append_reference(mut out: std.bytes.Bytes, item: ObjectReference) {
+    out.push_str("{\"ciphertextChecksum\":")
+    std.json.push_str(mut out, item.checksum)
+    out.push_str(",\"ciphertextLength\":")
+    out.push_u64(item.ciphertext_length)
+    out.push_str(",\"objectFormatVersion\":1,\"objectId\":")
+    std.json.push_str(mut out, item.object_id)
+    out.push_str(",\"objectType\":")
+    let kind = match item.kind { .Chunk => "chunk", .Manifest => "manifest", .RevisionPrivate => "revision-private" }
+    std.json.push_str(mut out, kind)
+    out.push_byte('}')
+}

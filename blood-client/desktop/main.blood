@@ -1,0 +1,238 @@
+namespace nanosync_desktop
+
+@derive(Eq)
+pub enum Msg {
+    Tick, Refresh, Select { id: str }, Prepare { action: Action }, Confirm, Cancel, Quit
+}
+
+pub struct State {
+    cfg: Config
+    report: Report = Report {}
+    selected: str = ""
+    pending: Option<Action> = .None
+    request: Option<Action> = .None
+    busy: bool = false
+}
+
+pub fn selected_binding(s: State) -> Option<Binding> {
+    if s.report.bindings is .Some(data) {
+        for binding in data.bindings {
+            if binding.connectionId == s.selected { return .Some(binding.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn ready(s: State) -> bool {
+    !s.busy && s.cfg.error.is_empty() && s.report.bindings_error.is_empty() && s.report.status_error.is_empty()
+}
+
+pub fn valid_action(s: State, action: Action) -> bool {
+    if !ready(s) { return false }
+    let .Some(binding) = selected_binding(s) else { return false }
+    if !absolute(binding.root) { return false }
+    let .Some(status) = s.report.status else { return false }
+    let .Some(point) = point_status(status, binding.connectionId) else { return false }
+    match action {
+        .Refresh => false
+        .Sync { root } => root == binding.root && !point.running
+        .Pause { root } => root == binding.root && !point.paused
+        .Resume { root } => root == binding.root && point.paused
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => {}
+        .Quit => cmds.quit()
+        .Cancel => s.pending = .None
+        .Select { id } => {
+            s.selected = id
+            s.pending = .None
+        }
+        .Refresh => {
+            if !s.busy && s.cfg.error.is_empty() {
+                s.pending = .None
+                s.request = .Some(.Refresh)
+                s.busy = true
+            }
+        }
+        .Prepare { action } => { if valid_action(s, action) { s.pending = .Some(action) } }
+        .Confirm => {
+            if s.pending is .Some(action) && valid_action(s, action) {
+                s.request = .Some(action.clone())
+                s.busy = true
+            }
+            s.pending = .None
+        }
+    }
+}
+
+pub fn accept(mut s: State, move report: Report) {
+    s.report = report
+    s.busy = false
+    if selected_binding(s).is_none() { s.selected = "" }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { color: .Some(ui.Theme.dark().accent), font: ui.Font { size_pt: 20.0 } })
+    v.text(key, text, style)
+}
+
+priv fn warning(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xfbbf24, 1.0)) })
+    v.text(key, text, style)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(24.0) })
+    let card = v.style(ui.Style { bg: .Some(theme.surface), radius: 10.0, pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.row("header", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            heading(mut v, "brand", "nanosync / native Blood")
+            v.label("EXPERIMENTAL")
+            if s.busy { v.label("Working... window remains responsive") }
+            else if s.cfg.error.is_empty() { v.button("refresh", "Refresh", .Refresh) }
+            v.button("quit", "Quit", .Quit)
+        }
+        v.label("Your servers, vaults and local folders. Sync is not backup.")
+        if !s.cfg.error.is_empty() { warning(mut v, "configuration", s.cfg.error) }
+        else {
+            v.label("CLI: ${s.cfg.cli}")
+            v.label("Client directory: ${s.cfg.directory ?? "CLI default"}")
+        }
+        if !s.report.notice.is_empty() { warning(mut v, "notice", s.report.notice) }
+        if s.report.status is .Some(status) {
+            let paused: u64 = 0
+            let errors: u64 = 0
+            for point in status.points {
+                if point.paused { paused += 1 }
+                if point.error.is_some() { errors += 1 }
+            }
+            v.label("${status.points.len()} sync points / $paused paused / $errors need attention")
+        }
+        v.scroll("dashboard", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("folders", ui.Box { gap: 10.0, style: card }) { mut v =>
+                heading(mut v, "heading", "Sync points")
+                if !s.report.bindings_error.is_empty() { warning(mut v, "bindings-error", s.report.bindings_error) }
+                if !s.report.status_error.is_empty() { warning(mut v, "status-error", s.report.status_error) }
+                if s.report.bindings is .Some(data) {
+                    if data.bindings.is_empty() { v.label("No folders linked. Use the CLI to connect an existing vault to a folder.") }
+                    for binding in data.bindings {
+                        v.col(binding.connectionId, ui.Box { gap: 6.0 }) { mut v =>
+                            v.button("select", "${if s.selected == binding.connectionId { "> " } else { "" }}${binding.root}", .Select { id: binding.connectionId.clone() })
+                            v.label("Server: ${binding.serverAlias ?? binding.serverId} / Vault: ${binding.vaultId}")
+                            if s.report.status is .Some(status) {
+                                if point_status(status, binding.connectionId) is .Some(point) {
+                                    v.label("${point_label(point)} / Last success: ${if point.lastSuccess is .Some(time) { "$time ms since Unix epoch" } else { "Never" }}")
+                                    if point.error.is_some() { warning(mut v, "sync-error", "Sync failed. Check server availability and folder permissions with the CLI.") }
+                                } else { warning(mut v, "unknown", "No daemon status for this folder. Refresh before acting.") }
+                            }
+                        }
+                    }
+                } else if !s.busy { v.label("Folder information is unavailable. Start the daemon and Refresh.") }
+                if selected_binding(s) is .Some(binding) {
+                    v.label("Selected: ${binding.root}")
+                    if ready(s) && s.report.status is .Some(status) {
+                        if point_status(status, binding.connectionId) is .Some(point) && absolute(binding.root) {
+                            v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+                                if !point.running { v.button("sync", "Sync Now...", .Prepare { action: .Sync { root: binding.root.clone() } }) }
+                                if point.paused { v.button("resume", "Resume...", .Prepare { action: .Resume { root: binding.root.clone() } }) }
+                                else { v.button("pause", "Pause...", .Prepare { action: .Pause { root: binding.root.clone() } }) }
+                            }
+                        }
+                    }
+                } else { v.label("Select a folder above to see its actions.") }
+                if s.pending is .Some(action) {
+                    v.col("confirm", ui.Box { gap: 8.0 }) { mut v =>
+                        warning(mut v, "prompt", match action {
+                            .Sync { .. } => "Sync this folder now? Local and remote changes participate, including deletions. Keep independent backups."
+                            .Pause { .. } => "Pause automatic sync? An already running pass may finish. Manual sync remains available."
+                            .Resume { .. } => "Resume automatic sync? Local and remote changes will participate, including deletions."
+                            .Refresh => ""
+                        })
+                        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+                            v.button("confirm", "Confirm", .Confirm)
+                            v.button("cancel", "Cancel", .Cancel)
+                        }
+                    }
+                }
+            }
+            v.col("servers", ui.Box { gap: 10.0, style: card }) { mut v =>
+                heading(mut v, "heading", "Servers & enrollment")
+                if !s.report.connections_error.is_empty() { warning(mut v, "error", s.report.connections_error) }
+                if s.report.connections is .Some(data) {
+                    if data.connections.is_empty() && data.pending.is_empty() { v.label("No servers. Enroll and approve this device using the CLI, then Refresh.") }
+                    for server in data.connections {
+                        v.col(server.serverId, ui.Box { gap: 5.0 }) { mut v =>
+                            v.label("${server.alias} / ${server.status}")
+                            v.label(server.url)
+                            v.label("Server ${server.serverId} / Device ${server.deviceId}")
+                        }
+                    }
+                    for pending in data.pending {
+                        v.col(pending.deviceId, ui.Box { gap: 5.0 }) { mut v =>
+                            warning(mut v, "status", "Enrollment ${pending.status}: ${pending.alias}")
+                            v.label("${pending.url} / ${pending.deviceName}")
+                            v.label("Device ${pending.deviceId}")
+                            if !pending.verificationCode.is_empty() { v.label("Compare with server owner: ${pending.verificationCode}") }
+                            v.label("Approve the exact device on the server, then resume enrollment using the CLI.")
+                        }
+                    }
+                }
+            }
+            v.col("help", ui.Box { gap: 6.0, style: card }) { mut v =>
+                heading(mut v, "heading", "CLI-managed setup")
+                v.label("Run client daemon with the same executable and --client-dir (when configured).")
+                v.label("Use the CLI for enrollment, linking, recovery keys and disconnecting. No secrets are requested here.")
+                v.label("Refresh is manual. Closing this window does not stop a separately running daemon.")
+            }
+        }
+    }
+}
+
+priv fn shell(_s: State, mut sh: ui.app.Shell<u8, Msg>) {
+    sh.window(0, "nanosync - experimental Blood desktop", 1080.0, 760.0)
+    sh.every("worker", std.time.millis(50), .Tick)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
+        let cfg = config(std.sys.Env.var("NANOSYNC_CLI_PATH"), std.sys.Env.var("NANOSYNC_CLIENT_DIRECTORY"))
+        let s = State { cfg }
+        if s.cfg.error.is_empty() {
+            s.request = .Some(.Refresh)
+            s.busy = true
+        }
+        let job: Option<std.sys.Thread<Report>> = .None
+        defer {
+            if move job is .Some(thread) { let _ = std.sys.Thread.join(move thread) }
+        }
+        let runner = ui.app.Runner.open<u8, Msg>()
+        defer runner.close()
+        while runner.next(mut s, shell, { _id, state, mut v => draw(state, mut v) }, update) {
+            if job is .Some(thread) && std.sys.Thread.is_finished(thread) {
+                if move std.mem.take(mut job) is .Some(done) {
+                    accept(mut s, std.sys.Thread.join(move done))
+                    runner.invalidate_all()
+                }
+            }
+            if move std.mem.take(mut s.request) is .Some(action) {
+                let work = Work { cfg: s.cfg.clone(), action }
+                match move std.sys.Thread.spawn(move work, std.sys.Thread.Options {}, { move task => perform(task) }) {
+                    .Ok(thread) => {
+                        let previous = std.mem.replace(mut job, .Some(move thread))
+                        if move previous is .Some(old) { let _ = std.sys.Thread.join(move old) }
+                    }
+                    .Err(_error) => {
+                        s.busy = false
+                        s.report.notice = "Cannot start a CLI worker thread. No command was issued."
+                        runner.invalidate_all()
+                    }
+                }
+            }
+        }
+        if runner.open_error_count() > 0 { 2 } else { 0 }
+    }
+}

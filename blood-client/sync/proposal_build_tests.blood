@@ -1,0 +1,33 @@
+namespace nanosync_sync
+
+test "proposal construction rejects a wrong parent, missing chunks and oversized metadata" {
+    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+        let manifest = fixture([root(), file(SECOND, "fixture", 4, 4)])
+        manifest.parents = [ABSENT]
+        let limits = nanosync_http.Capabilities {
+            object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+            references: 100, parents: 2, presence_batch: 100, page_size: 100,
+            metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+            web_admin_enabled: false,
+        }
+        let master: [u8; 32] = [0; 32]
+        let timestamp = "2026-01-01T00:00:00.000Z"
+        let wrong_parent = { build_proposal(manifest, [], master, ROOT, timestamp, limits)?; false } catch {
+            nanosync_protocol.RevisionError.InvalidValue => true,
+            _ => ?,
+        }
+        assert(wrong_parent)
+        let missing_chunk = { build_proposal(manifest, [], master, ABSENT, timestamp, limits)?; false } catch {
+            ManifestError.References => true,
+            _ => ?,
+        }
+        assert(missing_chunk)
+        let chunks: Vec<nanosync_protocol.ObjectReference> = [envelope(100).references[0].clone()]
+        limits.metadata_bytes = 1
+        let too_large = { build_proposal(manifest, chunks, master, ABSENT, timestamp, limits)?; false } catch {
+            nanosync_protocol.RevisionError.Limit => true,
+            _ => ?,
+        }
+        assert(too_large)
+    }
+}

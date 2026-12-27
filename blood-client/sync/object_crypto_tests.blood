@@ -1,0 +1,42 @@
+namespace nanosync_sync
+
+priv const VECTOR_VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const VECTOR_TEXT: str = "portable chunk vector"
+priv const VECTOR_FRAME: str = "4e534f424a3030310001000101000000123e4567e89b42d3a456426614174000824e2c4eee04e4ee77686fc05498fed2449dd653d893247df97e45d267bed17d000000000000001500000000000000153a4ec94f5494fedcc7dfe95c9beeb99f71032cbfab7232471cf9d4198a50cbe9ea6abeee6f"
+
+priv fn vector_master() -> [u8; 32] {
+    let master: [u8; 32] = [0; 32]
+    for index in 0..32 { master[index] = index.to_u8() }
+    master
+}
+
+test "chunk frame exactly matches the TypeScript v1 fixture" {
+    provide { NativeCrypto } {
+        let master = vector_master()
+        let chunk = encrypt_chunk(VECTOR_TEXT, master, VECTOR_VAULT)?
+        assert(std.enc.hex_str(chunk.frame) == VECTOR_FRAME)
+        assert(chunk.reference.checksum == "903128993d5ebdea0abe1f15a0eebcb4bf3afa06f283fd79709e24f6d1315879")
+        let old_frame = std.enc.hex_decode_vec(VECTOR_FRAME)?
+        assert(std.text.from_utf8(decrypt_object(old_frame, master, VECTOR_VAULT, chunk.reference)?)? == VECTOR_TEXT)
+        let wrong: [u8; 32] = [0; 32]
+        let opened: Option<Vec<u8>> = try decrypt_object(old_frame, wrong, VECTOR_VAULT, chunk.reference)
+        assert(opened.is_none())
+        let truncated = old_frame.slice(0, old_frame.len() - 1)
+        let short: Option<Vec<u8>> = try decrypt_object(truncated, master, VECTOR_VAULT, chunk.reference)
+        assert(short.is_none())
+    }
+}
+
+test "randomized frame authenticates both payload and object kind" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let master = vector_master()
+        let object = encrypt_randomized(.Manifest, VECTOR_TEXT, master, VECTOR_VAULT)?
+        let header = nanosync_protocol.parse_object_header(object.frame.slice_mut(0, 80))?
+        assert(header.kind == .Manifest && header.nonce_length == 12)
+        assert(std.text.from_utf8(decrypt_object(object.frame, master, VECTOR_VAULT, object.reference)?)? == VECTOR_TEXT)
+        let reference = object.reference.clone()
+        reference.kind = .RevisionPrivate
+        let invalid: Option<Vec<u8>> = try decrypt_object(object.frame, master, VECTOR_VAULT, reference)
+        assert(invalid.is_none())
+    }
+}

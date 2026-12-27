@@ -1,0 +1,81 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub enum FileScanError { UnsafeFile, Changed }
+
+// Recheck the path after reading; a stable descriptor alone does not catch a replaced parent.
+pub fn scan_inventory_file<E>(root: str, root_stamp: std.sys.CStat, file: ScannedPath,
+    master: [u8], vault: str, consume: nanosync_sync.EncryptedObject -> () fails E) -> nanosync_sync.EntryData
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs, std.os.Libc }
+    fails { TreeScanError, FileScanError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        std.sys.IoError, std.os.Errno, std.Malformed, E } {
+    let source = open_scanned_file(root, root_stamp, file)?
+    defer std.sys.Fs.close(move source) ?? ()
+    let content = scan_file<E>(source, file.stamp, master, vault, consume)?
+    let check = open_scanned_file(root, root_stamp, file)?
+    std.sys.Fs.close(move check)?
+    content
+}
+
+// The caller opens a fresh descriptor beneath the verified replica root, without following links.
+// Chunks may be cached before success, but must not be published as a revision if the scan fails.
+pub fn scan_file<E>(source: std.os.Fd, expected: std.sys.CStat, master: [u8], vault: str,
+    consume: nanosync_sync.EncryptedObject -> () fails E) -> nanosync_sync.EntryData
+    needs { nanosync_sync.NativeCrypto, std.sys.Fs, std.os.Libc }
+    fails { FileScanError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, std.sys.IoError,
+        std.os.Errno, std.Malformed, E } {
+    let before = source.fstat()?
+    let size = std.sys.stat_size(before)
+    let mode = std.sys.stat_mode(before)
+    if !safe_scan_file(before) { fail .UnsafeFile }
+    if !same_stamp(expected, before) { fail .Changed }
+    if master.len() != 32 || !nanosync_protocol.valid_uuid(vault) { fail nanosync_sync.ObjectCryptoError.InvalidInput }
+    let hash = nanosync_sync.Sha256.start()?
+    defer hash.close()
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(size.to_u64(), nanosync_protocol.CHUNK_SIZE))
+    defer {
+        let length = buffer.len()
+        let plain = buffer.slice_mut(0, length)
+        std.mem.volatile_zero(mut plain)
+    }
+    let chunks: Vec<nanosync_sync.Chunk> = []
+    let remaining = size.to_u64()
+    while remaining > 0 {
+        let length = std.num.min(remaining, nanosync_protocol.CHUNK_SIZE)
+        while buffer.len() < length {
+            let requested = length - buffer.len()
+            if std.sys.Fs.read_some_max(source, mut buffer, requested)? == 0 { fail .Changed }
+        }
+        hash.update(buffer)?
+        let encrypted = nanosync_sync.encrypt_chunk(buffer, master, vault)?
+        consume(encrypted)?
+        chunks.push(nanosync_sync.Chunk { object_id: encrypted.reference.object_id.clone(), length })
+        let plain = buffer.slice_mut(0, length)
+        std.mem.volatile_zero(mut plain)
+        buffer.clear()
+        remaining -= length
+    }
+    if std.sys.Fs.read_some_max(source, mut buffer, 1)? != 0 || !same_stamp(before, source.fstat()?) { fail .Changed }
+    .File { size: size.to_u64(), sha256: std.enc.hex_str(hash.finish()?), executable: (mode & 0o100) != 0, chunks: move chunks }
+}
+
+priv fn safe_scan_file(stat: std.sys.CStat) -> bool {
+    let size = std.sys.stat_size(stat)
+    (std.sys.stat_mode(stat) & 0o170000) == 0o100000 && std.sys.stat_nlink(stat) == 1 &&
+        size >= 0 && size.to_u64() <= nanosync_sync.MAX_FILE_BYTES && owned(stat)
+}
+
+priv fn same_stamp(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    same_rename_stamp(a, b) && same_time(std.sys.stat_ctime(a), std.sys.stat_ctime(b))
+}
+
+priv fn same_rename_stamp(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b) &&
+        std.sys.stat_size(a) == std.sys.stat_size(b) && std.sys.stat_mode(a) == std.sys.stat_mode(b) &&
+        std.sys.stat_uid(a) == std.sys.stat_uid(b) && std.sys.stat_nlink(a) == std.sys.stat_nlink(b) &&
+        same_time(std.sys.stat_mtime(a), std.sys.stat_mtime(b))
+}
+
+priv fn same_time(a: std.os.Timespec, b: std.os.Timespec) -> bool {
+    a.sec == b.sec && a.nsec == b.nsec
+}

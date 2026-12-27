@@ -1,0 +1,19 @@
+namespace nanosync_protocol
+
+test "v1 error envelope accepts known codes and optional bounded retries" {
+    let wire = "{\"protocolVersion\":1,\"code\":\"RATE_LIMITED\",\"message\":\"Try again\",\"retryAfterSeconds\":86400}"
+    let parsed = parse_error_envelope(wire)?
+    assert(parsed.code == "RATE_LIMITED")
+    assert(parsed.message == "Try again")
+    assert(parsed.retry_after_seconds == .Some(86400))
+    assert(parse_error_envelope(wire.replace(",\"retryAfterSeconds\":86400", ""))?.retry_after_seconds.is_none())
+    assert((try parse_error_envelope(wire.replace("86400", "86401"))).is_err())
+    assert((try parse_error_envelope(wire.replace("86400", "1.5"))).is_err())
+    assert((try parse_error_envelope(wire.replace("86400", "null"))).is_err())
+    assert((try parse_error_envelope(wire.replace("RATE_LIMITED", "UNEXPECTED"))).is_err())
+    assert((try parse_error_envelope(wire.replace("Try again", r"line\nfeed"))).is_err())
+    assert((try parse_error_envelope(wire.replace("Try again", r"\u009b"))).is_err())
+    assert((try parse_error_envelope(wire.replace("Try again", r"\ud800"))).is_err())
+    assert((try parse_error_envelope(wire.replace("retryAfterSeconds", "extra"))).is_err())
+    assert((try parse_error_envelope("$wire {}")).is_err())
+}

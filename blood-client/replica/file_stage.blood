@@ -1,0 +1,71 @@
+namespace nanosync_replica
+
+// Hold the replica lock until the durable stage has been journaled or discarded.
+pub fn stage_file(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, index: u64, master: [u8], staging: std.os.DirFd, name: str) -> std.sys.CStat
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.sys.IoError,
+        std.os.Errno, std.Malformed, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, InstallError } {
+    check_install_staging(staging, name)?
+    let output = staging.open_at_bytes(name, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.sys.Fs.close(move output) ?? ()
+    errdefer discard_stage(staging, name) ?? ()
+    write_stage(database, cache, remote, verified, index, master, output)?
+    let stamp = output.fstat()?
+    staging.sync()?
+    stamp
+}
+
+priv fn discard_stage(staging: std.os.DirFd, name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    staging.unlink_at(name, 0)?
+    staging.sync()?
+}
+
+priv fn write_stage(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, index: u64, master: [u8], output: std.os.Fd)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.sys.IoError,
+        std.os.Errno, std.Malformed, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    if verified.manifest.vault_id != remote.vault_id || index >= verified.manifest.entries.len() {
+        fail nanosync_sync.ManifestError.FileContent
+    }
+    let .File { size, sha256, chunks, executable } = verified.manifest.entries[index].data else {
+        fail nanosync_sync.ManifestError.FileContent
+    }
+    let digest = nanosync_sync.Sha256.start()?
+    defer digest.close()
+    let written: u64 = 0
+    for chunk in chunks {
+        let ref_index = chunk_reference_index(verified.revision.references, chunk.object_id)?
+        let reference = verified.revision.references[ref_index]
+        let bytes = read_chunk_cached(database, cache, remote, reference, master)?
+        defer wipe_chunk(mut bytes)
+        if bytes.len() != chunk.length || bytes.len() > size - written { fail nanosync_sync.ManifestError.FileContent }
+        digest.update(bytes)?
+        std.sys.Fs.write_all(output, bytes)?
+        written += bytes.len()
+    }
+    if written != size || std.enc.hex_str(digest.finish()?) != sha256 { fail nanosync_sync.ManifestError.FileContent }
+    std.os.fchmod(output.borrow().raw_fd(), if executable { 0o700 } else { 0o600 })?
+    std.sys.Fs.sync(output, .Stable)?
+}
+
+priv fn chunk_reference_index(references: Vec<nanosync_protocol.ObjectReference>, id: str) -> u64
+    fails { nanosync_sync.ManifestError } {
+    let lower: u64 = 0
+    let upper = references.len()
+    while lower < upper {
+        let middle = lower + (upper - lower) / 2
+        let reference = references[middle]
+        if id == reference.object_id {
+            if reference.kind != .Chunk { break }
+            return middle
+        }
+        if id < reference.object_id { upper = middle } else { lower = middle + 1 }
+    }
+    fail nanosync_sync.ManifestError.References
+}

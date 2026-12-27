@@ -1,0 +1,128 @@
+namespace nanosync_cli
+
+priv fn report(error: Failure, machine: bool) -> u8 needs { std.sys.Stdio } {
+    if machine {
+        std.sys.Stdio.eprintln("{\"ok\":false,\"code\":${std.json.encode(error.code)},\"message\":${std.json.encode(error.message)},\"exitCode\":${error.exit_code}}")
+    } else {
+        std.sys.Stdio.eprintln("Error [${terminal_string(error.code)}]: ${terminal_string(error.message)}")
+    }
+    error.exit_code
+}
+
+priv fn fallback(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
+    let legacy = std.sys.Env.var("NANOSYNC_LEGACY_CLI") ?? ""
+    if !legacy.starts_with("/") || std.sys.Fs.resolve(legacy)? == std.sys.Process.self_path()? {
+        fail Failure { code: "NOT_PORTED", message: "This command still needs the existing CLI. Set NANOSYNC_LEGACY_CLI to its absolute executable path." }
+    }
+    let argv: Vec<str> = [legacy.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let _ = std.sys.ProcSys.execve(legacy, argv, std.sys.inherited_env()) catch {
+        std.os.Errno { .. } => fail Failure { code: "OPERATION_FAILED", message: "Could not execute NANOSYNC_LEGACY_CLI." },
+    }
+    fail Failure { code: "OPERATION_FAILED", message: "Could not execute NANOSYNC_LEGACY_CLI." }
+}
+
+priv fn launch(directory: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
+    let cli = std.sys.Process.self_path()?
+    let parent = std.path.parent(cli) ?? "/"
+    let companion = std.path.join(parent, "nanosync-desktop")
+    if !std.sys.Fs.exists(companion)? {
+        fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "Build the Blood desktop as nanosync-desktop alongside this executable." }
+    }
+    let env = std.sys.inherited_env().filter { item =>
+        !item.starts_with("NANOSYNC_CLI_PATH=") && !item.starts_with("NANOSYNC_CLIENT_DIRECTORY=")
+    }
+    env.push("NANOSYNC_CLI_PATH=$cli")
+    env.push("NANOSYNC_CLIENT_DIRECTORY=$directory")
+    let command = std.sys.command(companion)
+    command.env = .Some(move env)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    match child.detach() {
+        .Ok(_) => "{\"launched\":true}",
+        .Err { error } => {
+            let std.sys.IoDetachError { child, error: _ } = move error
+            child.abort()
+            fail Failure { code: "OPERATION_FAILED", message: "Could not detach the desktop process." }
+        }
+    }
+}
+
+priv fn remove_server(directory: str, selector: str, input: Invocation) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let listed = exchange(directory, "connections.list", "{}", input.machine)?
+    let connections = std.json.Cursor.new(listed).field("connections")?
+    let chosen: Option<str> = .None
+    let not_found = Failure { code: "NOT_FOUND", message: "server not found or ambiguous" }
+    while (connections.next_elem()?) is .Some(connection) {
+        let id = connection.field("serverId")?.as_str()?
+        if selector == id || selector == connection.field("alias")?.as_str()? || selector == connection.field("url")?.as_str()? {
+            if chosen.is_some() { fail not_found }
+            chosen = .Some(move id)
+        }
+    }
+    let .Some(id) = chosen else { fail not_found }
+    std.sys.Stdio.eprintln("Local removal only: remote device access is NOT revoked. Files and remote data are preserved. --force discards pending synchronization state.")
+    "{\"server\":${std.json.encode(id)},\"force\":${std.json.encode(input.force)}}"
+}
+
+priv fn params(directory: str, rpc: str, input: Invocation) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if rpc == "connections.remove" { return remove_server(directory, input.server ?? "", input)? }
+    if rpc != "sync" && rpc != "points.pause" && rpc != "points.resume" && rpc != "points.disconnect" { return "{}" }
+    let path = input.path ?? std.sys.Fs.resolve(".")?
+    if path.is_empty() || path.len() > 8192 {
+        fail Failure { code: "INVALID_INPUT", message: "Sync point path must be nonempty and at most 8192 bytes." }
+    }
+    if rpc == "sync" { return "{\"path\":${std.json.encode(path)}}" }
+    if rpc == "points.disconnect" {
+        if input.force { std.sys.Stdio.eprintln("Disconnect discards pending synchronization state. Local files and remote data are preserved.") }
+        return "{\"path\":${std.json.encode(path)},\"force\":${std.json.encode(input.force)}}"
+    }
+    let points = exchange(directory, "points.list", "{}", input.machine)?
+    let bindings = std.json.Cursor.new(points).field("bindings")?
+    while (bindings.next_elem()?) is .Some(point) {
+        if point.field("root")?.as_str()? == path {
+            let id = point.field("connectionId")?.as_str()?
+            return "{\"connectionId\":${std.json.encode(id)}}"
+        }
+    }
+    fail Failure { code: "NOT_FOUND", message: "sync point not found; specify its root with --path" }
+}
+
+priv fn run(args: Vec<str>, input: Invocation) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let rpc = method(input)
+    if rpc.is_empty() {
+        if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
+            std.sys.Stdio.write_out("Nanosync (Blood preview)\n\nCommands: desktop | client status | client sync | client connections view/remove | client vaults view/pause/resume/disconnect\nOptions: --client-dir DIRECTORY, --json; sync/pause/resume/disconnect take --path DIRECTORY.\nConnection removal needs --server ALIAS_OR_ID. Only removal and disconnect accept --force.\nSet NANOSYNC_LEGACY_CLI to an absolute executable path for remaining commands.\n")?
+            return 0
+        }
+        return fallback(args)?
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let raw = input.directory ?? std.path.join(home, ".nanosync")
+    let directory = if raw.starts_with("/") { std.path.normalize(raw) } else {
+        std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw))
+    }
+    let data = if rpc == "desktop" { launch(directory)? } else {
+        exchange(directory, rpc, params(directory, rpc, input)?, input.machine)?
+    }
+    let text = if input.machine { "{\"ok\":true,\"code\":\"OK\",\"data\":$data}\n" } else {
+        let formatted = std.json.format_pretty_with(data, std.json.PrettyOptions { escape_non_ascii: true })?
+        "$formatted\n"
+    }
+    std.sys.Stdio.write_out_no_sigpipe(text)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let args = std.os.args()
+        let input = parse(args)
+        run(args, input) catch {
+            Failure { code, message, exit_code } => report(Failure { code: move code, message: move message, exit_code }, input.machine),
+            std.sys.IoError { .. } => report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine),
+            std.json.Bad { .. } => report(Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }, input.machine),
+            std.Malformed { .. } => report(Failure { code: "OPERATION_FAILED", message: "Invalid UTF-8 in daemon response." }, input.machine),
+        }
+    }
+}

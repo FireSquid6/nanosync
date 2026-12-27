@@ -1,0 +1,4 @@
+Workspace {
+    members: ["protocol", "sync", "sqlite", "replica", "http", "daemon", "daemon-preview", "interop"]
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,61 @@
+namespace nanosync_replica
+
+// Caller holds the replica lock and has checked that the local tree still matches the preserved branch.
+pub fn publish_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
+    inputs: ReconciliationInputs, merged: ReconciliationMerge, master: [u8], caps: nanosync_http.Capabilities,
+    created_at: str) -> nanosync_protocol.AdvanceResult
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Random }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        std.sys.IoError, std.os.Errno } {
+    let .Some(intent) = read_reconciliation(database)? else { fail ProposalError.Missing }
+    let manifest = merged.tree.manifest
+    let expected = inputs.remote.revision.revision_id
+    if intent.base_revision != inputs.base.revision.revision_id || intent.local_revision != inputs.local.revision.revision_id ||
+        manifest.vault_id != remote.vault_id || manifest.parents.len() != 2 ||
+        !manifest.parents.contains(intent.local_revision) || !manifest.parents.contains(expected) ||
+        (read_proposal(database)?).is_some() { fail ProposalError.Identity }
+    let needed: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for entry in manifest.entries {
+        if entry.data is .File { chunks, .. } {
+            for part in chunks { needed.insert(part.object_id.clone(), true) }
+        }
+    }
+    let known: std.SecureMap<str, nanosync_protocol.ObjectReference> = std.SecureMap.new()?
+    for branch in [inputs.base.revision.clone(), inputs.local.revision.clone(), inputs.remote.revision.clone()] {
+        for reference in branch.references {
+            collect_merge_reference(mut known, needed, reference)?
+        }
+    }
+    for object in merged.chunks { collect_merge_reference(mut known, needed, object.reference)? }
+    let refs: Vec<nanosync_protocol.ObjectReference> = []
+    for entry in manifest.entries {
+        if entry.data is .File { chunks, .. } {
+            for part in chunks {
+                if needed.get_cloned(part.object_id) != .Some(true) { continue }
+                let .Some(reference) = known.get_cloned(part.object_id) else { fail nanosync_sync.ManifestError.References }
+                refs.push(move reference)
+                needed.insert(part.object_id.clone(), false)
+            }
+        }
+    }
+    let proposal = nanosync_sync.build_proposal(manifest, refs, master, expected, created_at, caps)?
+    for object in merged.chunks {
+        let id = object.reference.object_id
+        let length = std.num.min(id.len(), caps.idempotency_key_length)
+        let _ = nanosync_http.upload_frame(remote, object.reference, object.frame, id[0..length])?
+    }
+    freeze_proposal(database, proposal.wire, proposal.manifest_object.frame)?
+    let .Some(result) = replay_proposal(database, remote, master)? else { fail ProposalError.Missing }
+    result
+}
+
+priv fn collect_merge_reference(mut known: std.SecureMap<str, nanosync_protocol.ObjectReference>,
+    needed: std.SecureMap<str, bool>, reference: nanosync_protocol.ObjectReference) fails { nanosync_sync.ManifestError } {
+    if reference.kind != .Chunk || needed.get_cloned(reference.object_id).is_none() { return }
+    if known.get_view(reference.object_id) is .Some(prior) &&
+        (prior.checksum != reference.checksum || prior.ciphertext_length != reference.ciphertext_length) { fail .References }
+    known.insert(reference.object_id.clone(), reference.clone())
+}

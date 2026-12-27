@@ -1,0 +1,52 @@
+namespace nanosync_replica
+
+pub struct Inventory {
+    pub entries: Vec<InventoryEntry>
+    pub identities: Vec<FileIdentity>
+}
+
+pub fn read_inventory(database: nanosync_sqlite.Database) -> Inventory
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames }
+    fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let rows = database.prepare("SELECT e.id,e.path,e.kind,e.fingerprint,e.hydration,e.revision,e.executable,i.device,i.inode FROM entries e LEFT JOIN file_identity i ON i.entry_id=e.id ORDER BY e.path")?
+    defer rows.finish() ?? ()
+    let entries: Vec<InventoryEntry> = []
+    let identities: Vec<FileIdentity> = []
+    while rows.next()? {
+        let entry = read_inventory_entry(rows)?
+        if !rows.is_null(7)? || !rows.is_null(8)? {
+            let device = rows.text(7, 20)?
+            let inode = rows.text(8, 20)?
+            if !decimal(device) || !decimal(inode) { fail .Invalid }
+            identities.push(FileIdentity { entry_id: entry.id.clone(), device: move device, inode: move inode })
+        }
+        entries.push(move entry)
+    }
+    Inventory { entries: move entries, identities: move identities }
+}
+
+priv fn read_inventory_entry(row: nanosync_sqlite.Statement) -> InventoryEntry
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames }
+    fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let kind: EntryKind = match row.text(2, 9)? {
+        "file" => .File,
+        "directory" => .Directory,
+        "tombstone" => .Tombstone,
+        _ => fail .Invalid,
+    }
+    let evicted = match row.text(4, 10)? {
+        "downloaded" => false,
+        "evicted" => true,
+        _ => fail .Invalid,
+    }
+    let executable: Option<bool> = if row.is_null(6)? { .None } else {
+        match row.integer(6)? { 0 => .Some(false), 1 => .Some(true), _ => fail .Invalid }
+    }
+    let entry = InventoryEntry {
+        id: row.text(0, 36)?, path: row.text(1, nanosync_sync.MAX_MATERIALIZED_PATH_BYTES)?, kind, evicted, executable,
+        fingerprint: if row.is_null(3)? { .None } else { .Some(row.text(3, 64)?) },
+        revision: if row.is_null(5)? { .None } else { .Some(row.text(5, 36)?) },
+    }
+    validate_inventory_entry(entry)?
+    entry
+}

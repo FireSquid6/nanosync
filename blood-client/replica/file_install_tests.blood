@@ -1,0 +1,112 @@
+namespace nanosync_replica
+
+test "exchange checks the old fingerprint and preserves the displaced inode" {
+    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-exchange")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let stage = scratch.join("stage")?
+        let leaf = scratch.join("file")?
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 0o600)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, "incoming")?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.write_text(leaf, "abc")?
+        let directory = std.os.DirFd.open_dir_nofollow(root)?
+        defer directory.close() ?? ()
+        let prior = std.os.lstat(leaf)?
+        let incoming = std.os.lstat(stage)?
+        let rejected = {
+            exchange_installed_file(directory, "stage", incoming, directory, "file", prior, SNAPSHOT_HASH)?
+            false
+        } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(rejected && std.sys.Fs.read_text(stage)? == "incoming" && std.sys.Fs.read_text(leaf)? == "abc")
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let old_id = InstallIdentity { device: std.sys.stat_dev(prior), inode: std.sys.stat_ino(prior) }
+        let new_id = InstallIdentity { device: std.sys.stat_dev(incoming), inode: std.sys.stat_ino(incoming) }
+        let new_data = nanosync_sync.EntryData.File {
+            size: 8, sha256: "3a7470e00c076b678c41c8ae4a4945198a9e243cdb42e044612535facb5f225d",
+            executable: false, chunks: [],
+        }
+        let not_exchanged = {
+            confirm_file_exchange(directory, "stage", directory, "file", new_id, new_data, old_id, digest)?
+            false
+        } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(not_exchanged)
+        exchange_installed_file(directory, "stage", incoming, directory, "file", prior, digest)?
+        confirm_file_exchange(directory, "stage", directory, "file", new_id, new_data, old_id, digest)?
+        assert(std.sys.Fs.read_text(stage)? == "abc" && std.sys.Fs.read_text(leaf)? == "incoming")
+        {
+            let fd = std.sys.Fs.open(stage, .WriteOnlyNoFollow)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, "xyz")?
+        }
+        let displaced_changed = {
+            confirm_file_exchange(directory, "stage", directory, "file", new_id, new_data, old_id, digest)?
+            false
+        } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(displaced_changed && std.sys.Fs.read_text(stage)? == "xyz")
+        assert(std.sys.Fs.read_text(leaf)? == "incoming")
+    }
+}
+
+test "install preserves both files on collision and moves the stage once the name is free" {
+    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-install")?
+        defer scratch.close_quiet()
+        let source = scratch.join("staging")?
+        let target = scratch.join("target")?
+        std.sys.Fs.create_dir_mode(source, 0o700)?
+        std.sys.Fs.create_dir_mode(target, 0o700)?
+        let stage = std.path.join(source, "stage")
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 0o600)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, "incoming")?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        let leaf = std.path.join(target, "file")
+        std.sys.write_text(leaf, "local")?
+        let staging = std.os.DirFd.open_dir_nofollow(source)?
+        defer staging.close() ?? ()
+        let destination = std.os.DirFd.open_dir_nofollow(target)?
+        defer destination.close() ?? ()
+        let stamp = std.os.lstat(stage)?
+        let occupied = { install_new_file(staging, "stage", stamp, destination, "file")?; false } catch {
+            InstallError.Occupied => true,
+            _ => ?,
+        }
+        assert(occupied && std.sys.Fs.read_text(stage)? == "incoming" && std.sys.Fs.read_text(leaf)? == "local")
+        std.sys.Fs.remove(leaf)?
+        install_new_file(staging, "stage", stamp, destination, "file")?
+        assert(!std.sys.Fs.exists(stage)? && std.sys.Fs.read_text(leaf)? == "incoming")
+        let identity = InstallIdentity { device: std.sys.stat_dev(stamp), inode: std.sys.stat_ino(stamp) }
+        let data = nanosync_sync.EntryData.File {
+            size: 8, sha256: "3a7470e00c076b678c41c8ae4a4945198a9e243cdb42e044612535facb5f225d",
+            executable: false, chunks: [],
+        }
+        confirm_installed_file(staging, "stage", destination, "file", identity, data)?
+        {
+            let fd = std.sys.Fs.open(leaf, .WriteOnlyNoFollow)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.write_all(fd, "tampered")?
+        }
+        assert(std.sys.stat_ino(std.os.lstat(leaf)?) == identity.inode)
+        let changed = { confirm_installed_file(staging, "stage", destination, "file", identity, data)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(changed && std.sys.Fs.read_text(leaf)? == "tampered")
+    }
+}

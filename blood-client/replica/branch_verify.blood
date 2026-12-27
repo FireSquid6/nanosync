@@ -1,0 +1,36 @@
+namespace nanosync_replica
+
+// Check the live worktree against the authenticated branch before publishing a merge.
+pub fn verify_local_branch(root: str, manifest: nanosync_sync.Manifest, ignore: nanosync_sync.IgnoreMatcher, evicted: Set<str>) -> Vec<ScannedPath>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let paths = nanosync_sync.materialized_paths(manifest)?
+    let expected: Vec<u64> = []
+    for index in 0..manifest.entries.len() {
+        let entry = manifest.entries[index]
+        if entry.data is .Tombstone { .. } { continue }
+        if (entry.data is .File { .. } && evicted.contains(entry.id)) ||
+            ignore.ignores(paths[index], entry.data is .Directory) { continue }
+        expected.push(index)
+    }
+    expected.sort_unstable_by { a, b => path_order(paths[a], paths[b]) }
+    let snapshot = scan_tree(root, ignore)?
+    let ordered = snapshot.clone()
+    ordered.sort_unstable_by { a, b => path_order(a.path, b.path) }
+    for index in 0..ordered.len() {
+        let actual = ordered[index]
+        if index >= expected.len() || actual.path < paths[expected[index]] { fail .UnexpectedPath { path: actual.path.clone() } }
+        let slot = expected[index]
+        let wanted = paths[slot]
+        if actual.path > wanted { fail .MissingPath { path: wanted.clone() } }
+        let entry = manifest.entries[slot]
+        if entry.data is .File { size, sha256, executable, .. } {
+            if actual.kind != .File || std.sys.stat_size(actual.stamp) != size.to_i64() { fail .Content { path: wanted.clone() } }
+            verify_preflight_file(root, snapshot[0].stamp, actual, sha256, .Some(executable))?
+        } else if actual.kind != .Directory { fail .Content { path: wanted.clone() } }
+    }
+    if ordered.len() < expected.len() { fail .MissingPath { path: paths[expected[ordered.len()]].clone() } }
+    verify_scan_still_current(root, ignore, snapshot)?
+    snapshot
+}
