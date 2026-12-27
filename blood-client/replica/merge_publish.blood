@@ -9,14 +9,23 @@ pub fn publish_reconciliation(database: nanosync_sqlite.Database, remote: nanosy
     fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
         nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
         nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
-        std.sys.IoError, std.os.Errno } {
+        std.sys.IoError, std.os.Errno, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError } {
     let .Some(intent) = read_reconciliation(database)? else { fail ProposalError.Missing }
     let manifest = merged.tree.manifest
     let expected = inputs.remote.revision.revision_id
-    if intent.base_revision != inputs.base.revision.revision_id || intent.local_revision != inputs.local.revision.revision_id ||
+    let applied = read_head(database, .Applied)?
+    if applied.revision_id != .Some(intent.base_revision.clone()) || inputs.local.sequence.is_some() ||
         manifest.vault_id != remote.vault_id || manifest.parents.len() != 2 ||
-        !manifest.parents.contains(intent.local_revision) || !manifest.parents.contains(expected) ||
+        !manifest.parents.contains(inputs.local.revision.revision_id) || !manifest.parents.contains(expected) ||
         (read_proposal(database)?).is_some() { fail ProposalError.Identity }
+    if intent.local_revision != inputs.local.revision.revision_id {
+        let original = nanosync_sync.fetch_manifest(remote, intent.local_revision, master)?
+        let _ = nanosync_sync.verify_prepared_path(remote, original, inputs.local, master)?
+    }
+    if intent.base_revision != inputs.base.revision.revision_id {
+        let original = fetch_pull_head(remote, applied, master)?
+        let _ = nanosync_sync.verify_remote_path(remote, original, inputs.base, master, true)?
+    }
     let needed: std.SecureMap<str, bool> = std.SecureMap.new()?
     for entry in manifest.entries {
         if entry.data is .File { chunks, .. } {

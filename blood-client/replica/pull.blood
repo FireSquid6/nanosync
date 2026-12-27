@@ -22,8 +22,9 @@ pub fn pull_remote_revision(database: nanosync_sqlite.Database, cache: Cache, re
     let applied = read_head(database, .Applied)?
     if proposal is .Some(frozen) {
         let revision = frozen.request.proposed_revision
-        if frozen.accepted_sequence != .Some(accepted.sequence) || accepted.revision_id != .Some(revision.revision_id.clone()) ||
-            (reconciliation is .Some(branch) && !revision.parents.contains(branch.local_revision)) { fail ApplyError.Conflict }
+        if frozen.accepted_sequence != .Some(accepted.sequence) || accepted.revision_id != .Some(revision.revision_id.clone()) {
+            fail ApplyError.Conflict
+        }
     }
     let remote_head = nanosync_http.get_head(remote)?
     if precedes(remote_head, observed) || precedes(remote_head, accepted) || precedes(accepted, applied) {
@@ -40,6 +41,10 @@ pub fn pull_remote_revision(database: nanosync_sqlite.Database, cache: Cache, re
     let verified = fetch_pull_head(remote, target, master)?
     if proposal is .Some(frozen) && nanosync_protocol.encode_revision(frozen.request.proposed_revision)? !=
         nanosync_protocol.encode_revision(verified.revision)? { fail ProposalError.Acceptance }
+    if reconciliation is .Some(branch) {
+        let original = nanosync_sync.fetch_manifest(remote, branch.local_revision, master)?
+        let _ = nanosync_sync.verify_prepared_path(remote, original, verified, master)?
+    }
     if target != accepted {
         let anchor = if observed.sequence > accepted.sequence { observed.clone() } else { accepted.clone() }
         if observed.sequence == accepted.sequence && observed != accepted { fail JournalError.RollbackOrFork }

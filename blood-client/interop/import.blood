@@ -26,6 +26,26 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
     let rules = "/Nested/wrong-digest.txt"
     let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
     let root = fixture.published_worktree
+    if mode == "history-prepare" {
+        let before = nanosync_replica.read_head(journal, .Applied)?
+        let .Some(.Accepted { .. }) = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
+            fixture.merge_id, "2026-01-04T00:00:00.000Z")? else { return false }
+        return nanosync_replica.read_head(journal, .Applied)? == before &&
+            nanosync_replica.read_head(journal, .Accepted)? == nanosync_http.get_head(remote)? &&
+            (nanosync_replica.read_proposal(journal)?).is_some() && (nanosync_replica.read_reconciliation(journal)?).is_some()
+    }
+    if mode == "history-observe" {
+        let before = nanosync_replica.read_head(journal, .Applied)?
+        let result = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
+            fixture.merge_id, "2026-01-04T00:00:00.000Z")?
+        return result.is_none() && nanosync_replica.read_head(journal, .Observed)? == nanosync_http.get_head(remote)? &&
+            nanosync_replica.read_head(journal, .Applied)? == before
+    }
+    if mode == "history-freeze" {
+        let .Some(.StaleHead { .. }) = nanosync_replica.publish_local_changes(journal, remote, master, root, ignore,
+            fixture.merge_id, "2026-01-04T00:00:00.000Z")? else { return false }
+        return (nanosync_replica.read_proposal(journal)?).is_some() && (nanosync_replica.read_reconciliation(journal)?).is_none()
+    }
     if mode == "import-freeze" || mode == "import-rollback" {
         nanosync_replica.anchor_initial_import(journal, remote, master, root, ignore)?
         let .Some(.StaleHead { .. }) = nanosync_replica.publish_local_changes(journal, remote, master, root, ignore,
@@ -47,20 +67,27 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
         }
         return rejected && (nanosync_replica.read_head(journal, .Applied)?).sequence == 1 &&
             (nanosync_replica.read_head(journal, .Accepted)?).sequence == 1 &&
-            (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
+            ((nanosync_replica.read_reconciliation(journal)?).is_some() || (nanosync_replica.read_proposal(journal)?).is_some()) &&
+            (nanosync_replica.pending_applies(journal)?).is_empty()
     }
     let result = {
         nanosync_replica.sync_replica(journal, cache, remote, master, root, staging, rules,
             fixture.merge_id, "2026-01-04T00:00:00.000Z")?
     } catch {
         nanosync_replica.PreflightError.UnexpectedPath { .. } | nanosync_replica.PreflightError.Content { .. } => {
+            if mode == "history-blocked" {
+                return (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
+            }
             return mode == "import-blocked" && (nanosync_replica.read_head(journal, .Applied)?).sequence == 1 &&
                 (nanosync_replica.read_head(journal, .Accepted)?).sequence == 1 &&
                 (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
         },
+        nanosync_sync.AncestryError.NoPath | nanosync_sync.AncestryError.Sequence |
+        nanosync_replica.JournalError.RollbackOrFork | nanosync_replica.JournalError.Head |
+        nanosync_replica.ProposalError.Acceptance => { return mode == "history-refused" },
         _ => ?,
     }
-    if mode == "import-blocked" || result is .Deferred { .. } { return false }
+    if mode == "import-blocked" || mode == "history-blocked" || mode == "history-refused" || result is .Deferred { .. } { return false }
     if mode == "import-idle" && !(result is .Unchanged { .. }) { return false }
     let head = nanosync_replica.read_head(journal, .Applied)?
     head == nanosync_http.get_head(remote)? && head == nanosync_replica.read_head(journal, .Accepted)? &&

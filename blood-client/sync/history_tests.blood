@@ -1,0 +1,62 @@
+namespace nanosync_sync
+
+priv fn merge_history_node(id: str) -> HistoryNode {
+    match id {
+        "base" => node(id, .Some(2), ["genesis"]),
+        "local" => node(id, .None, ["base"]),
+        "first" => node(id, .Some(3), ["base"]),
+        "second" => node(id, .Some(4), ["first"]),
+        "prepared" => node(id, .None, ["local", "first"]),
+        "merged" => node(id, .Some(5), ["prepared", "second"]),
+        "fork" => node(id, .Some(6), ["base"]),
+        _ => node(id, .Some(1), []),
+    }
+}
+
+test "shared history follows accepted merge parents while local ancestry crosses prepared merges" {
+    provide { std.sys.Random.Live } {
+        let base = merge_history_node("base")
+        let merged = merge_history_node("merged")
+        let path = remote_path(base, merged, true, merge_history_node)?
+        assert(path.len() == 3 && path[0].revision_id == "first" && path[1].revision_id == "second")
+        let branch = prepared_path(merge_history_node("local"), merged, merge_history_node)?
+        assert(branch.len() == 2 && branch[0].revision_id == "prepared" && branch[1].revision_id == "merged")
+        let pending = prepared_path(merge_history_node("local"), merge_history_node("prepared"), merge_history_node)?
+        assert(pending.len() == 1)
+    }
+}
+
+test "a higher sequence sharing the applied base cannot omit the durable observed anchor" {
+    provide { std.sys.Random.Live } {
+        let fork = merge_history_node("fork")
+        let path = remote_path(merge_history_node("base"), fork, true, merge_history_node)?
+        assert(path.len() == 1)
+        let rejected = remote_path(merge_history_node("second"), fork, true, merge_history_node) catch {
+            AncestryError.NoPath => [],
+            _ => ?,
+        }
+        assert(rejected.is_empty())
+        let unrelated = prepared_path(merge_history_node("local"), fork, merge_history_node) catch {
+            AncestryError.NoPath => [],
+            _ => ?,
+        }
+        assert(unrelated.is_empty())
+    }
+}
+
+test "prepared branch ancestry refuses accepted anchors cycles and changed fetch identities" {
+    provide { std.sys.Random.Live } {
+        let local = merge_history_node("local")
+        let merged = merge_history_node("merged")
+        let accepted: Option<Vec<HistoryNode>> = try prepared_path(merge_history_node("base"), merged, merge_history_node)
+        assert(accepted.is_none())
+        let mismatch: Option<Vec<HistoryNode>> = try prepared_path(local, merged, { _ => merge_history_node("unrelated") })
+        assert(mismatch.is_none())
+        let cycle: Option<Vec<HistoryNode>> = try prepared_path(local, merged, { id => node(id, .None, [id.clone()]) })
+        assert(cycle.is_none())
+        let changed: Option<Vec<HistoryNode>> = try prepared_path(local, merged, { id =>
+            if id == "local" { node(id, .Some(3), ["base"]) } else { merge_history_node(id) }
+        })
+        assert(changed.is_none())
+    }
+}

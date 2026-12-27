@@ -49,6 +49,10 @@ bun blood-client/interop/real-server.ts "$out/nanosync-interop"
 
 The real-server fixture runs two Blood replicas through a full sync pass: one publishes, the other preserves its stale proposal, publishes a two-parent text merge, and both converge. It also checks first sync of populated folders into an already populated vault: local-only and remote-only files survive, same-path file conflicts retain both contents, and a local file conflicting with a remote directory is preserved under a conflict name. An identical independent import adopts existing identities without replacing local content. Reopened frozen imports reject unexpected local files and changed content before merging, then resume once the original tree is restored. The normal nonempty-directory/dependent-move limits still apply.
 
+The `core-history` portion starts two Blood replicas from shared nonempty history, leaves one offline, then advances four remote revisions including a two-parent merge. It verifies nonoverlapping text convergence, an overlapping edit/revert retaining the offline conflict copy, local-only and remote-only additions, and unchanged file preservation. Shared history is reconciled one accepted revision at a time through authenticated prepared merge branches; only the final merge advances the accepted server head. Separate probe processes resume both a frozen original branch and an accepted multi-step merge before apply. Changed frozen worktrees are refused without overwriting files.
+
+Negative history fixtures proxy only head/sequence claims from the live TypeScript server, retaining its real authenticated envelopes and objects. Broken shared ancestry, rollback, same-sequence forks, and higher-sequence branches that share the applied base but omit the durable observed anchor must fail before publication, leaving heads, proposals, reconciliation operations, inventory, and files unchanged. Parent traversal remains bounded and checks accepted sequence ordering across prepared merge nodes.
+
 To include the opt-in foreground daemon in this disposable fixture:
 
 ```sh

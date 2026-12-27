@@ -41,6 +41,20 @@ pub fn remote_path(base: HistoryNode, head: HistoryNode, accepted_only: bool,
     let .Some(base_sequence) = base.sequence else { fail .Sequence }
     let .Some(head_sequence) = head.sequence else { fail .Sequence }
     if base_sequence == 0 || head_sequence <= base_sequence || base.revision_id == head.revision_id { fail .Sequence }
+    ancestry_path(base, head, accepted_only, base_sequence, head_sequence, fetch)?
+}
+
+// A merge proposal may descend from several prepared local merges rather than its original branch directly.
+pub fn prepared_path(base: HistoryNode, head: HistoryNode, fetch: str -> HistoryNode fails E) -> Vec<HistoryNode>
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    let head_sequence = head.sequence ?? 9_007_199_254_740_992
+    if base.sequence.is_some() || head_sequence == 0 || base.revision_id == head.revision_id { fail .Sequence }
+    ancestry_path(base, head, false, 0, head_sequence, fetch)?
+}
+
+priv fn ancestry_path(base: HistoryNode, head: HistoryNode, accepted_only: bool, base_sequence: u64,
+    head_sequence: u64, fetch: str -> HistoryNode fails E) -> Vec<HistoryNode>
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
     // Track the loosest bound already examined for each node. A different branch may reach the same
     // prepared node under a greater bound and make an otherwise rejected sequence path possible.
     let seen: std.SecureMap<str, u64> = std.SecureMap.new()?

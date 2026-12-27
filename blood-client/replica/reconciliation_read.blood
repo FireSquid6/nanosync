@@ -32,7 +32,12 @@ pub fn load_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_
     }
     let current = nanosync_sync.fetch_manifest(remote, head_id, master)?
     if current.sequence != .Some(observed.sequence) { fail ProposalError.Acceptance }
-    let initial_import = base.sequence == .Some(1) && base.manifest.parents.is_empty() && base.manifest.entries.len() == 1
-    let path = nanosync_sync.verify_remote_path(remote, base, current, master, initial_import)?
+    let durable = read_head(database, .Observed)?
+    if durable.sequence > applied.sequence && durable != observed {
+        let anchor = fetch_pull_head(remote, durable, master)?
+        let _ = nanosync_sync.verify_remote_path(remote, anchor, current, master, true)?
+    }
+    let path = nanosync_sync.verify_remote_path(remote, base, current, master, true)?
+    record_head(database, .Observed, observed)?
     .Some(ReconciliationInputs { base: move base, local: move local, remote: move current, remote_path: move path })
 }

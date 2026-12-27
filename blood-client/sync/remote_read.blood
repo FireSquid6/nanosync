@@ -19,6 +19,15 @@ pub fn verify_remote_path(remote: nanosync_http.Remote, base: RemoteManifest, he
         accepted_only, { id => fetch_history_node(remote, id, master)? })?
 }
 
+pub fn verify_prepared_path(remote: nanosync_http.Remote, base: RemoteManifest, head: RemoteManifest,
+    master: [u8]) -> Vec<HistoryNode>
+    needs { nanosync_http.Native, NativeCrypto, std.sys.Random }
+    fails { AncestryError, std.sys.IoError, HistoryReadError } {
+    if base.revision.vault_id != remote.vault_id || head.revision.vault_id != remote.vault_id { fail .InvalidRevision }
+    prepared_path(history_node(base.revision, base.sequence), history_node(head.revision, head.sequence),
+        { id => fetch_history_node(remote, id, master)? })?
+}
+
 // Authenticate the empty bootstrap manifest and an accepted ascending path back to the observed head.
 pub fn fetch_empty_genesis(remote: nanosync_http.Remote, head: RemoteManifest, master: [u8]) -> RemoteManifest
     needs { nanosync_http.Native, NativeCrypto, UnicodeNames, std.sys.Random }
@@ -59,6 +68,7 @@ pub fn fetch_manifest(remote: nanosync_http.Remote, id: str, master: [u8]) -> Re
         ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed } {
     let reply = nanosync_http.get_revision(remote, id)?
     let revision = authenticate_revision(reply.envelope, master, remote.vault_id)?
+    if revision.revision_id != id { fail nanosync_protocol.RevisionError.InvalidValue }
     let index = manifest_reference_index(revision)?
     let reference = revision.references[index]
     let frame = nanosync_http.download_frame(remote, reference)?

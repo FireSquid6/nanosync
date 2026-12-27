@@ -9,6 +9,7 @@ import { runServer } from '../../packages/cli/src/server.ts';
 import { daemonRequest } from '../../packages/cli/src/daemon-rpc.ts';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
 import { coreImport } from './core-import.ts';
+import { coreHistory } from './core-history.ts';
 
 async function loopbackPort(): Promise<number> {
   const listener = createServer();
@@ -457,6 +458,7 @@ try {
     }
   }
   await coreImport(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
+  await coreHistory(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
   console.log('Blood replicas converged, including populated first sync and durable import recovery; unchanged heads skipped a full pass.');
 } finally {
   try { await server?.stop(); } finally { rmSync(scratch, { recursive: true, force: true }); }
