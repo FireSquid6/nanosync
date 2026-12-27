@@ -57,6 +57,19 @@
       nanosync = pkgs.callPackage ./build/nix/package.nix {
         bun2nix = bun2nix.packages.${system}.default;
       };
+      desktopCompanion = androidPkgs.callPackage ./build/nix/desktop.nix {
+        bun2nix = bun2nix.packages.${system}.default;
+      };
+      nanosync-desktop = nanosync.overrideAttrs (previous: {
+        pname = "nanosync-desktop";
+        installPhase = previous.installPhase + ''
+          mkdir -p "$out/lib/nanosync-desktop"
+          cp -R ${desktopCompanion}/. "$out/lib/nanosync-desktop/"
+        '';
+        meta = previous.meta // {
+          description = "Linux file synchronization CLI, daemon and optional desktop client";
+        };
+      });
     in {
       devShells.${system} = {
         default = pkgs.mkShell {
@@ -79,7 +92,7 @@
         packages = with nixpkgs.legacyPackages.aarch64-darwin; [ bun openssl ];
       };
       packages.${system} = {
-        inherit nanosync;
+        inherit nanosync nanosync-desktop;
         default = nanosync;
       };
     };

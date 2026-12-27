@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createServer } from "node:net";
 import { enrollServer, pendingEnrollments, servers as registrations, unlockVault, key } from "../../../packages/cli/src/vault-client.ts";
 import { createConnection } from "../../../packages/cli/src/connections.ts";
+import { startDaemon } from "../../../packages/cli/src/daemon.ts";
 import { provisionLocalVault } from "../../../packages/cli/src/local-provision.ts";
 import { main } from "../../../packages/cli/src/main.ts";
 import { initializeServerOwner, approveLocalDevice, localOwner, withLocalOwner, runServer } from "../../../packages/cli/src/server.ts";
@@ -12,7 +13,12 @@ import { HttpRemote } from "../../../packages/sync-core/src/index.ts";
 import { TestHost } from "./host.test-helper.ts";
 import type { RunContext } from "./runtime.ts";
 const dirs: string[] = [], servers: { stop(): Promise<void> }[] = [];
-afterEach(async () => { for (const s of servers.splice(0)) await s.stop(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+const daemons: { stop(): Promise<void> }[] = [];
+afterEach(async () => {
+  for (const daemon of daemons.splice(0)) await daemon.stop();
+  for (const server of servers.splice(0)) await server.stop();
+  for (const directory of dirs.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
 function temp() { const dir = mkdtempSync(join(tmpdir(), "nanosync-android-")); dirs.push(dir); return dir; }
 async function fixture() {
   const listener = createServer(); await new Promise<void>(r => listener.listen(0, "127.0.0.1", r));
@@ -32,6 +38,7 @@ async function fixture() {
   const desktop = registrations(cliDir)[0]!, android = registrations(enrollment)[0]!;
   const creds = { ...android, vaultId: created.vaultId, masterKey: Buffer.from(key(enrollment, android.serverId, created.vaultId)!).toString("hex") };
   createConnection(cliDir, cliFiles, desktop.serverId, created.vaultId, desktop.deviceId);
+  daemons.push(await startDaemon({ directory: cliDir }));
   const context: RunContext = { server: { baseUrl: server.url, token: creds.token, deviceId: creds.deviceId }, vault: { id: crypto.randomUUID(), vaultId: creds.vaultId, rootPath: androidFiles, masterKeyHex: creds.masterKey, effectiveMobileAllowed: false }, allowHttp: true };
   const host = new TestHost(androidFiles, androidPrivate, fetch, server.url);
   const cli = async () => { expect(await main(["client", "sync", "--client-dir", cliDir, "--path", cliFiles])).toBe(0); };

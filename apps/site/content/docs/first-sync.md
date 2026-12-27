@@ -25,9 +25,19 @@ nanosync server run --server-dir "$DEMO/server" --host 127.0.0.1 --port 7337 \
 
 Leave this terminal running. Browser administration is available at `http://127.0.0.1:7337/admin`, using the owner password. This HTTP setup is for the same machine only, not a public deployment.
 
-## 2. Enroll and approve a client
+## 2. Start the client daemon, then enroll and approve a client
 
-In terminal B, enter the exact demo directory printed in terminal A:
+In terminal B, enter the exact demo directory printed in terminal A and start the daemon:
+
+```sh
+umask 077
+printf 'Demo directory from terminal A: '
+read -r DEMO
+test -d "$DEMO/server" || exit 1
+nanosync client daemon --client-dir "$DEMO/client"
+```
+
+Leave terminal B running. In terminal C, enter the same directory and enroll:
 
 ```sh
 umask 077
@@ -60,7 +70,7 @@ The repeated add resumes the saved request and stores approved credentials; it d
 
 ## 3. Bind two empty demo folders
 
-Still in terminal B:
+Still in terminal C:
 
 ```sh
 mkdir "$DEMO/first" "$DEMO/second"
@@ -70,7 +80,7 @@ nanosync client vaults connect --client-dir "$DEMO/client" \
   --server demo --vault demo --path "$DEMO/second"
 ```
 
-Supply the vault recovery secret when asked. It is needed only when this client lacks the vault key. Approval grants server access; the recovery secret separately unlocks encrypted data. Binding transfers no files. The folders must not overlap, and neither may contain server or client private state.
+Supply the vault recovery secret when asked. It is needed only when this client lacks the vault key. Approval grants server access; the recovery secret separately unlocks encrypted data. The daemon starts syncing new folders after you confirm the binding. The folders must not overlap, and neither may contain server or client private state.
 
 ## 4. Publish and receive a file
 
@@ -81,16 +91,10 @@ nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second"
 cmp "$DEMO/first/hello.txt" "$DEMO/second/hello.txt"
 ```
 
-`cmp` produces no output when the contents match. To keep the second folder syncing in the foreground:
-
-```sh
-nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second" --watch
-```
-
-Stop watch mode with Ctrl-C. Only one sync process may own a particular replica at a time. For a second physical device, enroll it independently against the server's HTTPS address, approve its own request, and provide the recovery secret securely.
+`cmp` produces no output when the contents match. The daemon continues syncing both folders while it runs. `client sync` asks it for a pass and waits; it doesn't start another sync process. For a second physical device, enroll it independently against the server's HTTPS address, approve its own request, and provide the recovery secret securely.
 
 ## Finish safely
 
-Stop watch mode and the server in terminal A with Ctrl-C. The demo directory remains available for inspection; this guide deliberately does not delete state or secrets automatically. Keep the private directory until you have finished testing, then remove only this disposable demo using your usual file-management tools.
+Stop the daemon in terminal B and the server in terminal A with Ctrl-C. The demo directory remains available for inspection; this guide deliberately does not delete state or secrets automatically. Keep the private directory until you have finished testing, then remove only this disposable demo using your usual file-management tools.
 
 For real folders, create [ignore rules](ignore-rules.md) before first import, take an independent backup, and understand that existing local files participate in synchronization. See [Server](server.md) before enabling remote access.

@@ -14,6 +14,7 @@ export const assetNames = [
   "nanosync-linux-x64", "nanosync-linux-arm64",
   "nanosync-darwin-x64", "nanosync-darwin-arm64",
   "nanosync-android-debug.apk",
+  "nanosync-desktop-linux-x64.tar.gz",
 ];
 export const releaseAssetNames = assetNames.flatMap(name => [name, `${name}.sha256`]);
 
@@ -55,7 +56,7 @@ export async function verifyAssets(directory: string) {
   const { readdir } = await import("node:fs/promises");
   const actual = (await readdir(directory)).sort();
   if (JSON.stringify(actual) !== JSON.stringify([...releaseAssetNames].sort())) {
-    throw new Error(`Expected exactly ten release assets, got: ${actual.join(", ")}`);
+    throw new Error(`Expected exactly ${releaseAssetNames.length} release assets, got: ${actual.join(", ")}`);
   }
   for (const name of assetNames) {
     if (await Bun.file(`${directory}/${name}.sha256`).text() !== await checksum(directory, name)) {
@@ -68,6 +69,9 @@ const releaseNotes = [
   "Native Linux x64 and ARM64 Ubuntu standalone checks passed:",
   "isolated executable, server initialization, and embedded web UI.",
   "System libraries (including glibc) are still required.",
+  "Linux x64 desktop archive and both Nix variants passed installed daemon/two-folder sync checks.",
+  "Desktop native-window checks require X11/Xwayland, WebKitGTK 4.1, GTK3 and Ayatana AppIndicator.",
+  "No Linux ARM64 desktop or pure-Wayland runtime support is claimed.",
   "macOS executables are Bun build outputs; macOS runtime behavior is untested.",
   "The Android APK is a debug build signed with a non-production debug key,",
   "not a production mobile release.",
@@ -97,7 +101,7 @@ export async function publishRelease(tag: string, directory: string, run = gh) {
       const metadata = JSON.parse(await run(["release", "view", tag, "--json", "assets"]));
       const names = metadata.assets.map((asset: { name: string }) => asset.name).sort();
       if (JSON.stringify(names) !== JSON.stringify([...releaseAssetNames].sort())) {
-        throw new Error("Remote release does not contain exactly the ten expected assets");
+        throw new Error(`Remote release does not contain exactly the ${releaseAssetNames.length} expected assets`);
       }
       await run(["release", "download", tag, "--dir", temporary]);
       await verifyAssets(temporary);

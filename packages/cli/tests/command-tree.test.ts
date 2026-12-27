@@ -1,5 +1,5 @@
 import { expect, test, spyOn } from 'bun:test';
-import { main } from '../src/main.ts';
+import { main } from './support/daemon-fixture.ts';
 
 test('explicit command tree rejects legacy aliases and never guesses a server directory in scripts', async () => {
   const err = spyOn(console, 'error').mockImplementation(() => {});
@@ -75,7 +75,6 @@ test('scripted CLI enrollment resumes lost submission, keeps aliases separate an
     expect(result().data.bindings).toHaveLength(2);
     expect(result().data.bindings.every((b:any) => b.serverAlias === 'home' && b.vaultId === vault)).toBe(true);
     expect(new Set(result().data.bindings.map((b:any) => b.connectionId)).size).toBe(2);
-    expect(existsSync(join(clientDir,'replicas',replicaId,'local.sqlite'))).toBe(false);
     expect(await invoke(['client','sync','--client-dir',clientDir,'--path',replica])).toBe(0);
     expect(existsSync(join(clientDir,'replicas',replicaId,'local.sqlite'))).toBe(true);
     expect(await invoke(['client','connections','remove','--client-dir',clientDir,'--server','home'])).toBe(2);
@@ -121,9 +120,19 @@ test('independent pending requests retain denial until explicit fresh, and inter
     expect(await invoke([...add(0,'one'),'--fresh'])).toBe(3);
     expect(result().deviceId).not.toBe(first);
     delete process.env.NANOSYNC_PASSWORD;
-    const waiting = invoke(add(1,'two','10000'));
-    setTimeout(() => process.emit('SIGINT'),100);
-    expect(await waiting).toBe(130);
+    const submitted = Promise.withResolvers<void>();
+    const native = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const response = await native(input, init);
+      if (String(input).endsWith('/v1/auth/enrollments') && init?.method === 'POST') submitted.resolve();
+      return response;
+    }) as typeof fetch;
+    try {
+      const waiting = invoke(add(1,'two','10000'));
+      await submitted.promise;
+      process.emit('SIGINT');
+      expect(await waiting).toBe(130);
+    } finally { globalThis.fetch = native; }
     expect(await invoke(add(1,'two'))).toBe(3);
     expect(result().deviceId).toBe(second);
   } finally {

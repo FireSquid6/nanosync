@@ -3,9 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const executable = process.env.NANOSYNC_TEST_BINARY
-  ? [process.env.NANOSYNC_TEST_BINARY]
-  : ["bun", "packages/cli/src/main.ts"];
+import { executable, startProcess } from './process.ts';
 
 // Public seams: actual CLI subprocesses, served browser UI/API, and user files.
 // No repository or database access: the same journey also runs against the binary.
@@ -23,7 +21,8 @@ test("local init and creation → CLI enrollment/browser approval → two replic
     ]);
     return { stdout, stderr, exit };
   }
-  let runtime: ReturnType<typeof Bun.spawn> | undefined;
+  let runtime: Awaited<ReturnType<typeof startProcess>> | undefined;
+  const daemons: Awaited<ReturnType<typeof startProcess>>[] = [];
   try {
     expect((await cli(["server", "init", "--server-dir", server])).exit).toBe(0);
     const created = await cli(["server", "vaults", "create", "--server-dir", server, "--name", "local-vault", "--recovery-output", recovery]);
@@ -32,8 +31,8 @@ test("local init and creation → CLI enrollment/browser approval → two replic
     const secret = readFileSync(recovery, "utf8").trim();
     expect(created.stdout + created.stderr).not.toContain(secret);
     const url = "http://127.0.0.1:17945";
-    runtime = Bun.spawn([...executable, "server", "run", "--server-dir", server, "--web-ui", "--port", "17945"], { stdout: "pipe", stderr: "pipe" });
-    await expect.poll(async () => { try { return (await fetch(url + "/admin")).status; } catch { return 0; } }).toBe(200);
+    runtime = await startProcess(['server', 'run', '--server-dir', server, '--web-ui', '--port', '17945'], 'Server listening at');
+    expect((await fetch(url + '/admin')).status).toBe(200);
     await page.goto(url + "/admin");
     await page.getByLabel("Owner password", { exact: true }).fill(password);
     await page.getByRole("button", { name: "Log in", exact: true }).click();
@@ -49,6 +48,7 @@ test("local init and creation → CLI enrollment/browser approval → two replic
     const replicas = [join(root, "replica-a"), join(root, "replica-b")];
     for (let i = 0; i < 2; i++) {
       mkdirSync(replicas[i]!);
+      daemons.push(await startProcess(['client', 'daemon', '--client-dir', clients[i]!], 'Client daemon listening at'));
       const args = ["client", "connections", "add", "--url", url, "--alias", "home", "--device-name", `journey-${i}`, "--client-dir", clients[i]!, "--wait-ms", "0"];
       const pending = await cli(args);
       expect(pending.exit, pending.stderr).toBe(3);
@@ -61,6 +61,9 @@ test("local init and creation → CLI enrollment/browser approval → two replic
       expect(approved.stdout + approved.stderr).not.toContain(password);
       const connected = await cli(["client", "vaults", "connect", "--server", "home", "--vault", localId, "--path", replicas[i]!, "--client-dir", clients[i]!, "--recovery-file", recovery]);
       expect(connected.exit, connected.stderr).toBe(0);
+      // Keep later unsynced edits unpublished; Sync Now still runs while paused.
+      const paused = await cli(['client', 'vaults', 'pause', '--path', replicas[i]!, '--client-dir', clients[i]!]);
+      expect(paused.exit, paused.stderr).toBe(0);
     }
     writeFileSync(join(replicas[0]!, "shared.txt"), "from the first replica\n");
     const sync = (i: number) => cli(["client", "sync", "--path", replicas[i]!, "--client-dir", clients[i]!]);
@@ -128,8 +131,8 @@ test("local init and creation → CLI enrollment/browser approval → two replic
     expect(JSON.stringify(activity)).not.toContain(browserSecret);
     expect(JSON.stringify(activity)).not.toContain("shared.txt");
   } finally {
-    runtime?.kill();
-    if (runtime) await runtime.exited;
+    for (const daemon of daemons) await daemon.stop();
+    await runtime?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

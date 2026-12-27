@@ -1,6 +1,6 @@
 # nanosync
 
-Self-hosted, client-encrypted file synchronization for Linux. One executable provides the server, Linux client, and optional browser administration. Sync is not backup; keep independent copies of important data and offline recovery material.
+Self-hosted, client-encrypted file synchronization for Linux. The CLI includes the server, optional browser administration, and the headless client daemon. The optional Electrobun desktop app is another way to manage the same daemon. Sync is not backup; keep independent copies of important data and offline recovery material.
 
 ## User documentation
 
@@ -56,7 +56,9 @@ nanosync server init --server-dir "$HOME/nanosync-server"
 # Provision locally while the runtime is stopped; save/acknowledge the vault recovery key.
 nanosync server vaults create --server-dir "$HOME/nanosync-server" --name documents
 nanosync server run --server-dir "$HOME/nanosync-server" --web-ui
-# In another terminal/on the client:
+# In another terminal/on the client, leave the daemon running:
+nanosync client daemon
+# From a separate client terminal:
 nanosync client connections add --url http://127.0.0.1:7337 --alias home
 # Compare the printed code; approve the exact request in /admin or server devices approve.
 nanosync client vaults connect --server home --vault documents --path "$HOME/Sync"
@@ -92,7 +94,7 @@ See [Nix packaging](build/nix/README.md) for the offline package build and depen
 
 Merge the release workflow and installer into `main` first. Run the tests and typecheck, then create and push a version tag (for example, `git tag v1.0.0 && git push origin v1.0.0`). Stable tags use `vMAJOR.MINOR.PATCH`; prerelease suffixes such as `v1.2.0-beta.1` publish prereleases, excluded from default latest-stable installation. Malformed tags must not publish. Stable latest selection follows version precedence, not publication order. Publication is serialized with GitHub's `queue: max` (up to 100 pending jobs); if that queue fills, rerun canceled tag workflows. Existing public assets are verified rather than overwritten; incomplete drafts can be retried.
 
-The release contract is four executables: `nanosync-linux-x64`, `nanosync-linux-arm64`, `nanosync-darwin-x64`, and `nanosync-darwin-arm64`, each with its own `.sha256` file. The release also includes `nanosync-android-debug.apk` and `nanosync-android-debug.apk.sha256` (10 assets total). Publication is gated on all four CLI builds, tests/typechecking, required Linux runtime/standalone checks, and the reusable Android build/lint workflow; cross-compilation alone is not runtime validation. The workflow requires native Linux x86-64 and ARM64 runtime/standalone checks on their respective runners; these gates are not evidence of a release already published. **macOS assets are Bun build outputs with untested runtime behavior.** The Android APK is debug-signed for validation, not production, and the release does not run device runtime checks. No iOS/desktop packaging or source-build fallback is included. Installer availability requires all eight CLI assets; it does not install Android.
+The release contract includes four CLI executables (`nanosync-linux-x64`, `nanosync-linux-arm64`, `nanosync-darwin-x64`, `nanosync-darwin-arm64`), the Linux x86-64 CLI + desktop archive `nanosync-desktop-linux-x64.tar.gz`, and `nanosync-android-debug.apk`. Each has a `.sha256` file (12 assets total). Publication is gated on all four CLI builds, tests/typechecking, required Linux runtime/standalone checks, and the reusable Android build/lint workflow; cross-compilation alone is not runtime validation. The workflow requires native Linux x86-64 and ARM64 runtime/standalone checks on their respective runners; these gates are not evidence of a release already published. **macOS assets are Bun build outputs with untested runtime behavior.** The Android APK is debug-signed for validation, not production, and the release does not run device runtime checks. No iOS packaging or source-build fallback is included. The script installer installs only the headless CLI. For the desktop bundle, use the archive or `nix profile install .#nanosync-desktop`, then run `nanosync desktop`.
 
 After these assets are actually published, the convenience install/update command will be:
 

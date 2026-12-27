@@ -1,0 +1,11 @@
+{
+  "name": "@nanosync/desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "electrobun build",
+    "dev": "electrobun dev",
+    "typecheck": "electrobun prepare && tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": { "electrobun": "2.0.8" }
+}

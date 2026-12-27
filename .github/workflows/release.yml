@@ -68,10 +68,51 @@ jobs:
         run: |
           ./dist/nanosync-${{ matrix.target }} --help
           bash build/test-standalone.sh dist/nanosync-${{ matrix.target }}
+          bun build/test-prefix.ts "$PWD/dist/nanosync-${{ matrix.target }}" cli
       - uses: actions/upload-artifact@v4
         with:
           name: nanosync-${{ matrix.target }}
           path: dist/nanosync-${{ matrix.target }}
+          if-no-files-found: error
+
+  desktop:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: cachix/install-nix-action@v31
+      - name: Native X11/WebKit runtime prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libayatana-appindicator3-1 xvfb xauth xdotool
+      - run: bun install --frozen-lockfile
+      - name: Build and clean-install standalone desktop
+        run: |
+          bash build/binary.sh
+          bun run --cwd apps/desktop build --env=stable
+          "$HOME/.hutch/releases/electrobun/2.0.8/linux-x64/zig-zstd" decompress \
+            -i apps/desktop/artifacts/stable-linux-x64-Nanosync.tar.zst -o "$RUNNER_TEMP/desktop.tar"
+          tar -xf "$RUNNER_TEMP/desktop.tar" -C "$RUNNER_TEMP"
+          bash build/desktop.sh "$RUNNER_TEMP/Nanosync"
+          mkdir -p dist/installed-desktop
+          tar -xzf dist/nanosync-desktop-linux-x64.tar.gz -C dist/installed-desktop
+          bun build/test-prefix.ts "$PWD/dist/installed-desktop/bin/nanosync" desktop
+          xvfb-run -a bash build/test-desktop.sh "$PWD/dist/installed-desktop/bin/nanosync"
+      - name: Build and check both installed Nix variants
+        run: |
+          nix build .#nanosync --out-link result-cli
+          nix build .#nanosync-desktop --out-link result-desktop
+          bun build/test-prefix.ts "$PWD/result-cli/bin/nanosync" cli
+          bun build/test-prefix.ts "$PWD/result-desktop/bin/nanosync" desktop
+          xvfb-run -a bash build/test-desktop.sh "$PWD/result-desktop/bin/nanosync"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanosync-desktop-linux-x64
+          path: dist/nanosync-desktop-linux-x64.tar.gz
           if-no-files-found: error
 
   android:
@@ -81,7 +122,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [checks, build, android]
+    needs: [checks, build, desktop, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -104,6 +145,10 @@ jobs:
         with:
           pattern: nanosync-darwin-*
           merge-multiple: true
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: nanosync-desktop-linux-x64
           path: release-assets
       - uses: actions/download-artifact@v4
         with:

@@ -205,6 +205,7 @@
   "@nanosync/android-engine" = copyPathToStore ../../apps/android/engine;
   "@nanosync/cli" = copyPathToStore ../../packages/cli;
   "@nanosync/client-local" = copyPathToStore ../../packages/client-local;
+  "@nanosync/desktop" = copyPathToStore ../../apps/desktop;
   "@nanosync/linux-client" = copyPathToStore ../../packages/linux-client;
   "@nanosync/protocol" = copyPathToStore ../../packages/protocol;
   "@nanosync/server-core" = copyPathToStore ../../packages/server-core;
@@ -560,6 +561,10 @@
   "devlop@1.1.0" = fetchurl {
     url = "https://registry.npmjs.org/devlop/-/devlop-1.1.0.tgz";
     hash = "sha512-RWmIqhcFf1lRYBvNmr7qTNuyCt/7/ns2jbpp1+PalgE/rDQcBT0fioSMUpJ93irlUhC5hrg4cYqe6U+0ImW0rA==";
+  };
+  "electrobun@2.0.8" = fetchurl {
+    url = "https://registry.npmjs.org/electrobun/-/electrobun-2.0.8.tgz";
+    hash = "sha512-qqagv5beJtyBmw7NptqPed72hOvk74m6YsOJphjYQS68g9I7dcDCkI6LCF6Hky80d54dyF5iK84/0Fo8jDmSTw==";
   };
   "escape-string-regexp@5.0.0" = fetchurl {
     url = "https://registry.npmjs.org/escape-string-regexp/-/escape-string-regexp-5.0.0.tgz";

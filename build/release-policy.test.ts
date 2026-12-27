@@ -30,7 +30,7 @@ test("latest is the highest public stable version, not publication order", () =>
   ])).toBe(true);
 });
 
-test("exactly four CLI executables, a debug APK, and matching checksums are required", async () => {
+test("four CLI executables, native x64 desktop archive, debug APK and checksums are required", async () => {
   const directory = await mkdtemp(join(tmpdir(), "release-policy-"));
   try {
     for (const name of assetNames) await writeFile(join(directory, name), "abc");
@@ -119,7 +119,7 @@ test("publication verifies drafts and never overwrites public assets", async () 
   }
 });
 
-test("release publication queues tags and waits for CLI, macOS installer, and Android checks", async () => {
+test("release publication queues tags and waits for native desktop, CLI and Android checks", async () => {
   const file = new URL("../.github/workflows/release.yml", import.meta.url);
   const workflow = Bun.YAML.parse(await Bun.file(file).text()) as {
     on: { pull_request?: unknown; push: { tags: string[]; branches?: string[] } };
@@ -128,6 +128,7 @@ test("release publication queues tags and waits for CLI, macOS installer, and An
       publish: { if: string; needs: string[]; concurrency: Record<string, unknown> };
       android: { if: string; uses: string };
       build: { steps: { name?: string; if?: string; run?: string }[] };
+      desktop: { "runs-on": string; steps: { run?: string }[] };
     };
   };
   expect(Object.hasOwn(workflow.on, "pull_request")).toBe(true);
@@ -144,7 +145,15 @@ test("release publication queues tags and waits for CLI, macOS installer, and An
   ]) expect(checks).toContain(command);
   expect(checks).toContain('export CHROMIUM_PATH="$(command -v chromium)"');
   expect(checks).toContain('if [[ "$GITHUB_EVENT_NAME" == push ]]');
-  expect(workflow.jobs.publish.needs).toEqual(["checks", "build", "android"]);
+  expect(workflow.jobs.publish.needs).toEqual(["checks", "build", "desktop", "android"]);
+  expect(workflow.jobs.desktop["runs-on"]).toBe("ubuntu-24.04");
+  const desktop = workflow.jobs.desktop.steps.map(step => step.run ?? "").join("\n");
+  for (const command of [
+    "bash build/desktop.sh", "bun build/test-prefix.ts", "xvfb-run -a bash build/test-desktop.sh",
+    "nix build .#nanosync --out-link result-cli", "nix build .#nanosync-desktop --out-link result-desktop",
+  ]) expect(desktop).toContain(command);
+  expect(assetNames).toContain("nanosync-desktop-linux-x64.tar.gz");
+  expect(assetNames).not.toContain("nanosync-desktop-linux-arm64.tar.gz");
   expect(workflow.jobs.publish.concurrency).toEqual({
     group: "nanosync-release-publication", queue: "max", "cancel-in-progress": false,
   });

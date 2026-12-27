@@ -7,7 +7,7 @@ import { createConnection, discoverConnection, repairConnection, records, discon
 
 import { privateDirectory, secureCreate } from "../src/security.ts";
 import { acquireSyncLock } from "../src/sync-lock.ts";
-import { main } from "../src/main.ts";
+import { main } from "./support/daemon-fixture.ts";
 
 const created: string[] = [];
 function fixture() {

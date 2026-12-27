@@ -33,6 +33,7 @@ stdenv.mkDerivation {
     # store loader directly without modifying the executable.
     cat > "$out/bin/nanosync" <<EOF
 #!${stdenv.shell}
+export NANOSYNC_CLI_PATH="$out/bin/nanosync"
 exec ${stdenv.cc.libc}/lib/ld-linux-x86-64.so.2 --library-path ${stdenv.cc.libc}/lib "$out/libexec/nanosync" "\$@"
 EOF
     chmod 755 "$out/bin/nanosync"

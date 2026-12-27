@@ -15,7 +15,7 @@ const roots: string[] = [];
 function directory() { const path = mkdtempSync(join(tmpdir(), "nanosync-cli-")); roots.push(path); return path; }
 afterEach(() => { for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
-test("CLI help lists foreground sync and rejects removed local service commands", async () => {
+test("CLI help lists daemon control, rejects watch and removed top-level commands", async () => {
   const stdout = spyOn(process.stdout, "write").mockImplementation(() => true);
   const stderr = spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -24,14 +24,29 @@ test("CLI help lists foreground sync and rejects removed local service commands"
     for (const name of ["server", "client"]) {
       expect(help).toContain(name);
     }
+    expect(await main(["client", "--help"])).toBe(0);
+    expect(stdout.mock.calls.flat().join("")).toContain("daemon");
+    stdout.mockClear();
     expect(await main(["client", "sync", "--help"])).toBe(0);
-    expect(stdout.mock.calls.flat().join("")).toContain("--watch");
+    expect(stdout.mock.calls.flat().join("")).not.toContain("--watch");
+    expect(await main(["client", "sync", "--watch", "--json"])).toBe(2);
     for (const name of ["daemon", "status", "pause", "resume", "history", "restore", "resolve", "conflicts", "doctor", "evict", "download"]) {
       expect(help).not.toMatch(new RegExp(`^\\s+${name}\\s`, "m"));
       expect(await main([name, '--json'])).toBe(2);
       expect(JSON.parse(String(stderr.mock.lastCall?.[0]))).toMatchObject({ ok: false, exitCode: 2 });
     }
   } finally { stdout.mockRestore(); stderr.mockRestore(); }
+});
+
+test("client sync requires a running daemon and explains how to start it", async () => {
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const clientDir = directory();
+    expect(await main(["client", "sync", "--client-dir", clientDir, "--path", directory(), "--json"])).toBe(2);
+    const error = JSON.parse(String(stderr.mock.lastCall?.[0]));
+    expect(error).toMatchObject({ ok: false, exitCode: 2 });
+    expect(error.message).toContain("client daemon");
+  } finally { stderr.mockRestore(); }
 });
 
 test("Commander help and validation preserve structured errors across repeated main calls", async () => {

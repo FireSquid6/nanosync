@@ -4,11 +4,13 @@
   "bin": {
     "nanosync": "./packages/cli/src/main.ts"
   },
-  "workspaces": ["packages/*", "apps/android/engine", "apps/site"],
+  "workspaces": ["packages/*", "apps/android/engine", "apps/site", "apps/desktop"],
   "scripts": {
     "test": "bun test",
     "typecheck": "bun run --filter '*' typecheck && tsc -p tsconfig.tools.json --noEmit",
     "build:binary": "bash build/binary.sh",
+    "build:desktop": "bun run --cwd apps/desktop build",
+    "dev:desktop": "bun run --cwd apps/desktop dev",
     "build:android": "gradle -p apps/android :app:assembleDebug :app:assembleDebugAndroidTest",
     "typecheck:android": "tsc -p apps/android/engine/tsconfig.json --noEmit && tsc -p apps/android/engine/tsconfig.tests.json --noEmit",
     "test:android": "gradle -p apps/android :app:connectedDebugAndroidTest",

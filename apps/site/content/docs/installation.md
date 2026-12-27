@@ -15,6 +15,8 @@ nix build .#nanosync
 nix profile install .#nanosync
 ```
 
+`nanosync` is the CLI-only package, suitable for servers and headless clients. Choose `.#nanosync-desktop` for the CLI plus the Linux desktop app, then run `nanosync desktop`. Both use the same client state. On the CLI-only install the desktop command reports `desktop app not installed`.
+
 The Nix package includes a launcher for the compiled executable and its system-library environment. Use that launcher rather than extracting its internal ELF binary. Manage updates with Nix, not the release installer. A `nix develop` shell is also available for source development.
 
 ## Build the standalone executable
@@ -34,6 +36,17 @@ The default build bundles the browser administration assets, workspace packages,
 You can run `./dist/nanosync` directly. Before installing a copy into `~/.local/bin`, inspect `command -v nanosync` and any existing destination; do not replace a symlink, unknown file, or package-managed installation. Use its package manager instead. A source-built copy has no release-installer ownership receipt and must not be silently taken over by that installer.
 
 For development, after dependency installation, run `bun packages/cli/src/main.ts --help` from the repository root. Replace the `nanosync` prefix in examples with that command when using this form.
+
+## Start the Linux client
+
+Run `nanosync client daemon` in a terminal to keep syncing until you stop it with Ctrl-C. On systems with a systemd user manager, you can instead install and start the user service:
+
+```sh
+nanosync client daemon --make-systemd
+systemctl --user enable --now nanosync.service
+```
+
+The first command only installs the unit. The desktop app's **Quick Setup** asks before installing, enabling, and starting the service. Closing the app leaves the daemon running. To stop the service and prevent it from starting at login, run `systemctl --user disable --now nanosync.service`. Service setup does not configure running after logout.
 
 ## Release installer (after assets are published)
 
@@ -122,6 +135,10 @@ download_dir=$(mktemp -d) || exit 1
 
 Do not continue if any step fails. This example does not overwrite an installed executable; the verified file remains in `$download_dir`. Run it there, or deliberately arrange installation only after inspecting your destination and package-manager ownership. Manual downloads do not create an installer receipt. Remove the temporary directory yourself when finished. The same publisher-trust limitation applies to manual checksums.
 
+## Linux desktop download (after assets are published)
+
+The Linux x86-64 desktop bundle is `nanosync-desktop-linux-x64.tar.gz`. Download it and its matching `.sha256` from the same release, verify with `sha256sum -c nanosync-desktop-linux-x64.tar.gz.sha256`, and extract into a new directory you own. Run `bin/nanosync desktop` from that installation; keep the `bin` and `lib` directories together. This bundle requires GTK/WebKitGTK and an X11 session or XWayland; the Nix desktop package supplies the library dependencies. The script installer above only installs the headless CLI.
+
 ## Android validation build
 
 The Android 12+ app connects existing vaults to shared local folders. Build with the repository's pinned Nix Android toolchain:
@@ -132,7 +149,7 @@ bun install --frozen-lockfile
 gradle -p apps/android :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
 ```
 
-The release contract includes `nanosync-android-debug.apk` and `nanosync-android-debug.apk.sha256`, in addition to the eight CLI assets (10 assets total). **No release assets are published yet.** The APK is a **debug-signed validation build, not a production release**. Debug signing keys can differ between builds, so these APKs do not promise an in-place update path; do not delete existing app data to force installation. Production signing keys are absent; production signing must fail closed. The release is gated on the reusable Android build/lint workflow, but it does not run emulator or physical-device runtime checks. Build success is not device validation. See the repository's `apps/android/README.md` for enrollment, permissions, and emulator/device verification.
+The release contract includes `nanosync-android-debug.apk` and `nanosync-android-debug.apk.sha256`, in addition to the eight CLI assets and the desktop archive with its checksum (12 assets total). **No release assets are published yet.** The APK is a **debug-signed validation build, not a production release**. Debug signing keys can differ between builds, so these APKs do not promise an in-place update path; do not delete existing app data to force installation. Production signing keys are absent; production signing must fail closed. The release is gated on the reusable Android build/lint workflow, but it does not run emulator or physical-device runtime checks. Build success is not device validation. See the repository's `apps/android/README.md` for enrollment, permissions, and emulator/device verification.
 
 The curl installer installs only the CLI, not Android; its rollout requires all eight CLI assets. There is no iOS app or build.
 

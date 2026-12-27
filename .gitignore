@@ -43,6 +43,12 @@ local.properties
 /apps/android/app/src/main/assets/engine.html
 /apps/android/app/src/main/assets/third-party-notices.txt
 
+# Electrobun local build state and runtime evidence
+/apps/desktop/.hutch/
+/apps/desktop/.evidence/
+/apps/desktop/build/
+/apps/desktop/artifacts/
+
 # Xcode per-user settings
 xcuserdata/
 
