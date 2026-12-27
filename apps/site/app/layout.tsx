@@ -6,7 +6,7 @@ import './styles.css';
 
 export const metadata: Metadata = {
   title: 'nanosync',
-  description: 'Self-hosted, client-encrypted file synchronization for ordinary Linux folders.',
+  description: 'Self-hosted, client-encrypted file sync for Linux, Android, and iOS.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

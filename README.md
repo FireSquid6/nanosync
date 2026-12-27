@@ -1,6 +1,6 @@
 # nanosync
 
-Self-hosted, client-encrypted file synchronization for Linux. One executable provides the server, Linux client, and optional browser administration. Sync is not backup; keep independent copies of important data and offline recovery material.
+Self-hosted, client-encrypted file synchronization for Linux, Android, and iOS. One Linux executable provides the server, CLI client, and optional browser administration. The mobile apps are built separately. Sync is not backup; keep independent copies of important data and offline recovery material.
 
 ## User documentation
 
@@ -9,13 +9,14 @@ The authoritative user guides live in [`apps/site/content/docs`](apps/site/conte
 1. [Introduction](apps/site/content/docs/introduction.md)
 2. [Installation: source, Nix, and release availability](apps/site/content/docs/installation.md)
 3. [First sync with demo folders](apps/site/content/docs/first-sync.md)
-4. [Server and HTTPS proxy setup](apps/site/content/docs/server.md)
-5. [Administration and backups](apps/site/content/docs/administration.md)
-6. [Ignore rules](apps/site/content/docs/ignore-rules.md)
-7. [Troubleshooting](apps/site/content/docs/troubleshooting.md)
-8. [Security](apps/site/content/docs/security.md)
+4. [Mobile sync](apps/site/content/docs/mobile.md)
+5. [Server and HTTPS proxy setup](apps/site/content/docs/server.md)
+6. [Administration and backups](apps/site/content/docs/administration.md)
+7. [Ignore rules](apps/site/content/docs/ignore-rules.md)
+8. [Troubleshooting](apps/site/content/docs/troubleshooting.md)
+9. [Security](apps/site/content/docs/security.md)
 
-**No release exists yet.** Use the source build or local Nix flake; Nix is preferred for Nix users. The installation guide includes explicitly gated future installer/manual-download instructions, not currently available release downloads. No AUR package is published. Linux is the only shipped sync client; there are no CLI history or restore commands. This command/state redesign has no supported migration from old setup state. Preserve old data, plaintext, and secrets before deliberately starting fresh.
+**No release exists yet.** Use the source build or local Nix flake; Nix is preferred for Nix users. The installation guide includes explicitly gated future installer/manual-download instructions, not currently available release downloads. No AUR package is published. Android and iOS clients are available to build from source; there are no CLI history or restore commands. This command/state redesign has no supported migration from old setup state. Preserve old data, plaintext, and secrets before deliberately starting fresh.
 
 The [CLI reference](packages/cli/README.md) documents flags, JSON/exit codes, and automation contracts. [Engineering documentation](docs/README.md) covers implementation, protocol formats, and future platform work; it is not a list of shipped user features.
 

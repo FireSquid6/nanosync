@@ -1,10 +1,14 @@
 # First sync
 
-Try nanosync with disposable folders on one Linux machine before connecting personal files. This exercise keeps the server on loopback, isolates client state from `~/.nanosync`, and binds two independent folders to one demo vault. It requires the executable from [Installation](installation.md).
+**Prerequisite:** [Install the Linux CLI](installation.md). This demo uses one machine, two disposable folders, and isolated state. It does not touch `~/.nanosync`.
+
+```text
+first/  <-->  demo vault (127.0.0.1:7337)  <-->  second/
+```
 
 ## 1. Initialize and provision
 
-In terminal A, create a private demo directory under your home directory:
+**Terminal A:**
 
 ```sh
 umask 077
@@ -14,20 +18,20 @@ nanosync server init --server-dir "$DEMO/server"
 nanosync server vaults create --server-dir "$DEMO/server" --name demo
 ```
 
-Set an owner password at the hidden prompts. Vault creation displays a recovery secret and asks you to retype it to acknowledge its backup. Save it privately, outside the sync folders; it cannot be retrieved later. Do not record this terminal in shared logs.
-
-Local vault creation requires a stopped runtime. Now start it:
+- Set an owner password at the hidden prompt.
+- Save the recovery key outside the sync folders, then retype it when prompted. It cannot be retrieved later. Do not log this terminal.
+- Create the vault before starting the server; local creation requires a stopped runtime.
 
 ```sh
 nanosync server run --server-dir "$DEMO/server" --host 127.0.0.1 --port 7337 \
   --web-ui --external-origin http://127.0.0.1:7337
 ```
 
-Leave this terminal running. Browser administration is available at `http://127.0.0.1:7337/admin`, using the owner password. This HTTP setup is for the same machine only, not a public deployment.
+Leave the server running. `http://127.0.0.1:7337/admin` uses the owner password. This HTTP setup is for local testing only.
 
 ## 2. Enroll and approve a client
 
-In terminal B, enter the exact demo directory printed in terminal A:
+**Terminal B:** paste the demo directory printed in terminal A, then enter the owner password when asked.
 
 ```sh
 umask 077
@@ -38,15 +42,13 @@ nanosync client connections add --client-dir "$DEMO/client" \
   --url http://127.0.0.1:7337 --alias demo --device-name demo-linux --wait-ms 0
 ```
 
-Enter the owner password. The command submits a request, prints its UUID and verification code, and normally exits **3**, meaning pending approval, not failure to save the request.
-
-Review the request on this same server:
+**Expected:** a request UUID, verification code, and exit **3** (saved, pending approval).
 
 ```sh
 nanosync server devices view --server-dir "$DEMO/server"
 ```
 
-Compare the verification code with the client's printed code. Device names are labels, not proof of identity. Enter the exact matching request UUID:
+Compare the codes. Approve the exact matching request UUID, not the device name. You can also approve in `/admin` and skip the first three lines below.
 
 ```sh
 printf 'Verified pending device UUID: '
@@ -56,11 +58,9 @@ nanosync client connections add --client-dir "$DEMO/client" \
   --url http://127.0.0.1:7337 --alias demo --wait-ms 0
 ```
 
-The repeated add resumes the saved request and stores approved credentials; it does not need a new password. You could instead approve the matching request in `/admin`.
+The second `add` resumes the saved request and stores credentials without asking for the password again.
 
 ## 3. Bind two empty demo folders
-
-Still in terminal B:
 
 ```sh
 mkdir "$DEMO/first" "$DEMO/second"
@@ -70,7 +70,8 @@ nanosync client vaults connect --client-dir "$DEMO/client" \
   --server demo --vault demo --path "$DEMO/second"
 ```
 
-Supply the vault recovery secret when asked. It is needed only when this client lacks the vault key. Approval grants server access; the recovery secret separately unlocks encrypted data. Binding transfers no files. The folders must not overlap, and neither may contain server or client private state.
+- Enter the recovery key when asked. Approval grants access; the key unlocks the data.
+- Binding transfers no files. Folders must not overlap or contain private state.
 
 ## 4. Publish and receive a file
 
@@ -81,16 +82,16 @@ nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second"
 cmp "$DEMO/first/hello.txt" "$DEMO/second/hello.txt"
 ```
 
-`cmp` produces no output when the contents match. To keep the second folder syncing in the foreground:
+`cmp` prints nothing when the files match. To keep the second folder syncing in the foreground:
 
 ```sh
 nanosync client sync --client-dir "$DEMO/client" --path "$DEMO/second" --watch
 ```
 
-Stop watch mode with Ctrl-C. Only one sync process may own a particular replica at a time. For a second physical device, enroll it independently against the server's HTTPS address, approve its own request, and provide the recovery secret securely.
+Only one sync process can own a replica at a time. For another device, enroll separately against the server's HTTPS address, approve its own request, and deliver the recovery key securely. See [Mobile sync](mobile.md) for phones and tablets.
 
 ## Finish safely
 
-Stop watch mode and the server in terminal A with Ctrl-C. The demo directory remains available for inspection; this guide deliberately does not delete state or secrets automatically. Keep the private directory until you have finished testing, then remove only this disposable demo using your usual file-management tools.
-
-For real folders, create [ignore rules](ignore-rules.md) before first import, take an independent backup, and understand that existing local files participate in synchronization. See [Server](server.md) before enabling remote access.
+- Stop watch mode and the server with Ctrl-C. Remove only the disposable demo directory, after you finish inspecting it.
+- Before importing real files: take an independent backup and set up [ignore rules](ignore-rules.md). Existing files participate in sync.
+- Before connecting another machine: [configure an HTTPS reverse proxy](server.md#https-reverse-proxy).

@@ -1,58 +1,82 @@
 # Troubleshooting
 
-Preserve the sync folder, private client state, server state, and recovery material before attempting a reset. A journal or lock error is not a reason to delete `.nanosync`, `.sync-owner`, or `~/.nanosync`. Those files protect identity and interrupted work.
+**Before attempting a reset:** preserve the folders, private client state, server state, and recovery keys. Don't delete `.nanosync`, `.sync-owner`, or `~/.nanosync` to clear a journal or lock error.
 
 ## Enrollment is pending or interrupted
 
-Exit 3 means the request is saved and awaits approval. Review the server's pending devices, compare verification codes, and approve the exact request UUID. Then repeat `client connections add` with the same URL, alias, and client directory. This resumes the identity rather than creating another request.
+| What you see | What to do |
+| --- | --- |
+| Exit **3**: saved and pending | Compare verification codes, approve the exact UUID, then repeat `client connections add` with the same URL, alias, and client directory. |
+| Ctrl-C or a temporary outage | Resume with the same `add` command. `connections view` shows local state only; it does not fetch approval. |
+| Exit **4**: denied or expired | Investigate first. Use `--fresh` only to request a replacement, not on every retry. |
+| Timeout before the request was saved | You may need to enter the password again. Fix credentials before retrying; repeated attempts can trigger rate limits or lockout. |
 
-Interactive enrollment normally waits for approval; `--wait-ms 0` submits without polling. Ctrl-C and temporary outages retain a pending identity. `client connections view` shows local knowledge, not a freshly fetched server status. Retry add to observe approval and durably save credentials.
-
-Denied or expired requests exit 4. Investigate why before explicitly requesting a replacement with `--fresh`. Do not add `--fresh` to every retry. A timeout before initial login created pending state may require entering the password again. Repeated login attempts can trigger rate limits or a persistent lockout; fix credentials and stop retry loops rather than hammering the endpoint.
+Interactive enrollment waits by default. `--wait-ms 0` submits without polling.
 
 ## Connection refused or browser administration unavailable
 
-Check that the server process is running and that the client URL matches its listener or public HTTPS proxy. The default listener is `127.0.0.1:7337`: another machine cannot reach it. Do not solve this by exposing raw HTTP publicly; follow [Server](server.md).
-
-`/admin` returns 404 when `--web-ui` is absent. An enabled UI may have no advertised link unless `--external-origin` is configured. For remote administration, verify the exact HTTPS origin, exact observed trusted-proxy IP, proxy host routing, and preserved Origin/CSRF headers. `--acknowledge-exposure` does not permit nonloopback browser HTTP. A server restart invalidates browser sessions; log in again.
+| Symptom | Check |
+| --- | --- |
+| Can't connect from another machine | Is the server running? `127.0.0.1:7337` is local only. Use the [HTTPS origin](server.md#https-reverse-proxy); don't expose raw HTTP. |
+| `/admin` returns 404 | Start the server with `--web-ui`. |
+| No admin link is advertised | Set `--external-origin`. |
+| Browser request rejected via proxy | Verify exact origin, trusted peer IP, hostname routing, and preserved `Origin` and `X-Nanosync-CSRF` headers. `--acknowledge-exposure` doesn't allow remote browser HTTP. |
+| Session lost after restart | Log in again. |
 
 ## Folder not found, not bound, or unexpectedly nonempty
 
-Create the destination directory before `client vaults connect`. It must be separate from private server/client state and must not overlap another binding. Connecting an existing nonempty directory requires confirmation: its files will participate in sync, not merely be left beside downloaded files.
-
-`client sync` selects the nearest binding at the current directory or an ancestor. Use an explicit `--path` to avoid syncing the wrong folder. Use the same `--client-dir` as enrollment and binding; a marker alone does not contain credentials or vault keys.
-
-Inspect local configuration without exposing secrets:
+- Create the directory before `client vaults connect`. Keep it separate from private state and other bindings.
+- Nonempty folders require confirmation: existing files participate in sync.
+- `client sync` picks the nearest binding in the current directory or an ancestor. Use `--path` to select it explicitly and the same `--client-dir` as enrollment. The marker alone doesn't hold credentials or keys.
 
 ```sh
+# Add --client-dir DIRECTORY to both commands if using isolated state.
 nanosync client connections view
 nanosync client vaults view
 ```
 
-These examples use the default client directory. Add your actual `--client-dir DIRECTORY` if you used isolated state.
-
 ## Permission or unsupported-file errors
 
-Private state directories must be owned real directories with mode 0700. Secret files must be owned regular 0600 files without symlinks or hard links. Check that you are running as the original operating-system user. Do not broadly relax permissions or recursively chmod a sync folder to repair private state.
+| Check | Requirement |
+| --- | --- |
+| Private state | Real directory, owned by the original OS user, mode 0700. |
+| Secret files | Owned regular files, mode 0600, no symlinks or hard links. |
+| Files in sync | Included symlinks, hard links, special files, and unsafe names are rejected. Move them outside the root or [ignore](ignore-rules.md) appropriate local-only paths. |
 
-Included symlinks, hard-linked files, special files, and unsafe names fail visibly. Move unsupported entries outside the sync tree or exclude appropriate local-only paths with [ignore rules](ignore-rules.md) before import. nanosync does not preserve ACLs, extended attributes, or all Unix permission bits.
+Don't recursively `chmod` a sync folder or broadly relax permissions. ACLs, extended attributes, and some Unix mode bits aren't preserved.
 
 ## A lock blocks an operation
 
-Stop the sync process holding that replica before another sync, disconnect, or removal. Server initialization, local vault creation, and offline reports require a stopped runtime. Device administration and vault view/rename/delete can run while serving. `--force` and `--yes` never bypass a live lock. Do not manually remove lock files while a process could still be running.
+- Stop the replica's current sync process before syncing again, disconnecting, or removing it.
+- Stop the server for initialization, local vault creation, and offline reports. Device administration and vault view/rename/delete can run live.
+- Neither `--force` nor `--yes` bypasses a live lock. Don't remove the lock file by hand.
 
 ## Ignore rules stop sync
 
-Invalid or unsafe `.nanosyncignore` files fail closed. Rule changes during apply may require restoring the original rules to finish recovery. Unignoring previously tracked paths and remotely renaming ignored entries into included paths can require deliberate reconciliation. Preserve local copies and restore the previous rule while investigating; see [Ignore rules](ignore-rules.md).
+- Fix invalid patterns or unsafe file permissions.
+- If rules changed during an interrupted apply, restore the original rules and finish recovery first.
+- If unignoring or a remote rename into an included path blocks sync, preserve local copies and reconcile deliberately. See [Ignore rules](ignore-rules.md#change-rules-deliberately).
+
+## Concurrent edits or conflict copies
+
+| Case | Result or next step |
+| --- | --- |
+| Same directory path on first sync | Directories are combined. Identical files at the same path match; different files added at that path are kept separately. |
+| Concurrent edits to a small UTF-8 file | Non-overlapping line edits can merge. Otherwise, compare both versions, save what you want, then remove unwanted copies yourself. |
+| Linux editor shows stale content | Reopen the file after a remote replacement. An open handle can still point at the old file. |
+| Atomic exchange failed | Preserve the folder and journal. Check filesystem support for `renameat2(RENAME_EXCHANGE)` before retrying. |
 
 ## Unauthorized, deleted vault, or integrity failure
 
-A revoked credential cannot be repaired by retrying sync. Have the owner inspect device access; preserve local files and enroll deliberately if access should be restored. A missing vault key requires the correct recovery secret, not an owner-password reset.
-
-`VAULT_DELETED` means the server vault was tombstoned. The client stops and keeps files and cached keys. Disconnect the obsolete binding; provision and connect a different vault only deliberately. Neither retrying nor supplying the recovery secret restores deleted server data.
-
-For integrity failures or rollback warnings, stop and investigate the server's storage and backups. Do not suppress the warning by erasing local state or deleting suspect objects. Offline reports and bounded scans are described in [Administration](administration.md). There is no CLI history/restore command to repair a damaged vault automatically.
+| Symptom | What to do |
+| --- | --- |
+| Revoked credential | Have the owner review access. Retrying won't help. Preserve local files and re-enroll only if access should be restored. |
+| Missing vault key | Use the recovery key, not an owner-password reset. |
+| `VAULT_DELETED` | Sync has stopped; local files and cached keys remain. Disconnect the obsolete binding. Retrying or entering the recovery key cannot restore deleted data. |
+| Integrity failure or rollback warning | Stop and investigate [server storage and backups](administration.md#backups-and-recovery). Don't erase local state or suspect objects. No CLI history or restore command can repair the vault automatically. |
 
 ## Requesting help
 
-Record the exact command with secrets removed, executable revision/build, error code, exit code, and whether the runtime was running. Default human-readable output, including errors, goes to stdout. With `--json`, successful results go to stdout and structured errors and diagnostics go to stderr. Redact passwords, recovery secrets, tokens, cookies, private state files, and personal paths before sharing diagnostics. Never upload your complete client state directory as a bug report.
+- Include the exact command with secrets removed, executable revision, error and exit codes, and whether the server was running.
+- Human-readable CLI errors go to stdout. With `--json`, success goes to stdout and errors and diagnostics go to stderr.
+- Redact passwords, recovery keys, tokens, cookies, private state, and personal paths. Never upload the complete client state directory.

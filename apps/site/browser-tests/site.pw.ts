@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { topics } from '../lib/docs';
 
 test('real routes, documentation search, code copying, headings and history', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
@@ -31,10 +32,8 @@ test('real routes, documentation search, code copying, headings and history', as
   await expect(page).toHaveURL(/\/docs\/introduction$/);
   await page.goForward();
   await expect(page).toHaveURL(/\/docs\/installation$/);
-  for (const route of ['pricing', 'dashboard']) {
-    await page.goto(`/${route}`);
-    await expect(page.getByText('self hosted only--managed nanosync servers coming soon', { exact: true })).toBeVisible();
-  }
+  await page.goto('/pricing');
+  await expect(page.getByText('There is no managed hosting plan.')).toBeVisible();
   const response = await page.goto('/docs/not-a-guide');
   expect(response?.status()).toBe(404);
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
@@ -51,13 +50,13 @@ test('site branding, home features and sync animation', async ({ page }) => {
   }
   await page.goto('/dashboard');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Dashboard');
-  await expect(page.getByText('self hosted only--managed nanosync servers coming soon', { exact: true })).toBeVisible();
+  await expect(page.getByText('open /admin on your own server')).toBeVisible();
   await expect(page.getByRole('checkbox')).toHaveCount(0);
   await expect(page.locator('.terminal-pane')).toHaveCount(0);
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Uncomplicate file sync');
-  await expect(page.getByRole('checkbox')).toHaveCount(6);
-  for (const feature of ['Two-way sync', 'End-to-end encryption', 'Self-hostable', 'CLI', 'Android 12+ app (debug validation build; no iOS app)']) {
+  await expect(page.getByRole('checkbox')).toHaveCount(8);
+  for (const feature of ['Two-way sync', 'End-to-end encryption', 'Self-hostable', 'Linux CLI', 'Android 12+ app (debug validation build)', 'iOS 18+ app (source build; simulator-tested)', 'Vault jobs on Linux']) {
     await expect(page.getByRole('checkbox', { name: feature, exact: true })).toBeChecked();
     await expect(page.getByRole('checkbox', { name: feature, exact: true })).toBeDisabled();
   }
@@ -84,8 +83,17 @@ test('site branding, home features and sync animation', async ({ page }) => {
   await expect(pause).toBeHidden();
 });
 
+test('mobile setup leads to the iOS source-build instructions', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: 'connect a phone' }).click();
+  await expect(page.getByRole('heading', { name: 'Mobile sync', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: 'iOS', exact: true }).click();
+  await expect(page).toHaveURL(/\/docs\/installation#ios-source-build$/);
+  await expect(page.locator('#ios-source-build')).toHaveText('iOS source build');
+});
+
 test('every guide has working content links and accessible light/dark content', async ({ page }) => {
-  for (const slug of ['introduction', 'installation', 'first-sync', 'server', 'administration', 'ignore-rules', 'troubleshooting', 'security']) {
+  for (const [slug] of topics) {
     const response = await page.goto(`/docs/${slug}`);
     expect(response?.status()).toBe(200);
     await expect(page.locator('article h1')).toHaveCount(1);
@@ -97,7 +105,7 @@ test('every guide has working content links and accessible light/dark content', 
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
-  for (const route of ['/', '/docs/first-sync', '/pricing', '/dashboard']) {
+  for (const route of ['/', '/docs/first-sync', '/docs/mobile', '/pricing', '/dashboard']) {
     for (const theme of ['light', 'dark']) {
       await page.goto(route);
       await page.getByLabel('Theme', { exact: true }).selectOption(theme);

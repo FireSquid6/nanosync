@@ -3,7 +3,8 @@ import { join } from 'node:path';
 
 export const topics = [
   ['introduction', 'Introduction'], ['installation', 'Installation'],
-  ['first-sync', 'Your first sync'], ['server', 'Running a server'],
+  ['first-sync', 'Your first sync'], ['mobile', 'Mobile sync'],
+  ['server', 'Running a server'],
   ['administration', 'Devices and vaults'], ['ignore-rules', 'Ignoring files'],
   ['troubleshooting', 'Troubleshooting'], ['security', 'Security and recovery'],
 ] as const;
