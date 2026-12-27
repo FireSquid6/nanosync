@@ -9,7 +9,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { enrollmentVerificationCode, parseVaultId } from '@nanosync/protocol';
-import { RemoteError } from '@nanosync/sync-core';
+import { HttpRemote, RemoteError } from '@nanosync/sync-core';
 import { api, withClientSignal } from './client.ts';
 import {
   connectRegisteredVault,
@@ -53,6 +53,7 @@ export async function startDaemon({
   const watchers = new Map<string, FSWatcher>();
   const runners = new Map<string, SyncRunner>();
   const controllers = new Set<AbortController>();
+  const headChecks = new AbortController();
   const progress = new Map<string, Set<(message: string) => void>>();
   let scheduler: SyncScheduler | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -69,20 +70,24 @@ export async function startDaemon({
         throw new Error('unsafe stale daemon socket');
       unlinkSync(socketPath);
     }
+    function target(connectionId: string) {
+      const binding = records(root).find((point) => point.connectionId === connectionId);
+      if (!binding) throw new Error('sync binding missing');
+      const info = server(root, binding.serverId);
+      if (binding.deviceId !== info.deviceId)
+        throw new CliError('CONFLICT', 'binding device differs from connection');
+      return { binding, info };
+    }
     scheduler = new SyncScheduler({
       store: fileSyncScheduleStore(root),
       cancel: (connectionId) => runners.get(connectionId)?.stop(),
+      head: (connectionId) => {
+        const { binding, info } = target(connectionId);
+        return new HttpRemote({ baseUrl: info.baseUrl, token: info.token, vaultId: binding.vaultId,
+          fetch, signal: headChecks.signal }).head();
+      },
       run: async (connectionId) => {
-        const binding = records(root).find(
-          (point) => point.connectionId === connectionId,
-        );
-        if (!binding) throw new Error('sync binding missing');
-        const info = server(root, binding.serverId);
-        if (binding.deviceId !== info.deviceId)
-          throw new CliError(
-            'CONFLICT',
-            'binding device differs from connection',
-          );
+        const { binding, info } = target(connectionId);
         const master = key(root, info.serverId, binding.vaultId);
         if (!master)
           throw new CliError(
@@ -146,7 +151,7 @@ export async function startDaemon({
         });
         watchers.set(connectionId, watcher);
       } catch {
-        /* Remote polling also scans local edits if observation is unavailable. */
+        /* Periodic full scans catch local edits if observation is unavailable. */
       }
     }
     for (const point of records(root)) {
@@ -426,6 +431,7 @@ export async function startDaemon({
       stop() {
         return (stopping ??= (async () => {
           stopped = true;
+          headChecks.abort();
           clearInterval(timer);
           for (const watcher of watchers.values()) watcher.close();
           for (const controller of controllers) controller.abort();
@@ -453,6 +459,7 @@ export async function startDaemon({
       },
     };
   } catch (error) {
+    headChecks.abort();
     clearInterval(timer);
     for (const watcher of watchers.values()) watcher.close();
     await scheduler?.stop();

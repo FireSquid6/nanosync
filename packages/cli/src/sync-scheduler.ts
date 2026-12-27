@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { SyncResult } from "@nanosync/sync-core";
+import type { Head, SyncResult } from "@nanosync/sync-core";
 import { privateDirectory, secureCreate, secureRead, secureReplace } from "./security.ts";
 
 export interface SavedSyncSchedule {
@@ -44,16 +44,20 @@ export interface SyncPointStatus extends SavedSyncSchedule {
   status: "running" | "paused" | "error" | "idle";
   error: string | null;
 }
+const FULL_SCAN_MS = 60_000;
+
 interface Request {
   promise: Promise<SyncResult>;
   resolve(result: SyncResult): void;
   reject(error: unknown): void;
   manual: boolean;
+  poll: boolean;
 }
 interface Point extends SavedSyncSchedule {
   connectionId: string;
   error: string | null;
   nextPoll: number;
+  lastFull?: SyncResult;
   active?: Request;
   queued?: Request;
   removing: boolean;
@@ -61,16 +65,17 @@ interface Point extends SavedSyncSchedule {
 export interface SyncSchedulerOptions {
   store: SyncScheduleStore;
   run(connectionId: string): Promise<SyncResult>;
+  head?(connectionId: string): Promise<Head>;
   cancel?(connectionId: string): void | Promise<void>;
   now?: () => number;
   pollMs?: number;
 }
 
-function request(manual: boolean): Request {
+function request(manual: boolean, poll = false): Request {
   const pending = Promise.withResolvers<SyncResult>();
   // Automatic requests have no caller; failures remain visible in point status.
   void pending.promise.catch(() => {});
-  return { ...pending, manual };
+  return { ...pending, manual, poll };
 }
 
 export class SyncScheduler {
@@ -144,9 +149,8 @@ export class SyncScheduler {
     if (this.stopped) return;
     const now = this.now();
     for (const point of this.points.values()) {
-      if (!point.paused && !point.removing && now >= point.nextPoll) {
-        point.nextPoll = now + this.pollMs;
-        this.enqueue(point, false);
+      if (!point.paused && !point.removing && !point.active && now >= point.nextPoll) {
+        this.start(point, request(false, true));
       }
     }
   }
@@ -217,16 +221,29 @@ export class SyncScheduler {
 
   private start(point: Point, pending: Request): void {
     point.active = pending;
-    point.nextPoll = this.now() + this.pollMs;
     void this.execute(point, pending);
   }
 
   private async execute(point: Point, pending: Request): Promise<void> {
     try {
+      const previous = point.lastFull;
+      // Only a completed pass in this daemon can authorize skipping journal recovery.
+      const scanDue = point.lastSuccess === null || this.now() - point.lastSuccess >= FULL_SCAN_MS;
+      if (pending.poll && previous && this.options.head && !scanDue) {
+        const head = await this.options.head(point.connectionId);
+        const unchanged = head.revisionId === previous.revisionId && head.sequence === previous.sequence;
+        if (unchanged || this.stopped || point.paused || point.removing) {
+          if (unchanged) point.error = null;
+          pending.resolve(previous);
+          return;
+        }
+      }
+      point.lastFull = undefined;
       const result = await this.options.run(point.connectionId);
       const lastSuccess = this.now();
       this.persist({ ...point, lastSuccess });
       point.lastSuccess = lastSuccess;
+      point.lastFull = result;
       point.error = null;
       pending.resolve(result);
     } catch (error) {
@@ -234,6 +251,7 @@ export class SyncScheduler {
       point.error = "Synchronization failed; check the connection and retry.";
       pending.reject(error);
     } finally {
+      point.nextPoll = this.now() + this.pollMs;
       point.active = undefined;
       const queued = point.queued;
       point.queued = undefined;

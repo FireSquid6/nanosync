@@ -113,6 +113,80 @@ test("poll and local edit hints schedule only enabled points; pause drops automa
   await scheduler.stop();
 });
 
+test("idle head checks skip full scans until the recovery scan is due or the server advances", async () => {
+  let now = 100;
+  let remoteHead = result(1);
+  let runs = 0, polls = 0, writes = 0;
+  const scheduler = new SyncScheduler({ now: () => now, pollMs: 100,
+    store: { load: () => ({}), save: () => { writes++; } },
+    head: async () => { polls++; return remoteHead; },
+    run: async () => { runs++; return remoteHead; },
+  });
+  scheduler.add("point", { enabled: true });
+  await Promise.resolve();
+  const initialWrites = writes;
+  now = 200;
+  scheduler.tick();
+  await Promise.resolve();
+  expect({ runs, polls, writes }).toEqual({ runs: 1, polls: 1, writes: initialWrites });
+  expect(scheduler.status("point").lastSuccess).toBe(100);
+
+  now = 300;
+  remoteHead = { ...remoteHead, sequence: 2 };
+  scheduler.tick();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect({ runs, polls }).toEqual({ runs: 2, polls: 2 });
+
+  now = 60_300;
+  scheduler.tick();
+  await Promise.resolve();
+  expect({ runs, polls }).toEqual({ runs: 3, polls: 2 });
+  await scheduler.stop();
+});
+
+test("a failed full pass is retried even if the remote head did not change", async () => {
+  let now = 100;
+  let runs = 0, polls = 0;
+  const scheduler = new SyncScheduler({ now: () => now, pollMs: 100,
+    store: { load: () => ({}), save: () => {} },
+    head: async () => { polls++; return result(1); },
+    run: async () => {
+      if (++runs === 2) throw new Error("interrupted full pass");
+      return result(1);
+    },
+  });
+  scheduler.add("point", { enabled: true });
+  await Promise.resolve();
+  await expect(scheduler.syncNow("point")).rejects.toThrow("interrupted full pass");
+  now = 200;
+  scheduler.tick();
+  await Promise.resolve();
+  expect({ runs, polls }).toEqual({ runs: 3, polls: 0 });
+  expect(scheduler.status("point").error).toBeNull();
+  await scheduler.stop();
+});
+
+test("a watcher event or Sync Now during an unchanged head check forces a full follow-up", async () => {
+  let now = 100, runs = 0;
+  const head = Promise.withResolvers<SyncResult>();
+  const scheduler = new SyncScheduler({ now: () => now, pollMs: 100,
+    store: { load: () => ({}), save: () => {} },
+    head: () => head.promise,
+    run: async () => result(++runs),
+  });
+  scheduler.add("point", { enabled: true });
+  await Promise.resolve();
+  now = 200;
+  scheduler.tick();
+  scheduler.changed("point");
+  const manual = scheduler.syncNow("point");
+  head.resolve(result(1));
+  expect(await manual).toEqual(result(2));
+  expect(runs).toBe(2);
+  await scheduler.stop();
+});
+
 test("one failure does not block other points or its queued retry, and errors cannot leak secrets", async () => {
   const { scheduler, calls } = fixture();
   scheduler.add("broken"); scheduler.add("healthy");
