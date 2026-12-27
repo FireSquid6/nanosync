@@ -671,7 +671,7 @@ pub fn main() -> u8 {
                 return 0
             } else if args.len() == 1 && args[0] == "verify-replacement" {
                 std.json.encode(verify_replacement(std.json.decode<ResumeFixture>(input)?)?)
-            } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback" || args[0].starts_with("history-")) {
+            } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback" || args[0].starts_with("history-") || args[0].starts_with("layout-")) {
                 std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "publish-edit" || args[0] == "pull-edit" || args[0] == "source-edit" || args[0] == "merge-edit" || args[0] == "schedule-edit") {
                 std.json.encode(sync_edit(std.json.decode<ResumeFixture>(input)?, args[0])?)

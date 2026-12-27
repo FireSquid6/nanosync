@@ -1,0 +1,207 @@
+namespace nanosync_replica
+
+priv const LAYOUT_OTHER: str = "123e4567-e89b-42d3-a456-426614174004"
+priv const LAYOUT_NESTED: str = "123e4567-e89b-42d3-a456-426614174005"
+priv const LAYOUT_CHILD: str = "123e4567-e89b-42d3-a456-426614174006"
+priv const LAYOUT_NEW: str = "123e4567-e89b-42d3-a456-426614174007"
+priv const LAYOUT_ONE: str = "123e4567-e89b-42d3-a456-426614174008"
+priv const LAYOUT_TWO: str = "123e4567-e89b-42d3-a456-426614174009"
+
+priv fn layout_base(db: nanosync_sqlite.Database, cache: Cache, key: [u8]) -> nanosync_sync.RemoteManifest
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    let branch = cached_text_revision(db, cache, FIRST, VAULT, "abc", key, import_limits(), [
+        nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "north", data: .Directory },
+        nanosync_sync.Entry { id: SECOND, parent_id: .Some(VAULT), name: "south", data: .Directory },
+        nanosync_sync.Entry { id: LAYOUT_NESTED, parent_id: .Some(FIRST), name: "nested", data: .Directory },
+    ])?
+    branch.manifest.entries[1].parent_id = .Some(FIRST)
+    for item in [(LAYOUT_OTHER, SECOND, "other.txt"), (LAYOUT_CHILD, LAYOUT_NESTED, "keep.txt"),
+        (LAYOUT_ONE, VAULT, "one.txt"), (LAYOUT_TWO, VAULT, "two.txt")] {
+        let file = branch.manifest.entries[1].clone()
+        file.id = item.0.clone()
+        file.parent_id = .Some(item.1.clone())
+        file.name = item.2.clone()
+        branch.manifest.entries.push(move file)
+    }
+    branch.manifest.entries.sort_unstable_by { left, right => path_order(left.id, right.id) }
+    branch
+}
+
+priv fn authenticate_layout(manifest: nanosync_sync.Manifest, references: Vec<nanosync_protocol.ObjectReference>, key: [u8])
+    -> nanosync_sync.RemoteManifest
+    needs { nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Random }
+    fails { std.os.Errno, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    let target = manifest.clone()
+    target.parents = [FIRST]
+    target.entries.sort_unstable_by { left, right => path_order(left.id, right.id) }
+    let proposal = nanosync_sync.build_proposal(target, references, key, FIRST, "2026-01-01T00:00:00.000Z", import_limits())?
+    let request = nanosync_protocol.parse_advance_request(proposal.wire)?
+    let decoded = nanosync_sync.decrypt_manifest(proposal.manifest_object.frame,
+        nanosync_protocol.encode_revision(request.proposed_revision)?, key, VAULT)?
+    nanosync_sync.RemoteManifest { manifest: move decoded, revision: request.proposed_revision.clone(), sequence: .Some(2) }
+}
+
+priv fn create_layout(root: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    for path in ["north", "south", "north/nested"] { std.sys.Fs.create_dir_mode(std.path.join(root, path), 0o700)? }
+    for path in ["north/test.txt", "south/other.txt", "north/nested/keep.txt", "one.txt", "two.txt"] {
+        std.sys.write_text(std.path.join(root, path), "abc")?
+    }
+}
+
+test "populated directory and file cycles replay extraction and partial restoration without clobbering" {
+    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-layout-replay")?
+        defer scratch.close_quiet()
+        let root = scratch.join("tree")?
+        let state = scratch.join("state")?
+        create_layout(root)?
+        let key: [u8; 32] = [0; 32]
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let verified = {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let cache = open_cache(db, state)?
+            let base = layout_base(db, cache, key)?
+            let inventory = verified_inventory(root, base.manifest, read_inventory(db)?, ignore, Set.new())?
+            record_scan(db, inventory.entries, inventory.identities)?
+            let edited = cached_text_revision(db, cache, SECOND, FIRST, "xyz", key, import_limits())?
+            let manifest = base.manifest.clone()
+            manifest.revision_id = SECOND
+            for index in 0..manifest.entries.len() {
+                let id = manifest.entries[index].id
+                if id == FIRST { manifest.entries[index].name = "south" }
+                if id == SECOND { manifest.entries[index].name = "north" }
+                if id == LAYOUT_ONE { manifest.entries[index].name = "two.txt" }
+                if id == LAYOUT_TWO { manifest.entries[index].name = "one.txt" }
+                if id == DEVICE {
+                    manifest.entries[index].parent_id = .Some(LAYOUT_NEW)
+                    manifest.entries[index].name = "edited.txt"
+                    manifest.entries[index].data = edited.manifest.entries[1].data.clone()
+                }
+            }
+            manifest.entries.push(nanosync_sync.Entry { id: LAYOUT_NEW, parent_id: .Some(FIRST), name: "new", data: .Directory })
+            let references = base.revision.references.clone()
+            for reference in edited.revision.references {
+                if reference.kind == .Chunk { references.push(reference.clone()) }
+            }
+            references.retain { reference => reference.kind == .Chunk }
+            let verified = authenticate_layout(manifest, references, key)?
+            record_head(db, .Accepted, head(SECOND, 2))?
+            let _ = begin_stationary_apply(db, verified, root, inventory, "")?
+            let renames = plan_apply_renames(inventory, verified.manifest, ignore)?
+            assert(renames.len() == 8)
+            let staging = std.os.DirFd.open_dir_nofollow(state)?
+            defer staging.close() ?? ()
+            let first = renames[0]
+            quarantine_layout(db, verified, root, staging, inventory, [first.clone()], false)?
+            // Exact durable state of a crash after rename+fsync but before its quarantine checkpoint.
+            let id = layout_stage_operation(verified, first, inventory.entries[first.old].id)?
+            let .Some(intent) = read_apply(db, id)? else { assert(false); return }
+            let .Some(wire) = intent.plan else { assert(false); return }
+            let plan = std.json.decode<RemovalPlan>(wire)?
+            plan.quarantined = .None
+            update_apply_plan(db, id, std.json.encode(plan))?
+            assert(read_head(db, .Applied)?.sequence == 0 && !pending_applies(db)?.is_empty())
+            verified
+        }
+        {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let previous = read_inventory(db)?
+            let operation = begin_stationary_apply(db, verified, root, previous, "")?
+            let staging = std.os.DirFd.open_dir_nofollow(state)?
+            defer staging.close() ?? ()
+            let renames = plan_apply_renames(previous, verified.manifest, ignore)?
+            stage_apply_layout(db, operation, verified, root, staging, previous, renames)?
+            let backup = std.path.join(state, apply_operation_id("relocate", SECOND, DEVICE)?)
+            overwrite_test_file(backup, "bad")?
+            let changed = { stage_apply_layout(db, operation, verified, root, staging, previous, renames)?; false } catch {
+                InstallError.Changed => true,
+                _ => ?,
+            }
+            assert(changed && std.sys.Fs.read_text(backup)? == "bad" && read_head(db, .Applied)?.sequence == 0)
+            overwrite_test_file(backup, "abc")?
+            // Old nested parents no longer exist. Replay must not try to reopen them.
+            assert(!std.sys.Fs.exists(std.path.join(root, "north"))? && !std.sys.Fs.exists(std.path.join(root, "south"))?)
+            let .Some(parent) = renames.find { rename => rename.path == "north" } else { assert(false); return }
+            let _ = restore_layout_entry(db, verified, root, staging, previous, parent)?
+        }
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let previous = read_inventory(db)?
+        let cache = open_cache(db, state)?
+        let staging = std.os.DirFd.open_dir_nofollow(state)?
+        defer staging.close() ?? ()
+        let offline = nanosync_http.Remote { base_url: "", token: "", vault_id: VAULT }
+        let unexpected = std.path.join(root, "north/other.txt")
+        std.sys.write_text(unexpected, "never overwrite")?
+        let refused = { apply_stationary_revision(db, cache, offline, verified, key, root, staging, "")?; false } catch {
+            InstallError.Occupied => true,
+            _ => ?,
+        }
+        assert(refused && std.sys.Fs.read_text(unexpected)? == "never overwrite" && read_head(db, .Applied)?.sequence == 0)
+        std.sys.Fs.remove(unexpected)?
+        let _ = apply_stationary_revision(db, cache, offline, verified, key, root, staging, "")?
+        assert(read_head(db, .Applied)? == head(SECOND, 2) && pending_applies(db)?.is_empty())
+        assert(std.sys.Fs.read_text(std.path.join(root, "south/new/edited.txt"))? == "xyz")
+        assert(std.sys.Fs.read_text(std.path.join(root, "south/nested/keep.txt"))? == "abc")
+        let paths = nanosync_sync.materialized_paths(verified.manifest)?
+        for old in previous.identities {
+            if old.entry_id == DEVICE { continue }
+            let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, old.entry_id) else { assert(false); return }
+            let stamp = std.os.lstat(std.path.join(root, paths[index]))?
+            assert(install_identity_matches(stamp, old.device, old.inode))
+        }
+        let _ = apply_stationary_revision(db, cache, offline, verified, key, root, staging, "")?
+    }
+}
+
+test "publication claims moved directory descendants and cycles before matching paths" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-local-layout")?
+        defer scratch.close_quiet()
+        let root = scratch.join("tree")?
+        let state = scratch.join("state")?
+        create_layout(root)?
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, state)?
+        let key: [u8; 32] = [0; 32]
+        let base = layout_base(db, cache, key)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let inventory = verified_inventory(root, base.manifest, read_inventory(db)?, ignore, Set.new())?
+        let paths = nanosync_sync.materialized_paths(base.manifest)?
+        let expected: std.SecureMap<str, u64> = std.SecureMap.new()?
+        let reserved: Set<str> = Set.new()
+        for index in 0..paths.len() {
+            expected.insert(paths[index].clone(), index)
+            let _ = reserved.insert(paths[index].clone())
+        }
+        for pair in [("north", "south"), ("one.txt", "two.txt")] {
+            let temporary = std.path.join(root, "temporary")
+            std.sys.Fs.rename(std.path.join(root, pair.0), temporary)?
+            std.sys.Fs.rename(std.path.join(root, pair.1), std.path.join(root, pair.0))?
+            std.sys.Fs.rename(temporary, std.path.join(root, pair.1))?
+        }
+        let snapshot = scan_tree(root, ignore)?
+        let layout = plan_local_moves(base.manifest, paths, inventory, snapshot, reserved, expected)?
+        assert(layout.missing.is_empty() && layout.matched == snapshot.len() && layout.moved.len() == 8)
+        let .Some(nested) = layout.expected.get_cloned("south/nested/keep.txt") else { assert(false); return }
+        assert(base.manifest.entries[nested].id == LAYOUT_CHILD)
+        let .Some(first) = layout.expected.get_cloned("two.txt") else { assert(false); return }
+        assert(base.manifest.entries[first].id == LAYOUT_ONE)
+        let excluded = expected.clone()
+        let _ = excluded.remove("north/nested/keep.txt")
+        let blocked: Option<LocalLayout> = try plan_local_moves(base.manifest, paths, inventory, snapshot, reserved, excluded)
+        assert(blocked.is_none())
+    }
+}

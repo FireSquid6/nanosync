@@ -26,6 +26,27 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
     let rules = "/Nested/wrong-digest.txt"
     let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
     let root = fixture.published_worktree
+    if mode.starts_with("layout-") {
+        let accepted = nanosync_replica.read_head(journal, .Accepted)?
+        let applied = nanosync_replica.read_head(journal, .Applied)?
+        let _ = nanosync_replica.pull_remote_revision(journal, cache, remote, master, root, staging, rules) catch {
+            nanosync_replica.PreflightError.UnexpectedPath { .. } => {
+                return mode == "layout-blocked" && nanosync_replica.read_head(journal, .Accepted)? == accepted &&
+                    nanosync_replica.read_head(journal, .Applied)? == applied && nanosync_replica.pending_applies(journal)?.is_empty()
+            },
+            nanosync_http.HttpError.UnexpectedResponse => {
+                return mode == "layout-interrupted" && nanosync_replica.read_head(journal, .Accepted)? != applied &&
+                    nanosync_replica.read_head(journal, .Applied)? == applied && !nanosync_replica.pending_applies(journal)?.is_empty()
+            },
+            nanosync_replica.InstallError.Occupied => {
+                return mode == "layout-occupied" && nanosync_replica.read_head(journal, .Accepted)? == accepted &&
+                    nanosync_replica.read_head(journal, .Applied)? == applied && !nanosync_replica.pending_applies(journal)?.is_empty()
+            },
+            _ => ?,
+        }
+        return mode == "layout-pull" && nanosync_replica.read_head(journal, .Applied)? == nanosync_http.get_head(remote)? &&
+            nanosync_replica.pending_applies(journal)?.is_empty()
+    }
     if mode == "history-prepare" {
         let before = nanosync_replica.read_head(journal, .Applied)?
         let .Some(.Accepted { .. }) = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,

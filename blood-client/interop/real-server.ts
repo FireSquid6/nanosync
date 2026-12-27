@@ -10,6 +10,7 @@ import { daemonRequest } from '../../packages/cli/src/daemon-rpc.ts';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
 import { coreImport } from './core-import.ts';
 import { coreHistory } from './core-history.ts';
+import { coreLayout } from './core-layout.ts';
 
 async function loopbackPort(): Promise<number> {
   const listener = createServer();
@@ -237,14 +238,8 @@ try {
   assert.equal(await runProbe(binary, editInput, 'pull-edit'), true);
   assert.deepEqual(readFileSync(join(source, 'Added', 'Nested', 'new.txt')), Buffer.from(addedBytes));
 
-  const originalPath = join(receivedRoot, 'Added');
-  const renamedPath = join(receivedRoot, 'Renamed');
   const deletionId = randomUUID();
   const deletionInput = { ...resumeInput, merge_id: deletionId };
-  renameSync(originalPath, renamedPath);
-  assert.equal(await runProbe(binary, deletionInput, 'publish-edit'), false);
-  assert.equal((await legacy.head()).revisionId, editId);
-  renameSync(renamedPath, originalPath);
 
   rmSync(join(receivedRoot, 'Nested', 'fixture.txt'));
   rmSync(join(receivedRoot, 'Added'), { recursive: true });
@@ -459,6 +454,7 @@ try {
   }
   await coreImport(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
   await coreHistory(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
+  await coreLayout(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
   console.log('Blood replicas converged, including populated first sync and durable import recovery; unchanged heads skipped a full pass.');
 } finally {
   try { await server?.stop(); } finally { rmSync(scratch, { recursive: true, force: true }); }

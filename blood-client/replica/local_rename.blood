@@ -1,41 +1,60 @@
 namespace nanosync_replica
 
-// shortcut: publish independent file moves only; dependent moves and directory moves need a shared apply plan.
-priv fn plan_local_file_moves(mut manifest: nanosync_sync.Manifest, paths: Vec<str>, previous: Inventory,
-    snapshot: Vec<ScannedPath>, visible: Set<str>, reserved: Set<str>, mut expected: std.SecureMap<str, u64>) -> Set<u64>
+priv struct LocalLayout {
+    pub expected: std.SecureMap<str, u64>
+    pub moved: Set<u64>
+    pub missing: Vec<u64>
+    pub matched: u64
+}
+
+// Claim identities across the entire snapshot before falling back to paths: swaps are not replacements.
+priv fn plan_local_moves(manifest: nanosync_sync.Manifest, paths: Vec<str>, previous: Inventory,
+    snapshot: Vec<ScannedPath>, reserved: Set<str>, expected: std.SecureMap<str, u64>) -> LocalLayout
     needs { std.sys.Random } fails { ApplyError, std.sys.IoError } {
     let by_inode: std.SecureMap<str, u64> = std.SecureMap.new()?
-    let root_identity: Option<u64> = .None
-    for offset in 0..previous.identities.len() {
-        let identity = previous.identities[offset]
+    for identity in previous.identities {
         let .Some(slot) = nanosync_sync.entry_index(manifest.entries, identity.entry_id) else { continue }
-        if paths[slot].is_empty() { root_identity = .Some(offset) }
         let key = "${identity.device}:${identity.inode}"
         if by_inode.get_cloned(key).is_some() { fail ApplyError.Invalid }
         by_inode.insert(key, slot)
     }
+    let assigned: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let claimed: Set<u64> = Set.new()
     let moved: Set<u64> = Set.new()
     for scanned in snapshot {
+        if reserved.contains(scanned.path) && expected.get_cloned(scanned.path).is_none() { fail ApplyError.UnsupportedLayout }
         let key = "${std.sys.stat_dev(scanned.stamp)}:${std.sys.stat_ino(scanned.stamp)}"
         let .Some(slot) = by_inode.get_cloned(key) else { continue }
-        let old_path = paths[slot]
-        if old_path == scanned.path { continue }
-        if scanned.kind != .File || !(manifest.entries[slot].data is .File { .. }) ||
-            expected.get_cloned(old_path) != .Some(slot) || visible.contains(old_path) || reserved.contains(scanned.path) ||
-            !moved.insert(slot) { fail ApplyError.UnsupportedLayout }
-        let parent_path = std.path.parent(scanned.path) ?? ""
-        let .Some(parent) = expected.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
-        let old_parent_path = std.path.parent(old_path) ?? ""
-        if !visible.contains(old_parent_path) || !(manifest.entries[parent].data is .Directory) { fail ApplyError.UnsupportedLayout }
-        let name = std.path.file_name(scanned.path) catch { NotFound { .. } => fail ApplyError.Invalid }
-        manifest.entries[slot].name = move name
-        manifest.entries[slot].parent_id = .Some(manifest.entries[parent].id.clone())
-        expected.insert(scanned.path.clone(), slot)
+        if expected.get_cloned(paths[slot]) != .Some(slot) || scanned.kind != inventory_kind(manifest.entries[slot].data) ||
+            !claimed.insert(slot) { fail ApplyError.UnsupportedLayout }
+        assigned.insert(scanned.path.clone(), slot)
+        if paths[slot] != scanned.path { let _ = moved.insert(slot) }
+    }
+    for scanned in snapshot {
+        if assigned.get_cloned(scanned.path).is_some() { continue }
+        if expected.get_cloned(scanned.path) is .Some(slot) && !claimed.contains(slot) {
+            if scanned.kind != inventory_kind(manifest.entries[slot].data) { fail ApplyError.UnsupportedLayout }
+            let _ = claimed.insert(slot)
+            assigned.insert(scanned.path.clone(), slot)
+        }
     }
     if !moved.is_empty() {
-        let .Some(offset) = root_identity else { fail ApplyError.UnsupportedLayout }
-        let identity = previous.identities[offset]
-        if !install_identity_matches(snapshot[0].stamp, identity.device, identity.inode) { fail ApplyError.Conflict }
+        let .Some(root) = by_inode.get_cloned("${std.sys.stat_dev(snapshot[0].stamp)}:${std.sys.stat_ino(snapshot[0].stamp)}") else {
+            fail ApplyError.Conflict
+        }
+        if !paths[root].is_empty() { fail ApplyError.Conflict }
+        // An excluded tracked descendant must not silently become visible under a moved directory.
+        for slot in moved.items_view() {
+            if !(manifest.entries[slot].data is .Directory) { continue }
+            for index in 0..paths.len() {
+                if paths[index].starts_with("${paths[slot]}/") && reserved.contains(paths[index]) &&
+                    expected.get_cloned(paths[index]).is_none() { fail ApplyError.UnsupportedLayout }
+            }
+        }
     }
-    moved
+    let missing: Vec<u64> = []
+    for index in 0..paths.len() {
+        if expected.get_cloned(paths[index]) == .Some(index) && !claimed.contains(index) { missing.push(index) }
+    }
+    LocalLayout { expected: move assigned, moved: move moved, missing: move missing, matched: claimed.len() }
 }

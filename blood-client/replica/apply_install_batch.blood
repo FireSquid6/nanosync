@@ -9,7 +9,7 @@ pub fn install_operation(revision: str, entry: str) -> str
 // and commits the returned operations together with the rest of the verified worktree.
 priv fn install_entries(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
     verified: nanosync_sync.RemoteManifest, master: [u8], root: str, staging: std.os.DirFd,
-    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher) -> Vec<str>
+    previous: Inventory, ignore: nanosync_sync.IgnoreMatcher, renames: Vec<ApplyRename> = []) -> Vec<str>
     needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
         nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { ApplyError, JournalError, InstallError, CacheError, OpenError, nanosync_sqlite.SqlError,
@@ -26,12 +26,18 @@ priv fn install_entries(database: nanosync_sqlite.Database, cache: Cache, remote
     for offset in 0..previous.entries.len() { known.insert(previous.entries[offset].id.clone(), offset) }
     let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
     for offset in 0..previous.identities.len() { identities.insert(previous.identities[offset].entry_id.clone(), offset) }
+    let relocating: Map<u64, u64> = Map.new()
+    for index in 0..renames.len() { relocating.insert(renames[index].next, index) }
     let targets: Vec<u64> = []
     let replacements: Map<u64, PriorInstallFile> = Map.new()
     for index in 0..entries.len() {
         let entry = entries[index]
         if paths[index].is_empty() || entry.data is .Tombstone { .. } ||
             ignore.ignores(paths[index], entry.data is .Directory) { continue }
+        if relocating.contains(index) {
+            targets.push(index)
+            continue
+        }
         if known.get_cloned(entry.id) is .Some(offset) {
             let old = previous.entries[offset]
             let .File { sha256, executable, .. } = entry.data else { continue }
@@ -58,9 +64,14 @@ priv fn install_entries(database: nanosync_sqlite.Database, cache: Cache, remote
     let operations: Vec<str> = []
     for index in targets {
         let entry = entries[index]
+        if relocating.lookup(index) is .Some(offset) && !renames[offset].edited {
+            operations.push(restore_layout_entry(database, verified, root, staging, previous, renames[offset])?)
+            continue
+        }
         let operation = install_operation(verified.manifest.revision_id, entry.id)?
         let prior = replacements.lookup(index)
         with_worktree_parent(root, paths[index], { parent =>
+            check_layout_parent(database, verified, previous, entry, parent)?
             if (read_apply(database, operation)?) is .Some(intent) {
                 let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
                 let plan = std.json.decode<FileInstallPlan>(wire)?

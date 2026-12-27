@@ -1,0 +1,77 @@
+namespace nanosync_replica
+
+test "ignored children block parent deletion while surviving descendants remain recoverable" {
+    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-layout-ignore")?
+        defer scratch.close_quiet()
+        let root = scratch.join("tree")?
+        let state = scratch.join("state")?
+        create_layout(root)?
+        let outside = scratch.join("outside")?
+        std.sys.write_text(outside, "never touch")?
+        let link = std.path.join(root, "north/private-link")
+        std.sys.Fs.symlink(outside, link)?
+        let rules = "/north/private-link"
+        let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, state)?
+        let key: [u8; 32] = [0; 32]
+        let base = layout_base(db, cache, key)?
+        let inventory = verified_inventory(root, base.manifest, read_inventory(db)?, ignore, Set.new())?
+        record_scan(db, inventory.entries, inventory.identities)?
+        let manifest = base.manifest.clone()
+        manifest.revision_id = SECOND
+        for index in 0..manifest.entries.len() {
+            let id = manifest.entries[index].id
+            if id == FIRST { manifest.entries[index].data = .Tombstone { deleted_kind: .Directory } }
+            if id == DEVICE || id == LAYOUT_NESTED { manifest.entries[index].parent_id = .Some(VAULT) }
+        }
+        let references = base.revision.references.filter { reference => reference.kind == .Chunk }
+        let verified = authenticate_layout(manifest, references, key)?
+        record_head(db, .Accepted, head(SECOND, 2))?
+        let staging = std.os.DirFd.open_dir_nofollow(state)?
+        defer staging.close() ?? ()
+        let offline = nanosync_http.Remote { base_url: "", token: "", vault_id: VAULT }
+        let blocked = { apply_stationary_revision(db, cache, offline, verified, key, root, staging, rules)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(blocked && std.sys.Fs.read_link(link)? == outside && std.sys.Fs.read_text(outside)? == "never touch")
+        assert(read_head(db, .Applied)?.sequence == 0 && !pending_applies(db)?.is_empty())
+        std.sys.Fs.remove(link)?
+        let _ = apply_stationary_revision(db, cache, offline, verified, key, root, staging, rules)?
+        assert(!std.sys.Fs.exists(std.path.join(root, "north"))?)
+        assert(std.sys.Fs.read_text(std.path.join(root, "test.txt"))? == "abc")
+        assert(std.sys.Fs.read_text(std.path.join(root, "nested/keep.txt"))? == "abc")
+        assert(std.sys.Fs.read_text(outside)? == "never touch" && read_head(db, .Applied)? == head(SECOND, 2))
+    }
+}
+
+test "directory layout projection retains evicted descendants without creating physical move intents" {
+    provide { nanosync_sync.UnicodeNames } {
+        let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE,
+            entries: [
+                nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },
+                nanosync_sync.Entry { id: DEVICE, parent_id: .Some(FIRST), name: "absent.txt", data: .File {
+                    size: 0, executable: false, chunks: [],
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                } },
+                nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "after", data: .Directory },
+            ],
+        }
+        let previous = Inventory { entries: [
+            InventoryEntry { id: VAULT, path: "", kind: .Directory },
+            InventoryEntry { id: FIRST, path: "before", kind: .Directory },
+            InventoryEntry { id: DEVICE, path: "before/absent.txt", kind: .File, evicted: true, executable: .Some(false),
+                fingerprint: .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") },
+        ], identities: [] }
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let renames = plan_apply_renames(previous, manifest, ignore)?
+        assert(renames.len() == 1 && previous.entries[renames[0].old].id == FIRST)
+        let projected = project_apply(manifest, previous.entries, ignore, Set.new())?
+        let .Some(evicted) = projected.desired.find { entry => entry.id == DEVICE } else { assert(false); return }
+        assert(evicted.evicted && evicted.path == "after/absent.txt" && projected.stages.is_empty())
+    }
+}

@@ -1,6 +1,5 @@
 namespace nanosync_replica
 
-// shortcut: dependent directory layouts still need a shared apply plan.
 // Caller holds the replica lock. Never advance the server until the verified proposal is frozen.
 pub fn publish_local_changes(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8],
     root: str, ignore: nanosync_sync.IgnoreMatcher, revision_id: str, created_at: str) -> Option<nanosync_protocol.AdvanceResult>
@@ -44,38 +43,32 @@ pub fn publish_local_changes(database: nanosync_sqlite.Database, remote: nanosyn
         }
     }
     let snapshot = scan_tree(root, ignore)?
-    let matched: u64 = 0
-    let visible: Set<str> = Set.new()
-    for scanned in snapshot {
-        let _ = visible.insert(scanned.path.clone())
-        if expected.get_cloned(scanned.path) is .Some(index) {
-            if scanned.kind != inventory_kind(base.manifest.entries[index].data) { fail ApplyError.UnsupportedLayout }
-            matched += 1
-        } else if reserved.contains(scanned.path) { fail ApplyError.UnsupportedLayout }
-    }
-    let manifest = base.manifest.clone()
-    let moved = plan_local_file_moves(mut manifest, paths, previous, snapshot, visible, reserved, mut expected)?
-    if base.manifest.entries.len() + (snapshot.len() - matched - moved.len()) > nanosync_sync.MAX_MANIFEST_ENTRIES {
+    let layout = plan_local_moves(base.manifest, paths, previous, snapshot, reserved, expected)?
+    if base.manifest.entries.len() + (snapshot.len() - layout.matched) > nanosync_sync.MAX_MANIFEST_ENTRIES {
         fail ApplyError.UnsupportedLayout
     }
-    let missing: Vec<u64> = []
-    for index in 0..paths.len() {
-        if !moved.contains(index) && (expected.get_cloned(paths[index])).is_some() && !visible.contains(paths[index]) { missing.push(index) }
-    }
-    mark_local_deletions(mut manifest, paths, previous, missing, snapshot, expected)?
-    let changed = !missing.is_empty() || !moved.is_empty()
+    let manifest = base.manifest.clone()
+    mark_local_deletions(mut manifest, paths, previous, layout.missing, snapshot, layout.expected)?
+    let assigned = layout.expected.clone()
+    let changed = !layout.missing.is_empty() || !layout.moved.is_empty()
     for scanned in snapshot {
-        let index = if expected.get_cloned(scanned.path) is .Some(found) { found } else {
+        let index = if assigned.get_cloned(scanned.path) is .Some(found) { found } else {
             let parent_path = std.path.parent(scanned.path) ?? ""
-            let .Some(parent) = expected.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
+            let .Some(parent) = assigned.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
             let name = std.path.file_name(scanned.path) catch { NotFound { .. } => fail ApplyError.Invalid }
             let id = apply_operation_id("local-entry", revision_id, scanned.path)?
             let slot = manifest.entries.len()
             manifest.entries.push(nanosync_sync.Entry { id: move id, name: move name,
                 parent_id: .Some(manifest.entries[parent].id.clone()), data: .Directory })
-            expected.insert(scanned.path.clone(), slot)
+            assigned.insert(scanned.path.clone(), slot)
             changed = true
             slot
+        }
+        if !scanned.path.is_empty() {
+            let parent_path = std.path.parent(scanned.path) ?? ""
+            let .Some(parent) = assigned.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
+            manifest.entries[index].parent_id = .Some(manifest.entries[parent].id.clone())
+            manifest.entries[index].name = std.path.file_name(scanned.path) catch { NotFound { .. } => fail ApplyError.Invalid }
         }
         if scanned.kind != .File { continue }
         let data = scan_inventory_file<nanosync_http.HttpError>(root, snapshot[0].stamp, scanned, master, remote.vault_id, { object =>

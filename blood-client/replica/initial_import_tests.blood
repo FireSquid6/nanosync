@@ -46,10 +46,13 @@ test "import conflict moves replay after their source path has been installed ag
             let inventory = verified_inventory(root, local.manifest, read_inventory(db)?, ignore, Set.new())?
             record_scan(db, inventory.entries, inventory.identities)?
             let previous = read_inventory(db)?
-            let _ = begin_stationary_apply(db, verified, root, previous, "")?
+            let operation = begin_stationary_apply(db, verified, root, previous, "")?
             let staging = std.os.DirFd.open_dir_nofollow(state)?
             defer staging.close() ?? ()
-            assert(apply_renames(db, verified, root, previous, ignore, staging, true)?.len() == 1)
+            let renames = plan_apply_renames(previous, verified.manifest, ignore)?
+            assert(renames.len() == 1)
+            stage_apply_layout(db, operation, verified, root, staging, previous, renames)?
+            let _ = restore_layout_entry(db, verified, root, staging, previous, renames[0])?
             std.sys.write_text(path, "unexpected")?
             let occupied = { install_entries(db, cache, offline, verified, key, root, staging, previous, ignore)?; false } catch {
                 InstallError.Occupied => true,
@@ -76,7 +79,7 @@ test "import conflict moves replay after their source path has been installed ag
         assert(changed && std.sys.Fs.read_text(path)? == "xyz" && read_head(reopened, .Applied)?.sequence == 0)
         std.sys.Fs.remove(copy)?
         std.sys.Fs.rename(held, copy)?
-        assert(apply_stationary_revision(reopened, cache, offline, verified, key, root, staging, "")?.len() == 3)
+        assert(apply_stationary_revision(reopened, cache, offline, verified, key, root, staging, "")?.len() == 4)
         assert(read_head(reopened, .Applied)? == head(SECOND, 2) && pending_applies(reopened)?.is_empty())
         assert(std.sys.Fs.read_text(copy)? == "abc" && std.sys.stat_ino(std.os.lstat(copy)?) == std.sys.stat_ino(stamp))
         assert(std.sys.Fs.read_text(path)? == "xyz")

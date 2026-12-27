@@ -9,6 +9,8 @@ priv struct StationaryApplyPlan {
     pub ignore_rules: str
     @std.Json(omit_empty)
     pub children: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub layout_staged: Option<bool> = .None
 }
 
 // The replica lock spans this preflight, all mutations, and the verified commit.
@@ -48,6 +50,7 @@ priv fn prepare_stationary_apply(database: nanosync_sqlite.Database, verified: n
         if accept_from.is_some() { fail ApplyError.Conflict }
         let saved = decode_stationary_plan(intent)?
         saved.children = .None
+        saved.layout_staged = .None
         if std.json.encode(saved) != wire { fail ApplyError.Conflict }
         verify_install_head(database, intent, verified)?
     } else {
@@ -83,7 +86,7 @@ priv fn accept_remote_apply(database: nanosync_sqlite.Database, anchor: nanosync
     database.exec("COMMIT")?
 }
 
-// shortcut: eviction, moves of nonempty directories, and dependent moves still need an apply strategy.
+// Eviction policy is separate; layout changes reuse quarantine, move and install journals.
 pub fn apply_stationary_revision(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
     verified: nanosync_sync.RemoteManifest, master: [u8], root: str, staging: std.os.DirFd, ignore_rules: str) -> Vec<str>
     needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
@@ -100,10 +103,15 @@ pub fn apply_stationary_revision(database: nanosync_sqlite.Database, cache: Cach
     let previous = read_inventory(database)?
     let operation = begin_stationary_apply(database, verified, root, previous, ignore_rules)?
     let ignore = nanosync_sync.IgnoreMatcher.parse(ignore_rules)?
-    let children = quarantine_tombstones(database, verified, root, staging, previous, ignore)?
-    for id in apply_renames(database, verified, root, previous, ignore, staging, true)? { children.push(id.clone()) }
-    for id in install_entries(database, cache, remote, verified, master, root, staging, previous, ignore)? { children.push(id.clone()) }
-    for id in apply_renames(database, verified, root, previous, ignore, staging)? { children.push(id.clone()) }
+    let children: Vec<str> = []
+    let renames = plan_apply_renames(previous, verified.manifest, ignore)?
+    stage_apply_layout(database, operation, verified, root, staging, previous, renames)?
+    for rename in renames {
+        children.push(layout_stage_operation(verified, rename, previous.entries[rename.old].id)?)
+    }
+    for id in install_entries(database, cache, remote, verified, master, root, staging, previous, ignore, renames)? {
+        children.push(id.clone())
+    }
     let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
     let plan = decode_stationary_plan(intent)?
     if plan.children is .Some(saved) {
