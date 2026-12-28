@@ -2,6 +2,8 @@ namespace nanosync_cli
 
 pub struct Invocation {
     pub words: Vec<str> = []
+    pub values: Map<str, str> = Map.new()
+    pub flags: Set<str> = Set.new()
     pub directory: Option<str> = .None
     pub path: Option<str> = .None
     pub server: Option<str> = .None
@@ -10,86 +12,115 @@ pub struct Invocation {
     pub force: bool = false
     pub machine: bool = false
     pub supported: bool = true
+    pub error: str = ""
 }
 
 pub fn parse(args: Vec<str>) -> Invocation {
     let result = Invocation {}
-    let i: u64 = 0
     let options = true
-    let noninteractive = false
-    let yes = false
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if !options {
-            result.words.push(arg.clone())
-        } else if arg == "--" {
-            options = false
-        } else if arg == "--json" {
-            result.supported = result.supported && !result.machine
-            result.machine = true
-        } else if arg == "--non-interactive" {
-            result.supported = result.supported && !noninteractive
-            noninteractive = true
-        } else if arg == "--yes" {
-            result.supported = result.supported && !yes
-            yes = true
-        } else if arg == "--confirm-nonempty" {
-            result.supported = result.supported && !result.confirm_nonempty
-            result.confirm_nonempty = true
-        } else if arg == "--force" {
-            result.supported = result.supported && !result.force
-            result.force = true
-        } else if arg == "--client-dir" || arg == "--path" || arg == "--server" || arg == "--mode" {
-            if i == args.len() || args[i].starts_with("--") {
-                result.supported = false
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if !options { result.words.push(arg.clone()); continue }
+        if arg == "--" { options = false; continue }
+        if !arg.starts_with("-") { result.words.push(arg.clone()); continue }
+        let split = arg.split("=")
+        let key = split[0]
+        let boolean = among(key, ["--json", "--non-interactive", "--yes", "--force", "--confirm-nonempty", "--fresh", "--make-systemd", "--help", "-h"])
+        let valued = among(key, ["--client-dir", "--server-dir", "--path", "--server", "--mode", "--url", "--alias", "--device-name", "--password-file", "--wait-ms", "--vault", "--recovery-file"])
+        if key == "--json" { result.machine = true }
+        let local = allowed_option(std.text.join(result.words, " "), key)
+        if (!boolean && !valued) || !local {
+            if result.error.is_empty() { result.error = "error: unknown option '$arg'" }
+            continue
+        }
+        if result.flags.contains(key) || result.values.contains(key) {
+            if result.error.is_empty() { result.error = "duplicate flag: $key" }
+        }
+        if boolean {
+            result.flags.insert(key.clone())
+            if split.len() != 1 && result.error.is_empty() { result.error = "error: unknown option '$arg'" }
+            continue
+        }
+        let value = if split.len() > 1 { arg[key.len() + 1..arg.len()].clone() } else {
+            if index == args.len() || (args[index].starts_with("-") && args[index] != "-" && (try std.num.parse_f64(args[index])).is_err()) {
+                if result.error.is_empty() { result.error = "error: option '$key <${option_operand(key)}>' argument missing" }
                 continue
             }
-            let value = args[i].clone()
-            i += 1
-            if arg == "--mode" {
-                result.supported = result.supported && result.repair_mode.is_none() && (value == "move" || value == "copy")
-                result.repair_mode = .Some(move value)
-            } else if arg == "--path" {
-                result.supported = result.supported && result.path.is_none()
-                result.path = .Some(move value)
-            } else if arg == "--server" {
-                result.supported = result.supported && result.server.is_none()
-                result.server = .Some(move value)
-            } else {
-                result.supported = result.supported && result.directory.is_none()
-                result.directory = .Some(move value)
-            }
-        } else if arg.starts_with("-") {
-            result.supported = false
-        } else {
-            result.words.push(arg.clone())
+            let text = args[index].clone()
+            index += 1
+            text
         }
+        result.values.insert(key.clone(), move value)
     }
+    result.directory = result.values.lookup("--client-dir")
+    result.path = result.values.lookup("--path")
+    result.server = result.values.lookup("--server")
+    result.repair_mode = result.values.lookup("--mode")
+    result.confirm_nonempty = result.flags.contains("--confirm-nonempty")
+    result.force = result.flags.contains("--force")
+    let command = std.text.join(result.words, " ")
+    for key in result.values.keys_view() {
+        if !allowed_option(command, key) && result.error.is_empty() { result.error = "error: unknown option '$key'" }
+    }
+    for key in result.flags.items_view() {
+        if !allowed_option(command, key) && result.error.is_empty() { result.error = "error: unknown option '$key'" }
+    }
+    if result.repair_mode is .Some(mode) {
+        if mode != "move" && mode != "copy" { result.error = "--mode must be move or copy" }
+    }
+    result.supported = result.error.is_empty()
     result
 }
 
-pub fn method(args: Invocation) -> str {
-    if !args.supported { return "" }
-    let command = std.text.join(args.words, " ")
-    if args.words.len() == 3 && command == "client vaults repair" && args.repair_mode.is_some() && args.server.is_none() && !args.force {
-        return "points.repair"
+pub fn method(input: Invocation) -> str {
+    if !input.supported { return "" }
+    match std.text.join(input.words, " ") {
+        "desktop" => "desktop",
+        "client daemon" => "daemon",
+        "client status" => "status",
+        "client connections view" => "connections.list",
+        "client connections add" => "connections.enroll",
+        "client connections remove" => "connections.remove",
+        "client vaults view" => "points.list",
+        "client vaults connect" => "points.connect",
+        "client vaults disconnect" => "points.disconnect",
+        "client vaults pause" => "points.pause",
+        "client vaults resume" => "points.resume",
+        "client vaults repair" if input.repair_mode.is_some() => "points.repair",
+        "client sync" => "sync",
+        _ => "",
     }
-    if args.repair_mode.is_some() || args.confirm_nonempty { return "" }
-    if args.words.len() == 3 && command == "client connections remove" && args.path.is_none() && args.server.is_some() {
-        return "connections.remove"
+}
+
+pub fn allowed_option(command: str, option: str) -> bool {
+    if among(option, ["--client-dir", "--server-dir", "--json", "--non-interactive", "--yes", "--help", "-h"]) { return true }
+    match command {
+        "client daemon" => option == "--make-systemd",
+        "client connections add" => among(option, ["--url", "--alias", "--device-name", "--password-file", "--wait-ms", "--fresh"]),
+        "client connections remove" => option == "--server" || option == "--force",
+        "client vaults connect" => among(option, ["--server", "--vault", "--path", "--confirm-nonempty", "--recovery-file"]),
+        "client vaults disconnect" => option == "--path" || option == "--force",
+        "client sync" | "client vaults pause" | "client vaults resume" => option == "--path",
+        "client vaults repair" => among(option, ["--path", "--mode", "--confirm-nonempty"]),
+        _ => false,
     }
-    if args.server.is_some() { return "" }
-    if args.words.len() == 3 && command == "client vaults disconnect" { return "points.disconnect" }
-    if args.force { return "" }
-    if args.path.is_none() {
-        if args.words.len() == 1 && command == "desktop" { return "desktop" }
-        if args.words.len() == 2 && command == "client status" { return "status" }
-        if args.words.len() == 3 && command == "client connections view" { return "connections.list" }
-        if args.words.len() == 3 && command == "client vaults view" { return "points.list" }
+}
+
+pub fn among(value: str, choices: Vec<str>) -> bool { choices.contains(value) }
+
+pub fn option_operand(option: str) -> str {
+    match option {
+        "--client-dir" | "--server-dir" | "--path" => "directory",
+        "--server" => "alias-or-id",
+        "--url" => "url",
+        "--alias" => "alias",
+        "--device-name" => "name",
+        "--password-file" | "--recovery-file" => "file",
+        "--wait-ms" => "milliseconds",
+        "--vault" => "name-or-uuid",
+        "--mode" => "move|copy",
+        _ => "value",
     }
-    if args.words.len() == 2 && command == "client sync" { return "sync" }
-    if args.words.len() == 3 && command == "client vaults pause" { return "points.pause" }
-    if args.words.len() == 3 && command == "client vaults resume" { return "points.resume" }
-    ""
 }

@@ -34,7 +34,7 @@ priv fn enrollment_params(fresh: bool = false) -> str {
 }
 
 test "enrollment expiry is exact and terminal resume keeps private identity without network" {
-    provide { NativeForeground, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.with_prefix("enrollment-expiry")?
         defer scratch.close_quiet()
@@ -56,7 +56,7 @@ test "enrollment expiry is exact and terminal resume keeps private identity with
 }
 
 test "approval publication resumes after a crash between durable registration and pending deletion" {
-    provide { NativeForeground, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.with_prefix("enrollment-publish")?
         defer scratch.close_quiet()
@@ -78,7 +78,7 @@ test "approval publication resumes after a crash between durable registration an
 }
 
 test "denied enrollment stays terminal and alias mismatch cannot rewrite a request" {
-    provide { NativeForeground, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.with_prefix("enrollment-denied")?
         defer scratch.close_quiet()

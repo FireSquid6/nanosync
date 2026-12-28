@@ -168,19 +168,19 @@ priv fn complete_enrollment(client: str, item: Enrollment) -> str
     connection_summary(text, item.server, false, 0)?
 }
 
-priv fn enroll_connection(client: str, params: str, now: u64) -> str
-    needs { NativeForeground, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
+priv fn enroll_connection(client: str, params: str, now: u64, peer: i32 = -1) -> str
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
         nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
     fails { EnrollmentError, Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad,
         nanosync_http.HttpError, nanosync_sync.CryptoError } {
     let registry = ensure_state_directory(client, "registry-lock")?
     let result = ""
-    with_daemon_owner(registry, { => result = enroll_connection_locked(client, params, now)? })?
+    with_daemon_owner(registry, { => result = enroll_connection_locked(client, params, now, peer)? })?
     result
 }
 
-priv fn enroll_connection_locked(client: str, params: str, now: u64) -> str
-    needs { NativeForeground, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
+priv fn enroll_connection_locked(client: str, params: str, now: u64, peer: i32) -> str
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
         nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
     fails { EnrollmentError, Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad,
         nanosync_http.HttpError, nanosync_sync.CryptoError } {
@@ -252,14 +252,25 @@ priv fn enroll_connection_locked(client: str, params: str, now: u64) -> str
     let item = item.clone()
     let until = std.num.min(item.expires, deadline)
     if now >= item.expires { item.status = "expired" }
+    let fingerprint = std.enc.base64_decode_vec(item.fingerprint, .UrlNoPad)?
+    let code = std.text.ascii_upper_str("${item.device}-${std.enc.hex_str(fingerprint.view_of()[0..8])}")
+    enrollment_event(peer, "nanosync server devices approve --device-id ${item.device}")?
+    enrollment_event(peer, "Verification code: $code")?
     if item.status == "pending" {
         if (enrollment_transfer(item, "/v1/capabilities", "", until, wait != 0)?) is .Some(reply) {
             if reply.status != 200 { fail enrollment_http_error(reply) }
             if !reply.json { fail .Invalid }
-            let _ = nanosync_http.decode_capabilities(reply.bytes)?
+            let capabilities = nanosync_http.decode_capabilities(reply.bytes)?
+            let web = std.json.Cursor.new(reply.bytes).field("webAdministration")?
+            if capabilities.web_admin_enabled && (web.get_field("url")?) is .Some(link) {
+                let url = link.as_str()?
+                let valid: Option<str> = try nanosync_http.canonical_base(url)
+                if valid.is_some() { enrollment_event(peer, "Administration: $url")? }
+            }
         }
         let payload = "{\"protocolVersion\":1,\"deviceId\":\"${item.device}\",\"displayName\":${std.json.encode(item.name)},\"platform\":\"linux\",\"clientVersion\":\"1\",\"fingerprint\":\"${item.fingerprint}\"}"
         item.status = enrollment_exchange(item, "/v1/auth/enrollments", payload, until, wait != 0)? ?? "pending"
+        if item.status == "pending" { enrollment_event(peer, "Waiting for approval; Ctrl-C preserves this request for resume.")? }
         while item.status == "pending" && wait != 0 && NativeForeground.now() < until {
             let current = NativeForeground.now()
             if current >= until { break }
@@ -270,7 +281,14 @@ priv fn enroll_connection_locked(client: str, params: str, now: u64) -> str
         }
     }
     if item.status == "pending" && NativeForeground.now() >= item.expires { item.status = "expired" }
-    if item.status == "approved" { return complete_enrollment(client, item)? }
-    if item.status == "denied" || item.status == "expired" { save_enrollment(client, item, true)? }
+    if item.status == "approved" {
+        let result = complete_enrollment(client, item)?
+        enrollment_event(peer, "Approved. Next: nanosync client vaults connect (no files transferred).")?
+        return result
+    }
+    if item.status == "denied" || item.status == "expired" {
+        save_enrollment(client, item, true)?
+        enrollment_event(peer, "Enrollment ${item.status}; review with the owner, then explicitly use --fresh for a new identity.")?
+    }
     enrollment_result(item)
 }

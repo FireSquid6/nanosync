@@ -1,6 +1,6 @@
 # Nanosync in Blood (Linux preview)
 
-These opt-in clients speak to the existing Nanosync daemon. They use the same client directory, socket protocol, and vault state. The TypeScript server, daemon, sync engine, release builds, and default commands are unchanged. No migration or re-enrollment is needed for existing clients.
+These opt-in clients use the shared Blood sync engine and Blood daemon with the same client directory, socket protocol, and vault state. The TypeScript release builds and production defaults are unchanged. No migration or re-enrollment is needed for existing clients.
 
 The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
 
@@ -8,19 +8,18 @@ An independent [administration/storage server preview](server-preview/README.md)
 
 ## Build and run
 
-Use Blood **0.0.23**, Clang 16+, and curl with Unix-socket support. The native desktop has a separate [Nix development shell](desktop/flake.nix) for graphics dependencies.
+Use Blood **0.0.23** and the local Nix development shell (Clang, libcurl, llhttp, SQLite, OpenSSL and libunistring). Client RPC is in-process; no curl/Bun/legacy executable is needed at runtime. The native desktop has a separate [Nix development shell](desktop/flake.nix) for graphics dependencies.
 
 ```sh
 out="$PWD/dist/blood"
 mkdir -p "$out"
-(cd blood-client/cli && blood build -o "$out/nanosync")
+(cd blood-client && nix develop path:. --command blood build nanosync_cli.main -o "$out/nanosync")
 (cd blood-client/desktop && nix develop path:. --command blood build -o "$out/nanosync-desktop")
 ```
 
-Start the existing daemon as usual. Set `NANOSYNC_LEGACY_CLI` to the absolute path of the existing CLI executable to run commands that are not ported. Do not point it at the preview binary itself. For example, using an installed legacy CLI:
+Run the opt-in Blood daemon through the CLI. Only the out-of-scope `server` and `job` command families still require `NANOSYNC_LEGACY_CLI` pointing at an absolute existing executable; client commands never invoke it.
 
 ```sh
-export NANOSYNC_LEGACY_CLI=/absolute/path/to/existing/nanosync
 "$out/nanosync" client daemon                             # foreground; use another terminal below
 "$out/nanosync" client status --json
 nix develop path:./blood-client/desktop --command "$out/nanosync" desktop
@@ -28,15 +27,19 @@ nix develop path:./blood-client/desktop --command "$out/nanosync" desktop
 
 The native desktop shows servers, pending enrollment, and sync points; it can sync, pause, and resume an existing point. Setup and recovery remain CLI workflows. Opening or closing the window does not manage the daemon.
 
-Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select another already configured state directory. The launcher finds `nanosync-desktop` beside the preview CLI executable. JSON successes go to stdout and errors to stderr. For human CLI output, the preview prints formatted JSON rather than the legacy tables.
+Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select disposable or existing private state. `client daemon` creates a missing client directory privately. The launcher finds `nanosync-desktop` beside the preview CLI executable. Human results, prompts, warnings and errors use stdout; `--json` keeps results on stdout and prompts/diagnostics/errors on stderr. Client command help/flags and JSON v1 envelopes follow [the baseline reference](../packages/cli/README.md).
 
-The Blood CLI directly implements `desktop`, `client status`, `client connections view`, `client connections remove --server`, `client vaults view`, `client vaults pause`, `client vaults resume`, `client vaults disconnect`, `client vaults repair --mode move|copy`, and `client sync`. The remaining command families (including enrollment, vault setup, server administration, and jobs) still execute the existing CLI. Do not pass credentials as command-line arguments.
+The Blood CLI implements all `client` groups: foreground daemon and opt-in `--make-systemd` installation, status, connections add/remove/view, vault connect/disconnect/view/pause/resume, and sync. Explicit `client vaults repair --mode move|copy` remains a Blood-only extension. Enrollment preserves pending identities across interruption and lost responses, streams the approval command and verification code, and requests passwords only for new/fresh enrollment. Connect selects remote vaults and requests recovery only for missing local keys. Secrets use hidden terminal input, existing environment variables, or owned regular mode-0600 files (bounded, no symlinks/hardlinks); never argv or helper subprocesses. Nonterminal, `TERM=dumb`, and `--non-interactive` execution never prompt. Native text/numbered selection/confirmation prompts require an explicit choice and restore hidden-input terminal settings on interruption; they do not reproduce Inquirer styling or spinners.
+
+Binding, synchronization, unsynced-work checks, ownership locks, and guarded removal remain daemon/shared-engine operations. Neither `--yes` nor `--force` bypasses locks or deletes plaintext. The opt-in service targets this CLI's `client daemon`, is never automatically enabled/started, and refuses customized units.
 
 ## Checks
 
 ```sh
 (cd blood-client && nix develop path:. --command sh -ec 'blood test; blood check; blood lint')
-(cd blood-client/cli && blood test && blood check && blood lint)
+# Client parity against a disposable Blood server, including PTYs; pinned baseline Bun is the oracle only.
+bun blood-client/interop/cli-client.ts "$out/nanosync" "$out/nanosync-server-preview"
+# Existing cross-version fixture against a disposable TypeScript daemon:
 bash blood-client/test-cli.sh "$out/nanosync" "$NANOSYNC_LEGACY_CLI"
 ```
 
@@ -75,6 +78,8 @@ bun blood-client/interop/real-server.ts "$out/nanosync-interop" "$out/nanosync-d
 The preview also supports explicit `--client-dir DIRECTORY --make-systemd` installation without activation or overwriting an existing unit; see [service safeguards and verification limits](daemon/README.md#opt-in-user-systemd-installation). Verified stale-owner recovery remains mutually exclusive with the legacy daemon.
 
 This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover. The opt-in daemon also implements legacy-compatible enrollment and guarded binding/registration removal, explicit copy/move repair, and local open-conflict status. See [binding checks](daemon/README.md#binding-mutation-and-local-status) and [enrollment checks](daemon/README.md#enrollment-and-local-removal) for the pinned-Bun live fixtures and remaining synchronous-host limitations. Production CLI routing, daemon/service defaults and release artifacts are unchanged.
+
+The `interop/cli-client.ts` fixture copies only the Blood CLI into its runtime PATH and unsets legacy/secret variables. It compares checked-in `fe20891` client help, baseline flag errors and JSON results, then exercises real Blood enrollment (lost replies, denial/fresh, interruption/resume), protected secret files, explicit PTY selections, two replicas, unsynced-work preservation, and service installation without activation. The baseline Bun process and disposable owner server are test oracles, not client runtime dependencies. Linux runtime is verified; other release targets and power-loss behavior are not claimed by this check.
 
 The real-server fixture requires the resume probe to die by `SIGKILL` after exchanging a replacement file, with SQLite handles still open. A new process verifies the installed file and retained backup before committing and cleaning up.
 

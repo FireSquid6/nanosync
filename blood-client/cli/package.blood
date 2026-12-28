@@ -2,6 +2,16 @@ Package {
     name: "nanosync_cli"
     version: "0.1.0"
     entry: "nanosync_cli.main"
-    toolchain: "0.0.23"
-    ffi: Ffi {}
+    caps: [.Fs, .Random, .Env, .Stdio, .Clock, .Process]
+    ffi: Ffi {
+        symbols: ["nanosync_cli_signals", "nanosync_cli_finish", "nanosync_cli_interactive", "nanosync_cli_rpc_open", "nanosync_cli_rpc_line", "nanosync_cli_rpc_close", "nanosync_cli_prompt", "nanosync_cli_secret", "nanosync_cli_hostname"]
+        common: Link { c_sources: ["native.c"], libs: ["llhttp"] }
+    }
+    deps: [
+        Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio, .Clock] }
+        Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../http" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../sync" }, allow_ffi: true, caps: [.Random] }
+    ]
 }

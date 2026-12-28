@@ -38,7 +38,7 @@ test "force only routes to explicit remove or disconnect" {
     let removal: Vec<str> = ["client", "connections", "remove", "--server", "mine", "--force"]
     let disconnect: Vec<str> = ["client", "vaults", "disconnect", "--path", "/bound", "--force"]
     assert(method(parse(pause)).is_empty())
-    assert(method(parse(unspecified)).is_empty())
+    assert(method(parse(unspecified)) == "connections.remove")
     assert(method(parse(removal)) == "connections.remove")
     assert(method(parse(disconnect)) == "points.disconnect")
 }

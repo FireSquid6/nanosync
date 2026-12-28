@@ -6,26 +6,29 @@ pub extern service NativeForeground {
     fn cancel_fd() -> i32 = "nanosync_foreground_cancel_fd"
     fn wait(listener: i32) -> i32 = "nanosync_foreground_wait"
     fn stopping() -> i32 = "nanosync_foreground_stopping"
+    fn peer(fd: i32) = "nanosync_foreground_peer"
     fn now() -> u64 = "nanosync_foreground_now"
     fn pause(ms: u32) -> i32 = "nanosync_foreground_pause"
     fn timestamp(mut output: [u8]) -> i32 = "nanosync_foreground_timestamp"
 }
 
-@derive(Copy)
 priv struct ForegroundState {
     priv controlled: bool
     priv clock: u64 = 0
     priv full_passes: u64 = 0
     priv head_checks: u64 = 0
+    priv remote_error: Option<RemoteFailure> = .None
 }
 
 priv fn foreground_now(state: ForegroundState) -> u64 needs { NativeForeground } {
     if state.controlled { state.clock } else { NativeForeground.now() }
 }
 
+pub enum ReadyOutput { Stdout(str), Stderr(str) }
+
 // One synchronous worker: local mutations drain; only HTTP transfers are cancellable.
 // Controlled stepping is used only by the interop entry, never by the preview executable.
-pub fn foreground(client: str, controlled: bool = false)
+pub fn foreground(client: str, controlled: bool = false, ready: ReadyOutput = .Stdout("ready"))
     needs { NativeForeground, NativeControl, NativeRpcHttp, nanosync_sqlite.Native, nanosync_http.Native,
         nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock }
@@ -44,17 +47,20 @@ pub fn foreground(client: str, controlled: bool = false)
             defer watch.Watch.close(move observer)
             let roots: Vec<ObservedRoot> = []
             refresh_observation(mut observer, mut roots, client)?
-            std.sys.Stdio.write_out("ready\n")?
+            match ready {
+                .Stderr(message) => std.sys.Stdio.eprintln(message),
+                .Stdout(message) => std.sys.Stdio.write_out("$message\n")?,
+            }
             while NativeForeground.stopping() == 0 {
                 if !controlled {
                     observe_changes(mut observer, roots, mut scheduler, foreground_now(state))?
                     scheduler.tick(foreground_now(state))?
                     let _ = drive_foreground_actions(mut scheduler, client, .None, mut state)?
                 }
-                let ready = NativeForeground.wait(listener.borrow().raw_fd())
-                if ready == 2 { break }
-                if ready < 0 { fail std.os.Errno { code: -ready } }
-                if ready == 1 {
+                let availability = NativeForeground.wait(listener.borrow().raw_fd())
+                if availability == 2 { break }
+                if availability < 0 { fail std.os.Errno { code: -availability } }
+                if availability == 1 {
                     serve_foreground_peer(listener, mut scheduler, client, mut state, mut observer, mut roots)?
                     refresh_observation(mut observer, mut roots, client)?
                 }
@@ -88,15 +94,16 @@ priv fn drive_foreground_actions(mut scheduler: Scheduler, client: str, waiting:
                     state.head_checks += 1
                     dispatch_bound_head(mut scheduler, action, client, { => if controlled { clock } else { NativeForeground.now() } })?
                 },
-                .Run { .. } => {
+                .Run { token, .. } => {
                     let bytes: Vec<u8> = Vec.filled(25, 0)
                     if NativeForeground.timestamp(mut bytes.items.slice_mut(0, 25)) != 1 { fail Error.Invalid }
                     let timestamp = std.text.from_utf8_slice(bytes[0..24])?
                     let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
                     let revision = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
-                    let entered = dispatch_bound_run(mut scheduler, action, client, revision, timestamp,
+                    let result = dispatch_bound_run(mut scheduler, action, client, revision, timestamp,
                         { => if controlled { clock } else { NativeForeground.now() } })?
-                    if entered { state.full_passes += 1 }
+                    if result.entered { state.full_passes += 1 }
+                    if waiting == .Some(token) { state.remote_error = result.remote_error.clone() }
                 },
                 .Resolve { token, result: synced } if waiting == .Some(token) => { result = .Some(synced.clone()) },
                 .Cancel { connection_id, token } => scheduler.cancel_done(connection_id, token, true)?,

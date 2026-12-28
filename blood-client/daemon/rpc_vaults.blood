@@ -5,7 +5,8 @@ priv fn list_vaults_json(client: str, choice: str) -> str
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, nanosync_http.HttpError } {
     let server = select_registration(client, choice)?
     let response = nanosync_http.get(registration_url(server, "/v1/vaults"), server.token, "", 1_000_000)?
-    if response.status != 200 || !response.json { fail nanosync_http.HttpError.UnexpectedResponse }
+    if response.status != 200 { fail enrollment_http_error(response) }
+    if !response.json { fail nanosync_http.HttpError.UnexpectedResponse }
     let text = std.text.from_utf8(response.bytes)?
     let envelope = std.json.Cursor.new(text)
     envelope.skip_value()?

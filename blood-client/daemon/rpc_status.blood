@@ -40,6 +40,7 @@ priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, no
             list_vaults_json(client, choice) catch {
                 Error.Unknown => { write_rpc_failure(peer, "OPERATION_FAILED", "server not found; run nanosync client connections add")?; return },
                 Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "server is ambiguous; select by ID")?; return },
+                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "server $status: ${body.code}", 5)?; return },
                 _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not list vaults")?; return },
             }
         },
@@ -52,18 +53,7 @@ priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, no
                 _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not remove connection; check binding identity and active ownership")?; return },
             }
         },
-        .Enroll => {
-            enroll_connection(client, request.params, now) catch {
-                EnrollmentError.InvalidInput => { write_rpc_failure(peer, "INVALID_INPUT", "Invalid server URL, connection alias or device name")?; return },
-                Error.Unknown => { write_rpc_failure(peer, "INPUT_REQUIRED", "owner password required for first enrollment")?; return },
-                Error.Duplicate => { write_rpc_failure(peer, "CONFLICT", "Connection alias or enrollment identity conflicts; resume the saved request")?; return },
-                Error.Stopped => { write_rpc_failure(peer, "INTERRUPTED", "Enrollment interrupted; retry the same command to resume", 130)?; return },
-                nanosync_http.HttpError.Transport { code } if code == 28 => { write_rpc_failure(peer, "REQUEST_TIMEOUT", "Server request timed out; retry the same command to resume", 5)?; return },
-                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "Server request failed ($status).", 5)?; return },
-                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
-                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not enroll; saved request retained for resume")?; return },
-            }
-        },
+        .Enroll => { serve_enrollment(peer, client, request.params, now)?; return },
         .ConnectionsList => {
             let summary: Option<str> = try connections_json(client, now)
             let .Some(value) = summary else {
@@ -78,6 +68,7 @@ priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, no
                 recovery_secret: params.field("recoverySecret")?.as_str()? }
             unlock_registered_vault(client, unlock) catch {
                 Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "vault key differs from stored key; inspect local state")?; return },
+                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "server $status: ${body.code}", 5)?; return },
                 _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not unlock vault")?; return },
             }
             "{\"unlocked\":true}"

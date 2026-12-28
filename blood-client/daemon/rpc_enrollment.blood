@@ -1,0 +1,45 @@
+namespace nanosync_daemon
+
+priv fn enrollment_event(peer: i32, message: str) needs { NativeRpcHttp } fails { std.os.Errno } {
+    if peer < 0 { return }
+    let body = "{\"event\":\"info\",\"message\":${std.json.encode(message)}}\n"
+    let error = NativeRpcHttp.write(peer, 10_000, body)
+    if error != 0 { fail std.os.Errno { code: error } }
+}
+
+priv fn enrollment_failure(code: str, message: str, exit_code: u64 = 2) -> Result<str, str> {
+    .Err("{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"exitCode\":$exit_code}")
+}
+
+priv fn serve_enrollment(peer: std.os.Fd, client: str, params: str, now: u64)
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Fs, std.sys.Random,
+        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
+    fails { ScheduleFileError, std.os.Errno } {
+    let fd = peer.borrow().raw_fd()
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+    let error = NativeRpcHttp.write(fd, 10_000, header)
+    if error != 0 { fail std.os.Errno { code: error } }
+    NativeForeground.peer(fd)
+    nanosync_http.Native.peer_fd(fd)
+    defer NativeForeground.peer(-1)
+    defer nanosync_http.Native.peer_fd(-1)
+    let outcome: Result<str, str> = {
+        .Ok(enroll_connection(client, params, now, fd)?)
+    } catch {
+        EnrollmentError.InvalidInput => enrollment_failure("INVALID_INPUT", "Invalid server URL, connection alias or device name"),
+        Error.Unknown => enrollment_failure("INPUT_REQUIRED", "owner password required for first enrollment"),
+        Error.Duplicate => enrollment_failure("CONFLICT", "Connection alias or enrollment identity conflicts; resume the saved request"),
+        Error.Stopped => enrollment_failure("INTERRUPTED", "Enrollment interrupted; retry the same command to resume", 130),
+        nanosync_http.HttpError.Transport { code } if code == 28 => enrollment_failure("REQUEST_TIMEOUT", "Server request timed out; retry the same command to resume", 5),
+        nanosync_http.HttpError.Remote { status, body } => enrollment_failure(body.code, "server $status: ${body.code}", 5),
+        ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+        std.os.Errno { code } if code == std.os.EPIPE || code == std.os.ECONNRESET => fail std.os.Errno { code },
+        _ => .Err("{\"ok\":false,\"code\":\"OPERATION_FAILED\",\"message\":\"Could not enroll; saved request retained for resume\",\"exitCode\":2}"),
+    }
+    let response = match outcome {
+        .Ok(result) => "{\"ok\":true,\"result\":$result}",
+        .Err(error) => error.clone(),
+    }
+    let error = NativeRpcHttp.write(fd, 10_000, "$response\n")
+    if error != 0 { fail std.os.Errno { code: error } }
+}

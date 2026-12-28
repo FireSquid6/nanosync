@@ -10,6 +10,13 @@
 
 static volatile sig_atomic_t stopping;
 static int stop_pipe[2] = { -1, -1 };
+static int active_peer = -1;
+void nanosync_foreground_peer(int32_t fd) { active_peer = fd; }
+static int peer_closed(void) {
+    if (active_peer < 0) return 0;
+    struct pollfd peer = { .fd = active_peer, .events = POLLRDHUP };
+    return poll(&peer, 1, 0) > 0 && peer.revents != 0;
+}
 
 static void stop(int sig) {
     (void)sig;
@@ -47,7 +54,7 @@ int32_t nanosync_foreground_wait(int32_t listener) {
     return ready == 0 ? 0 : -EIO;
 }
 
-int32_t nanosync_foreground_stopping(void) { return stopping != 0; }
+int32_t nanosync_foreground_stopping(void) { return stopping != 0 || peer_closed(); }
 int32_t nanosync_foreground_cancel_fd(void) { return stop_pipe[0]; }
 void nanosync_foreground_finish(void) {
     for (int index = 0; index < 2; index++) {
@@ -57,10 +64,13 @@ void nanosync_foreground_finish(void) {
 }
 
 int32_t nanosync_foreground_pause(uint32_t ms) {
-    if (stopping) return 1;
-    struct pollfd event = { .fd = stop_pipe[0], .events = POLLIN };
-    if (poll(&event, 1, (int)ms) < 0 && errno != EINTR) return -errno;
-    return stopping != 0;
+    if (stopping || peer_closed()) return 1;
+    struct pollfd events[2] = {
+        { .fd = stop_pipe[0], .events = POLLIN },
+        { .fd = active_peer, .events = POLLRDHUP },
+    };
+    if (poll(events, 2, (int)ms) < 0 && errno != EINTR) return -errno;
+    return stopping != 0 || peer_closed();
 }
 
 uint64_t nanosync_foreground_now(void) {

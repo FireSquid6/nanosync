@@ -2,6 +2,18 @@ namespace nanosync_cli
 
 pub struct Failure { pub code: str, pub message: str, pub exit_code: u8 = 2 }
 
+pub extern service Native {
+    pub fn signals() -> i32 = "nanosync_cli_signals"
+    pub fn finish() = "nanosync_cli_finish"
+    pub fn hostname(mut output: [u8]) -> i32 = "nanosync_cli_hostname"
+    pub fn interactive(output: i32) -> i32 = "nanosync_cli_interactive"
+    priv fn open(path: std.ffi.CStr, body: [u8], timeout: u64) -> i64 = "nanosync_cli_rpc_open"
+    priv fn line(handle: i64, mut output: [u8]) -> i32 = "nanosync_cli_rpc_line"
+    priv fn close(handle: i64) = "nanosync_cli_rpc_close"
+    pub fn prompt(output: i32, secret: i32, title: [u8], mut buffer: [u8]) -> i32 = "nanosync_cli_prompt"
+    pub fn secret(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret"
+}
+
 priv fn safe_node(path: str, expected: u16) needs { std.os.Libc, std.sys.Fs } fails { Failure, std.os.Errno, std.sys.IoError } {
     let stat = std.os.lstat(path)?
     let mode = std.sys.stat_mode(stat)
@@ -18,9 +30,7 @@ pub fn unavailable(directory: str) -> Failure {
 pub fn socket_path(directory: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Failure } {
     let folder = std.path.join(directory, "daemon")
     let path = std.path.join(folder, "control.sock")
-    if path.len() > 103 {
-        fail Failure { code: "OPERATION_FAILED", message: "Client directory is too long for a Unix socket." }
-    }
+    if path.len() > 103 { fail Failure { code: "OPERATION_FAILED", message: "Client directory is too long for a Unix socket." } }
     try {
         safe_node(directory, 0o040000)?
         safe_node(folder, 0o040000)?
@@ -36,55 +46,57 @@ pub fn socket_path(directory: str) -> str needs { std.sys.Fs, std.os.Libc } fail
     }
 }
 
-priv const MAX_REPLY: u64 = 1_000_000
-
-pub fn exchange(directory: str, method: str, params: str, machine: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.json.Bad, std.Malformed, std.sys.IoError } {
-    let path = socket_path(directory)?
+pub fn exchange(directory: str, method: str, params: str, machine: bool, timeout: u64 = 30_000) -> str
+    needs { Native, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let socket = socket_path(directory)?
     let body = "{\"version\":1,\"method\":${std.json.encode(method)},\"params\":$params}"
-    // shortcut: only requests without secrets use argv; use a private stdin transport before porting enrollment or unlock.
-    let curl = std.sys.command("curl")
-    curl.args = ["-q", "--silent", "--noproxy", "*", "--proto", "=http", "--unix-socket", path,
-        "--connect-timeout", "5", "--max-time", "600", "--header", "Content-Type: application/json",
-        "--data-binary", body, "--write-out", "%{http_code}", "http://localhost/rpc"]
-    let response = std.sys.run_bytes(curl, MAX_REPLY + 3)?
-    if response.truncated { fail Failure { code: "OPERATION_FAILED", message: "Daemon response too large." } }
-    if response.status == (.Code { code: 7 }) { fail unavailable(directory) }
-    if response.status != (.Code { code: 0 }) { fail Failure { code: "OPERATION_FAILED", message: "Daemon request did not complete." } }
-    let text = std.text.from_utf8(response.stdout)?
-    if text.len() < 3 || !text.is_char_boundary(text.len() - 3) { fail invalid_reply() }
-    let end = text.len() - 3
-    let status = text[end..text.len()]
-    let lines = text[0..end]
-    if !lines.ends_with("\n") { fail invalid_reply() }
-    let records = lines.lines()
-    for index in 0..records.len() {
-        let record = std.json.Cursor.new(records[index])
-        record.skip_value()?
-        if !record.at_end() { fail invalid_reply() }
-        let cursor = std.json.Cursor.new(records[index])
-        if index + 1 < records.len() {
-            let event = cursor.field("event")?.as_str()?
-            let message = cursor.field("message")?.as_str()?
+    let handle = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(socket) catch { _ => fail invalid_reply() }
+        Native.open(path, body, timeout)
+    }
+    if handle < 0 {
+        if handle == -std.os.ECONNREFUSED.to_i64() || handle == -std.os.ENOENT.to_i64() { fail unavailable(directory) }
+        fail transport_error(handle)
+    }
+    defer Native.close(handle)
+    let bytes: Vec<u8> = Vec.filled(1_000_000, 0)
+    let result: Option<str> = .None
+    while true {
+        let length = Native.line(handle, mut bytes.items.slice_mut(0, 1_000_000))
+        if length < 0 { fail transport_error(length.to_i64()) }
+        if length == 0 { break }
+        if result.is_some() { fail invalid_reply() }
+        let text = std.text.from_utf8_slice(bytes[0..length.to_u64()])?
+        let complete = std.json.Cursor.new(text)
+        complete.skip_value()?
+        if !complete.at_end() { fail invalid_reply() }
+        let record = std.json.Cursor.new(text)
+        if (record.get_field("event")?) is .Some(value) {
+            let event = value.as_str()?
+            let message = record.field("message")?.as_str()?
             if event != "info" && event != "progress" && event != "warning" { fail invalid_reply() }
-            let quoted = terminal_string(message)
             if machine && event == "progress" && method == "sync" {
-                std.sys.Stdio.eprintln("{\"event\":\"sync-progress\",\"message\":$quoted}")
-            } else if !machine || event != "progress" {
-                std.sys.Stdio.eprintln(quoted)
-            }
+                diagnostic("{\"event\":\"sync-progress\",\"message\":${std.json.encode(message)}}", true)?
+            } else if !machine || event != "progress" { diagnostic(message, machine)? }
         } else {
-            if !cursor.field("ok")?.as_bool()? {
-                let code = cursor.field("code")?.as_str()?
-                let message = cursor.field("message")?.as_str()?
-                let exit_code = cursor.u64_or("exitCode", 2)?
+            if !record.field("ok")?.as_bool()? {
+                let code = record.field("code")?.as_str()?
+                let message = record.field("message")?.as_str()?
+                let exit_code = record.u64_or("exitCode", 2)?
                 if exit_code == 0 || exit_code > 255 { fail invalid_reply() }
-                fail Failure { code: move code, message: move message, exit_code: exit_code.to_u8() }
+                fail Failure { code, message, exit_code: exit_code.to_u8() }
             }
-            if status != "200" { fail invalid_reply() }
-            return std.text.from_utf8_slice(cursor.field("result")?.raw()?)?
+            result = .Some(std.text.from_utf8_slice(record.field("result")?.raw()?)?)
         }
     }
-    fail invalid_reply()
+    let .Some(value) = result else { fail invalid_reply() }
+    value
+}
+
+priv fn transport_error(error: i64) -> Failure {
+    if error == -std.os.EINTR.to_i64() { return Failure { code: "INTERRUPTED", message: "Enrollment interrupted; retry the same command to resume", exit_code: 130 } }
+    Failure { code: "OPERATION_FAILED", message: "Daemon request did not complete." }
 }
 
 pub fn terminal_string(value: str) -> str {
@@ -93,6 +105,4 @@ pub fn terminal_string(value: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn invalid_reply() -> Failure {
-    Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }
-}
+priv fn invalid_reply() -> Failure { Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." } }

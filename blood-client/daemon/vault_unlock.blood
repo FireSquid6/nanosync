@@ -19,7 +19,8 @@ priv fn unlock_registered_vault(client: str, request: UnlockRequest)
         let secret = nanosync_sync.parse_recovery_key(request.recovery_secret)?
         defer std.mem.volatile_zero(mut secret)
         let reply = nanosync_http.get(registration_url(server, "/v1/recovery-wrap"), server.token, vault, 4096)?
-        if reply.status != 200 || !reply.json { fail nanosync_http.HttpError.UnexpectedResponse }
+        if reply.status != 200 { fail enrollment_http_error(reply) }
+        if !reply.json { fail nanosync_http.HttpError.UnexpectedResponse }
         let envelope = std.json.Cursor.new(reply.bytes)
         let seen: Set<str> = Set.new()
         while (envelope.next_field()?) is .Some(field) {

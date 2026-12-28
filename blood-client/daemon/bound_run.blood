@@ -1,15 +1,19 @@
 namespace nanosync_daemon
 
-// Returns whether sync_replica was entered, including a failed pass (not just a Run action).
+pub struct RemoteFailure { pub status: i32, pub code: str }
+pub struct BoundRunResult { pub entered: bool, pub remote_error: Option<RemoteFailure> }
+
+// Retain only protocol code/status for the explicit caller, never private server diagnostics.
 // shortcut: the registry stays locked during this synchronous pass until the host can hand off a replica lease.
 pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
-    revision_id: str, created_at: str, now: () -> u64) -> bool
+    revision_id: str, created_at: str, now: () -> u64) -> BoundRunResult
     needs { ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { Error } {
     let .Run { connection_id: id, token } = action else { fail .Invalid }
     check_dispatch_token(scheduler, id, token, true)?
     let entered = false
+    let remote_error: Option<RemoteFailure> = .None
     let reply: Option<nanosync_replica.SyncPassResult> = try {
         let registry = ensure_state_directory(client, "registry-lock")?
         let result: Option<nanosync_replica.SyncPassResult> = .None
@@ -30,8 +34,15 @@ pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
                     defer database.close() ?? ()
                     let cache = nanosync_replica.open_cache(database, state)?
                     entered = true
-                    result = .Some(nanosync_replica.sync_replica(database, cache, remote, master, binding.root,
-                        stage, ignore, revision_id, created_at)?)
+                    let synced = nanosync_replica.sync_replica(database, cache, remote, master, binding.root,
+                        stage, ignore, revision_id, created_at) catch {
+                        nanosync_http.HttpError.Remote { status, body } => {
+                            remote_error = .Some(RemoteFailure { status, code: body.code.clone() })
+                            fail nanosync_http.HttpError.Remote { status, body: move body }
+                        },
+                        _ => ?,
+                    }
+                    result = .Some(move synced)
                 })?
                 if !present { fail Error.Unknown }
             })?
@@ -40,7 +51,7 @@ pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
         completed
     }
     complete_run_dispatch(mut scheduler, id, token, reply, now())?
-    entered
+    BoundRunResult { entered, remote_error }
 }
 
 priv fn ensure_state_directory(parent: str, leaf: str) -> str

@@ -1,0 +1,130 @@
+namespace nanosync_cli
+
+pub fn readable(value: str) -> str {
+    let out = ""
+    let escape: u8 = 0
+    for char in value.chars() {
+        if escape == 1 {
+            escape = if char == 91 { 2 } else if char == 93 { 3 } else { 0 }
+            continue
+        }
+        if escape == 2 { if char >= 64 && char <= 126 { escape = 0 }; continue }
+        if escape == 3 { if char == 7 { escape = 0 } else if char == 27 { escape = 4 }; continue }
+        if escape == 4 { escape = if char == 92 { 0 } else { 3 }; continue }
+        if char == 27 { escape = 1; continue }
+        if char < 32 || (char >= 127 && char <= 159) || (char >= 0x2028 && char <= 0x202e) || (char >= 0x2066 && char <= 0x2069) {
+            if char == 10 { out.push("\n") } else if char == 9 { out.push(" ") }
+        } else { std.text.push_char(mut out, char) }
+    }
+    out
+}
+
+pub fn diagnostic(message: str, machine: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if machine { std.sys.Stdio.eprintln(message) } else { std.sys.Stdio.write_out_no_sigpipe("${readable(message)}\n")? }
+}
+
+pub fn warning(message: str, machine: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    diagnostic(if machine { message.clone() } else { "Warning: $message" }, machine)?
+}
+
+pub fn report(error: Failure, machine: bool) -> u8 needs { std.sys.Stdio } {
+    if machine {
+        std.sys.Stdio.eprintln("{\"ok\":false,\"code\":${std.json.encode(error.code)},\"message\":${std.json.encode(error.message)},\"exitCode\":${error.exit_code}}")
+    } else {
+        std.sys.Stdio.write_out_no_sigpipe("Error [${readable(error.code)}]: ${readable(error.message)}\n") ?? ()
+    }
+    error.exit_code
+}
+
+pub fn label(key: str) -> str {
+    let words = ""
+    let previous_lower = false
+    for char in key.chars() {
+        if char >= 65 && char <= 90 && previous_lower { words.push(" ") }
+        if char == 95 || char == 45 { words.push(" ") } else { std.text.push_char(mut words, std.text.lower_char(char)) }
+        previous_lower = (char >= 97 && char <= 122) || (char >= 48 && char <= 57)
+    }
+    let parts = words.split(" ")
+    for index in 0..parts.len() {
+        if parts[index] == "id" || parts[index] == "url" || parts[index] == "gc" { let _ = parts.replace(index, std.text.ascii_upper_str(parts[index])) ?? "" }
+    }
+    let text = std.text.join(parts, " ")
+    if text.is_empty() { return text }
+    let out = ""
+    let first = true
+    for char in text.chars() {
+        std.text.push_char(mut out, if first { std.text.upper_char(char) } else { char })
+        first = false
+    }
+    readable(out)
+}
+
+priv fn heading(command: str) -> str {
+    match command {
+        "client connections view" => "Server connections",
+        "client connections add" => "Server enrollment result",
+        "client connections remove" => "Local server connection removed.",
+        "client vaults view" => "Local vault bindings",
+        "client vaults connect" => "Vault connected; no files transferred.",
+        "client vaults disconnect" => "Vault disconnected.",
+        "client sync" => "Sync complete.",
+        _ => label(command),
+    }
+}
+
+priv fn empty_state(command: str, key: str) -> str {
+    if command == "client connections view" {
+        if key == "connections" { return "No server connections. Run nanosync client connections add." }
+        if key == "pending" { return "No pending enrollments. Run nanosync client connections add to enroll." }
+    }
+    if command == "client vaults view" && key == "bindings" { return "No vault bindings. Run nanosync client vaults connect." }
+    "None"
+}
+
+priv fn scalar(cursor: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    match cursor.kind()? {
+        .Str => readable(cursor.as_str()?).replace("\n", " "),
+        .Null => "None",
+        _ => std.text.from_utf8_slice(cursor.raw()?)?,
+    }
+}
+
+priv fn human_fields(cursor: std.json.Cursor, indent: str, command: str, depth: u64) -> str fails { std.json.Bad, std.Malformed } {
+    if depth > 32 { fail std.json.Bad { at: 0, expected: "bounded daemon response", found: .Other } }
+    let out = ""
+    match cursor.kind()? {
+        .Object => {
+            let fields = cursor
+            while (fields.next_field()?) is .Some(field) {
+                let raw = std.text.from_utf8_slice(field.key_raw)?
+                let key = std.json.decode<str>("\"$raw\"")?
+                if among(std.text.ascii_lower_str(key), ["token", "password", "recoverysecret", "masterkey", "privatekey", "credentialdigest"]) { continue }
+                let title = "$indent${label(key)}:"
+                let kind = field.value.kind()?
+                if kind == .Array {
+                    let list = field.value
+                    if (list.next_elem()?).is_none() { out.push("$title ${empty_state(command, key)}\n"); continue }
+                }
+                if kind == .Object || kind == .Array {
+                    out.push("$title\n${human_fields(field.value, "$indent  ", "", depth + 1)?}")
+                } else { out.push("$title ${scalar(field.value)?}\n") }
+            }
+        },
+        .Array => {
+            let elements = cursor
+            let index: u64 = 0
+            while (elements.next_elem()?) is .Some(value) {
+                index += 1
+                out.push("${indent}Record $index:\n${human_fields(value, "$indent  ", "", depth + 1)?}")
+            }
+        },
+        _ => out.push("$indent${scalar(cursor)?}\n"),
+    }
+    out
+}
+
+pub fn result_text(command: str, data: str, machine: bool, code: str = "OK") -> str fails { std.json.Bad, std.Malformed } {
+    if machine { return "{\"ok\":true,\"code\":${std.json.encode(code)},\"data\":$data}\n" }
+    let suffix = if command == "client vaults connect" { "\nNext: nanosync client sync\n" } else { "" }
+    "${heading(command)}\n${human_fields(std.json.Cursor.new(data), "", command, 0)?}$suffix"
+}

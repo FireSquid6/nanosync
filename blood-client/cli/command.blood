@@ -1,0 +1,17 @@
+namespace nanosync_cli
+
+pub fn unknown_command(words: Vec<str>) -> str {
+    let parent = ""
+    for index in 0..words.len() {
+        let current = if parent.is_empty() { words[index].clone() } else { "$parent ${words[index]}" }
+        if command_help(current).is_none() {
+            let invocation = if parent.is_empty() { "nanosync" } else { "nanosync $parent" }
+            return "Unknown subcommand: ${words[index]}. Run $invocation --help."
+        }
+        if !among(current, ["client", "client connections", "client vaults"]) && index + 1 < words.len() {
+            return "error: too many arguments for '${words[index]}'. Expected 0 arguments but got ${words.len() - index - 1}."
+        }
+        parent = current
+    }
+    "Unknown subcommand. Run nanosync client --help."
+}

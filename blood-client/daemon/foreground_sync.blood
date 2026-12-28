@@ -18,8 +18,11 @@ priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: s
         },
         _ => ?,
     }
+    state.remote_error = .None
     let .Some(result) = drive_foreground_actions(mut scheduler, client, .Some(token), mut state)? else {
-        if NativeForeground.stopping() != 0 {
+        if state.remote_error is .Some(error) {
+            write_rpc_failure(peer, error.code, "server ${error.status}: ${error.code}", 5)?
+        } else if NativeForeground.stopping() != 0 {
             write_rpc_failure(peer, "DAEMON_STOPPING", "Client daemon is stopping")?
         } else { write_rpc_failure(peer, "OPERATION_FAILED", SYNC_ERROR)? }
         return

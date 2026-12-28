@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <poll.h>
 #include <stdint.h>
@@ -22,6 +23,8 @@ struct sink {
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static CURLcode init_status;
 static _Thread_local int cancel_fd = -1;
+static _Thread_local int peer_fd = -1;
+void nanosync_http_peer_fd(int32_t fd) { peer_fd = fd; }
 
 void nanosync_http_cancel_fd(int32_t fd) { cancel_fd = fd; }
 
@@ -32,9 +35,11 @@ static int cancelled(void *context, curl_off_t total_in, curl_off_t in,
     (void)in;
     (void)total_out;
     (void)out;
-    if (cancel_fd < 0) return 0;
-    struct pollfd event = { .fd = cancel_fd, .events = POLLIN };
-    return poll(&event, 1, 0) > 0 && event.revents != 0;
+    struct pollfd events[2] = {
+        { .fd = cancel_fd, .events = POLLIN },
+        { .fd = peer_fd, .events = POLLRDHUP },
+    };
+    return poll(events, 2, 0) > 0 && (events[0].revents != 0 || events[1].revents != 0);
 }
 
 static void init_curl(void) { init_status = curl_global_init(CURL_GLOBAL_DEFAULT); }
@@ -216,7 +221,7 @@ int32_t nanosync_http_request(const char *url, const char *authorization, const 
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout_ms) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, cancel_fd < 0 ? 1L : 0L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, cancel_fd < 0 && peer_fd < 0 ? 1L : 0L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelled) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&

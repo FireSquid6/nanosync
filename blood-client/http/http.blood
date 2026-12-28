@@ -11,6 +11,7 @@ priv struct NativeResponse {
 pub shareable extern service Native {
     // Thread-local, borrowed descriptor. -1 disables cancellation; it is never closed here.
     fn cancel_fd(fd: i32) = "nanosync_http_cancel_fd"
+    fn peer_fd(fd: i32) = "nanosync_http_peer_fd"
     priv fn valid_base(url: std.ffi.CStr) -> i32 = "nanosync_http_valid_base"
     priv fn canonical_base(url: std.ffi.CStr, mut output: [u8]) -> i32 = "nanosync_http_canonical_base"
     priv fn request(url: std.ffi.CStr, authorization: std.ffi.CStr, vault: std.ffi.CStr, timeout_ms: u32,

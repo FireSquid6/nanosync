@@ -1,14 +1,5 @@
 namespace nanosync_cli
 
-priv fn report(error: Failure, machine: bool) -> u8 needs { std.sys.Stdio } {
-    if machine {
-        std.sys.Stdio.eprintln("{\"ok\":false,\"code\":${std.json.encode(error.code)},\"message\":${std.json.encode(error.message)},\"exitCode\":${error.exit_code}}")
-    } else {
-        std.sys.Stdio.eprintln("Error [${terminal_string(error.code)}]: ${terminal_string(error.message)}")
-    }
-    error.exit_code
-}
-
 priv fn fallback(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
     let legacy = std.sys.Env.var("NANOSYNC_LEGACY_CLI") ?? ""
     if !legacy.starts_with("/") || std.sys.Fs.resolve(legacy)? == std.sys.Process.self_path()? {
@@ -26,12 +17,8 @@ priv fn launch(directory: str) -> str needs { std.sys.Fs, std.sys.Process, std.s
     let cli = std.sys.Process.self_path()?
     let parent = std.path.parent(cli) ?? "/"
     let companion = std.path.join(parent, "nanosync-desktop")
-    if !std.sys.Fs.exists(companion)? {
-        fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "Build the Blood desktop as nanosync-desktop alongside this executable." }
-    }
-    let env = std.sys.inherited_env().filter { item =>
-        !item.starts_with("NANOSYNC_CLI_PATH=") && !item.starts_with("NANOSYNC_CLIENT_DIRECTORY=")
-    }
+    if !std.sys.Fs.exists(companion)? { fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "Build the Blood desktop as nanosync-desktop alongside this executable." } }
+    let env = std.sys.inherited_env().filter { item => !item.starts_with("NANOSYNC_CLI_PATH=") && !item.starts_with("NANOSYNC_CLIENT_DIRECTORY=") }
     env.push("NANOSYNC_CLI_PATH=$cli")
     env.push("NANOSYNC_CLIENT_DIRECTORY=$directory")
     let command = std.sys.command(companion)
@@ -49,78 +36,105 @@ priv fn launch(directory: str) -> str needs { std.sys.Fs, std.sys.Process, std.s
     }
 }
 
-priv fn remove_server(directory: str, selector: str, input: Invocation) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
-    let listed = exchange(directory, "connections.list", "{}", input.machine)?
-    let connections = std.json.Cursor.new(listed).field("connections")?
-    let chosen: Option<str> = .None
-    let not_found = Failure { code: "NOT_FOUND", message: "server not found or ambiguous" }
-    while (connections.next_elem()?) is .Some(connection) {
-        let id = connection.field("serverId")?.as_str()?
-        if selector == id || selector == connection.field("alias")?.as_str()? || selector == connection.field("url")?.as_str()? {
-            if chosen.is_some() { fail not_found }
-            chosen = .Some(move id)
+priv fn lifecycle(directory: str, input: Invocation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Clock,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { Failure, std.sys.IoError } {
+    if input.flags.contains("--make-systemd") {
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if !config.starts_with("/") {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.starts_with("/") { fail Failure { code: "OPERATION_FAILED", message: "HOME must be absolute for service installation" } }
+            config = std.path.join(home, ".config")
         }
+        let installed = nanosync_daemon.install_daemon_service(std.sys.Process.self_path()?, directory, std.path.join(config, "systemd/user"), true) catch {
+            _ => fail Failure { code: "OPERATION_FAILED", message: "Service installation refused; existing units are never overwritten" },
+        }
+        let enable = "systemctl --user enable --now nanosync.service"
+        let executable = std.sys.Process.self_path()?
+        let foreground = "'${executable.replace("'", "'\\''")}' 'client' 'daemon' '--client-dir' '${directory.replace("'", "'\\''")}'"
+        diagnostic(enable, input.machine)?
+        return "{\"unitPath\":${std.json.encode(installed.unit_path)},\"foregroundCommand\":${std.json.encode(foreground)},\"changed\":${installed.changed},\"enableCommand\":${std.json.encode(enable)}}"
     }
-    let .Some(id) = chosen else { fail not_found }
-    std.sys.Stdio.eprintln("Local removal only: remote device access is NOT revoked. Files and remote data are preserved. --force discards pending synchronization state.")
-    "{\"server\":${std.json.encode(id)},\"force\":${std.json.encode(input.force)}}"
+    if !std.sys.Fs.exists(directory)? {
+        let parent = std.path.parent(directory) ?? "/"
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+    }
+    safe_node(directory, 0o040000) catch {
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Client directory must be real, private, and owned by you." },
+    }
+    let message = "Client daemon listening at ${std.path.join(directory, "daemon/control.sock")}"
+    let ready: nanosync_daemon.ReadyOutput = if input.machine { .Stderr(message.clone()) } else { .Stdout(message.clone()) }
+    nanosync_daemon.foreground(directory, false, ready) catch {
+        nanosync_daemon.OwnershipError.Busy => fail Failure { code: "OPERATION_FAILED", message: "Client daemon is already running for this directory" },
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Could not run client daemon; check state permissions and ownership" },
+    }
+    "{\"stopped\":true}"
 }
 
-priv fn params(directory: str, rpc: str, input: Invocation) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
-    if rpc == "connections.remove" { return remove_server(directory, input.server ?? "", input)? }
-    if rpc != "sync" && rpc != "points.pause" && rpc != "points.resume" && rpc != "points.disconnect" && rpc != "points.repair" { return "{}" }
-    let path = input.path ?? std.sys.Fs.resolve(".")?
-    if path.is_empty() || path.len() > 8192 {
-        fail Failure { code: "INVALID_INPUT", message: "Sync point path must be nonempty and at most 8192 bytes." }
+priv fn run(args: Vec<str>, input: Invocation) -> u8
+    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if !input.words.is_empty() && (input.words[0] == "server" || input.words[0] == "job") { return fallback(args)? }
+    if !input.error.is_empty() {
+        let hint = if input.machine { "" } else { "\nRun nanosync --help to see available commands and flags." }
+        fail Failure { code: "INVALID_INPUT", message: "${input.error}$hint" }
     }
-    if rpc == "points.repair" {
-        return "{\"path\":${std.json.encode(path)},\"mode\":${std.json.encode(input.repair_mode ?? "")},\"confirmNonempty\":${input.confirm_nonempty}}"
-    }
-    if rpc == "sync" { return "{\"path\":${std.json.encode(path)}}" }
-    if rpc == "points.disconnect" {
-        if input.force { std.sys.Stdio.eprintln("Disconnect discards pending synchronization state. Local files and remote data are preserved.") }
-        return "{\"path\":${std.json.encode(path)},\"force\":${std.json.encode(input.force)}}"
-    }
-    let points = exchange(directory, "points.list", "{}", input.machine)?
-    let bindings = std.json.Cursor.new(points).field("bindings")?
-    while (bindings.next_elem()?) is .Some(point) {
-        if point.field("root")?.as_str()? == path {
-            let id = point.field("connectionId")?.as_str()?
-            return "{\"connectionId\":${std.json.encode(id)}}"
+    let words = input.words.clone()
+    let help = input.flags.contains("--help") || input.flags.contains("-h")
+    for index in 0..words.len() {
+        if words[index] == "help" {
+            let _ = words.remove(index) ?? ""
+            help = true
+            break
         }
     }
-    fail Failure { code: "NOT_FOUND", message: "sync point not found; specify its root with --path" }
-}
-
-priv fn run(args: Vec<str>, input: Invocation) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let command = std.text.join(words, " ")
+    let group = command.is_empty() || among(command, ["client", "client connections", "client vaults"])
+    if help || group {
+        if command_help(command) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+    }
     let rpc = method(input)
     if rpc.is_empty() {
-        if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
-            std.sys.Stdio.write_out("Nanosync (Blood preview)\n\nCommands: desktop | client status | client sync | client connections view/remove | client vaults view/pause/resume/disconnect\nOptions: --client-dir DIRECTORY, --json; sync/pause/resume/disconnect take --path DIRECTORY.\nConnection removal needs --server ALIAS_OR_ID. Only removal and disconnect accept --force.\nExplicit repair: client vaults repair --path DIRECTORY --mode move|copy [--confirm-nonempty]. Copy requires confirmation and creates an independent replica; move requires the old root to be absent.\nSet NANOSYNC_LEGACY_CLI to an absolute executable path for remaining commands.\n")?
-            return 0
-        }
-        return fallback(args)?
+        if command == "client vaults repair" { fail Failure { code: "INPUT_REQUIRED", message: "--mode move|copy is required for repair" } }
+        fail Failure { code: "INVALID_INPUT", message: unknown_command(words) }
     }
     let home = std.sys.Env.var("HOME") ?? "."
     let raw = input.directory ?? std.path.join(home, ".nanosync")
-    let directory = if raw.starts_with("/") { std.path.normalize(raw) } else {
-        std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw))
+    let directory = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw)) }
+    let data = match rpc {
+        "desktop" => launch(directory)?,
+        "daemon" => lifecycle(directory, input)?,
+        "connections.enroll" => enroll(directory, input)?,
+        "points.connect" => connect(directory, input)?,
+        _ => exchange(directory, rpc, client_params(directory, rpc, input)?, input.machine)?,
     }
-    let data = if rpc == "desktop" { launch(directory)? } else {
-        exchange(directory, rpc, params(directory, rpc, input)?, input.machine)?
+    let exit: u8 = 0
+    let code = "OK"
+    if rpc == "connections.enroll" {
+        match std.json.Cursor.new(data).field("status")?.as_str()? {
+            "pending" => { exit = 3; code = "PENDING_APPROVAL" },
+            "denied" => { exit = 4; code = "ENROLLMENT_DENIED" },
+            "expired" => { exit = 4; code = "ENROLLMENT_EXPIRED" },
+            _ => (),
+        }
     }
-    let text = if input.machine { "{\"ok\":true,\"code\":\"OK\",\"data\":$data}\n" } else {
-        let formatted = std.json.format_pretty_with(data, std.json.PrettyOptions { escape_non_ascii: true })?
-        "$formatted\n"
-    }
-    std.sys.Stdio.write_out_no_sigpipe(text)?
-    0
+    std.sys.Stdio.write_out_no_sigpipe(result_text(command, data, input.machine, code)?)?
+    exit
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+    provide { Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames } {
         let args = std.os.args()
         let input = parse(args)
+        if Native.signals() != 0 { return report(Failure { code: "OPERATION_FAILED", message: "Could not install interruption handlers" }, input.machine) }
+        defer Native.finish()
         run(args, input) catch {
             Failure { code, message, exit_code } => report(Failure { code: move code, message: move message, exit_code }, input.machine),
             std.sys.IoError { .. } => report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine),
