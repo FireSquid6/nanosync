@@ -1,8 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 discovery=no
+enrollment=no
 live_port=
-if [[ ${1:-} == --discovery ]]; then
+if [[ ${1:-} == --enrollment ]]; then
+    enrollment=yes
+    discovery=yes
+    shift
+elif [[ ${1:-} == --discovery ]]; then
     discovery=yes
     shift
     if [[ ${1:-} == --live-loopback-port ]]; then
@@ -56,6 +61,7 @@ run=$(mktemp -d "$out/accept.XXXXXXXX")
 echo "Evidence: $run"
 avd="NanosyncPreview_${run##*.}"
 if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
+if [[ $enrollment == yes ]]; then avd="NanosyncEnrollment_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME" ANDROID_PREFS_ROOT="$HOME" ANDROID_SDK_HOME="$HOME"
@@ -162,6 +168,20 @@ if [[ $discovery == yes ]]; then
     on_avd install -t "$apk" | tee "$run/install.log"
     on_avd install -t "$test_apk" | tee -a "$run/install.log"
     instrument=(shell am instrument -w -r)
+    if [[ $enrollment == yes ]]; then
+        runner="$app_id.test/dev.blood.mobile.enrollment.EnrollmentCheck"
+        on_avd "${instrument[@]}" -e phase start "$runner" | tee "$run/enrollment-start.log"
+        grep -Fx 'PASS: enrollment start (reply lost)' "$run/enrollment-start.log"
+        grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/enrollment-start.log"
+        on_avd shell am force-stop "$app_id"
+        processes=$(on_avd shell ps -A -o NAME | tr -d '\r')
+        if grep -Fxq "$app_id" <<< "$processes"; then exit 1; fi
+        echo 'PASS: enrollment target process absent after force-stop' | tee "$run/process.log"
+        on_avd "${instrument[@]}" -e phase resume "$runner" | tee "$run/enrollment-resume.log"
+        grep -Fx 'PASS: enrollment resume (fresh process)' "$run/enrollment-resume.log"
+        grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/enrollment-resume.log"
+        exit
+    fi
     if [[ -n $live_port ]]; then
         owns_avd
         target=$(live_reverse_target)

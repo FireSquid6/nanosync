@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sourced by ../build.sh --discovery after the pinned tools have been checked.
+# Sourced by ../build.sh for the opt-in discovery and enrollment checks.
 project=$(mktemp -d "$out/discovery-build.XXXXXXXX")
 echo "Discovery build: $project"
 exec > >(tee "$project/build.log") 2>&1
@@ -26,7 +26,14 @@ cp "$upstream/"{Services,Folders,Binary}.kt "$kotlin/"
     grep -E '^internal (class HostFailure|fun failHost)\(' "$upstream/MobileRuntime.kt"
 } > "$kotlin/HostFailure.kt"
 cp "$discovery_src/CapabilityDiscovery.kt" "$kotlin/"
-cp "$discovery_src/"{DiscoveryCheck,LoopbackFixture}.kt "$test_src/"
+if [[ $enrollment == yes ]]; then
+    cp "$src/enrollment/"Enrollment{Worker,Transport}.kt "$kotlin/"
+    cp "$src/enrollment/EnrollmentCheck.kt" "$test_src/"
+    awk '{ sub("dev.blood.mobile.DiscoveryCheck", "dev.blood.mobile.enrollment.EnrollmentCheck"); print }' \
+        "$discovery_src/build.gradle" > "$project/build.gradle"
+else
+    cp "$discovery_src/"{DiscoveryCheck,LoopbackFixture}.kt "$test_src/"
+fi
 
 printf 'Runtime: %s\nSDK: %s\nNDK: %s\nJDK: %s\nGradle: %s\n' \
     "$runtime" "$ANDROID_HOME" "$ANDROID_NDK_HOME" "$JAVA_HOME" "$gradle"

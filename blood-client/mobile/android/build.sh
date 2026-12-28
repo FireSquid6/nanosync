@@ -11,7 +11,9 @@ need "$build_tools/apksigner"
 [[ $(blood --version) =~ ^blood\ 0\.0\.23\  ]] || { echo 'Requires Blood 0.0.23' >&2; exit 1; }
 
 mkdir -p "$out"
-if [[ ${1:-} == --discovery ]]; then
+if [[ ${1:-} == --discovery || ${1:-} == --enrollment ]]; then
+    enrollment=no
+    if [[ $1 == --enrollment ]]; then enrollment=yes; fi
     shift
     # shellcheck source=discovery/build.sh
     source "$src/discovery/build.sh"
