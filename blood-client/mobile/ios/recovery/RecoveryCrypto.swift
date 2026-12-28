@@ -10,7 +10,12 @@ private func keyAt(_ bytes: UnsafeRawPointer) -> SymmetricKey {
     SymmetricKey(data: UnsafeRawBufferPointer(start: bytes, count: keySize))
 }
 
-@_cdecl("nanosync_kit_sha256")
+@_cdecl("nanosync_native_compare")
+func recoveryCompare(_ left: UnsafeRawPointer, _ right: UnsafeRawPointer, _ count: Int) -> Int32 {
+    timingsafe_bcmp(left, right, count) == 0 ? 1 : 0
+}
+
+@_cdecl("nanosync_native_sha256")
 func recoveryDigest(_ input: UnsafeRawPointer, _ count: Int, _ digest: UnsafeMutableRawPointer) -> Int32 {
     var hash = SHA256()
     hash.update(bufferPointer: UnsafeRawBufferPointer(start: input, count: count))
@@ -18,7 +23,7 @@ func recoveryDigest(_ input: UnsafeRawPointer, _ count: Int, _ digest: UnsafeMut
     return 1
 }
 
-@_cdecl("nanosync_kit_hkdf")
+@_cdecl("nanosync_native_hkdf")
 func recoveryDerive(
     _ key: UnsafeRawPointer, _ salt: UnsafeRawPointer, _ saltCount: Int,
     _ info: UnsafeRawPointer, _ infoCount: Int, _ derived: UnsafeMutableRawPointer
@@ -31,7 +36,7 @@ func recoveryDerive(
     return 1
 }
 
-@_cdecl("nanosync_kit_seal")
+@_cdecl("nanosync_native_seal")
 func recoverySeal(
     _ key: UnsafeRawPointer, _ nonce: UnsafeRawPointer, _ aad: UnsafeRawPointer, _ aadCount: Int,
     _ master: UnsafeRawPointer, _ output: UnsafeMutableRawPointer
@@ -51,7 +56,7 @@ func recoverySeal(
     }
 }
 
-@_cdecl("nanosync_kit_open")
+@_cdecl("nanosync_native_open")
 func recoveryOpen(
     _ key: UnsafeRawPointer, _ nonce: UnsafeRawPointer, _ aad: UnsafeRawPointer, _ aadCount: Int,
     _ ciphertext: UnsafeRawPointer, _ master: UnsafeMutableRawPointer

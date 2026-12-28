@@ -1,6 +1,8 @@
 Package {
-    name: "nanosync_ios_recovery"
+    name: "nanosync_mobile_recovery"
     caps: []
     deps: [Dep { name: "nanosync_protocol", source: .Path { path: "../../protocol" }, caps: [] }]
-    ffi: Ffi { symbols: ["nanosync_ios_recovery_stage", "nanosync_kit_sha256", "nanosync_kit_hkdf", "nanosync_kit_seal", "nanosync_kit_open", "timingsafe_bcmp"] }
+    ffi: Ffi {
+        symbols: ["nanosync_mobile_recovery_stage", "nanosync_native_sha256", "nanosync_native_compare", "nanosync_native_hkdf", "nanosync_native_seal", "nanosync_native_open"]
+    }
 }

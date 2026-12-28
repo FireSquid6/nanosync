@@ -25,11 +25,11 @@ int32_t recovery_stage_with_trap(const uint8_t *key, size_t key_len,
                                  const uint8_t *wire, size_t wire_len,
                                  const uint8_t *uuid, size_t uuid_len,
                                  uint8_t *scratch, size_t scratch_len) {
-    int32_t result = nanosync_ios_recovery_stage(key, key_len, wire, wire_len,
+    int32_t result = nanosync_mobile_recovery_stage(key, key_len, wire, wire_len,
                                                   uuid, uuid_len, scratch, scratch_len);
     assert(nanosync_recovery_blood_last_trap_code() == 0);
     assert(result == NANOSYNC_RECOVERY_UNLOCKED);
-    assert(nanosync_ios_recovery_stage(NULL, key_len, wire, wire_len,
+    assert(nanosync_mobile_recovery_stage(NULL, key_len, wire, wire_len,
                                        uuid, uuid_len, scratch, scratch_len) == 0);
     return result;
 }

@@ -1,0 +1,9 @@
+Package {
+    name: "nanosync_android_recovery"
+    caps: []
+    deps: [Dep { name: "nanosync_mobile_recovery", source: .Path { path: "../../recovery" }, caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["nanosync_android_recovery_stage", "nanosync_android_recovery_bind", "nanosync_android_register"]
+        common: Link { c_sources: ["provider.c"] }
+    }
+}

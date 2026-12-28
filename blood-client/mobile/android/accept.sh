@@ -2,14 +2,20 @@
 set -euo pipefail
 discovery=no
 enrollment=no
+recovery=no
 live_port=
 if [[ ${1:-} == --enrollment ]]; then
     enrollment=yes
     discovery=yes
     shift
-elif [[ ${1:-} == --discovery ]]; then
+elif [[ ${1:-} == --discovery || ${1:-} == --recovery ]]; then
     discovery=yes
+    if [[ $1 == --recovery ]]; then recovery=yes; fi
     shift
+fi
+if [[ $recovery == yes && ${1:-} == --live-loopback-port ]]; then
+    echo 'Recovery acceptance is offline only' >&2
+    exit 1
 fi
 if [[ $discovery == yes && ${1:-} == --live-loopback-port ]]; then
     live_port=${2:-}
@@ -30,6 +36,7 @@ apk=${1:?Pass the build.sh APK path}
 source "$(dirname -- "$0")/tools.sh"
 if [[ $discovery == yes ]]; then
     app_id=org.nanosync.blood.discovery.android
+    if [[ $recovery == yes ]]; then app_id=org.nanosync.blood.recovery.android; fi
     test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncDiscovery-debug-androidTest.apk"
 else
     app_id=org.nanosync.blood.preview.android
@@ -77,6 +84,7 @@ echo "Evidence: $run"
 avd="NanosyncPreview_${run##*.}"
 if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
 if [[ $enrollment == yes ]]; then avd="NanosyncEnrollment_${run##*.}"; fi
+if [[ $recovery == yes ]]; then avd="NanosyncRecovery_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME" ANDROID_PREFS_ROOT="$HOME" ANDROID_SDK_HOME="$HOME"
@@ -240,7 +248,7 @@ cleanup() {
             echo 'FAIL: could not confirm live adb reverse removal' >&2
             status=1
         fi
-        if [[ ${owned:-} == yes ]] && { [[ -z $live_port ]] || owns_avd; }; then
+        if [[ ${owned:-} == yes ]] && { [[ -z $live_port && $recovery == no ]] || owns_avd; }; then
             for app in "$app_id.test" "$app_id"; do
                 if on_avd shell pm path "$app" | grep -q '^package:'; then
                     printf 'Uninstall %s: ' "$app"
@@ -309,11 +317,18 @@ timeout 180 "$adb_bin" -P "$server_port" -s "$serial" shell 'while [ "$(getprop 
 on_avd shell getprop ro.product.cpu.abi | tee "$run/device-abi.log" | grep -Fx arm64-v8a
 on_avd shell getprop ro.build.version.sdk >> "$run/device-abi.log"
 if [[ $discovery == yes ]]; then
+    if [[ $recovery == yes ]]; then owns_avd; fi
     on_avd shell svc wifi disable
     on_avd shell svc data disable
     on_avd install -t "$apk" | tee "$run/install.log"
     on_avd install -t "$test_apk" | tee -a "$run/install.log"
     instrument=(shell am instrument -w -r)
+    if [[ $recovery == yes ]]; then
+        on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.RecoveryCheck" | tee "$run/check.log"
+        grep -Fx 'PASS: Android Blood + JCA legacy recovery and rejection isolation' "$run/check.log"
+        grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"
+        exit
+    fi
     if [[ $enrollment == yes ]]; then
         runner="$app_id.test/dev.blood.mobile.enrollment.EnrollmentCheck"
         if [[ $live_enrollment == yes ]]; then

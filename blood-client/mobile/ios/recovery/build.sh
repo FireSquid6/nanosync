@@ -15,7 +15,7 @@ build_slice() {
         -std=c11 -D__STDC_WANT_LIB_EXT1__=1 -O2 -Wall -Wextra -Werror -I "$dir")
     local swift=(xcrun --sdk "$sdk" swiftc -target "$triple" -sdk "$sysroot")
 
-    (cd "$client" && blood --db "$out/blood-db" build nanosync_ios_recovery \
+    (cd "$client" && blood --db "$out/blood-db" build nanosync_mobile_recovery \
         --target "$target" --emit staticlib --emit-header "$dir/recovery_internal.h" \
         --rt-prefix nanosync_recovery_blood -o "$dir/libblood.a")
     "${clang[@]}" -c "$src/unlock.c" -o "$dir/unlock.o"
@@ -26,7 +26,7 @@ build_slice() {
     cp "$src/recovery.h" "$dir/recovery.h"
 
     "${clang[@]}" -Dnanosync_ios_recovery_unlock=recovery_unlock_trap_check \
-        -Dnanosync_ios_recovery_stage=recovery_stage_with_trap -c "$src/unlock.c" -o "$dir/unlock-trap.o"
+        -Dnanosync_mobile_recovery_stage=recovery_stage_with_trap -c "$src/unlock.c" -o "$dir/unlock-trap.o"
     "${clang[@]}" -c "$src/check.c" -o "$dir/check.o"
     "${swift[@]}" "$dir/check.o" "$dir/unlock-trap.o" "$dir/libnanosync_ios_recovery.a" "$@" \
         -o "$dir/recovery-check"

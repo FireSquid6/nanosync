@@ -1,5 +1,6 @@
 #include "recovery.h"
 #include "recovery_internal.h"
+#include "../../recovery/publication.h"
 
 #include <string.h>
 
@@ -11,6 +12,11 @@ static bool overlaps(const void *input, size_t len, const void *output) {
     uintptr_t start = (uintptr_t)input;
     uintptr_t dest = (uintptr_t)output;
     return start < dest + NANOSYNC_RECOVERY_MASTER_SIZE && dest < start + len;
+}
+
+static int32_t copy_master(void *output, const uint8_t *staged, size_t size) {
+    memcpy(output, staged, size);
+    return NANOSYNC_RECOVERY_UNLOCKED;
 }
 
 int32_t nanosync_ios_recovery_unlock(const uint8_t *display, size_t display_len,
@@ -28,17 +34,6 @@ int32_t nanosync_ios_recovery_unlock(const uint8_t *display, size_t display_len,
         return NANOSYNC_RECOVERY_REJECTED;
     }
 
-    uint8_t staged[NANOSYNC_RECOVERY_MASTER_SIZE] = {0};
-    int32_t result = nanosync_ios_recovery_stage(display, display_len, wrap, wrap_len,
-                                                 vault, vault_len, staged, sizeof staged);
-    int32_t trap_code = nanosync_recovery_blood_last_trap_code();
-    if (trap_code != 0) {
-        result = NANOSYNC_RECOVERY_TRAPPED;
-    }
-    if (result == NANOSYNC_RECOVERY_UNLOCKED) {
-        memcpy(output, staged, sizeof staged);
-    }
-    memset_s(staged, sizeof staged, 0, sizeof staged);
-    nanosync_recovery_blood_thread_leave();
-    return result;
+    return recovery_stage_and_publish(display, display_len, wrap, wrap_len, vault, vault_len,
+                                      nanosync_mobile_recovery_stage, copy_master, output);
 }

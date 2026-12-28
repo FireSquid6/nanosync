@@ -1,0 +1,19 @@
+namespace nanosync_android_recovery
+
+priv extern service Registration {
+    fn register(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 = "nanosync_android_register"
+}
+
+@export("nanosync_android_recovery_bind")
+pub fn bind(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { Registration } {
+        Registration.register(env, type)
+    }
+}
+
+@export("nanosync_android_recovery_stage")
+pub fn stage(display: [u8], wire: [u8], vault: [u8], mut scratch: [u8]) -> i32 {
+    provide { nanosync_mobile_recovery.RecoveryHost, nanosync_mobile_recovery.NativeRecovery } {
+        nanosync_mobile_recovery.stage_unlock(display, wire, vault, mut scratch)
+    }
+}

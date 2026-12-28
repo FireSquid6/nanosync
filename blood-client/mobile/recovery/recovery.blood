@@ -1,19 +1,19 @@
-namespace nanosync_ios_recovery
+namespace nanosync_mobile_recovery
 
-priv extern service RecoveryHost {
-    fn digest(input: [u8], @ptr mut digest: [u8]) -> i32 = "nanosync_kit_sha256"
-    fn compare(@ptr left: [u8], @ptr right: [u8], size: std.ffi.CSize) -> i32 = "timingsafe_bcmp"
-    fn derive(@ptr key: [u8], salt: [u8], info: [u8], @ptr mut derived: [u8]) -> i32 = "nanosync_kit_hkdf"
-    fn seal(@ptr key: [u8], @ptr nonce: [u8], aad: [u8], @ptr master: [u8], @ptr mut ciphertext: [u8]) -> i32 = "nanosync_kit_seal"
-    fn open(@ptr key: [u8], @ptr nonce: [u8], aad: [u8], @ptr ciphertext: [u8], @ptr mut master: [u8]) -> i32 = "nanosync_kit_open"
+pub extern service RecoveryHost {
+    fn digest(input: [u8], @ptr mut digest: [u8]) -> i32 = "nanosync_native_sha256"
+    fn compare(@ptr left: [u8], @ptr right: [u8], size: std.ffi.CSize) -> i32 = "nanosync_native_compare"
+    fn derive(@ptr key: [u8], salt: [u8], info: [u8], @ptr mut derived: [u8]) -> i32 = "nanosync_native_hkdf"
+    fn seal(@ptr key: [u8], @ptr nonce: [u8], aad: [u8], @ptr master: [u8], @ptr mut ciphertext: [u8]) -> i32 = "nanosync_native_seal"
+    fn open(@ptr key: [u8], @ptr nonce: [u8], aad: [u8], @ptr ciphertext: [u8], @ptr mut master: [u8]) -> i32 = "nanosync_native_open"
 }
 
-priv layer RecoveryKit: nanosync_protocol.RecoveryCrypto needs { RecoveryHost } {
+pub layer NativeRecovery: nanosync_protocol.RecoveryCrypto needs { RecoveryHost } {
     fn sha256(input: [u8], mut digest: [u8; 32]) -> bool {
         RecoveryHost.digest(input, mut digest) == 1
     }
     fn checksum_equal(left: [u8], right: [u8]) -> bool {
-        left.len() == right.len() && RecoveryHost.compare(left, right, std.ffi.CSize.from_u64(left.len())) == 0
+        left.len() == right.len() && RecoveryHost.compare(left, right, std.ffi.CSize.from_u64(left.len())) == 1
     }
     fn hkdf_sha256(key: [u8], salt: [u8], info: [u8], mut derived: [u8; 32]) -> bool {
         key.len() == 32 && RecoveryHost.derive(key, salt, info, mut derived) == 1
@@ -26,21 +26,26 @@ priv layer RecoveryKit: nanosync_protocol.RecoveryCrypto needs { RecoveryHost } 
     }
 }
 
-// Internal entry: the iOS C shim owns the scratch slice and gates publication on the trap code.
-@export("nanosync_ios_recovery_stage")
+// The platform shim owns the scratch slice and gates publication on the trap code.
+@export("nanosync_mobile_recovery_stage")
 pub fn stage(display: [u8], wire: [u8], vault_bytes: [u8], mut scratch: [u8]) -> i32 {
+    provide { RecoveryHost, NativeRecovery } {
+        stage_unlock(display, wire, vault_bytes, mut scratch)
+    }
+}
+
+pub fn stage_unlock(display: [u8], wire: [u8], vault_bytes: [u8], mut scratch: [u8]) -> i32
+    needs { nanosync_protocol.RecoveryCrypto } {
     if scratch.len() != 32 || vault_bytes.len() != 36 { return 0 }
     std.bytes.validate_utf8(wire) ?? return 0
     let vault = std.text.from_utf8_slice(vault_bytes) ?? return 0
     if !nanosync_protocol.valid_uuid(vault) { return 0 }
     let wrap = nanosync_protocol.parse_recovery_wrap(wire) ?? return 0
-    provide { RecoveryHost, RecoveryKit } {
-        let secret = nanosync_protocol.parse_recovery_key_bytes(display) ?? return 0
-        defer std.mem.volatile_zero(mut secret)
-        let master = nanosync_protocol.unwrap_master_key(wrap, secret, vault) ?? return 0
-        let bytes = master.items.slice_mut(0, 32)
-        defer std.mem.volatile_zero(mut bytes)
-        for index in 0..32 { scratch[index] = bytes[index] }
-        1
-    }
+    let secret = nanosync_protocol.parse_recovery_key_bytes(display) ?? return 0
+    defer std.mem.volatile_zero(mut secret)
+    let master = nanosync_protocol.unwrap_master_key(wrap, secret, vault) ?? return 0
+    let bytes = master.items.slice_mut(0, 32)
+    defer std.mem.volatile_zero(mut bytes)
+    for index in 0..32 { scratch[index] = bytes[index] }
+    1
 }
