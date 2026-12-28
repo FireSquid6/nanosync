@@ -2,9 +2,19 @@
 set -euo pipefail
 source "$(dirname -- "$0")/tools.sh"
 
-app_id=org.nanosync.blood.preview.android
+discovery=no
+if [[ ${1:-} == --discovery ]]; then
+    discovery=yes
+    shift
+fi
 apk=${1:?Pass the build.sh APK path}
-test_apk="$(dirname -- "$apk")/../androidTest/debug/BloodMobile-debug-androidTest.apk"
+if [[ $discovery == yes ]]; then
+    app_id=org.nanosync.blood.discovery.android
+    test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncDiscovery-debug-androidTest.apk"
+else
+    app_id=org.nanosync.blood.preview.android
+    test_apk="$(dirname -- "$apk")/../androidTest/debug/BloodMobile-debug-androidTest.apk"
+fi
 [[ -f "$apk" && -f "$test_apk" ]] || { echo 'Build both APKs with build.sh first' >&2; exit 1; }
 port=${2:-5580}
 server_port=${3:-15059}
@@ -33,6 +43,7 @@ image='system-images;android-37.0;google_apis;arm64-v8a'
 run=$(mktemp -d "$out/accept.XXXXXXXX")
 echo "Evidence: $run"
 avd="NanosyncPreview_${run##*.}"
+if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME" ANDROID_PREFS_ROOT="$HOME" ANDROID_SDK_HOME="$HOME"
@@ -108,6 +119,17 @@ owned=yes
 timeout 180 "$adb_bin" -P "$server_port" -s "$serial" shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
 on_avd shell getprop ro.product.cpu.abi | tee "$run/device-abi.log" | grep -Fx arm64-v8a
 on_avd shell getprop ro.build.version.sdk >> "$run/device-abi.log"
+if [[ $discovery == yes ]]; then
+    on_avd shell svc wifi disable
+    on_avd shell svc data disable
+    on_avd install -t "$apk" | tee "$run/install.log"
+    on_avd install -t "$test_apk" | tee -a "$run/install.log"
+    on_avd shell am instrument -w -r "$app_id.test/dev.blood.mobile.DiscoveryCheck" | tee "$run/check.log"
+    on_avd logcat -d -s NanosyncDiscovery AndroidRuntime > "$run/native.log"
+    grep -Fx 'Nanosync Android capability discovery passed' "$run/check.log"
+    grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"
+    exit
+fi
 on_avd shell input keyevent KEYCODE_WAKEUP
 on_avd shell wm dismiss-keyguard
 on_avd install "$apk" | tee "$run/install.log"
