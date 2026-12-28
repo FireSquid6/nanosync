@@ -3,7 +3,11 @@
 **Continuation on `16a5bef`:** see [the follow-up below](#follow-up-on-16a5bef).
 Duplicate windows are now refused (not activated), and automatic post-close sync
 passed in both directions on the final native stack. Activation and live Queue
-Sync remain explicit gaps. The original walkthrough below remains historical.
+Sync remain explicit gaps. [The investigation at `5a7c5c7`](desktop-queue-design.md)
+reproduces blocked active-pass status and noncoalesced live RPC requests, and
+records the required concurrency/status design and exact tests. It changes no
+production code or second-launch behavior. The original walkthrough below
+remains historical.
 
 **Partial parity, not desktop cutover certification.** Implements desktop-sync
 only: grouped dashboard/status, conflict presentation, explicit sync/pause/resume,
@@ -306,6 +310,17 @@ production UI mode, new daemon hooks, private-IPC relaxation or scheduler change
 were added to manufacture that screenshot. Existing deterministic native desktop
 and scheduler tests plus baseline scheduler fixtures pass; **live GUI Queue Sync
 is not certified**, and concurrent daemon dispatch is outside this change.
+
+**Investigation at `5a7c5c7`:** [active-pass Queue Sync design/evidence](desktop-queue-design.md)
+uses a new owned ADM workspace and the rebuilt real native stack behind an
+external HTTP event barrier. Status waited until the active pass ended and then
+reported `running:false`; two sync requests written during that pass produced
+two separate full passes, not one shared follow-up. The inspected GUI showed
+Working with its prior paused snapshot, not Queue Sync. Status also takes the
+registry/replica leases held by a pass, so merely adding a thread is insufficient.
+The safe coordinator/worker, subscriber/drain and explicit conflict-freshness
+changes exceed this scoped checkpoint. No guarantees were weakened; once-only
+live GUI follow-up remains blocked, not passed.
 
 ### Sanitization and cleanup
 
