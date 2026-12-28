@@ -12,7 +12,7 @@ pub fn publish_local_changes(database: nanosync_sqlite.Database, remote: nanosyn
     verify_replica_vault(database, remote.vault_id)?
     let applied = read_head(database, .Applied)?
     let .Some(base_id) = applied.revision_id else { fail ApplyError.Conflict }
-    if read_head(database, .Accepted)? != applied || (read_proposal(database)?).is_some() ||
+    if (pending_hydration(database)?).is_some() || read_head(database, .Accepted)? != applied || (read_proposal(database)?).is_some() ||
         (read_reconciliation(database)?).is_some() || !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
     let device = {
         let creator = database.prepare("SELECT device FROM identity WHERE singleton=1")?
@@ -100,7 +100,7 @@ pub fn publish_local_changes(database: nanosync_sqlite.Database, remote: nanosyn
     manifest.parents = [base_id.clone()]
     manifest.creating_device_id = move device
     manifest.entries.sort_unstable_by { a, b => path_order(a.id, b.id) }
-    archive_local_tombstones(mut manifest.entries)?
+    nanosync_sync.archive_tombstones(mut manifest.entries)?
     let proposal = nanosync_sync.build_proposal(manifest, references, master, base_id, created_at, caps)?
     freeze_proposal(database, proposal.wire, proposal.manifest_object.frame)?
     replay_proposal(database, remote, master)?

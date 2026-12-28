@@ -1,0 +1,128 @@
+namespace nanosync_sync
+
+// Restore branches from the accepted head; it does not rewind history or resurrect tombstoned IDs.
+pub fn plan_restore(current: Manifest, historical: Manifest, path: Option<str>, revision_id: str,
+    device_id: str, accepted_revision: str) -> Manifest
+    needs { UnicodeNames, NativeCrypto, std.sys.Random }
+    fails { ManifestError, ManifestWireError, ConflictAllocationError, CryptoError, std.sys.IoError } {
+    let current_paths = materialized_paths(current)?
+    let historical_paths = materialized_paths(historical)?
+    if current.revision_id != accepted_revision || current.vault_id != historical.vault_id { fail ManifestError.Identity }
+    let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for entry in current.entries { reserved.insert(entry.id.clone(), true) }
+    let identity = MergeIdentity { vault: current.vault_id.clone(), base: current.revision_id.clone(),
+        local: revision_id.clone(), remote: historical.revision_id.clone() }
+    let entries: Vec<Entry> = []
+    if path is .Some(target_path) {
+        if target_path.is_empty() { fail ManifestError.Name }
+        let .Some(source_index) = restore_path_index(historical_paths, target_path) else { fail ManifestError.Name }
+        let source = historical.entries[source_index]
+        if !(source.data is .File { .. }) { fail ManifestError.FileContent }
+        let parent_path = std.path.parent(target_path) ?? ""
+        let .Some(parent_index) = restore_path_index(current_paths, parent_path) else { fail ManifestError.Parent }
+        if !(current.entries[parent_index].data is .Directory) { fail ManifestError.Parent }
+        let target_index = restore_path_index(current_paths, target_path)
+        let restored = source.clone()
+        restored.parent_id = .Some(current.entries[parent_index].id.clone())
+        restored.conflict = .None
+        if target_index is .Some(index) && current.entries[index].data is .File { .. } {
+            restored.id = current.entries[index].id.clone()
+            restored.conflict = current.entries[index].conflict.clone()
+        } else {
+            if target_index is .Some(index) && current.entries[index].data is .Directory { fail ManifestError.Parent }
+            restored.id = allocate_conflict_id(identity, "restore/${source.id}", mut reserved)?
+        }
+        for index in 0..current.entries.len() {
+            if target_index == .Some(index) && current.entries[index].data is .File { .. } { continue }
+            entries.push(current.entries[index].clone())
+        }
+        entries.push(move restored)
+    } else {
+        let .Some(root_index) = restore_path_index(current_paths, "") else { fail ManifestError.Root }
+        let root = current.entries[root_index]
+        let mapping: Map<str, str> = Map.new()
+        for old in historical.entries {
+            if old.data is .Tombstone { .. } { continue }
+            if old.parent_id.is_none() && old.id != root.id { fail ManifestError.Root }
+            let existing = entry_index(current.entries, old.id)
+            let reuse = existing is .Some(index) && restore_same_kind(current.entries[index].data, old.data)
+            let id = if reuse { old.id.clone() } else { allocate_conflict_id(identity, "restore/${old.id}", mut reserved)? }
+            mapping.insert(old.id.clone(), id)
+        }
+        for old in historical.entries {
+            if old.data is .Tombstone { .. } { continue }
+            let restored = old.clone()
+            let .Some(id) = mapping.lookup(old.id) else { fail ManifestError.Identity }
+            restored.id = id.clone()
+            if old.parent_id is .Some(parent) {
+                let .Some(mapped) = mapping.lookup(parent) else { fail ManifestError.Parent }
+                restored.parent_id = .Some(mapped.clone())
+            }
+            if entry_index(current.entries, restored.id) is .Some(index) { restored.conflict = current.entries[index].conflict.clone() }
+            entries.push(move restored)
+        }
+        let live: Set<str> = Set.new()
+        for entry in entries { let _ = live.insert(entry.id.clone()) }
+        for old in current.entries {
+            if old.parent_id.is_none() || live.contains(old.id) { continue }
+            let .Some(original_parent) = old.parent_id else { fail ManifestError.Parent }
+            let parent = original_parent.clone()
+            while !live.contains(parent) {
+                let .Some(index) = entry_index(current.entries, parent) else { fail ManifestError.Parent }
+                let .Some(next) = current.entries[index].parent_id else { parent = root.id.clone(); break }
+                parent = next.clone()
+            }
+            if !(old.data is .Tombstone { .. }) && parent != original_parent { continue }
+            let deleted_kind: FileKind = match old.data {
+                .Directory => .Directory,
+                .File { .. } => .File,
+                .Tombstone { deleted_kind } => deleted_kind,
+            }
+            entries.push(Entry { id: old.id.clone(), parent_id: .Some(move parent), name: old.name.clone(), data: .Tombstone { deleted_kind } })
+        }
+    }
+    entries.sort_unstable_by { left, right =>
+        if left.id < right.id { .Less } else if left.id > right.id { .Greater } else { .Equal }
+    }
+    archive_tombstones(mut entries)?
+    let planned = Manifest { vault_id: current.vault_id.clone(), revision_id: revision_id.clone(), parents: [current.revision_id.clone()],
+        creating_device_id: device_id.clone(), entries: move entries }
+    let _ = encode_manifest(planned)?
+    planned
+}
+
+priv fn restore_path_index(paths: Vec<str>, path: str) -> Option<u64> {
+    for index in 0..paths.len() { if paths[index] == path { return .Some(index) } }
+    .None
+}
+
+priv fn restore_same_kind(left: EntryData, right: EntryData) -> bool {
+    (left is .Directory && right is .Directory) || (left is .File { .. } && right is .File { .. })
+}
+
+// Reuse only references authenticated by their own original envelope and manifest.
+pub fn restore_references(planned: Manifest, sources: Vec<RemoteManifest>, master: [u8]) -> Vec<nanosync_protocol.ObjectReference>
+    needs { NativeCrypto, std.sys.Random }
+    fails { ManifestError, CryptoError, ObjectCryptoError, nanosync_protocol.RevisionError, std.sys.IoError, std.Malformed } {
+    let known: std.SecureMap<str, nanosync_protocol.ObjectReference> = std.SecureMap.new()?
+    for source in sources {
+        let verified = authenticate_revision(nanosync_protocol.encode_revision(source.revision)?, master, planned.vault_id)?
+        validate_manifest_references(source.manifest, verified)?
+        for reference in verified.references { if reference.kind == .Chunk { known.insert(reference.object_id.clone(), reference.clone()) } }
+    }
+    let used: Set<str> = Set.new()
+    let references: Vec<nanosync_protocol.ObjectReference> = []
+    for entry in planned.entries {
+        if entry.data is .File { chunks, .. } {
+            for chunk in chunks {
+                let .Some(reference) = known.get_cloned(chunk.object_id) else { fail ManifestError.References }
+                if reference.ciphertext_length != chunk.length + 96 { fail ManifestError.References }
+                if used.insert(chunk.object_id.clone()) { references.push(reference) }
+            }
+        }
+    }
+    references.sort_unstable_by { left, right =>
+        if left.object_id < right.object_id { .Less } else if left.object_id > right.object_id { .Greater } else { .Equal }
+    }
+    references
+}

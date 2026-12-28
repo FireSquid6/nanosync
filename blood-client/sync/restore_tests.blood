@@ -1,0 +1,84 @@
+namespace nanosync_sync
+
+test "file restore reuses live identity and immutable lineage but archives tombstones" {
+    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+        let historic = fixture([root(), file(FIRST, "hello", 4, 4)])
+        let current = historic.clone()
+        current.revision_id = SECOND
+        current.parents = [FIRST]
+        current.entries[1].data = file(FIRST, "hello", 5, 5).data
+        let lineage = Conflict { source_entry_id: ABSENT, source_revision_id: FIRST }
+        current.entries[1].conflict = .Some(lineage.clone())
+        let restored = plan_restore(current, historic, .Some("hello"), ABSENT, ROOT, SECOND)?
+        assert(restored.parents == [SECOND] && restored.entries[1].id == FIRST)
+        assert(restored.entries[1].data == historic.entries[1].data && restored.entries[1].conflict == .Some(lineage))
+        current.entries[1].data = .Tombstone { deleted_kind: .File }
+        current.entries[1].conflict = .None
+        let fresh = plan_restore(current, historic, .Some("hello"), ABSENT, ROOT, SECOND)?
+        let again = plan_restore(current, historic, .Some("hello"), ABSENT, ROOT, SECOND)?
+        assert(encode_manifest(fresh)?.view_of() == encode_manifest(again)?.view_of())
+        let .Some(marker) = fresh.entries.find { entry => entry.id == FIRST } else { assert(false); return }
+        assert(marker.data is .Tombstone { .. } && marker.name.starts_with("hello (deleted "))
+        let .Some(live) = fresh.entries.find { entry => entry.name == "hello" } else { assert(false); return }
+        assert(live.id != FIRST && live.data == historic.entries[1].data && live.conflict.is_none())
+        let wrong_head: Option<Manifest> = try plan_restore(current, historic, .Some("hello"), ABSENT, ROOT, FIRST)
+        let unknown: Option<Manifest> = try plan_restore(current, historic, .Some("../hello"), ABSENT, ROOT, SECOND)
+        assert(wrong_head.is_none() && unknown.is_none())
+    }
+}
+
+test "restore tombstone archival matches the legacy per-character Unicode byte budget" {
+    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+        let prefix = ""
+        for _ in 0..207 { prefix.push("a") }
+        let name = "${prefix}界z"
+        let historical = fixture([root(), file(FIRST, name, 4, 4)])
+        let current = historical.clone()
+        current.revision_id = SECOND
+        current.entries[1].data = .Tombstone { deleted_kind: .File }
+        let planned = plan_restore(current, historical, .Some(name), ABSENT, ROOT, SECOND)?
+        let .Some(index) = entry_index(planned.entries, FIRST) else { assert(false); return }
+        assert(planned.entries[index].name == "${prefix}z (deleted $FIRST)")
+        assert(planned.entries[index].name.len() == 255)
+    }
+}
+
+test "restore references require an authenticated source envelope and matching manifest lengths" {
+    provide { NativeCrypto, std.sys.Random.Live } {
+        let manifest = fixture([root(), file(FIRST, "hello", 4, 4)])
+        let master: [u8; 32] = [0; 32]
+        let revision = envelope(100)
+        revision.reference_set_mac = std.enc.hex_str(revision_mac(revision, master)?)
+        let source = RemoteManifest { manifest: manifest.clone(), revision: revision.clone(), sequence: .Some(1) }
+        let references = restore_references(manifest, [source.clone()], master)?
+        assert(references.len() == 1 && references[0].object_id == DIGEST)
+        let wrong_length = manifest.clone()
+        wrong_length.entries[1].data = file(FIRST, "hello", 5, 5).data
+        let missing: Option<Vec<nanosync_protocol.ObjectReference>> = try restore_references(wrong_length, [source.clone()], master)
+        assert(missing.is_none())
+        source.revision.reference_set_mac = DIGEST
+        let forged: Option<Vec<nanosync_protocol.ObjectReference>> = try restore_references(manifest, [source], master)
+        assert(forged.is_none())
+    }
+}
+
+test "whole revision restore replaces the live tree without resurrecting deleted identities" {
+    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+        let leaf = file(FIRST, "hello", 4, 4)
+        leaf.parent_id = .Some(SECOND)
+        let historic = fixture([root(), leaf, directory(SECOND, ROOT, "folder")])
+        let marker = directory(SECOND, ROOT, "folder")
+        marker.data = .Tombstone { deleted_kind: .Directory }
+        let current = fixture([root(), marker, file(ABSENT, "new.txt", 5, 5)])
+        current.revision_id = ABSENT
+        let planned = plan_restore(current, historic, .None, SECOND, ROOT, ABSENT)?
+        let paths = materialized_paths(planned)?
+        let .Some(folder) = restore_path_index(paths, "folder") else { assert(false); return }
+        let .Some(child) = restore_path_index(paths, "folder/hello") else { assert(false); return }
+        assert(planned.entries[folder].id != SECOND && planned.entries[child].id != FIRST)
+        let .Some(deleted) = entry_index(planned.entries, ABSENT) else { assert(false); return }
+        assert(planned.entries[deleted].data is .Tombstone { .. })
+        let .Some(archived) = entry_index(planned.entries, SECOND) else { assert(false); return }
+        assert(planned.entries[archived].data is .Tombstone { .. })
+    }
+}

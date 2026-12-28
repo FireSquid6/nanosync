@@ -10,9 +10,9 @@ pub struct Proposal {
     pub accepted_sequence: Option<u64>
 }
 
-pub fn freeze_proposal(database: nanosync_sqlite.Database, wire: [u8], frame: [u8])
+pub fn freeze_proposal(database: nanosync_sqlite.Database, wire: [u8], frame: [u8], restore_base: Option<str> = .None)
     needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
-    fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
     let request = nanosync_protocol.parse_advance_request(wire)?
     let normalized = nanosync_protocol.encode_advance_request(request)?
     let checksum = verified_frame_hash(request, frame)?
@@ -20,6 +20,14 @@ pub fn freeze_proposal(database: nanosync_sqlite.Database, wire: [u8], frame: [u
     database.exec("BEGIN IMMEDIATE")?
     errdefer database.exec("ROLLBACK") ?? ()
     validate_proposal_identity(database, request)?
+    if restore_base is .Some(base) {
+        let applied = read_head(database, .Applied)?
+        if !nanosync_protocol.valid_uuid(base) || applied.revision_id != .Some(base.clone()) ||
+            request.expected_revision_id != .Some(base.clone()) || read_head(database, .Accepted)? != applied { fail ProposalError.Acceptance }
+        let busy = database.prepare("SELECT 1 FROM proposals UNION ALL SELECT 1 FROM restores UNION ALL SELECT 1 FROM hydration UNION ALL SELECT 1 FROM operations WHERE (kind='apply' OR kind='merge') AND state<>'done'")?
+        defer busy.finish() ?? ()
+        if busy.next()? { fail ProposalError.AlreadyFrozen }
+    }
     if (read_proposal(database)?) is .Some(existing) {
         if existing.request_json != normalized || existing.manifest_frame.view_of() != frame { fail .AlreadyFrozen }
     } else {
@@ -30,6 +38,13 @@ pub fn freeze_proposal(database: nanosync_sqlite.Database, wire: [u8], frame: [u
         row.bind_blob(3, frame)?
         row.bind_text(4, digest)?
         if row.next()? { fail .Corrupt }
+    }
+    if restore_base is .Some(base) {
+        let marker = database.prepare("INSERT INTO restores VALUES(1,?,?)")?
+        defer marker.finish() ?? ()
+        marker.bind_text(1, request.proposed_revision.revision_id)?
+        marker.bind_text(2, base)?
+        if marker.next()? { fail ProposalError.Corrupt }
     }
     database.exec("COMMIT")?
 }

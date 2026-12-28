@@ -37,7 +37,7 @@ pub fn retain_stale_branch(database: nanosync_sqlite.Database, base_revision: st
     database.exec("BEGIN IMMEDIATE")?
     errdefer database.exec("ROLLBACK") ?? ()
     let .Some(proposal) = read_proposal(database)? else { fail .Missing }
-    if proposal.accepted_sequence.is_some() || proposal.request.proposed_revision.revision_id != stale_revision { fail .Acceptance }
+    if (read_restore(database)?).is_some() || proposal.accepted_sequence.is_some() || proposal.request.proposed_revision.revision_id != stale_revision { fail .Acceptance }
     let applied = read_head(database, .Applied)?
     if applied.revision_id != .Some(base_revision.clone()) { fail .Acceptance }
     if (read_reconciliation(database)?) is .Some(intent) {
@@ -64,7 +64,8 @@ pub fn clear_proposal(database: nanosync_sqlite.Database)
             applied.revision_id != .Some(proposal.request.proposed_revision.revision_id) ||
             (read_reconciliation(database)?).is_some() { fail .Acceptance }
     }
-    database.exec("DELETE FROM proposals WHERE id=1; COMMIT")?
+    let _ = read_restore(database)?
+    database.exec("DELETE FROM restores; DELETE FROM proposals WHERE id=1; COMMIT")?
 }
 
 pub fn finish_reconciliation(database: nanosync_sqlite.Database)

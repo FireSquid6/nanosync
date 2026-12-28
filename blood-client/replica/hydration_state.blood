@@ -1,0 +1,125 @@
+namespace nanosync_replica
+
+@derive(Eq)
+pub struct HydrationIntent {
+    pub id: str
+    pub entry_id: str
+    pub revision: str
+    pub sequence: u64
+    pub direction: str
+    pub root_device: str
+    pub root_inode: str
+    pub file_device: Option<str> = .None
+    pub file_inode: Option<str> = .None
+}
+
+pub fn pending_hydration(database: nanosync_sqlite.Database) -> Option<HydrationIntent>
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("SELECT id,entry_id,revision,sequence,direction,root_device,root_inode,file_device,file_inode FROM hydration")?
+    defer row.finish() ?? ()
+    if !row.next()? { return .None }
+    let raw = row.integer(3)?
+    if raw < 1 { fail ApplyError.Invalid }
+    let intent = HydrationIntent { id: row.text(0, 36)?, entry_id: row.text(1, 36)?, revision: row.text(2, 36)?,
+        sequence: raw.to_u64(), direction: row.text(4, 8)?, root_device: row.text(5, 20)?, root_inode: row.text(6, 20)?,
+        file_device: if row.is_null(7)? { .None } else { .Some(row.text(7, 20)?) },
+        file_inode: if row.is_null(8)? { .None } else { .Some(row.text(8, 20)?) } }
+    validate_hydration(intent)?
+    if row.next()? { fail ApplyError.Conflict }
+    .Some(move intent)
+}
+
+priv fn validate_hydration(intent: HydrationIntent) fails { ApplyError } {
+    if !nanosync_protocol.valid_uuid(intent.id) || !nanosync_protocol.valid_uuid(intent.entry_id) ||
+        !nanosync_protocol.valid_uuid(intent.revision) || intent.sequence == 0 || intent.sequence > 9_007_199_254_740_991 ||
+        !decimal(intent.root_device) || !decimal(intent.root_inode) { fail ApplyError.Invalid }
+    if intent.direction == "evict" {
+        let .Some(device) = intent.file_device else { fail ApplyError.Invalid }
+        let .Some(inode) = intent.file_inode else { fail ApplyError.Invalid }
+        if !decimal(device) || !decimal(inode) { fail ApplyError.Invalid }
+    } else if intent.direction != "download" || intent.file_device.is_some() || intent.file_inode.is_some() { fail ApplyError.Invalid }
+}
+
+priv fn verify_hydration_state(database: nanosync_sqlite.Database, intent: HydrationIntent)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    validate_hydration(intent)?
+    let head = nanosync_protocol.Head { revision_id: .Some(intent.revision.clone()), sequence: intent.sequence }
+    if read_head(database, .Accepted)? != head || read_head(database, .Applied)? != head { fail ApplyError.Conflict }
+    let row = database.prepare("SELECT kind,revision,hydration,fingerprint FROM entries WHERE id=?")?
+    defer row.finish() ?? ()
+    row.bind_text(1, intent.entry_id)?
+    if !row.next()? || row.text(0, 9)? != "file" || row.is_null(1)? || row.text(1, 36)? != intent.revision ||
+        row.text(2, 10)? != (if intent.direction == "evict" { "downloaded" } else { "evicted" }) { fail ApplyError.Conflict }
+    if intent.direction == "download" && (row.is_null(3)? || !nanosync_protocol.valid_hex256(row.text(3, 64)?)) { fail ApplyError.Invalid }
+}
+
+pub fn begin_hydration(database: nanosync_sqlite.Database, intent: HydrationIntent)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    verify_hydration_state(database, intent)?
+    if (pending_hydration(database)?).is_some() { fail ApplyError.Conflict }
+    let busy = database.prepare("SELECT 1 FROM proposals UNION ALL SELECT 1 FROM restores UNION ALL SELECT 1 FROM operations WHERE kind='apply' AND state<>'done'")?
+    defer busy.finish() ?? ()
+    if busy.next()? { fail ApplyError.Conflict }
+    if intent.direction == "evict" {
+        let identity = database.prepare("SELECT device,inode FROM file_identity WHERE entry_id=?")?
+        defer identity.finish() ?? ()
+        identity.bind_text(1, intent.entry_id)?
+        if !identity.next()? || intent.file_device != .Some(identity.text(0, 20)?) ||
+            intent.file_inode != .Some(identity.text(1, 20)?) { fail ApplyError.Conflict }
+    }
+    let write = database.prepare("INSERT INTO hydration VALUES(?,?,?,?,?,?,?,?,?)")?
+    defer write.finish() ?? ()
+    write.bind_text(1, intent.id)?
+    write.bind_text(2, intent.entry_id)?
+    write.bind_text(3, intent.revision)?
+    write.bind_int(4, intent.sequence.to_i64())?
+    write.bind_text(5, intent.direction)?
+    write.bind_text(6, intent.root_device)?
+    write.bind_text(7, intent.root_inode)?
+    bind_optional(mut write, 8, intent.file_device)?
+    bind_optional(mut write, 9, intent.file_inode)?
+    if write.next()? { fail ApplyError.Invalid }
+    let operation = database.prepare("INSERT INTO operations VALUES(?,?,?,'running','{}')")?
+    defer operation.finish() ?? ()
+    operation.bind_text(1, intent.id)?
+    operation.bind_text(2, intent.direction)?
+    operation.bind_text(3, intent.entry_id)?
+    if operation.next()? { fail ApplyError.Invalid }
+    database.exec("COMMIT")?
+}
+
+pub fn finish_hydration(database: nanosync_sqlite.Database, intent: HydrationIntent, identity: Option<FileIdentity> = .None)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    if pending_hydration(database)? != .Some(intent.clone()) { fail ApplyError.Conflict }
+    verify_hydration_state(database, intent)?
+    if intent.direction == "download" {
+        let .Some(installed) = identity else { fail ApplyError.Invalid }
+        if installed.entry_id != intent.entry_id { fail ApplyError.Invalid }
+        put_identity(database, installed)?
+        let suppress = database.prepare("INSERT INTO suppression SELECT path,fingerprint,? FROM entries WHERE id=? AND fingerprint IS NOT NULL ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,operation_id=excluded.operation_id")?
+        defer suppress.finish() ?? ()
+        suppress.bind_text(1, intent.id)?
+        suppress.bind_text(2, intent.entry_id)?
+        if suppress.next()? { fail ApplyError.Invalid }
+    } else {
+        hydration_entry_update(database, "DELETE FROM file_identity WHERE entry_id=?", intent.entry_id)?
+        hydration_entry_update(database, "DELETE FROM suppression WHERE path=(SELECT path FROM entries WHERE id=?)", intent.entry_id)?
+    }
+    hydration_entry_update(database, if intent.direction == "evict" { "UPDATE entries SET hydration='evicted' WHERE id=?" }
+        else { "UPDATE entries SET hydration='downloaded' WHERE id=?" }, intent.entry_id)?
+    hydration_entry_update(database, "UPDATE operations SET state='done' WHERE id=? AND state='running'", intent.id)?
+    hydration_entry_update(database, "DELETE FROM hydration WHERE id=?", intent.id)?
+    database.exec("COMMIT")?
+}
+
+priv fn hydration_entry_update(database: nanosync_sqlite.Database, sql: str, value: str)
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let statement = database.prepare(sql)?
+    defer statement.finish() ?? ()
+    statement.bind_text(1, value)?
+    let _ = statement.next()?
+}

@@ -14,6 +14,8 @@ pub fn prepare_sync(database: nanosync_sqlite.Database, cache: Cache, remote: na
         nanosync_sync.ManifestWireError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
         nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError } {
     verify_replica_vault(database, remote.vault_id)?
+    if (pending_hydration(database)?).is_some() { fail ApplyError.Conflict }
+    let _ = read_restore(database)?
     observe_remote_history(database, remote, master)?
     let frozen = read_proposal(database)?
     if frozen.is_none() && (read_reconciliation(database)?).is_none() { return .None }

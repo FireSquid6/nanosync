@@ -12,6 +12,14 @@ pub fn recover_prepared_proposal(database: nanosync_sqlite.Database, cache: Cach
         nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
         CacheError, OpenError, PreflightError, TreeScanError, InstallError, FileScanError, std.sys.IoError, std.os.Errno } {
     let .Some(proposal) = read_proposal(database)? else { return .None }
+    if (read_restore(database)?).is_some() {
+        let .Some(reply) = replay_cached_proposal(database, cache, remote, master, caps)? else { fail ProposalError.Missing }
+        if reply is .StaleHead { .. } {
+            discard_stale_restore(database)?
+            fail ProposalError.Acceptance
+        }
+        return .Some(move reply)
+    }
     let .Some(cached) = replay_cached_proposal(database, cache, remote, master, caps)? else { fail ProposalError.Missing }
     let result = if cached is .MissingObjects { .. } {
         let .Some(repaired) = replay_worktree_proposal(database, remote, master, caps, root, ignore, evicted)? else {

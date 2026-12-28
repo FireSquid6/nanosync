@@ -28,6 +28,8 @@ priv struct ResumeFixture {
     merge_id: str
     stale_worktree: str
     published_worktree: str
+    target_path: str = "Hydration/file.txt"
+    historical_id: str = ""
 }
 
 @derive(std.Json)
@@ -671,6 +673,8 @@ pub fn main() -> u8 {
                 return 0
             } else if args.len() == 1 && args[0] == "verify-replacement" {
                 std.json.encode(verify_replacement(std.json.decode<ResumeFixture>(input)?)?)
+            } else if args.len() == 1 && (args[0].starts_with("hydration-") || args[0].starts_with("restore-")) {
+                std.json.encode(hydration_probe(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback" || args[0].starts_with("history-") || args[0].starts_with("layout-")) {
                 std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "publish-edit" || args[0] == "pull-edit" || args[0] == "source-edit" || args[0] == "merge-edit" || args[0] == "schedule-edit") {

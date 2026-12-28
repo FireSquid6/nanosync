@@ -1,0 +1,62 @@
+namespace nanosync_replica
+
+pub struct RestoreProposal {
+    pub revision: str
+    pub base_revision: str
+}
+
+pub fn read_restore(database: nanosync_sqlite.Database) -> Option<RestoreProposal>
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError,
+        nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    let row = database.prepare("SELECT revision,base_revision FROM restores WHERE singleton=1")?
+    defer row.finish() ?? ()
+    if !row.next()? { return .None }
+    let restore = RestoreProposal { revision: row.text(0, 36)?, base_revision: row.text(1, 36)? }
+    let .Some(proposal) = read_proposal(database)? else { fail ProposalError.Corrupt }
+    if !nanosync_protocol.valid_uuid(restore.revision) || !nanosync_protocol.valid_uuid(restore.base_revision) ||
+        proposal.request.proposed_revision.revision_id != restore.revision ||
+        proposal.request.expected_revision_id != .Some(restore.base_revision.clone()) { fail ProposalError.Corrupt }
+    .Some(move restore)
+}
+
+// A stale restore is not a normal local branch: never merge it into a newer head.
+pub fn discard_stale_restore(database: nanosync_sqlite.Database)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError,
+        nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    if (read_restore(database)?).is_none() { fail ProposalError.Missing }
+    let .Some(proposal) = read_proposal(database)? else { fail ProposalError.Missing }
+    if proposal.accepted_sequence.is_some() { fail ProposalError.Acceptance }
+    database.exec("DELETE FROM restores; DELETE FROM proposals; COMMIT")?
+}
+
+// Preflight against the current accepted tree before freezing a new historical restore.
+// The normal sync coordinator replays the exact frozen request and applies it after acceptance.
+pub fn prepare_restore(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8], root: str,
+    ignore: nanosync_sync.IgnoreMatcher, historical_id: str, path: Option<str>, revision_id: str, created_at: str)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { ProposalError, JournalError, ApplyError, PreflightError, TreeScanError, InstallError,
+        nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.sys.IoError, std.os.Errno,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        nanosync_sync.ConflictAllocationError } {
+    verify_replica_vault(database, remote.vault_id)?
+    let applied = read_head(database, .Applied)?
+    let .Some(base) = applied.revision_id else { fail ProposalError.Acceptance }
+    if precedes(applied, read_head(database, .Observed)?) || nanosync_http.get_head(remote)? != applied || read_head(database, .Accepted)? != applied ||
+        (pending_hydration(database)?).is_some() { fail ProposalError.Acceptance }
+    let current = fetch_pull_head(remote, applied, master)?
+    let historical = nanosync_sync.fetch_manifest(remote, historical_id, master)?
+    let _ = verify_apply_inventory(root, read_inventory(database)?, ignore)?
+    let device = database.prepare("SELECT device FROM identity WHERE singleton=1")?
+    defer device.finish() ?? ()
+    if !device.next()? { fail JournalError.Identity }
+    let planned = nanosync_sync.plan_restore(current.manifest, historical.manifest, path, revision_id, device.text(0, 36)?, base)?
+    let references = nanosync_sync.restore_references(planned, [current.clone(), historical.clone()], master)?
+    let proposal = nanosync_sync.build_proposal(planned, references, master, base, created_at, nanosync_http.get_capabilities(remote)?)?
+    freeze_proposal(database, proposal.wire, proposal.manifest_object.frame, .Some(base.clone()))?
+}

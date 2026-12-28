@@ -26,6 +26,7 @@ pub fn sync_replica(database: nanosync_sqlite.Database, cache: Cache, remote: na
     let observed = read_head(database, .Observed)?
     let current = nanosync_http.get_head(remote)?
     if precedes(current, accepted) || precedes(current, observed) || precedes(accepted, applied) { fail JournalError.RollbackOrFork }
+    recover_hydration(database, cache, remote, master, root, ignore)?
     let merge_id = apply_operation_id("merge-revision", revision_id, remote.vault_id)?
     let prepared = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at)?
     if prepared is .Some(reply) {

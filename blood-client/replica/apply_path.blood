@@ -16,13 +16,14 @@ pub fn resume_worktree_install(database: nanosync_sqlite.Database, operation: st
     with_worktree_parent(root, paths[index], { parent => resume_entry_install(database, operation, verified, staging, parent)? })?
 }
 
-priv fn with_worktree_parent(root: str, path: str, run: std.os.DirFd -> () fails E)
+priv fn with_worktree_parent(root: str, path: str, run: std.os.DirFd -> () fails E, expected_root: Option<std.sys.CStat> = .None)
     needs { std.os.Libc, std.sys.Fs, nanosync_sync.UnicodeNames }
     fails { InstallError, std.os.Errno, std.sys.IoError, E } {
     if path.is_empty() || !valid_path(path) || !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root {
         fail InstallError.UnsafeDestination
     }
     let before = std.os.lstat(root)?
+    if expected_root is .Some(expected) && !same_install_directory(expected, before) { fail InstallError.Changed }
     let anchor = std.os.DirFd.open_dir_nofollow(root)?
     defer anchor.close() ?? ()
     let current = anchor.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?

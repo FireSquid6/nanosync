@@ -1,0 +1,78 @@
+namespace nanosync_replica
+
+test "hydration journals legacy intent atomically and commits identity suppression and operation together" {
+    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-hydration")?
+        defer scratch.close_quiet()
+        let intent = HydrationIntent { id: SECOND, entry_id: FIRST, revision: DEVICE, sequence: 1, direction: "evict",
+            root_device: "1", root_inode: "2", file_device: .Some("3"), file_inode: .Some("4") }
+        {
+            let db = open_replica(scratch.path(), VAULT, DEVICE)?
+            defer db.close() ?? ()
+            record_head(db, .Accepted, head(DEVICE, 1))?
+            record_head(db, .Applied, head(DEVICE, 1))?
+            record_scan(db, [InventoryEntry { id: FIRST, path: "file", kind: .File, fingerprint: .Some(OBJECT_ID),
+                executable: .Some(false), revision: .Some(DEVICE) }], [FileIdentity { entry_id: FIRST, device: "3", inode: "4" }])?
+            db.exec("CREATE TRIGGER reject_hydration BEFORE INSERT ON operations BEGIN SELECT raise(ABORT,'injected'); END")?
+            let failed: Option<()> = try begin_hydration(db, intent)
+            assert(failed.is_none() && (pending_hydration(db)?).is_none())
+            db.exec("DROP TRIGGER reject_hydration")?
+            begin_hydration(db, intent)?
+        }
+        let db = open_replica(scratch.path(), VAULT, DEVICE)?
+        defer db.close() ?? ()
+        assert(pending_hydration(db)? == .Some(intent.clone()))
+        let changed = intent.clone()
+        changed.root_inode = "5"
+        let refused: Option<()> = try finish_hydration(db, changed)
+        assert(refused.is_none())
+        db.exec("CREATE TRIGGER reject_finish BEFORE DELETE ON hydration BEGIN SELECT raise(ABORT,'injected'); END")?
+        let failed: Option<()> = try finish_hydration(db, intent)
+        assert(failed.is_none() && !read_inventory(db)?.entries[0].evicted)
+        db.exec("DROP TRIGGER reject_finish")?
+        finish_hydration(db, intent)?
+        assert(read_inventory(db)?.entries[0].evicted && read_inventory(db)?.identities.is_empty())
+        let download = HydrationIntent { id: VAULT, entry_id: FIRST, revision: DEVICE, sequence: 1, direction: "download",
+            root_device: "1", root_inode: "2" }
+        begin_hydration(db, download)?
+        let absent_identity: Option<()> = try finish_hydration(db, download)
+        assert(absent_identity.is_none())
+        finish_hydration(db, download, .Some(FileIdentity { entry_id: FIRST, device: "8", inode: "9" }))?
+        assert(!read_inventory(db)?.entries[0].evicted && (pending_hydration(db)?).is_none())
+        let suppression = db.prepare("SELECT fingerprint,operation_id FROM suppression WHERE path='file'")?
+        defer suppression.finish() ?? ()
+        assert(suppression.next()? && suppression.text(0, 64)? == OBJECT_ID && suppression.text(1, 36)? == VAULT)
+        assert(read_head(db, .Applied)? == head(DEVICE, 1))
+    }
+}
+
+test "restore classification freezes with proposal and prevents stale reconciliation" {
+    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        bind_identity(db, VAULT, DEVICE)?
+        record_head(db, .Accepted, head(DEVICE, 1))?
+        record_head(db, .Applied, head(DEVICE, 1))?
+        let wire = legacy_request().replace("\"expectedRevisionId\":null", "\"expectedRevisionId\":\"$DEVICE\"")
+        let frame = std.enc.hex_decode_vec(FRAME)?
+        db.exec("CREATE TRIGGER reject_restore BEFORE INSERT ON restores BEGIN SELECT raise(ABORT,'injected'); END")?
+        let failed: Option<()> = try freeze_proposal(db, wire, frame, .Some(DEVICE))
+        assert(failed.is_none() && (read_proposal(db)?).is_none())
+        db.exec("DROP TRIGGER reject_restore")?
+        freeze_proposal(db, wire, frame, .Some(DEVICE))?
+        let .Some(marker) = read_restore(db)? else { assert(false); return }
+        assert(marker.revision == FIRST && marker.base_revision == DEVICE)
+        let merged: Option<()> = try retain_stale_branch(db, DEVICE, FIRST)
+        assert(merged.is_none() && (read_reconciliation(db)?).is_none())
+        discard_stale_restore(db)?
+        assert((read_restore(db)?).is_none() && (read_proposal(db)?).is_none())
+        freeze_proposal(db, wire, frame, .Some(DEVICE))?
+        accept_proposal(db, 2)?
+        let discarded: Option<()> = try discard_stale_restore(db)
+        assert(discarded.is_none())
+        record_head(db, .Applied, head(FIRST, 2))?
+        clear_proposal(db)?
+        assert((read_restore(db)?).is_none() && (read_proposal(db)?).is_none())
+    }
+}

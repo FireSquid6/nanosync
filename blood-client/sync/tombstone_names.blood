@@ -1,0 +1,51 @@
+namespace nanosync_sync
+
+// Tombstones retain their IDs, but only live directories can parent manifest entries.
+pub fn archive_tombstones(mut entries: Vec<Entry>) needs { UnicodeNames } fails { ManifestError } {
+    let occupied: Set<str> = Set.new()
+    for entry in entries {
+        if entry.data is .Tombstone { .. } { continue }
+        let .Some(parent) = entry.parent_id else { continue }
+        let .Some(index) = entry_index(entries, parent) else { fail .Parent }
+        if !(entries[index].data is .Directory) { fail .Parent }
+        let .Some(key) = unicode_name_key(entry.name) else { fail .Name }
+        if !occupied.insert("$parent/$key") { fail .DuplicateName }
+    }
+    for index in 0..entries.len() {
+        let entry = entries[index].clone()
+        if !(entry.data is .Tombstone { .. }) { continue }
+        let .Some(original_parent) = entry.parent_id else { fail .Parent }
+        let parent = original_parent.clone()
+        while true {
+            let .Some(ancestor) = entry_index(entries, parent) else { fail .Parent }
+            if entries[ancestor].data is .Directory { break }
+            let .Some(next) = entries[ancestor].parent_id else { fail .Parent }
+            parent = next.clone()
+        }
+        let .Some(key) = unicode_name_key(entry.name) else { fail .Name }
+        if parent == original_parent && occupied.insert("$parent/$key") { continue }
+        entries[index].parent_id = .Some(parent.clone())
+        entries[index].name = archived_tombstone_name(entry, parent, mut occupied)?
+    }
+}
+
+priv fn archived_tombstone_name(entry: Entry, parent: str, mut occupied: Set<str>) -> str
+    needs { UnicodeNames } fails { ManifestError } {
+    for attempt in 0..32 {
+        let number = if attempt == 0 { "" } else { "-$attempt" }
+        let suffix = " (deleted ${entry.id}$number)"
+        let stem = ""
+        let offset: u64 = 0
+        while offset < entry.name.len() {
+            let width = std.text.decode_char(entry.name, offset).len
+            if stem.len() + width + suffix.len() <= 255 { stem.push(entry.name[offset..offset + width]) }
+            offset += width
+        }
+        let stem_end = stem.len()
+        while stem_end > 0 && (stem.byte(stem_end - 1) == '.' || stem.byte(stem_end - 1) == ' ') { stem_end -= 1 }
+        stem = if stem_end == 0 { "entry" } else { stem[0..stem_end].clone() }
+        let name = "$stem$suffix"
+        if unicode_name_key(name) is .Some(key) && occupied.insert("$parent/$key") { return name }
+    }
+    fail .DuplicateName
+}

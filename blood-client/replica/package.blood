@@ -2,7 +2,7 @@ Package {
     name: "nanosync_replica"
     caps: [.Random, .Fs]
     ffi: Ffi {
-        symbols: ["nanosync_install_rename"]
+        symbols: ["nanosync_install_rename", "nanosync_install_link"]
         common: Link { c_sources: ["install.c"] }
     }
     test_caps: [.Fs, .Env]

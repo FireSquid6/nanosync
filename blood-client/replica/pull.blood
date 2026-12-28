@@ -14,6 +14,8 @@ pub fn pull_remote_revision(database: nanosync_sqlite.Database, cache: Cache, re
         nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.IgnoreError,
         nanosync_sync.ManifestWireError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError } {
     verify_replica_vault(database, remote.vault_id)?
+    if (pending_hydration(database)?).is_some() { fail ApplyError.Conflict }
+    let restore = read_restore(database)?
     let proposal = read_proposal(database)?
     let reconciliation = read_reconciliation(database)?
     if proposal.is_none() && reconciliation.is_some() { fail ApplyError.Conflict }
@@ -36,6 +38,8 @@ pub fn pull_remote_revision(database: nanosync_sqlite.Database, cache: Cache, re
             let _ = clean_stationary_revision(database, applied, remote.vault_id, staging)?
         }
     }
+    if restore is .Some(marker) && applied.revision_id != .Some(marker.base_revision.clone()) &&
+        applied.revision_id != .Some(marker.revision.clone()) { fail ProposalError.Acceptance }
     let target = if accepted != applied || proposal.is_some() { accepted.clone() } else { remote_head.clone() }
     if target == applied && proposal.is_none() { return .Unchanged { head: applied.clone() } }
     let verified = fetch_pull_head(remote, target, master)?
@@ -57,7 +61,7 @@ pub fn pull_remote_revision(database: nanosync_sqlite.Database, cache: Cache, re
         let _ = prepare_stationary_apply(database, verified, root, previous, ignore_rules, .Some(accepted.clone()))?
     }
     if target != applied {
-        if proposal.is_some() && reconciliation.is_none() {
+        if proposal.is_some() && reconciliation.is_none() && restore.is_none() {
             adopt_published_worktree(database, target, verified, root, ignore_rules)?
         } else {
             let _ = apply_stationary_revision(database, cache, remote, verified, master, root, staging, ignore_rules)?
