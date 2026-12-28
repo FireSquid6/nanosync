@@ -1,13 +1,21 @@
 #!/bin/bash
 set -euo pipefail
-source "$(dirname -- "$0")/tools.sh"
-
 discovery=no
+live_port=
 if [[ ${1:-} == --discovery ]]; then
     discovery=yes
     shift
+    if [[ ${1:-} == --live-loopback-port ]]; then
+        live_port=${2:-}
+        if [[ ! $live_port =~ ^[1-9][0-9]{0,4}$ || $live_port -gt 65535 ]]; then
+            echo 'Live loopback port must be in 1..65535' >&2
+            exit 1
+        fi
+        shift 2
+    fi
 fi
 apk=${1:?Pass the build.sh APK path}
+source "$(dirname -- "$0")/tools.sh"
 if [[ $discovery == yes ]]; then
     app_id=org.nanosync.blood.discovery.android
     test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncDiscovery-debug-androidTest.apk"
@@ -29,6 +37,10 @@ for bind_port in "$port" "$((port + 1))" "$server_port"; do
         exit 1
     fi
 done
+if [[ -n $live_port ]] && ! lsof -nP -iTCP@127.0.0.1:"$live_port" -sTCP:LISTEN >/dev/null; then
+    echo 'Live loopback forward is not listening' >&2
+    exit 1
+fi
 adb_bin="$ANDROID_HOME/platform-tools/adb"
 emulator="$ANDROID_HOME/emulator/emulator"
 avdmanager="$ANDROID_HOME/cmdline-tools/23.0/bin/avdmanager"
@@ -55,12 +67,37 @@ mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 
 on_avd() { timeout 30 "$adb_bin" -P "$server_port" -s "$serial" "$@"; }
+
+owns_avd() {
+    local name
+    [[ ${owned:-} == yes ]] && kill -0 "$emu_pid" &&
+        lsof -a -p "$adb_pid" -iTCP:"$server_port" -sTCP:LISTEN >/dev/null || return 1
+    name=$(on_avd emu avd name | tr -d '\r') && [[ $name == "$avd"$'\nOK' ]]
+}
+
+live_reverse_target() {
+    on_avd reverse --list | tr -d '\r' | awk -v endpoint="tcp:$live_port" '$2 == endpoint {print $3}'
+}
+
+remove_live_reverse() {
+    local target
+    owns_avd || return 1
+    on_avd reverse --remove "tcp:$live_port" || echo 'adb reverse removal failed; checking absence' >&2
+    target=$(live_reverse_target) && [[ -z $target ]] || return 1
+    reverse_pending=no
+    echo 'CLEANUP: live adb reverse verified absent'
+}
+
 cleanup() {
     local status=$?
     trap - EXIT
     set +e
     {
-        if [[ ${owned:-} == yes ]]; then
+        if [[ ${reverse_pending:-} == yes ]] && ! remove_live_reverse; then
+            echo 'FAIL: could not confirm live adb reverse removal' >&2
+            status=1
+        fi
+        if [[ ${owned:-} == yes ]] && { [[ -z $live_port ]] || owns_avd; }; then
             for app in "$app_id.test" "$app_id"; do
                 if on_avd shell pm path "$app" | grep -q '^package:'; then
                     printf 'Uninstall %s: ' "$app"
@@ -124,7 +161,23 @@ if [[ $discovery == yes ]]; then
     on_avd shell svc data disable
     on_avd install -t "$apk" | tee "$run/install.log"
     on_avd install -t "$test_apk" | tee -a "$run/install.log"
-    on_avd shell am instrument -w -r "$app_id.test/dev.blood.mobile.DiscoveryCheck" | tee "$run/check.log"
+    instrument=(shell am instrument -w -r)
+    if [[ -n $live_port ]]; then
+        owns_avd
+        target=$(live_reverse_target)
+        [[ -z $target ]] # Never take over an existing mapping.
+        reverse_pending=yes
+        on_avd reverse --no-rebind "tcp:$live_port" "tcp:$live_port"
+        target=$(live_reverse_target)
+        [[ $target == "tcp:$live_port" ]]
+        printf 'READY: live adb reverse tcp:%s to Mac loopback\n' "$live_port"
+        instrument+=(-e liveLoopbackPort "$live_port")
+    fi
+    on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.DiscoveryCheck" | tee "$run/check.log"
+    if [[ -n $live_port ]]; then
+        remove_live_reverse
+        grep -Fx 'PASS: live Blood maximumObjectCiphertextBytes=8388608' "$run/check.log"
+    fi
     on_avd logcat -d -s NanosyncDiscovery AndroidRuntime > "$run/native.log"
     grep -Fx 'Nanosync Android capability discovery passed' "$run/check.log"
     grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"

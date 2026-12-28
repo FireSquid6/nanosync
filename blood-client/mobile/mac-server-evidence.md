@@ -84,9 +84,8 @@ administration, and `/admin` returned 404. The object limit was 8 MiB and the
 chunk size 4 MiB. Both checks sent SIGTERM to the owned child, confirmed exit 0
 and lease release, and deleted the disposable fixture.
 
-No network forwarding, native transport, authentication, or sync was tested.
-The installed `hc` has no `forward` command; the existing private SSH peer has
-a pinned host key. A separately authorized loopback-only SSH local forward
-could route Mac traffic to the Linux fixture; Android would also need a mapping
-on the specific owned emulator. This is test infrastructure, not a production
+This smoke check did not test forwarding, native transport, authentication, or
+sync. A [subsequent live discovery run](live-discovery-evidence.md) used an
+authorized SSH loopback-only forward and a mapping on the owned Android
+emulator; neither remains active. This is test infrastructure, not a production
 fallback. Do not widen listeners or production ATS/Android cleartext policy.

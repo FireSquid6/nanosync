@@ -10,16 +10,32 @@ import android.util.Log
 import kotlinx.coroutines.runBlocking
 
 class DiscoveryCheck : Instrumentation() {
+    private var livePortText: String? = null
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        if (arguments?.containsKey("liveLoopbackPort") == true) {
+            livePortText = arguments.getString("liveLoopbackPort").orEmpty()
+        }
         start()
     }
 
     override fun onStart() {
         val report = Bundle()
         val result = try {
-            runBlocking { verifyDiscovery() }
-            report.putString("stream", "\nNanosync Android capability discovery passed\n")
+            val livePort = livePortText?.let { text ->
+                val port = text.toIntOrNull()
+                check(port != null && port in 1..65535 && port.toString() == text) {
+                    "Live loopback port must be in 1..65535"
+                }
+                port
+            }
+            runBlocking {
+                verifyDiscovery()
+                if (livePort != null) verifyLive(livePort)
+            }
+            val livePass = if (livePort == null) "" else "PASS: live Blood maximumObjectCiphertextBytes=8388608\n"
+            report.putString("stream", "\n${livePass}Nanosync Android capability discovery passed\n")
             Activity.RESULT_OK
         } catch (error: Throwable) {
             report.putString("stream", "\n${error.stackTraceToString()}\n")
@@ -67,6 +83,13 @@ class DiscoveryCheck : Instrumentation() {
         info("CLEANUP: guest fixture listener closed and worker joined")
         val count = fixture.verifyTraffic()
         info("PASS: $count exact GETs; no credentials, cookies, request body, or redirect follow")
+    }
+
+    private suspend fun verifyLive(port: Int) {
+        val endpoint = "http://127.0.0.1:$port$CAPABILITY_PATH"
+        check(discoverCapabilities(targetContext, endpoint, port) == 8_388_608L) {
+            "Live Blood capability limit must be 8388608"
+        }
     }
 
     private suspend fun verifyScope(fixture: LoopbackFixture) {

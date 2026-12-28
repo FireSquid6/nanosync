@@ -1,8 +1,9 @@
+import argparse
 import json
+import re
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -104,7 +105,25 @@ def probe(sim, udid, build):
     print("CLEANUP: fixture listener closed")
 
 
-def accept(build):
+def live_probe(sim, udid, build, port):
+    listener = subprocess.run(
+        ["lsof", "-nP", f"-iTCP@127.0.0.1:{port}", "-sTCP:LISTEN"],
+        stdout=subprocess.DEVNULL, timeout=10,
+    )
+    if listener.returncode != 0:
+        raise SystemExit("FAIL: live loopback forward is not listening")
+    print(f"READY: live loopback listener on 127.0.0.1:{port}", flush=True)
+    subprocess.run(sim + ["spawn", udid, str(build / "discovery-debug"),
+                          "--live-loopback-port", port], check=True, timeout=120)
+
+
+def loopback_port(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 65535:
+        raise argparse.ArgumentTypeError("live loopback port must be in 1..65535")
+    return value
+
+
+def accept(build, live_port):
     device_set = tempfile.mkdtemp(prefix="discovery-sim-", dir=build)
     sim = ["xcrun", "simctl", "--set", device_set]
     print(f"PRIVATE: simulator device set {device_set}", flush=True)
@@ -117,6 +136,8 @@ def accept(build):
         subprocess.run(sim + ["boot", udid], check=True, timeout=120)
         subprocess.run(sim + ["bootstatus", udid], check=True, timeout=240)
         probe(sim, udid, build)
+        if live_port is not None:
+            live_probe(sim, udid, build, live_port)
     finally:
         subprocess.run(sim + ["delete", udid], check=True, timeout=120)
         devices = subprocess.check_output(sim + ["list", "devices", "-j"], text=True)
@@ -131,5 +152,9 @@ def interrupted(signum, _frame):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--live-loopback-port", type=loopback_port)
+    args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupted)
-    accept(Path(sys.argv[1]).resolve(strict=True))
+    accept(args.build.resolve(strict=True), args.live_loopback_port)

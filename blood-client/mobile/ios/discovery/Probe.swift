@@ -11,8 +11,21 @@ struct HostError: Error {
 struct Probe {
     @MainActor
     static func main() async {
-        guard CommandLine.arguments.count == 2,
-              let port = UInt16(CommandLine.arguments[1]), port != 0 else { fail("fixture port") }
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.count == 2, arguments[0] == "--live-loopback-port" {
+            #if DEBUG && targetEnvironment(simulator)
+            let portText = arguments[1]
+            guard let port = UInt16(portText), port != 0, String(port) == portText else {
+                fail("live loopback port must be in 1..65535")
+            }
+            await verifyLive(port)
+            return
+            #else
+            fail("live loopback requires a debug simulator probe")
+            #endif
+        }
+        guard arguments.count == 1,
+              let port = UInt16(arguments[0]), port != 0 else { fail("fixture port") }
         let origin = "http://127.0.0.1:\(port)"
         let path = "/v1/capabilities"
         let endpoint = origin + path
@@ -67,6 +80,19 @@ struct Probe {
         print("PASS: release refuses loopback even with explicit opt-in")
         #endif
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    private static func verifyLive(_ port: UInt16) async {
+        let endpoint = "http://127.0.0.1:\(port)/v1/capabilities"
+        defer { blood_thread_leave() }
+        do {
+            let objectBytes = try await discoverCapabilities(at: endpoint, developmentLoopbackPort: port)
+            guard objectBytes == 8_388_608 else { fail("live Blood capability limit must be 8388608") }
+        } catch { fail("live capability discovery") }
+        print("PASS: live Blood maximumObjectCiphertextBytes=8388608")
+    }
+    #endif
 
     @MainActor
     private static func rejects(

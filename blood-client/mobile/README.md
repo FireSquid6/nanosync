@@ -48,7 +48,8 @@ Running upstream `scripts/android run sync` or `scripts/ios run sync` is not a
 Nanosync preview check. Mobile sync and physical-device verification remain open.
 Separate [iOS simulator](ios-discovery-evidence.md) and
 [Android emulator](android-discovery-evidence.md) probes exercise capability
-discovery against synthetic loopback fixtures; neither preview app uses them.
+discovery against synthetic loopback fixtures and an
+[authorized live Blood server](live-discovery-evidence.md); neither preview app uses them.
 
 ## Deterministic host checks
 
