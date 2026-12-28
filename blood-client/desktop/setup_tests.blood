@@ -110,7 +110,7 @@ test "setup does not mutate from stale daemon state or implicit directories" {
 }
 
 test "native administration opener validates advertised HTTP admin links" {
-    provide { nanosync_http.Native } {
+    provide { nanosync_http_curl.Curl } {
         assert eligible_admin("http://localhost:8000", "http://localhost:8000/admin")
         assert eligible_admin("http://localhost:8000", "https://admin.example/admin")
         for link in ["file:///admin", "http://user:password@localhost:8000/admin", "http://localhost:8000/admin?token=secret", "http://localhost:8000/other", "http://localhost:8000/admin#secret"] {

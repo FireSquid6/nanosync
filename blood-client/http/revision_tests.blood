@@ -1,5 +1,6 @@
 namespace nanosync_http
 
+priv const FIXTURE_VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
 priv const FIXTURE_REVISION: str = "123e4567-e89b-42d3-a456-426614174001"
 priv const FIXTURE_OBJECT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 

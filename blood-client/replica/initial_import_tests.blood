@@ -7,7 +7,7 @@ priv fn import_limits() -> nanosync_protocol.Capabilities {
 }
 
 test "import conflict moves replay after their source path has been installed again" {
-    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-import-replay")?
         defer scratch.close_quiet()

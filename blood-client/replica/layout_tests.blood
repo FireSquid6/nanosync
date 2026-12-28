@@ -56,7 +56,7 @@ priv fn create_layout(root: str)
 }
 
 test "populated directory and file cycles replay extraction and partial restoration without clobbering" {
-    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-layout-replay")?
         defer scratch.close_quiet()

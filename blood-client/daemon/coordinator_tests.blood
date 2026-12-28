@@ -2,7 +2,7 @@ namespace nanosync_daemon
 
 test "worker spawn refusal releases daemon ownership and socket" {
     provide { std.sys.Threads.Denied, std.sys.Poll.Live, NativeForeground, NativeControl, NativeRpcHttp,
-        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sqlite.Native, nanosync_http_curl.Curl, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc,
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-worker-refused")?

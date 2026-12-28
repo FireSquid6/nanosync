@@ -332,7 +332,7 @@ priv fn shell(_s: State, mut sh: ui.app.Shell<u8, Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost, nanosync_cli.Rpc, nanosync_http.Native, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost, nanosync_cli.Rpc, nanosync_http_curl.Curl, std.os.Libc } {
         let cfg = config(std.sys.Env.var("NANOSYNC_CLI_PATH"), std.sys.Env.var("NANOSYNC_CLIENT_DIRECTORY"))
         let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
         let directory = cfg.directory ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".nanosync")

@@ -1,7 +1,7 @@
-namespace nanosync_http
+namespace nanosync_http_curl
 
 test "enrollment URLs retain legacy loopback defaults paths and HTTPS requirements" {
-    provide { Native } {
+    provide { Curl } {
         for (input, expected) in [
             ("localhost:8080", "http://localhost:8080"),
             ("LOCALHOST:8080", "http://localhost:8080"),
@@ -11,10 +11,10 @@ test "enrollment URLs retain legacy loopback defaults paths and HTTPS requiremen
             ("localhost/path/", "https://localhost/path"),
             ("https://EXAMPLE.test:443/base/", "https://example.test/base"),
             ("http://localhost:80/base/", "http://localhost/base"),
-        ] { assert(canonical_base(input)? == expected) }
+        ] { assert(nanosync_http.canonical_base(input)? == expected) }
         for input in ["http://example.test", "http://user:password@localhost", "https://example.test/?q=1",
             "https://example.test/#x", "file:///etc/passwd", "ftp://example.test", "", "https://host\0invalid"] {
-            assert(try { canonical_base(input)?; false } catch { HttpError.Input => true, _ => ? })
+            assert(try { nanosync_http.canonical_base(input)?; false } catch { nanosync_http.HttpError.Input => true, _ => ? })
         }
     }
 }

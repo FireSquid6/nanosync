@@ -1,0 +1,15 @@
+namespace nanosync_replica
+
+priv layer OfflineHttp: nanosync_http.Native {
+    fn cancel_fd(_fd: i32) { assert(false) }
+    fn peer_fd(_fd: i32) { assert(false) }
+    fn valid_base(_url: nanosync_http.Endpoint) -> bool { assert(false); false }
+    fn canonical_base(_url: nanosync_http.Endpoint) -> str {
+        assert(false)
+        ""
+    }
+    fn request(_input: nanosync_http.Request, _payload: [u8]) -> nanosync_http.Response {
+        assert(false)
+        nanosync_http.Response { status: 0, json: false, bytes: [] }
+    }
+}

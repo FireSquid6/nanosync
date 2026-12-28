@@ -1,7 +1,7 @@
 namespace nanosync_daemon
 
 test "bound remote loads a private registration and rejects device or endpoint mismatches" {
-    provide { nanosync_http.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { nanosync_http_curl.Curl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-registration")?
         defer scratch.close_quiet()
         let dir = scratch.join("servers")?

@@ -28,7 +28,7 @@ priv fn cached_text_revision(db: nanosync_sqlite.Database, cache: Cache, id: str
 }
 
 test "reconciliation merges authenticated cached text and returns the encrypted result" {
-    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Live } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-merge-cache")?
         defer scratch.close_quiet()

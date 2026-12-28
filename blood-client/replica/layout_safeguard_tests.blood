@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "ignored children block parent deletion while surviving descendants remain recoverable" {
-    provide { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-layout-ignore")?
         defer scratch.close_quiet()

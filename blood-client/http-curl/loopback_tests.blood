@@ -1,4 +1,12 @@
-namespace nanosync_http
+namespace nanosync_http_curl
+
+priv const FIXTURE_REVISION: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const FIXTURE_OBJECT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER_OBJECT: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn proposed_revision() -> str {
+    "{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"$FIXTURE_VAULT\",\"revisionId\":\"$FIXTURE_REVISION\",\"parents\":[\"$FIXTURE_VAULT\"],\"creatingDeviceId\":\"$FIXTURE_VAULT\",\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"encryptedManifestObjectId\":\"$FIXTURE_OBJECT\",\"references\":[{\"objectId\":\"$FIXTURE_OBJECT\",\"objectType\":\"manifest\",\"ciphertextChecksum\":\"$FIXTURE_OBJECT\",\"ciphertextLength\":109,\"objectFormatVersion\":1}],\"referenceSetMac\":\"$FIXTURE_OBJECT\"}"
+}
 
 priv struct Fixture {
     listener: std.os.Fd
@@ -36,24 +44,40 @@ priv fn serve_once(move fixture: Fixture) needs { std.sys.Net } fails { std.sys.
 }
 
 test "head probe sends its authorization and decodes a loopback HTTP response" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, Native } { probe(false)? }
+    provide { std.sys.Net.Live, std.sys.Threads.Live, Curl } { probe(false)? }
 }
 
 test "head publication sends the journaled JSON and verifies the accepted revision" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, Native } { probe(true)? }
+    provide { std.sys.Net.Live, std.sys.Threads.Live, Curl } { probe(true)? }
 }
 
 test "object download validates server headers and the binary frame" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, Native } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, Curl } {
         object_probe(false)?
         object_probe(true)?
     }
 }
 
-priv fn object_probe(corrupt_header: bool) needs { std.sys.Net, std.sys.Threads, Native } fails { std.sys.IoError, std.Malformed } {
+priv fn fixture_frame() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec("4e534f424a3030310001000101000000123e4567e89b42d3a456426614174000${FIXTURE_OBJECT}000000000000000100000000000000010000000000000000000000000000000000")?
+}
+
+priv fn fixture_reference() -> nanosync_protocol.ObjectReference {
+    nanosync_protocol.ObjectReference { object_id: FIXTURE_OBJECT, kind: .Chunk, checksum: FIXTURE_OBJECT, ciphertext_length: 97 }
+}
+
+test "curl upload rejects mismatched ciphertext before transfer" {
+    provide { Curl } {
+        let remote = nanosync_http.Remote { base_url: "http://127.0.0.1:1", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
+        assert(try { let _ = nanosync_http.upload_frame(remote, fixture_reference(), fixture_frame()?, "fixture")?; false }
+            catch { nanosync_http.HttpError.Input => true, _ => ? })
+    }
+}
+
+priv fn object_probe(corrupt_header: bool) needs { std.sys.Net, std.sys.Threads, nanosync_http.Native } fails { std.sys.IoError, std.Malformed } {
     let id = FIXTURE_OBJECT
-    let frame = std.enc.hex_decode_vec("4e534f424a3030310001000101000000123e4567e89b42d3a456426614174000${id}000000000000000100000000000000010000000000000000000000000000000000")?
-    let reference = nanosync_protocol.ObjectReference { object_id: FIXTURE_OBJECT, kind: .Chunk, checksum: FIXTURE_OBJECT, ciphertext_length: 97 }
+    let frame = fixture_frame()?
+    let reference = fixture_reference()
     let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }, std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(listener) catch {
         std.sys.IoError { .. } => { std.sys.Net.close(move listener) ?? (); assert(false); return },
@@ -66,8 +90,8 @@ priv fn object_probe(corrupt_header: bool) needs { std.sys.Net, std.sys.Threads,
     }
     match move std.sys.Thread.spawn(move fixture, std.sys.Thread.Options {}, { move work => serve_fixture(move work) }) {
         .Ok(worker) => {
-            let remote = Remote { base_url: "http://127.0.0.1:$port", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
-            let received: Option<Vec<u8>> = try download_frame(remote, reference)
+            let remote = nanosync_http.Remote { base_url: "http://127.0.0.1:$port", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
+            let received: Option<Vec<u8>> = try nanosync_http.download_frame(remote, reference)
             assert(std.sys.Thread.join(move worker))
             if corrupt_header { assert(received.is_none()) }
             else { assert(received == .Some(frame)) }
@@ -81,7 +105,7 @@ priv fn object_probe(corrupt_header: bool) needs { std.sys.Net, std.sys.Threads,
     }
 }
 
-priv fn probe(publish: bool) needs { std.sys.Net, std.sys.Threads, Native } fails { std.sys.IoError } {
+priv fn probe(publish: bool) needs { std.sys.Net, std.sys.Threads, nanosync_http.Native } fails { std.sys.IoError } {
         let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }, std.sys.ListenOptions {})?
         let port = std.sys.Net.local_port(listener) catch {
             std.sys.IoError { .. } => {
@@ -90,7 +114,7 @@ priv fn probe(publish: bool) needs { std.sys.Net, std.sys.Threads, Native } fail
                 return
             },
         }
-        let revision = fixture_revision().replace("\"parents\":[]", "\"parents\":[\"$FIXTURE_VAULT\"]")
+        let revision = proposed_revision()
         let payload = if publish { "{\"protocolVersion\":1,\"vaultId\":\"$FIXTURE_VAULT\",\"expectedRevisionId\":null,\"proposedRevision\":$revision,\"idempotencyKey\":\"fixture\"}" } else { "" }
         let expected = if publish { "POST /v1/head/advance HTTP/1.1\r\n" } else { "GET /v1/head HTTP/1.1\r\n" }
         let reply = if publish { "{\"status\":\"accepted\",\"revisionId\":\"$FIXTURE_REVISION\",\"sequence\":18}" }
@@ -98,14 +122,14 @@ priv fn probe(publish: bool) needs { std.sys.Net, std.sys.Threads, Native } fail
         let fixture = Fixture { listener: move listener, request: move expected, payload: payload.clone(), reply: std.bytes.of_str(reply) }
         match move std.sys.Thread.spawn(move fixture, std.sys.Thread.Options {}, { move work => serve_fixture(move work) }) {
             .Ok(worker) => {
-                let remote = Remote { base_url: "http://127.0.0.1:$port", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
+                let remote = nanosync_http.Remote { base_url: "http://127.0.0.1:$port", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
                 let valid = if publish {
-                    let attempt: Option<nanosync_protocol.AdvanceResult> = try advance_head(remote, payload)
+                    let attempt: Option<nanosync_protocol.AdvanceResult> = try nanosync_http.advance_head(remote, payload)
                     if attempt is .Some(result) && result is .Accepted { revision_id, sequence, .. } {
                         revision_id == FIXTURE_REVISION && sequence == 18
                     } else { false }
                 } else {
-                    let attempt: Option<nanosync_protocol.Head> = try get_head(remote)
+                    let attempt: Option<nanosync_protocol.Head> = try nanosync_http.get_head(remote)
                     if attempt is .Some(head) { head.sequence == 17 && head.revision_id == .Some(FIXTURE_VAULT) } else { false }
                 }
                 assert(std.sys.Thread.join(move worker))

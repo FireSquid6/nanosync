@@ -30,7 +30,7 @@ pub fn upload_frame(remote: Remote, reference: nanosync_protocol.ObjectReference
     let kind = object_kind_name(reference.kind)
     let id = reference.object_id
     let url = remote_url(remote, "/v1/objects/$kind/$id")?
-    let options = ObjectTransfer { checksum: reference.checksum.clone(), idempotency: "Idempotency-Key: $key" }
+    let options = ObjectTransfer { checksum: reference.checksum.clone(), idempotency: key.clone() }
     let reply = transfer(url, remote.token, remote.vault_id, 2048, 30_000, frame, options)?
     decode_upload(reply) catch { std.json.Bad { .. } => fail .UnexpectedResponse, _ => ? }
 }

@@ -1,0 +1,70 @@
+namespace nanosync_http_curl
+
+@repr(C)
+@derive(Copy)
+priv struct NativeResponse {
+    pub written: u64 = 0
+    pub status: i32 = 0
+    pub json: i32 = 0
+}
+
+priv shareable extern service CurlAbi {
+    fn cancel_fd(fd: i32) = "nanosync_http_cancel_fd"
+    fn peer_fd(fd: i32) = "nanosync_http_peer_fd"
+    fn valid_base(url: std.ffi.CStr) -> i32 = "nanosync_http_valid_base"
+    fn canonical_base(url: std.ffi.CStr, mut output: [u8]) -> i32 = "nanosync_http_canonical_base"
+    fn request(url: std.ffi.CStr, authorization: std.ffi.CStr, vault: std.ffi.CStr, timeout_ms: u32,
+        payload: [u8], kind: std.ffi.CStr, checksum: std.ffi.CStr, expected_size: u64, idempotency: std.ffi.CStr,
+        mut out: [u8], mut response: NativeResponse) -> i32 = "nanosync_http_request"
+}
+
+pub bundle Curl = { CurlAbi, Live }
+
+priv layer Live: nanosync_http.Native needs { CurlAbi } {
+    fn cancel_fd(fd: i32) { CurlAbi.cancel_fd(fd) }
+    fn peer_fd(fd: i32) { CurlAbi.peer_fd(fd) }
+    fn valid_base(url: nanosync_http.Endpoint) -> bool {
+        provide { std.mem.Arena } {
+            let address = std.ffi.CStr.from_str(url.address()) catch { std.Malformed { .. } => return false }
+            CurlAbi.valid_base(address) == 1
+        }
+    }
+    fn canonical_base(url: nanosync_http.Endpoint) -> str fails { nanosync_http.HttpError, std.Malformed } {
+        let output: Vec<u8> = Vec.filled(8192, 0)
+        let size = provide { std.mem.Arena } {
+            CurlAbi.canonical_base(std.ffi.CStr.from_str(url.address())?, mut output.items.slice_mut(0, 8192))
+        }
+        if size <= 0 || size.to_u64() > 8192 { fail .Input }
+        std.text.from_utf8_slice(output[0..size.to_u64()])?
+    }
+    fn request(input: nanosync_http.Request, payload: [u8]) -> nanosync_http.Response
+        fails { nanosync_http.HttpError, std.Malformed } {
+        let token = input.token()
+        let vault = input.vault()
+        let key = input.idempotency_key()
+        let authorization = if token.is_empty() { "" } else { "Authorization: Bearer $token" }
+        let vault_header = if vault.is_empty() { "" } else { "X-Nanosync-Vault-Id: $vault" }
+        let idempotency = if key.is_empty() { "" } else { "Idempotency-Key: $key" }
+        let limit = input.response_limit()
+        let metadata = NativeResponse {}
+        let body: Vec<u8> = Vec.filled(limit, 0)
+        let code = provide { std.mem.Arena } {
+            let c_url = std.ffi.CStr.from_str(input.url())?
+            let c_auth = std.ffi.CStr.from_str(authorization)?
+            let c_vault = std.ffi.CStr.from_str(vault_header)?
+            let kind = std.ffi.CStr.from_str(input.object_kind())?
+            let checksum = std.ffi.CStr.from_str(input.checksum())?
+            let c_key = std.ffi.CStr.from_str(idempotency)?
+            let buffer = body.items.slice_mut(0, limit)
+            CurlAbi.request(c_url, c_auth, c_vault, input.timeout_ms(), payload, kind, checksum,
+                input.expected_size(), c_key, mut buffer, mut metadata)
+        }
+        if code == -2 { fail .Input }
+        if code == -3 { fail .Limit }
+        if code == -4 { fail .UnexpectedResponse }
+        if code != 0 { fail .Transport { code } }
+        if metadata.written > limit { fail .UnexpectedResponse }
+        body.truncate(metadata.written)
+        nanosync_http.Response { status: metadata.status, json: metadata.json == 1, bytes: move body }
+    }
+}

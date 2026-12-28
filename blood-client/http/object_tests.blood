@@ -1,20 +1,10 @@
 namespace nanosync_http
 
-test "upload validates successful statuses and rejects mismatched ciphertext before transfer" {
+test "upload validates successful statuses" {
     let stored = std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"stored\"}")
     let duplicate = std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"alreadyPresent\"}")
     assert(decode_upload(Response { status: 201, json: true, bytes: move stored })? == .Stored)
     assert(decode_upload(Response { status: 200, json: true, bytes: duplicate.clone() })? == .AlreadyPresent)
     let invalid: Option<UploadResult> = try decode_upload(Response { status: 201, json: true, bytes: move duplicate })
     assert(invalid.is_none())
-    provide { Native } {
-        let frame = std.enc.hex_decode_vec("4e534f424a3030310001000101000000123e4567e89b42d3a456426614174000${FIXTURE_OBJECT}000000000000000100000000000000010000000000000000000000000000000000")?
-        let reference = nanosync_protocol.ObjectReference { object_id: FIXTURE_OBJECT, kind: .Chunk, checksum: FIXTURE_OBJECT, ciphertext_length: 97 }
-        let remote = Remote { base_url: "http://127.0.0.1:1", token: FIXTURE_TOKEN, vault_id: FIXTURE_VAULT }
-        let rejected = upload_frame(remote, reference, frame, "fixture") catch {
-            HttpError.Input => return,
-            _ => ?,
-        }
-        assert(rejected != .Stored && rejected != .AlreadyPresent)
-    }
 }
