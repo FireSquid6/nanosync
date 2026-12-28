@@ -41,10 +41,11 @@ callbacks. A masked control would **not** make a snapshot or preferences safe fo
 secrets; future integration must retain native secret ownership.
 
 The unmodified upstream example hosts only load `demo`, not this bridge.
-Use the [Nanosync iOS preview build](ios/README.md) to launch the actual bridge
-in an Apple Silicon simulator; see [iOS evidence](ios-evidence.md). Running
-upstream `scripts/android run sync` or `scripts/ios run sync` is not a Nanosync
-preview check. Android launch and mobile sync adapters are still outstanding.
+Use the [iOS preview](ios/README.md) or [Android preview](android/README.md)
+to launch the actual bridge from an Apple Silicon Mac; see
+[iOS simulator evidence](ios-evidence.md) and [Android emulator evidence](android-evidence.md).
+Running upstream `scripts/android run sync` or `scripts/ios run sync` is not a
+Nanosync preview check. Mobile sync and physical-device verification remain open.
 
 ## Deterministic host checks
 

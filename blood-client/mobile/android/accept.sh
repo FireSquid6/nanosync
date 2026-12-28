@@ -1,0 +1,132 @@
+#!/bin/bash
+set -euo pipefail
+source "$(dirname -- "$0")/tools.sh"
+
+app_id=org.nanosync.blood.preview.android
+apk=${1:?Pass the build.sh APK path}
+test_apk="$(dirname -- "$apk")/../androidTest/debug/BloodMobile-debug-androidTest.apk"
+[[ -f "$apk" && -f "$test_apk" ]] || { echo 'Build both APKs with build.sh first' >&2; exit 1; }
+port=${2:-5580}
+server_port=${3:-15059}
+[[ $port =~ ^55[0-9][02468]$ && $port -ge 5554 && $port -le 5584 &&
+    $server_port =~ ^[1-9][0-9]{4}$ && $server_port -ge 10000 && $server_port -le 65535 ]] || {
+    echo 'Use a free even console port in 5554..5584 and a free adb server port in 10000..65535' >&2
+    exit 1
+}
+for bind_port in "$port" "$((port + 1))" "$server_port"; do
+    if lsof -nP -iTCP:"$bind_port" -sTCP:LISTEN; then
+        echo "Port already in use: $bind_port" >&2
+        exit 1
+    fi
+done
+adb_bin="$ANDROID_HOME/platform-tools/adb"
+emulator="$ANDROID_HOME/emulator/emulator"
+avdmanager="$ANDROID_HOME/cmdline-tools/23.0/bin/avdmanager"
+for tool in "$adb_bin" "$emulator" "$avdmanager" "$JAVA_HOME/bin/java" "$(command -v timeout)"; do
+    need "$tool"
+done
+image='system-images;android-37.0;google_apis;arm64-v8a'
+[[ -f "$ANDROID_HOME/system-images/android-37.0/google_apis/arm64-v8a/system.img" ]]
+"$build_tools/aapt" dump badging "$apk" | grep -F "package: name='$app_id'"
+"$build_tools/aapt" dump badging "$test_apk" | grep -F "package: name='$app_id.test'"
+
+run=$(mktemp -d "$out/accept.XXXXXXXX")
+echo "Evidence: $run"
+avd="NanosyncPreview_${run##*.}"
+serial="emulator-$port"
+export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
+export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME" ANDROID_PREFS_ROOT="$HOME" ANDROID_SDK_HOME="$HOME"
+export ANDROID_ADB_SERVER_PORT="$server_port" ADB_USB=0 ADB_MDNS=0 ADB_MDNS_AUTO_CONNECT=0
+# The emulator registers directly on our adb port; do not scan for other AVDs.
+export ADB_LOCAL_TRANSPORT_MAX_PORT=5553
+unset ADB_SERVER_SOCKET ADB_VENDOR_KEYS ANDROID_SERIAL
+mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+
+on_avd() { timeout 30 "$adb_bin" -P "$server_port" -s "$serial" "$@"; }
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    {
+        if [[ ${owned:-} == yes ]]; then
+            for app in "$app_id.test" "$app_id"; do
+                if on_avd shell pm path "$app" | grep -q '^package:'; then
+                    printf 'Uninstall %s: ' "$app"
+                    on_avd uninstall "$app" || status=1
+                fi
+            done
+        fi
+        if [[ -n ${emu_pid:-} ]]; then
+            if kill -0 "$emu_pid" 2>/dev/null; then
+                kill "$emu_pid" || status=1
+            fi
+            wait "$emu_pid"
+            echo "Owned emulator PID $emu_pid reaped"
+        fi
+        if [[ -n ${adb_pid:-} ]]; then
+            if kill -0 "$adb_pid" 2>/dev/null; then
+                kill "$adb_pid" || status=1
+            fi
+            wait "$adb_pid"
+            echo "Isolated adb PID $adb_pid reaped"
+        fi
+        if rm -rf -- "$HOME" && [[ ! -e "$HOME" ]]; then
+            printf 'Deleted isolated AVD and adb home: %s\n' "$HOME"
+        else
+            status=1
+        fi
+        for bind_port in "$port" "$((port + 1))" "$server_port"; do
+            if lsof -nP -iTCP:"$bind_port" -sTCP:LISTEN; then status=1; fi
+        done
+        printf 'Exit: %s\n' "$status"
+    } > "$run/cleanup.log" 2>&1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf 'AVD: %s\nSerial: %s\nADB server port: %s\nImage: %s\n' "$avd" "$serial" "$server_port" "$image" > "$run/target.log"
+"$emulator" -version > "$run/emulator-version.log" 2>&1
+printf 'no\n' | "$avdmanager" create avd -n "$avd" -k "$image" > "$run/avd.log" 2>&1
+"$adb_bin" -P "$server_port" nodaemon server > "$run/adb-server.log" 2>&1 &
+adb_pid=$!
+# Avoid client commands until our server owns the port (adb otherwise auto-starts a daemon).
+timeout 15 bash -c 'until lsof -a -p "$1" -iTCP:"$2" -sTCP:LISTEN >/dev/null; do
+    kill -0 "$1" || exit 1; sleep 0.2; done' _ "$adb_pid" "$server_port"
+"$emulator" -avd "$avd" -port "$port" -no-window -no-audio -no-snapshot -no-metrics -gpu swiftshader \
+    > "$run/emulator.log" 2>&1 &
+emu_pid=$!
+
+timeout 180 "$adb_bin" -P "$server_port" -s "$serial" wait-for-device
+console_name=$(on_avd emu avd name | tr -d '\r')
+printf 'Console: %s\n' "$console_name" >> "$run/target.log"
+[[ $console_name == "$avd"$'\nOK' ]]
+owned=yes
+# Wait for the guest's boot event; the outer timeout is only for stuck infrastructure.
+timeout 180 "$adb_bin" -P "$server_port" -s "$serial" shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+on_avd shell getprop ro.product.cpu.abi | tee "$run/device-abi.log" | grep -Fx arm64-v8a
+on_avd shell getprop ro.build.version.sdk >> "$run/device-abi.log"
+on_avd shell input keyevent KEYCODE_WAKEUP
+on_avd shell wm dismiss-keyguard
+on_avd install "$apk" | tee "$run/install.log"
+on_avd install -t "$test_apk" | tee -a "$run/install.log"
+on_avd shell am instrument -w -r "$app_id.test/dev.blood.mobile.PreviewCheck" | tee "$run/check.log"
+grep -F 'Nanosync JNI preview checks passed' "$run/check.log"
+grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"
+on_avd shell am start -W -n "$app_id/dev.blood.mobile.PreviewActivity" | tee "$run/launch.log"
+grep -Fx 'Status: ok' "$run/launch.log"
+on_avd shell uiautomator dump /data/local/tmp/nanosync-preview.xml > "$run/ui-dump.log"
+on_avd exec-out cat /data/local/tmp/nanosync-preview.xml > "$run/overview.xml"
+for label in 'Nanosync mobile platform preview' 'Android platform gaps' 'iOS platform gaps'; do
+    grep -qF "text=\"$label\"" "$run/overview.xml"
+done
+on_avd exec-out screencap -p > "$run/overview.png"
+[[ $(file -b "$run/overview.png") == 'PNG image data,'* ]]
+on_avd logcat -d -s NanosyncPreviewJNI NanosyncPreview AndroidRuntime > "$run/native.log"
+grep -F 'Blood dispatch returned a packet' "$run/native.log"
+grep -F 'Nanosync read-only frame accepted' "$run/native.log"
+if grep -E 'Blood dispatch trapped|Nanosync preview rejected|could not load JNI|FATAL EXCEPTION' "$run/native.log"; then
+    exit 1
+fi
