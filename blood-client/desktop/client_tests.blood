@@ -51,7 +51,7 @@ test "actions require a current selected binding and matching daemon status" {
     assert valid_action(s, .Pause { root: "/folder" })
     assert !valid_action(s, .Resume { root: "/folder" })
     s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: true }] })
-    assert !valid_action(s, .Sync { root: "/folder" })
+    assert valid_action(s, .Sync { root: "/folder" })
     s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: false }] })
     s.busy = true
     assert !valid_action(s, .Sync { root: "/folder" })

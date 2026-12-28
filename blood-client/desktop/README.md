@@ -3,14 +3,15 @@
 Opt-in Linux native `pkg/ui` client, not a production/default replacement for
 `apps/desktop`. Setup uses the real Blood CLI and its existing daemon contracts;
 there is no Bun/Electrobun/legacy client runtime. Synchronization and state storage
-remain daemon-owned. Dashboard/sync-specific parity is a separate task.
+remain daemon-owned. Dashboard/sync/lifecycle evidence and remaining parity gaps
+are recorded separately; this is not a cutover certification.
 
 ## Build and run
 
 Requires Blood **0.0.23** and its matching std-store. This is now a member of
 `blood-client/workspace.blood`; the **parent** `package.lock` pins the upstream UI
 and client dependencies. The local Nix shell supplies native headers/libraries,
-wgpu-native **29.0.1.1**, Zenity, xdg-utils and systemctl. It changes no global
+wgpu-native **29.0.1.1**, Zenity, xdg-utils, GLib's `gio` launcher and systemctl. It changes no global
 packages, production services or release defaults.
 
 ```sh
@@ -37,8 +38,9 @@ Invalid configuration displays an error without launching commands.
 Trust the configured CLI and native runtime helpers: they run as your user.
 Opening/closing the app never starts/stops a daemon. Start the same CLI's
 `client daemon --client-dir DIRECTORY` separately, or explicitly consent to Quick
-Setup. Native helper programs (`zenity`, `systemctl`, `xdg-open`) use the runtime
-PATH supplied by the desktop environment/development shell.
+Setup. Native helper programs (`zenity`, `systemctl`, `xdg-open`, `gio`) use the
+runtime PATH supplied by the desktop environment/development shell. Open Folder
+also requires a file manager registered for `inode/directory` in that session.
 
 ### Native graphics
 
@@ -96,6 +98,41 @@ invalidates forms/confirmation, rereads all sections after operations (including
 failure), and removes stale actionable data on failure. Retry connection recovers
 from daemon downtime without resetting state.
 
+## Dashboard, sync and lifecycle
+
+- Folders are grouped by registered server, with an explicit missing-registration
+  section rather than dropping orphaned bindings. Summary counts show paused,
+  failed and conflict-bearing points separately. Scheduler labels are Syncing,
+  Needs attention, Paused and Watching; last success is an explicit UTC timestamp
+  (or Not synced yet), never advanced by a dashboard read.
+- Status refreshes every five seconds while idle, including recovery from daemon
+  downtime. It never interrupts a setup form or sync confirmation, overlaps a
+  worker, or discards the last operation notice. Manual Refresh clears forms and
+  notices and retries immediately. Failed sections lose their stale action targets;
+  unavailable information is not presented as an empty successful snapshot.
+- **Sync Now / Queue Sync, Pause and Resume** require explicit confirmation.
+  Cancel issues no command. Sync Now works while paused without enabling automatic
+  sync; an already-running point can queue a full follow-up using the daemon's
+  existing coalescing contract. Pause cancels at safe boundaries, not by rolling
+  back already committed changes. The desktop does not stop the daemon.
+- **Conflicts** use the daemon's persistent `openConflicts` count, not just a
+  per-pass counter or arbitrary error text. A successful explicit pass can report
+  auto-merged files and newly created conflict copies. Review both versions in
+  the folder, preserve the wanted contents, remove resolved copies and sync.
+  There is no automatic winner selection or GUI conflict editor.
+- **Open Folder** validates the selected saved absolute root again at execution,
+  refuses missing paths, files and symbolic links, and uses `gio open` with an
+  argument vector. GLib launches the registered file manager without waiting for
+  its window lifetime (`xdg-open` can wait on the fallback application's process).
+  Nonzero/timeout results are failures; zero means launch requested, not proof
+  that a window rendered. Files and scheduler settings are not changed.
+- **Close / Quit / reopen:** closing the window exits the native runner and lets
+  an in-flight worker finish its bounded CLI operation; it never stops a separate
+  daemon. Reopening rereads the actual daemon, not a persisted GUI snapshot.
+  The existing CLI companion resolver forwards the explicit client directory.
+  Baseline same-directory/display second-launch activation is **not implemented**
+  by this native client; do not treat multiple launches as singleton activation.
+
 ## Secrets and integration boundary
 
 Secrets never enter dashboard fields/state, argv, environment variables, temporary
@@ -122,16 +159,20 @@ are introduced. GUI stdout emits only `NANOSYNC_DESKTOP_READY` and
 ## Verification and limits
 
 See [desktop setup evidence](../desktop-setup-evidence.md) for commands, inspected
-screenshots, real-service behavior and cleanup. The unit tests cover consent,
+screenshots, real-service behavior and cleanup. See [desktop sync evidence](../desktop-sync-evidence.md)
+for the current dashboard/control/lifecycle run, including its failed reverse-sync
+checkpoint. The unit tests cover consent,
 cancellation, one-shot submission, pending/fresh identity selection, force/nonempty
 opt-ins, stale state, secret-safe errors and administration-link eligibility.
 
 Linux x86-64/ADM software Vulkan is the tested target. No successful live systemd
 activation/login persistence, browser rendering, physical GPU, screen-reader,
-macOS/Windows/mobile or installed-release certification is claimed. Polling,
-Open Folder, tray/notifications, single-instance activation, dashboard grouping
-and further sync-specific parity remain separate work. Very long single lines can
-clip. Native dialogs have no artificial user-input deadline; closing the main
+macOS/Windows/mobile or installed-release certification is claimed. Tray,
+notifications and single-instance activation remain unimplemented. The live
+walkthrough verified post-close first-to-second automatic transfer but the reverse
+edit failed at the daemon/CLI too; full bidirectional lifecycle parity is not
+certified. Queue-during-active behavior has deterministic unit/scheduler coverage,
+not a synchronized live GUI proof. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
 window while a dialog is open can leave the process waiting for that dialog.
 The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
 setup runtime or evidence for real-daemon interoperability.

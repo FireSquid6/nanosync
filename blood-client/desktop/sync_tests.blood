@@ -1,0 +1,132 @@
+namespace nanosync_desktop
+
+priv fn sync_state() -> State {
+    State { cfg: config(.Some("/cli"), .Some("/private/client")), selected: "id", report: Report {
+        bindings: .Some(Bindings { bindings: [Binding { connectionId: "id", serverId: "server", vaultId: "vault", root: "/folder" }] })
+        status: .Some(Status { points: [Point { connectionId: "id", paused: true, running: false }] })
+    } }
+}
+
+test "polling refreshes idle status without erasing notices or interrupting consent" {
+    let s = sync_state()
+    let cmds = ui.Cmds.new<Msg>()
+    s.report.notice = "Sync completed"
+    update(mut s, .Poll, mut cmds)
+    assert s.busy && s.polling
+    assert s.request == .Some(Action.Refresh)
+    let _ = std.mem.take(mut s.request)
+    update(mut s, .Poll, mut cmds)
+    assert s.request.is_none()
+    accept(mut s, s.report.clone())
+    assert !s.busy && !s.polling && s.selected == "id"
+    update(mut s, .Prepare { action: .Sync { root: "/folder" } }, mut cmds)
+    update(mut s, .Poll, mut cmds)
+    assert !s.busy && s.pending.is_some()
+    update(mut s, .Cancel, mut cmds)
+    s.form.panel = .Enroll
+    update(mut s, .Poll, mut cmds)
+    assert !s.busy && s.form.panel == .Enroll
+    s.form.panel = .None
+    update(mut s, .Poll, mut cmds)
+    accept(mut s, Report { status_error: "offline" })
+    assert s.selected.is_empty()
+    assert s.report.status.is_none()
+    assert s.report.notice == "Sync completed"
+    update(mut s, .Refresh, mut cmds)
+    accept(mut s, Report {})
+    assert s.report.notice.is_empty()
+    s.cfg.error = "invalid"
+    update(mut s, .Poll, mut cmds)
+    assert !s.busy
+}
+
+test "sync while paused or running is explicit and submitted once" {
+    let s = sync_state()
+    let cmds = ui.Cmds.new<Msg>()
+    for running in [false, true] {
+        s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: true, running }] })
+        update(mut s, .Prepare { action: .Sync { root: "/folder" } }, mut cmds)
+        assert s.request.is_none()
+        update(mut s, .Confirm, mut cmds)
+        assert s.request == .Some(Action.Sync { root: "/folder" })
+        assert s.busy && s.pending.is_none()
+        let _ = std.mem.take(mut s.request)
+        update(mut s, .Confirm, mut cmds)
+        assert s.request.is_none()
+        accept(mut s, s.report.clone())
+        let .Some(status) = s.report.status else { assert false; return }
+        assert status.points[0].paused
+    }
+    update(mut s, .Prepare { action: .Resume { root: "/folder" } }, mut cmds)
+    update(mut s, .Select { id: "other" }, mut cmds)
+    update(mut s, .Confirm, mut cmds)
+    assert s.request.is_none()
+}
+
+test "conflict counts remain separate from scheduler failure and old snapshots decode" {
+    let status = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":false,"openConflicts":2,"error":"password=secret","lastSuccess":1700000000000}]}"#)?
+    let point = status.points[0]
+    assert point.openConflicts == 2
+    assert point_label(point) == "Needs attention"
+    let paused = point.clone()
+    paused.error = .None
+    assert point_label(paused) == "Paused"
+    paused.paused = false
+    assert point_label(paused) == "Watching"
+    let old = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":false,"running":true}]}"#)?
+    assert old.points[0].openConflicts == 0
+    assert point_label(old.points[0]) == "Syncing"
+    assert (try std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":false,"running":false,"openConflicts":-1}]}"#)).is_err()
+    assert success_label(.None) == "Not synced yet"
+    assert success_label(.Some(0)) == "1970-01-01T00:00:00Z"
+    assert success_label(.Some(1_700_000_000_000)) == "2023-11-14T22:13:20Z"
+    assert success_label(.Some(-1)).starts_with("Unknown")
+    assert success_label(.Some(std.i64.MAX)).starts_with("Unknown")
+    assert sync_notice("{}")? == "Sync completed. Paused folders remain paused."
+    assert sync_notice(r#"{"conflictCopies":1,"autoMergedFiles":2,"message":"secret"}"#)?.contains("Conflict copies created: 1")
+    assert !sync_notice(r#"{"message":"secret"}"#)?.contains("secret")
+    assert (try sync_notice(r#"{"conflictCopies":"secret"}"#)).is_err()
+}
+
+test "Open Folder targets only a current binding and uses a checked native argument vector" {
+    let s = sync_state()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .OpenFolder, mut cmds)
+    assert s.setup_request == .Some(SetupAction.OpenFolder { root: "/folder" })
+    assert s.busy
+    let _ = std.mem.take(mut s.setup_request)
+    update(mut s, .OpenFolder, mut cmds)
+    assert s.setup_request.is_none()
+    accept(mut s, Report { status_error: "offline" })
+    update(mut s, .OpenFolder, mut cmds)
+    assert s.setup_request.is_none()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/folder; $(no shell)")?
+        let cmd = folder_command("/folder; $(no shell)")?
+        assert cmd.program == "gio" && cmd.args == ["open", "/folder; $(no shell)"]
+        std.sys.write_text("/file", "unchanged")?
+        for path in ["/file", "/missing", "relative", "/bad\0path"] {
+            let result: Option<std.sys.Command> = try folder_command(path)
+            assert result.is_none()
+        }
+        assert std.sys.Fs.read_text("/file")? == "unchanged"
+    }
+    let out = std.sys.Output { status: .Code { code: 0 }, stdout: "secret", stderr: "secret" }
+    assert folder_notice(out)?.starts_with("File manager launch requested")
+    assert !folder_notice(out)?.contains("secret")
+    let failed = out.clone()
+    failed.status = .Code { code: 1 }
+    assert (try folder_notice(failed)).is_err()
+    failed.status = .Code { code: 0 }
+    failed.timed_out = true
+    assert (try folder_notice(failed)).is_err()
+}
+
+test "Quit affects only the window command sink" {
+    let s = sync_state()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Quit, mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+    assert s.request.is_none() && s.setup_request.is_none()
+    assert !s.busy
+}

@@ -69,7 +69,7 @@
       '';
     in {
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [ cc pkgs.pkg-config pkgs.python3 pkgs.zenity pkgs.xdg-utils pkgs.systemd ];
+        packages = [ cc pkgs.pkg-config pkgs.python3 pkgs.zenity pkgs.xdg-utils pkgs.glib pkgs.systemd ];
         shellHook = ''
           export BLOOD_CC=${cc}/bin/blood-desktop-cc
           export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

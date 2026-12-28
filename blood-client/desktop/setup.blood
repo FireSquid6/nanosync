@@ -13,6 +13,7 @@ pub enum SetupAction {
     Remove { server: str, force: bool }
     Disconnect { root: str, force: bool }
     OpenAdmin { base: str, url: str }
+    OpenFolder { root: str }
 }
 
 @derive(std.Json)
@@ -153,6 +154,16 @@ priv fn install_service(cfg: Config) needs { std.sys.Process, std.sys.Clock, nan
     fail ClientError { message: "Service start requested but valid daemon status was not received. Retry connection; no readiness was assumed." }
 }
 
+pub fn folder_command(root: str) -> std.sys.Command needs { std.sys.Fs } fails { ClientError, std.sys.IoError } {
+    if !absolute(root) || std.sys.Fs.lstat(root)?.kind != .Dir { fail ClientError { message: "Choose an existing absolute folder, not a file or symbolic link. Refresh if it moved." } }
+    native_command("gio", ["open", root.clone()], 10_000_000_000)
+}
+
+pub fn folder_notice(out: std.sys.Output) -> str fails { ClientError } {
+    if out.timed_out || !(out.status is .Code { code: 0 }) { fail ClientError { message: "Could not open the folder. Check that a file manager is installed; files and sync settings are unchanged." } }
+    "File manager launch requested. Files and sync settings are unchanged."
+}
+
 pub fn perform_setup(cfg: Config, action: SetupAction) -> Report
     needs { std.sys.Process, std.sys.Clock, nanosync_cli.Rpc, nanosync_http.Native, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let outcome = SetupOutcome {}
@@ -205,6 +216,9 @@ pub fn perform_setup(cfg: Config, action: SetupAction) -> Report
                 let _ = setup_rpc(cfg, "points.disconnect", "{\"path\":${std.json.encode(root)},\"force\":$force}")?
                 notice = "Folder disconnected. Local files and remote data remain."
                 outcome.close = true
+            }
+            .OpenFolder { root } => {
+                notice = folder_notice(native_run(folder_command(root)?)?)?
             }
             .OpenAdmin { base, url } => {
                 if !eligible_admin(base, url) { fail ClientError { message: "Advertised administration link is not an eligible HTTP(S) /admin URL. Use the server CLI instead." } }

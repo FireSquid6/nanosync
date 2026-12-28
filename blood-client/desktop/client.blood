@@ -84,6 +84,7 @@ pub struct Point {
     connectionId: str, paused: bool, running: bool
     error: Option<str> = .None
     lastSuccess: Option<i64> = .None
+    openConflicts: u64 = 0
 }
 @derive(std.Json)
 pub struct Status { points: Vec<Point> }
@@ -162,9 +163,9 @@ pub fn perform(work: Work) -> Report needs { std.sys.Process, nanosync_http.Nati
     let report = Report {}
     if !(work.action is .Refresh) {
         try {
-            execute(command(work.cfg, work.action))?
+            let result = execute(command(work.cfg, work.action))?
             report.notice = match work.action {
-                .Sync { .. } => "Sync completed. Paused folders remain paused."
+                .Sync { .. } => sync_notice(result)?
                 .Pause { .. } => "Automatic sync paused. Manual sync is still available."
                 .Resume { .. } => "Automatic sync resumed."
                 .Refresh => ""
@@ -192,4 +193,23 @@ pub fn point_status(status: Status, id: str) -> Option<Point> {
 pub fn point_label(point: Point) -> str {
     if point.running { "Syncing" } else if point.error.is_some() { "Needs attention" }
     else if point.paused { "Paused" } else { "Watching" }
+}
+
+@derive(std.Json, Copy)
+priv struct SyncSummary { conflictCopies: u64 = 0, autoMergedFiles: u64 = 0 }
+
+pub fn sync_notice(data: str) -> str fails { ClientError } {
+    let result = std.json.decode<SyncSummary>(data) catch {
+        std.json.Bad { .. } => fail ClientError { message: "Unsupported sync result. Refresh before retrying; the pass may have completed." }
+    }
+    let text = "Sync completed. Paused folders remain paused."
+    if result.autoMergedFiles > 0 { text.push(" Auto-merged files: ${result.autoMergedFiles}.") }
+    if result.conflictCopies > 0 { text.push(" Conflict copies created: ${result.conflictCopies}. Review both versions in the folder; no winner was chosen here.") }
+    text
+}
+
+pub fn success_label(time: Option<i64>) -> str {
+    let .Some(ms) = time else { return "Not synced yet" }
+    if ms < 0 || ms > 9_223_372_036_854 { return "Unknown time; refresh status" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
 }

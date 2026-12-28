@@ -2,7 +2,7 @@ namespace nanosync_desktop
 
 @derive(Eq)
 pub enum Msg {
-    Tick, Refresh, Select { id: str }, Prepare { action: Action }, Confirm, Cancel, Quit
+    Tick, Poll, Refresh, OpenFolder, Select { id: str }, Prepare { action: Action }, Confirm, Cancel, Quit
     Begin { panel: Panel, target: str }, SubmitSetup, PickFolder, Nonempty, Force
     Url { value: str }, Alias { value: str }, Name { value: str }, Root { value: str }, Vault { id: str }
     CheckEnrollment { id: str }, OpenAdmin { id: str }
@@ -15,6 +15,7 @@ pub struct State {
     pending: Option<Action> = .None
     request: Option<Action> = .None
     busy: bool = false
+    polling: bool = false
     form: SetupForm = SetupForm {}
     setup_request: Option<SetupAction> = .None
 }
@@ -40,7 +41,7 @@ pub fn valid_action(s: State, action: Action) -> bool {
     let .Some(point) = point_status(status, binding.connectionId) else { return false }
     match action {
         .Refresh => false
-        .Sync { root } => root == binding.root && !point.running
+        .Sync { root } => root == binding.root
         .Pause { root } => root == binding.root && !point.paused
         .Resume { root } => root == binding.root && point.paused
     }
@@ -49,6 +50,18 @@ pub fn valid_action(s: State, action: Action) -> bool {
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => {}
+        .Poll => {
+            if !s.busy && s.cfg.error.is_empty() && s.form.panel == .None && s.pending.is_none() {
+                s.request = .Some(.Refresh)
+                s.polling = true
+                s.busy = true
+            }
+        }
+        .OpenFolder => {
+            if ready(s) && selected_binding(s) is .Some(binding) && absolute(binding.root) {
+                queue_setup(mut s, .OpenFolder { root: binding.root.clone() })
+            }
+        }
         .Quit => cmds.quit()
         .Cancel => {
             if !s.busy {
@@ -121,8 +134,11 @@ pub fn accept(mut s: State, move report: Report) {
         }
         if outcome.picked is .Some(path) { s.form.root = path.clone() }
     }
+    if s.polling && report.notice.is_empty() { report.notice = s.report.notice.clone() }
+    if !report.status_error.is_empty() || !report.bindings_error.is_empty() { s.pending = .None }
     s.report = report
     s.busy = false
+    s.polling = false
     if selected_binding(s).is_none() { s.selected = "" }
 }
 
@@ -134,6 +150,23 @@ priv fn heading(mut v: ui.View<Msg>, key: str, text: str) {
 priv fn warning(mut v: ui.View<Msg>, key: str, text: str) {
     let style = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xfbbf24, 1.0)) })
     v.text(key, text, style)
+}
+
+pub fn draw_binding(s: State, binding: Binding, mut v: ui.View<Msg>) {
+    v.col(binding.connectionId, ui.Box { gap: 6.0 }) { mut v =>
+        v.button("select", "${if s.selected == binding.connectionId { "> " } else { "" }}${binding.root}", .Select { id: binding.connectionId.clone() })
+        v.label("Vault: ${binding.vaultId}")
+        if s.report.status is .Some(status) {
+            if point_status(status, binding.connectionId) is .Some(point) {
+                v.label("${point_label(point)} / Last success (UTC): ${success_label(point.lastSuccess)}")
+                if point.error.is_some() { warning(mut v, "sync-error", "Sync failed. Check server availability, vault existence and folder permissions; use Sync Now to retry.") }
+                if point.openConflicts > 0 {
+                    warning(mut v, "conflicts", "Open conflicts: ${point.openConflicts}. Review both versions with Open Folder.")
+                    v.label("Keep the wanted contents, then remove resolved conflict copies and sync. No automatic winner is chosen here.")
+                }
+            } else { warning(mut v, "unknown", "No daemon status for this folder. Refresh before acting.") }
+        }
+    }
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -158,11 +191,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.report.status is .Some(status) {
             let paused: u64 = 0
             let errors: u64 = 0
+            let conflicts: u64 = 0
             for point in status.points {
                 if point.paused { paused += 1 }
                 if point.error.is_some() { errors += 1 }
+                if point.openConflicts > 0 { conflicts += 1 }
             }
-            v.label("${status.points.len()} sync points / $paused paused / $errors need attention")
+            v.label("${if s.report.connections is .Some(data) { data.connections.len() } else { 0 }} servers / ${status.points.len()} sync points / $paused paused / $errors failed / $conflicts with conflicts")
         }
         if s.form.panel != .None { draw_setup(s, mut v) }
         else {
@@ -183,16 +218,29 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 if !s.report.status_error.is_empty() { warning(mut v, "status-error", s.report.status_error) }
                 if s.report.bindings is .Some(data) {
                     if data.bindings.is_empty() { v.label("No folders linked. Choose Link folder on a registered server.") }
-                    for binding in data.bindings {
-                        v.col(binding.connectionId, ui.Box { gap: 6.0 }) { mut v =>
-                            v.button("select", "${if s.selected == binding.connectionId { "> " } else { "" }}${binding.root}", .Select { id: binding.connectionId.clone() })
-                            v.label("Server: ${binding.serverAlias ?? binding.serverId} / Vault: ${binding.vaultId}")
-                            if s.report.status is .Some(status) {
-                                if point_status(status, binding.connectionId) is .Some(point) {
-                                    v.label("${point_label(point)} / Last success: ${if point.lastSuccess is .Some(time) { "$time ms since Unix epoch" } else { "Never" }}")
-                                    if point.error.is_some() { warning(mut v, "sync-error", "Sync failed. Check server availability and folder permissions with the CLI.") }
-                                } else { warning(mut v, "unknown", "No daemon status for this folder. Refresh before acting.") }
+                    if s.report.connections is .Some(servers) {
+                        for server in servers.connections {
+                            v.col(server.serverId, ui.Box { gap: 8.0 }) { mut v =>
+                                v.label("Server: ${server.alias}")
+                                let linked = false
+                                for binding in data.bindings {
+                                    if binding.serverId == server.serverId {
+                                        draw_binding(s, binding, mut v)
+                                        linked = true
+                                    }
+                                }
+                                if !linked { v.label("No folders linked on this server.") }
                             }
+                        }
+                    }
+                    for binding in data.bindings {
+                        let registered = false
+                        if s.report.connections is .Some(servers) {
+                            for server in servers.connections { if server.serverId == binding.serverId { registered = true } }
+                        }
+                        if !registered {
+                            warning(mut v, "missing-${binding.connectionId}", "Server registration unavailable. Refresh or restore it with the CLI; files remain.")
+                            draw_binding(s, binding, mut v)
                         }
                     }
                 } else if !s.busy { v.label("Folder information is unavailable. Start the daemon and Refresh.") }
@@ -202,7 +250,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         if point_status(status, binding.connectionId) is .Some(point) && absolute(binding.root) {
                             v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
                                 v.button("disconnect", "Disconnect...", .Begin { panel: .Disconnect, target: binding.connectionId.clone() })
-                                if !point.running { v.button("sync", "Sync Now...", .Prepare { action: .Sync { root: binding.root.clone() } }) }
+                                v.button("open", "Open Folder", .OpenFolder)
+                                v.button("sync", if point.running { "Queue Sync..." } else { "Sync Now..." }, .Prepare { action: .Sync { root: binding.root.clone() } })
                                 if point.paused { v.button("resume", "Resume...", .Prepare { action: .Resume { root: binding.root.clone() } }) }
                                 else { v.button("pause", "Pause...", .Prepare { action: .Pause { root: binding.root.clone() } }) }
                             }
@@ -213,7 +262,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     v.col("confirm", ui.Box { gap: 8.0 }) { mut v =>
                         warning(mut v, "prompt", match action {
                             .Sync { .. } => "Sync this folder now? Local and remote changes participate, including deletions. Keep independent backups."
-                            .Pause { .. } => "Pause automatic sync? An already running pass may finish. Manual sync remains available."
+                            .Pause { .. } => "Pause automatic sync? Active work is cancelled at safe boundaries; already committed changes remain. Manual sync stays available."
                             .Resume { .. } => "Resume automatic sync? Local and remote changes will participate, including deletions."
                             .Refresh => ""
                         })
@@ -263,7 +312,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 heading(mut v, "heading", "Daemon & recovery")
                 v.label("Run client daemon with the same executable and --client-dir (when configured).")
                 v.label("Setup requires an explicit absolute client directory. Secrets use hidden native dialogs, never dashboard fields.")
-                v.label("Refresh is manual. Closing this window does not stop a separately running daemon.")
+                v.label("Status refreshes every 5 seconds except during actions or confirmation. Refresh manually to retry now.")
+                v.label("Closing or quitting only closes this app. The separately running daemon and enabled folders keep syncing.")
             }
         }
         }
@@ -273,6 +323,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn shell(_s: State, mut sh: ui.app.Shell<u8, Msg>) {
     sh.window(0, "nanosync - experimental Blood desktop", 1080.0, 760.0)
     sh.every("worker", std.time.millis(50), .Tick)
+    sh.every("status", std.time.seconds(5), .Poll)
 }
 
 pub fn main() -> u8 {
