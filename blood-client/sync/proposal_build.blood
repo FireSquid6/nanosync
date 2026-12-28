@@ -7,7 +7,7 @@ pub struct BuiltProposal {
 
 // Freeze the returned bytes before the first head advance; rebuilding changes the encrypted manifest.
 pub fn build_proposal(manifest: Manifest, chunks: Vec<nanosync_protocol.ObjectReference>, master: [u8],
-    expected: str, created_at: str, limits: nanosync_http.Capabilities) -> BuiltProposal
+    expected: str, created_at: str, limits: nanosync_protocol.Capabilities) -> BuiltProposal
     needs { NativeCrypto, UnicodeNames, std.sys.Random }
     fails { ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed, std.os.Errno,
         nanosync_protocol.RevisionError } {

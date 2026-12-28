@@ -24,7 +24,7 @@ test "journaled move resumes after rename without advancing the applied head" {
             defer db.close() ?? ()
             let cache = open_cache(db, db_path)?
             let key: [u8; 32] = [0; 32]
-            let limits = nanosync_http.Capabilities {
+            let limits = nanosync_protocol.Capabilities {
                 object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
                 references: 100, parents: 2, presence_batch: 100, page_size: 100,
                 metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,

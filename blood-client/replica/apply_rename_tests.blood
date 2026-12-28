@@ -27,7 +27,7 @@ test "file and empty directory moves preserve their inodes across whole-tree rec
             let db = open_replica(state, VAULT, DEVICE)?
             defer db.close() ?? ()
             let cache = open_cache(db, state)?
-            let limits = nanosync_http.Capabilities {
+            let limits = nanosync_protocol.Capabilities {
                 object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
                 references: 100, parents: 2, presence_batch: 100, page_size: 100,
                 metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64, web_admin_enabled: false,

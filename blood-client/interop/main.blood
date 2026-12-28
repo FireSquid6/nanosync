@@ -202,7 +202,7 @@ priv fn exercise(fixture: Fixture) -> Report
 }
 
 priv fn exercise_stale(remote: nanosync_http.Remote, fixture: Fixture, genesis: nanosync_sync.Manifest,
-    base: nanosync_protocol.Head, master: [u8], caps: nanosync_http.Capabilities, winner: str) -> bool
+    base: nanosync_protocol.Head, master: [u8], caps: nanosync_protocol.Capabilities, winner: str) -> bool
     needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random }
     fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,

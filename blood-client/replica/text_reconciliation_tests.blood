@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 priv fn cached_text_revision(db: nanosync_sqlite.Database, cache: Cache, id: str, parent: str, text: str,
-    master: [u8], limits: nanosync_http.Capabilities, directories: Vec<nanosync_sync.Entry> = []) -> nanosync_sync.RemoteManifest
+    master: [u8], limits: nanosync_protocol.Capabilities, directories: Vec<nanosync_sync.Entry> = []) -> nanosync_sync.RemoteManifest
     needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.sys.Fs, std.os.Libc, std.sys.Random }
     fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed,
@@ -36,7 +36,7 @@ test "reconciliation merges authenticated cached text and returns the encrypted 
         defer db.close() ?? ()
         let cache = open_cache(db, scratch.path())?
         let master: [u8; 32] = [0; 32]
-        let limits = nanosync_http.Capabilities {
+        let limits = nanosync_protocol.Capabilities {
             object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
             references: 100, parents: 2, presence_batch: 100, page_size: 100,
             metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,

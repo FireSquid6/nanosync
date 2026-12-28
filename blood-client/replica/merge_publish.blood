@@ -2,7 +2,7 @@ namespace nanosync_replica
 
 // Caller holds the replica lock and has checked that the local tree still matches the preserved branch.
 pub fn publish_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
-    inputs: ReconciliationInputs, merged: ReconciliationMerge, master: [u8], caps: nanosync_http.Capabilities,
+    inputs: ReconciliationInputs, merged: ReconciliationMerge, master: [u8], caps: nanosync_protocol.Capabilities,
     created_at: str, mut counts: SyncCounts) -> nanosync_protocol.AdvanceResult
     needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
         nanosync_sync.UnicodeNames, std.sys.Random }

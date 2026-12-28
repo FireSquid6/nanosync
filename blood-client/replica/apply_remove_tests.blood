@@ -51,7 +51,7 @@ priv fn check_quarantine(directory: bool)
         let manifest = nanosync_sync.Manifest {
             vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE, entries: move entries,
         }
-        let limits = nanosync_http.Capabilities {
+        let limits = nanosync_protocol.Capabilities {
             object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
             references: 100, parents: 2, presence_batch: 100, page_size: 100,
             metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,

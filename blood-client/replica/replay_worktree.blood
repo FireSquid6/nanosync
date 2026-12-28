@@ -2,7 +2,7 @@ namespace nanosync_replica
 
 // The caller holds the replica lock. Never replay an advance after detecting a changed worktree.
 pub fn replay_worktree_proposal(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
-    master: [u8], caps: nanosync_http.Capabilities, root: str, ignore: nanosync_sync.IgnoreMatcher,
+    master: [u8], caps: nanosync_protocol.Capabilities, root: str, ignore: nanosync_sync.IgnoreMatcher,
     evicted: Set<str>) -> Option<nanosync_protocol.AdvanceResult>
     needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
         nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random }

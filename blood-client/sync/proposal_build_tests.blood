@@ -4,7 +4,7 @@ test "proposal construction rejects a wrong parent, missing chunks and oversized
     provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
         let manifest = fixture([root(), file(SECOND, "fixture", 4, 4)])
         manifest.parents = [ABSENT]
-        let limits = nanosync_http.Capabilities {
+        let limits = nanosync_protocol.Capabilities {
             object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
             references: 100, parents: 2, presence_batch: 100, page_size: 100,
             metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
