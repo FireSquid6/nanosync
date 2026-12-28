@@ -27,6 +27,10 @@ priv fn valid_display(display: str) -> bool needs { NativeCrypto } {
     decoded.is_some()
 }
 
+priv layer FixtureNonce(nonce: [u8; 12]): nanosync_protocol.RecoveryNonce {
+    fn next() -> [u8; 12] { nonce }
+}
+
 test "recovery wrap opens existing TypeScript records only with the right vault and key" {
     provide { NativeCrypto, std.sys.Random.Live } {
         let secret = test_secret()
@@ -34,6 +38,10 @@ test "recovery wrap opens existing TypeScript records only with the right vault 
         for index in 0..32 { master[index] = index.to_u8() }
         let legacy = nanosync_protocol.parse_recovery_wrap(LEGACY_WRAP)?
         assert(unwrap_master_key(legacy, secret, TEST_VAULT)?.view_of() == master)
+        provide { RecoveryOpenSsl, FixtureNonce(legacy.nonce) } {
+            let reproduced = nanosync_protocol.wrap_master_key(master, secret, TEST_VAULT)?
+            assert(reproduced.nonce == legacy.nonce && reproduced.ciphertext == legacy.ciphertext)
+        }
         let fresh = wrap_master_key(master, secret, TEST_VAULT)?
         let wire = nanosync_protocol.encode_recovery_wrap(fresh)
         let parsed = nanosync_protocol.parse_recovery_wrap(wire)?

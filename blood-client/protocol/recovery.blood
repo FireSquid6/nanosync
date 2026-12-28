@@ -1,0 +1,123 @@
+namespace nanosync_protocol
+
+// Providers use SHA-256, HKDF-SHA256 (extract and expand), and AES-256-GCM with a
+// 128-bit appended tag. open reports success only after tag verification.
+pub service RecoveryCrypto {
+    fn sha256(input: [u8], mut digest: [u8; 32]) -> bool
+    fn checksum_equal(left: [u8], right: [u8]) -> bool // Constant-time for equal-length inputs.
+    fn hkdf_sha256(key: [u8], salt: [u8], info: [u8], mut derived: [u8; 32]) -> bool
+    fn seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], master: [u8], mut ciphertext: [u8; 48]) -> bool
+    fn open(key: [u8; 32], nonce: [u8; 12], aad: [u8], ciphertext: [u8; 48], mut master: [u8]) -> bool
+}
+
+@derive(Copy)
+pub struct RecoveryNonceError { pub code: i32 }
+
+// Supply a fresh nonce for each wrap, after validation and derivation.
+pub service RecoveryNonce {
+    fn next() -> [u8; 12] fails { RecoveryNonceError }
+}
+
+@derive(Copy)
+pub enum RecoveryKeyError { Encoding, Checksum, KeySize, DigestFailed }
+
+@derive(Copy)
+pub enum VaultKdfError { InvalidInput, DerivationFailed }
+
+@derive(Copy)
+pub enum RecoveryCipherError { SealFailed, Authentication }
+
+pub fn format_recovery_key(secret: [u8]) -> str needs { RecoveryCrypto } fails { RecoveryKeyError } {
+    let checksum = recovery_checksum(secret)?
+    let symbols = base32_lower(secret)
+    symbols.push(base32_lower(checksum[0..4]))
+    let grouped = std.bytes.Bytes.new()
+    for index in 0..symbols.len() {
+        if index != 0 && index % 5 == 0 { grouped.push_byte('-') }
+        grouped.push_byte(symbols.byte(index))
+    }
+    grouped.to_str() catch { std.Malformed { .. } => fail .Encoding }
+}
+
+pub fn parse_recovery_key(display: str) -> [u8; 32] needs { RecoveryCrypto } fails { RecoveryKeyError, std.Malformed } {
+    if display.len() != 70 { fail .Encoding }
+    let symbols: [u8; 59] = [0; 59]
+    defer std.mem.volatile_zero(mut symbols)
+    let offset: u64 = 0
+    for index in 0..display.len() {
+        let byte = display.byte(index)
+        if index % 6 == 5 {
+            if byte != '-' { fail .Encoding }
+        } else {
+            if !((byte >= 'a' && byte <= 'z') || (byte >= '2' && byte <= '7')) { fail .Encoding }
+            symbols[offset] = std.text.ascii_upper(byte)
+            offset += 1
+        }
+    }
+    let secret: [u8; 32] = [0; 32]
+    errdefer std.mem.volatile_zero(mut secret)
+    let check: [u8; 4] = [0; 4]
+    if std.enc.base32_decode_into(symbols[0..52], .StandardNoPad, mut secret)? != 32 ||
+        std.enc.base32_decode_into(symbols[52..59], .StandardNoPad, mut check)? != 4 { fail .Encoding }
+    let expected = recovery_checksum(secret)?
+    if !RecoveryCrypto.checksum_equal(check, expected[0..4]) { fail .Checksum }
+    secret
+}
+
+pub fn derive_vault_key(master: [u8], vault: str, label: str) -> [u8; 32]
+    needs { RecoveryCrypto } fails { VaultKdfError, std.Malformed } {
+    if master.len() != 32 || !valid_uuid(vault) { fail .InvalidInput }
+    let salt = std.enc.hex_decode_vec(vault.replace("-", ""))?
+    let key: [u8; 32] = [0; 32]
+    errdefer std.mem.volatile_zero(mut key)
+    if !RecoveryCrypto.hkdf_sha256(master, salt, "nanosync/v1/$label", mut key) { fail .DerivationFailed }
+    key
+}
+
+pub fn wrap_master_key(master: [u8], secret: [u8], vault: str) -> RecoveryWrap
+    needs { RecoveryCrypto, RecoveryNonce }
+    fails { RecoveryKeyError, VaultKdfError, RecoveryCipherError, RecoveryNonceError, std.Malformed } {
+    if master.len() != 32 { fail .KeySize }
+    let key = derive_vault_key(secret, vault, RECOVERY_WRAP_LABEL)?
+    defer std.mem.volatile_zero(mut key)
+    let nonce = RecoveryNonce.next()?
+    let ciphertext: [u8; 48] = [0; 48]
+    if !RecoveryCrypto.seal(key, nonce, wrap_aad(vault), master, mut ciphertext) { fail .SealFailed }
+    RecoveryWrap { nonce, ciphertext }
+}
+
+pub fn unwrap_master_key(wrap: RecoveryWrap, secret: [u8], vault: str) -> Vec<u8>
+    needs { RecoveryCrypto } fails { VaultKdfError, RecoveryCipherError, std.Malformed } {
+    let key = derive_vault_key(secret, vault, RECOVERY_WRAP_LABEL)?
+    defer std.mem.volatile_zero(mut key)
+    let master: Vec<u8> = Vec.filled(32, 0)
+    let target = master.items.slice_mut(0, 32)
+    errdefer std.mem.volatile_zero(mut target)
+    if !RecoveryCrypto.open(key, wrap.nonce, wrap_aad(vault), wrap.ciphertext, mut target) { fail .Authentication }
+    master
+}
+
+priv fn base32_lower(bytes: [u8]) -> str {
+    std.text.ascii_lower_str(std.enc.base32_str(bytes, .StandardNoPad))
+}
+
+priv fn recovery_checksum(secret: [u8]) -> [u8; 32] needs { RecoveryCrypto } fails { RecoveryKeyError } {
+    if secret.len() != 32 { fail .KeySize }
+    let input = std.bytes.Bytes.with_capacity(64)
+    defer {
+        let bytes = input.slice_mut(0, input.len())
+        std.mem.volatile_zero(mut bytes)
+    }
+    input.push_str("nanosync/v1/recovery-checksum")
+    input.push_byte(0)
+    input.push_bytes(secret)
+    let digest: [u8; 32] = [0; 32]
+    if !RecoveryCrypto.sha256(input, mut digest) { fail .DigestFailed }
+    digest
+}
+
+priv const RECOVERY_WRAP_LABEL: str = "recovery-wrap-key"
+
+priv fn wrap_aad(vault: str) -> str {
+    "{\"algorithm\":\"A256GCM\",\"label\":\"nanosync/v1/aad/recovery-wrap\",\"vaultId\":\"$vault\",\"version\":1}"
+}

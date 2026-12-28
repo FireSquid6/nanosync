@@ -67,9 +67,13 @@ priv fn check_plaintext(plaintext: [u8]) fails { ObjectCryptoError } {
 }
 
 priv fn derive_key(master: [u8], vault: str, label: str) -> [u8; 32] needs { NativeCrypto } fails { CryptoError, ObjectCryptoError, std.Malformed } {
-    if master.len() != 32 || !nanosync_protocol.valid_uuid(vault) { fail .InvalidInput }
-    let salt = std.enc.hex_decode_vec(vault.replace("-", ""))?
-    hkdf_sha256(master, salt, "nanosync/v1/$label")?
+    provide { RecoveryOpenSsl } {
+        nanosync_protocol.derive_vault_key(master, vault, label) catch {
+            nanosync_protocol.VaultKdfError.InvalidInput => fail ObjectCryptoError.InvalidInput,
+            nanosync_protocol.VaultKdfError.DerivationFailed => fail CryptoError.Failed,
+            _ => ?,
+        }
+    }
 }
 
 priv fn chunk_key(master: [u8], vault: str, identifier: [u8]) -> [u8; 32] needs { NativeCrypto } fails { CryptoError, ObjectCryptoError, std.Malformed } {

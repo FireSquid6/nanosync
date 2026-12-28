@@ -3,78 +3,87 @@ namespace nanosync_sync
 @derive(Copy)
 pub enum RecoveryError { Encoding, Checksum, KeySize }
 
-pub fn format_recovery_key(secret: [u8]) -> str needs { NativeCrypto } fails { CryptoError, RecoveryError } {
-    let checksum = recovery_checksum(secret)?
-    let symbols = base32_lower(secret)
-    symbols.push(base32_lower(checksum[0..4]))
-    let grouped = std.bytes.Bytes.new()
-    for index in 0..symbols.len() {
-        if index != 0 && index % 5 == 0 { grouped.push_byte('-') }
-        grouped.push_byte(symbols.byte(index))
+priv layer RecoveryOpenSsl: nanosync_protocol.RecoveryCrypto needs { NativeCrypto } {
+    fn sha256(input: [u8], mut digest: [u8; 32]) -> bool {
+        NativeCrypto.digest(input, mut digest) == 1
     }
-    grouped.to_str() catch { std.Malformed { .. } => fail .Encoding }
+    fn checksum_equal(left: [u8], right: [u8]) -> bool {
+        left.len() == right.len() && NativeCrypto.compare(left, right, std.ffi.CSize.from_u64(left.len())) == 0
+    }
+    fn hkdf_sha256(key: [u8], salt: [u8], info: [u8], mut derived: [u8; 32]) -> bool {
+        NativeCrypto.hkdf(key, salt, info, mut derived) == 1
+    }
+    fn seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], master: [u8], mut ciphertext: [u8; 48]) -> bool {
+        NativeCrypto.aes_gcm(1, key, nonce, aad, master, mut ciphertext) == 1
+    }
+    fn open(key: [u8; 32], nonce: [u8; 12], aad: [u8], ciphertext: [u8; 48], mut master: [u8]) -> bool {
+        NativeCrypto.aes_gcm(0, key, nonce, aad, ciphertext, mut master) == 1
+    }
+}
+
+priv layer RandomRecoveryNonce: nanosync_protocol.RecoveryNonce needs { std.sys.Random } {
+    fn next() -> [u8; 12] fails { nanosync_protocol.RecoveryNonceError } {
+        let generated = std.sys.Random.bytes(12) catch {
+            std.os.Errno { code } => fail nanosync_protocol.RecoveryNonceError { code },
+        }
+        let nonce: [u8; 12] = [0; 12]
+        for index in 0..12 { nonce[index] = generated[index] }
+        nonce
+    }
+}
+
+pub fn format_recovery_key(secret: [u8]) -> str needs { NativeCrypto } fails { CryptoError, RecoveryError } {
+    provide { RecoveryOpenSsl } {
+        nanosync_protocol.format_recovery_key(secret) catch { error => map_recovery_key_error(error)? }
+    }
 }
 
 pub fn parse_recovery_key(display: str) -> [u8; 32] needs { NativeCrypto } fails { CryptoError, RecoveryError, std.Malformed } {
-    if display.len() != 70 { fail .Encoding }
-    let symbols: [u8; 59] = [0; 59]
-    defer std.mem.volatile_zero(mut symbols)
-    let offset: u64 = 0
-    for index in 0..display.len() {
-        let byte = display.byte(index)
-        if index % 6 == 5 {
-            if byte != '-' { fail .Encoding }
-        } else {
-            if !((byte >= 'a' && byte <= 'z') || (byte >= '2' && byte <= '7')) { fail .Encoding }
-            symbols[offset] = std.text.ascii_upper(byte)
-            offset += 1
+    provide { RecoveryOpenSsl } {
+        nanosync_protocol.parse_recovery_key(display) catch {
+            nanosync_protocol.RecoveryKeyError.Encoding => fail RecoveryError.Encoding,
+            nanosync_protocol.RecoveryKeyError.Checksum => fail RecoveryError.Checksum,
+            nanosync_protocol.RecoveryKeyError.KeySize => fail RecoveryError.KeySize,
+            nanosync_protocol.RecoveryKeyError.DigestFailed => fail CryptoError.Failed,
+            _ => ?,
         }
     }
-    let secret: [u8; 32] = [0; 32]
-    errdefer std.mem.volatile_zero(mut secret)
-    let check: [u8; 4] = [0; 4]
-    if std.enc.base32_decode_into(symbols[0..52], .StandardNoPad, mut secret)? != 32 ||
-        std.enc.base32_decode_into(symbols[52..59], .StandardNoPad, mut check)? != 4 { fail .Encoding }
-    let expected = recovery_checksum(secret)?
-    if NativeCrypto.compare(check, expected, std.ffi.CSize.from_u64(4)) != 0 { fail .Checksum }
-    secret
 }
 
 pub fn wrap_master_key(master: [u8], secret: [u8], vault: str) -> nanosync_protocol.RecoveryWrap
     needs { NativeCrypto, std.sys.Random } fails { CryptoError, RecoveryError, ObjectCryptoError, std.Malformed, std.os.Errno } {
-    if master.len() != 32 { fail .KeySize }
-    let key = derive_key(secret, vault, "recovery-wrap-key")?
-    defer std.mem.volatile_zero(mut key)
-    let generated = std.sys.Random.bytes(12)?
-    let nonce: [u8; 12] = [0; 12]
-    for index in 0..12 { nonce[index] = generated[index] }
-    let sealed = seal_aes256(key, nonce, wrap_aad(vault), master)?
-    let ciphertext: [u8; 48] = [0; 48]
-    for index in 0..48 { ciphertext[index] = sealed[index] }
-    nanosync_protocol.RecoveryWrap { nonce, ciphertext }
+    provide { RecoveryOpenSsl, RandomRecoveryNonce } {
+        nanosync_protocol.wrap_master_key(master, secret, vault) catch {
+            nanosync_protocol.RecoveryKeyError.KeySize => fail RecoveryError.KeySize,
+            nanosync_protocol.RecoveryKeyError.Encoding => fail RecoveryError.Encoding,
+            nanosync_protocol.RecoveryKeyError.Checksum => fail RecoveryError.Checksum,
+            nanosync_protocol.RecoveryKeyError.DigestFailed | nanosync_protocol.VaultKdfError.DerivationFailed |
+                nanosync_protocol.RecoveryCipherError.SealFailed => fail CryptoError.Failed,
+            nanosync_protocol.RecoveryCipherError.Authentication => fail CryptoError.Authentication,
+            nanosync_protocol.VaultKdfError.InvalidInput => fail ObjectCryptoError.InvalidInput,
+            nanosync_protocol.RecoveryNonceError { code } => fail std.os.Errno { code },
+            _ => ?,
+        }
+    }
 }
 
 pub fn unwrap_master_key(wrap: nanosync_protocol.RecoveryWrap, secret: [u8], vault: str) -> Vec<u8>
     needs { NativeCrypto } fails { CryptoError, ObjectCryptoError, std.Malformed } {
-    let key = derive_key(secret, vault, "recovery-wrap-key")?
-    defer std.mem.volatile_zero(mut key)
-    open_aes256(key, wrap.nonce, wrap_aad(vault), wrap.ciphertext)?
+    provide { RecoveryOpenSsl } {
+        nanosync_protocol.unwrap_master_key(wrap, secret, vault) catch {
+            nanosync_protocol.VaultKdfError.InvalidInput => fail ObjectCryptoError.InvalidInput,
+            nanosync_protocol.VaultKdfError.DerivationFailed | nanosync_protocol.RecoveryCipherError.SealFailed => fail CryptoError.Failed,
+            nanosync_protocol.RecoveryCipherError.Authentication => fail CryptoError.Authentication,
+            _ => ?,
+        }
+    }
 }
 
-priv fn base32_lower(bytes: [u8]) -> str {
-    std.text.ascii_lower_str(std.enc.base32_str(bytes, .StandardNoPad))
-}
-
-priv fn recovery_checksum(secret: [u8]) -> [u8; 32] needs { NativeCrypto } fails { CryptoError, RecoveryError } {
-    if secret.len() != 32 { fail .KeySize }
-    let input = std.bytes.Bytes.with_capacity(64)
-    defer wipe_manifest_bytes(mut input)
-    input.push_str("nanosync/v1/recovery-checksum")
-    input.push_byte(0)
-    input.push_bytes(secret)
-    sha256(input)?
-}
-
-priv fn wrap_aad(vault: str) -> str {
-    "{\"algorithm\":\"A256GCM\",\"label\":\"nanosync/v1/aad/recovery-wrap\",\"vaultId\":\"$vault\",\"version\":1}"
+priv fn map_recovery_key_error<T>(error: nanosync_protocol.RecoveryKeyError) -> T fails { RecoveryError, CryptoError } {
+    match error {
+        .Encoding => fail RecoveryError.Encoding,
+        .Checksum => fail RecoveryError.Checksum,
+        .KeySize => fail RecoveryError.KeySize,
+        .DigestFailed => fail CryptoError.Failed,
+    }
 }
