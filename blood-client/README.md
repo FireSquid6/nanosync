@@ -4,7 +4,7 @@ These opt-in clients speak to the existing Nanosync daemon. They use the same cl
 
 The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
 
-An independent [server-storage preview](server-preview/README.md) can open a disposable existing TypeScript deployment on loopback for already enrolled clients. It is explicitly opt-in; production server commands, provisioning, auth management and deployment defaults are unchanged.
+An independent [auth/storage server preview](server-preview/README.md) can open or explicitly initialize/upgrade a disposable deployment on loopback. It supports baseline setup, enrollment/owner decisions, recovery and vault operations alongside sync storage. It is explicitly opt-in; production commands and deployment defaults are unchanged. Browser administration, maintenance and jobs are not ported here.
 
 ## Build and run
 

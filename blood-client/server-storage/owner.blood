@@ -1,0 +1,74 @@
+namespace nanosync_server_storage
+
+priv fn device_list(database: nanosync_sqlite.Database, time: i64, pending: bool = false, owner: bool = false) -> str
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let names = if owner { "e.display_name,e.platform,e.client_version" } else { "d.display_name,d.platform,d.client_version" }
+    let sql = if pending {
+        "SELECT d.device_id,$names,d.fingerprint,d.role,d.state,d.created_at_ms,d.approved_at_ms,d.revoked_at_ms,e.fingerprint,e.created_at_ms,e.expires_at_ms FROM devices d JOIN enrollment_requests e ON e.device_id=d.device_id WHERE e.state='pending' AND e.expires_at_ms>? ORDER BY e.created_at_ms,d.device_id"
+    } else { "SELECT device_id,display_name,platform,client_version,fingerprint,role,state,created_at_ms,approved_at_ms,revoked_at_ms FROM devices ORDER BY created_at_ms,device_id" }
+    let row = query(database, sql, if pending { ["$time"] } else { [] })?
+    defer row.finish() ?? ()
+    let result: Vec<str> = []
+    while step(mut row)? {
+        let id = text(row, 0)?
+        let fingerprint = if row.is_null(4) catch { _ => fail Error.Storage } { "null" } else { std.json.encode(std.enc.base64_str(blob(row, 4, 32)?, .UrlNoPad)) }
+        let extra = ""
+        if pending && owner {
+            let requested_fingerprint = blob(row, 10, 32)?
+            if requested_fingerprint.len() != 32 { fail Error.Storage }
+            let code = std.text.ascii_upper_str("$id-${std.enc.hex_str(requested_fingerprint[0..8])}")
+            extra = ",\"verificationCode\":\"$code\",\"requestedAtMs\":${integer(row, 11)?},\"expiresAtMs\":${integer(row, 12)?}"
+        }
+        result.push("{\"deviceId\":\"$id\",\"displayName\":${std.json.encode(nullable(row, 1)?)},\"platform\":${std.json.encode(nullable(row, 2)?)},\"clientVersion\":${std.json.encode(nullable(row, 3)?)},\"fingerprint\":$fingerprint,\"role\":${std.json.encode(text(row, 5)?)},\"state\":${std.json.encode(text(row, 6)?)},\"createdAtMs\":${integer(row, 7)?},\"approvedAtMs\":${optional_integer(row, 8)?},\"revokedAtMs\":${optional_integer(row, 9)?}$extra}")
+    }
+    "[${std.text.join(result, ",")}]"
+}
+
+pub fn optional_integer(row: nanosync_sqlite.Statement, column: i32) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    if row.is_null(column) catch { _ => fail Error.Storage } { "null" } else { "${integer(row, column)?}" }
+}
+
+pub fn owner_operation(database: nanosync_sqlite.Database, input: [u8]) -> str
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let root = std.json.Cursor.new(input)
+    exact(root, ["operation", "input"])?
+    let operation = string_field(root, "operation")?
+    let field = root.field("input") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let value = std.json.Cursor.new(bytes)
+    let time = now()?
+    match operation {
+        "setup" => {
+            let password = parse_password(value)?
+            defer { let bytes = password.items.slice_mut(0, password.len()); std.mem.volatile_zero(mut bytes) }
+            let principal = owner_uuid()?
+            control(database, "BEGIN IMMEDIATE")?
+            defer control(database, "ROLLBACK") ?? ()
+            if exists(database, "SELECT 1 FROM accounts WHERE singleton=1")? { fail Error.Api { status: 409, code: "CONFLICT" } }
+            if bootstrap_status(database)? != "uninitialized" { fail Error.Storage }
+            create_account(database, principal, password, time)?
+            control(database, "COMMIT")?
+            "{\"protocolVersion\":1,\"status\":\"sealed\"}"
+        },
+        "pending" => { exact(value, [])?; device_list(database, time, true, true)? },
+        "devices" => { exact(value, [])?; device_list(database, time)? },
+        "vaults" => { exact(value, [])?; vault_list(database)? },
+        "decide" => {
+            exact(value, ["protocolVersion", "deviceId", "decision"])?
+            protocol_one(value)?
+            let target = uuid_field(value, "deviceId")?
+            let decision = string_field(value, "decision")?
+            if decision != "approve" && decision != "deny" { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            decide_enrollment(database, target, decision == "approve", time)?
+            "{}"
+        },
+        "revoke" => {
+            exact(value, ["deviceId"])?
+            revoke_device(database, uuid_field(value, "deviceId")?, time)?
+            "{}"
+        },
+        "renameVault" => { rename_vault(database, value, time)?; "{}" },
+        "deleteVault" => { delete_vault(database, value, time)?; "{}" },
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+}

@@ -4,6 +4,7 @@ pub struct Request {
     pub method: str
     pub path: str
     pub authorization: str = ""
+    pub bootstrap_proof: str = ""
     pub vault: str = ""
     pub content_type: str = ""
     pub content_length: str = ""
@@ -44,7 +45,7 @@ pub fn decode_request(handle: std.ffi.Ptr<u8>) -> Request needs { Native } fails
     if size < 0 || size.to_u64() > OBJECT_LIMIT { fail Error.Storage }
     Request {
         method: request_field(handle, 0)?, path: request_field(handle, 1)?,
-        authorization: request_field(handle, 2)?, vault: request_field(handle, 3)?,
+        authorization: request_field(handle, 2)?, vault: request_field(handle, 3)?, bootstrap_proof: request_field(handle, 13)?,
         content_type: request_field(handle, 4)?, content_length: request_field(handle, 5)?,
         protocol_version: request_field(handle, 6)?, object_version: request_field(handle, 7)?,
         checksum: request_field(handle, 8)?, idempotency_key: request_field(handle, 9)?, range: request_field(handle, 10)?,

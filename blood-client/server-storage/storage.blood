@@ -1,6 +1,6 @@
 namespace nanosync_server_storage
 
-pub enum Error { Api { status: u64, code: str }, Storage, Unsafe }
+pub enum Error { Api { status: u64, code: str }, Limited { milliseconds: i64 }, Storage, Unsafe }
 
 pub const OBJECT_LIMIT: u64 = 8_388_608
 
@@ -21,6 +21,10 @@ pub extern service Native {
     fn reply(fd: i32, data: [u8]) -> i32 = "nanosync_server_reply"
     fn connection_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_connection_close"
     fn now() -> i64 = "nanosync_server_now"
+    fn random(mut out: [u8]) -> i32 = "nanosync_server_random"
+    fn argon2(password: [u8], salt: [u8], memory: u32, iterations: u32, lanes: u32, mut out: [u8]) -> i32 = "nanosync_server_argon2"
+    fn secret(root: std.ffi.CStr, name: std.ffi.CStr, mut out: [u8]) -> i32 = "nanosync_server_secret"
+    fn initialize(root: std.ffi.CStr) -> i32 = "nanosync_server_initialize"
 }
 
 pub linear struct Disk { priv handle: std.ffi.Ptr<u8> }

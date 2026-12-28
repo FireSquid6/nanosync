@@ -1,0 +1,74 @@
+namespace nanosync_server_storage
+
+priv const VAULT_TEST_ID: str = "123e4567-e89b-42d3-a456-426614174000"
+
+priv fn genesis_fixture() -> (str, str, nanosync_sync.EncryptedObject)
+    needs { nanosync_sync.NativeCrypto, std.sys.Random } fails { nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, std.os.Errno, std.Malformed } {
+    let master: [u8; 32] = [7; 32]
+    let encrypted = nanosync_sync.encrypt_randomized(.Manifest, "fixture ciphertext", master, VAULT_TEST_ID)?
+    let reference = encrypted.reference
+    let genesis = "{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"$VAULT_TEST_ID\",\"revisionId\":\"223e4567-e89b-42d3-a456-426614174000\",\"parents\":[],\"creatingDeviceId\":\"$OWNER_AUTHOR\",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"encryptedManifestObjectId\":\"${reference.object_id}\",\"references\":[{\"objectId\":\"${reference.object_id}\",\"objectType\":\"manifest\",\"ciphertextChecksum\":\"${reference.checksum}\",\"ciphertextLength\":${reference.ciphertext_length},\"objectFormatVersion\":1}],\"referenceSetMac\":\"$ZERO_DIGEST\"}"
+    let wrap = nanosync_protocol.encode_recovery_wrap(nanosync_protocol.RecoveryWrap { nonce: [0; 12], ciphertext: [0; 48] })
+    (genesis, wrap, move encrypted)
+}
+
+test "owner creation rolls back all metadata after durable ciphertext and retries exactly" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-vault-transaction")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = auth_database()?
+        defer database.close() ?? ()
+        let (genesis, wrap, encrypted) = genesis_fixture()?
+        let input = "{\"vaultId\":\"$VAULT_TEST_ID\",\"name\":\"Vault\",\"recoveryWrap\":$wrap,\"genesisRevision\":$genesis,\"frame\":\"${std.enc.base64_str(encrypted.frame, .UrlNoPad)}\"}"
+        control(database, "CREATE TEMP TRIGGER fixture_creation BEFORE INSERT ON vault_creations BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+        assert((try create_vault(database, disk, std.json.Cursor.new(input), 100)).is_err())
+        for table in ["server_state", "revisions", "revision_objects", "recovery_wraps", "object_catalog", "vault_creations", "audit_events"] {
+            assert(scalar(database, "SELECT count(*) FROM $table")? == 0)
+        }
+        let .Some(bytes) = disk.read(object_key(false, VAULT_TEST_ID, .Manifest, encrypted.reference.object_id))? else { assert(false); return }
+        assert(bytes == encrypted.frame)
+        control(database, "DROP TRIGGER fixture_creation")?
+        let _ = create_vault(database, disk, std.json.Cursor.new(input), 101)?
+        let _ = create_vault(database, disk, std.json.Cursor.new(input), 102)?
+        assert(scalar(database, "SELECT current_sequence FROM server_state")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM audit_events WHERE event_type='vault.created'")? == 1)
+    }
+}
+
+test "bootstrap missing objects and injected seal failure leave retryable durable state" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-bootstrap-transaction")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        control(database, "PRAGMA foreign_keys=ON")?
+        upgrade_metadata(database)?
+        let (genesis, wrap, encrypted) = genesis_fixture()?
+        let initialize = "{\"protocolVersion\":1,\"principalId\":\"33333333-3333-4333-8333-333333333333\",\"vaultId\":\"$VAULT_TEST_ID\",\"initialDeviceId\":\"$OWNER_AUTHOR\",\"password\":\"fixture\",\"recoveryWrap\":$wrap}"
+        let _ = bootstrap_initialize(database, Request { method: "POST", path: "", content_type: "application/json", body: std.bytes.of_str(initialize) }, 100)?
+        let body = std.bytes.of_str("{\"protocolVersion\":1,\"vaultId\":\"$VAULT_TEST_ID\",\"genesisRevision\":$genesis}")
+        let request = Request { method: "POST", path: "", content_type: "application/json", body: body.clone() }
+        let missing = bootstrap_complete(database, disk, request, 101)?
+        assert(std.text.from_utf8_slice(missing.body)?.contains("missingObjects"))
+        let reference = encrypted.reference
+        let upload_request = Request { method: "PUT", path: "", protocol_version: "1", object_version: "1", content_length: "${encrypted.frame.len()}", checksum: reference.checksum.clone(), idempotency_key: "fixture-upload", body: copy_bytes(encrypted.frame) }
+        let _ = upload(database, disk, bootstrap_context(database)?, upload_request, .Manifest, reference.object_id)?
+        control(database, "CREATE TEMP TRIGGER fixture_seal BEFORE UPDATE ON bootstrap_state BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+        assert((try bootstrap_complete(database, disk, request, 102)).is_err())
+        assert(bootstrap_status(database)? == "initializedWithoutHead")
+        assert(scalar(database, "SELECT count(*) FROM revisions")? == 0)
+        assert(scalar(database, "SELECT current_sequence FROM server_state")? == 0)
+        control(database, "DROP TRIGGER fixture_seal")?
+        let _ = bootstrap_complete(database, disk, request, 103)?
+        assert(bootstrap_status(database)? == "sealed")
+        assert((try bootstrap_context(database)).is_err())
+    }
+}

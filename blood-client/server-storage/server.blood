@@ -1,22 +1,25 @@
 namespace nanosync_server_storage
 
-pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], request: Request) -> Reply
+pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
-    route(database, disk, pepper, request) catch {
+    route(database, disk, pepper, mut state, request) catch {
         Error.Api { status, code } => {
             let path = request.path.split("?")[0]
             let allow = if status == 405 {
-                if path == "/v1/head/advance" || path == "/v1/objects/presence" { "POST" } else {
-                    if path.starts_with("/v1/objects/") { "GET, PUT" } else { "GET" }
+                if path == "/v1/head/advance" || path == "/v1/objects/presence" || path == "/v1/auth/password" || path == "/v1/auth/enrollments" || path == "/v1/bootstrap/initialize" || path == "/v1/bootstrap/complete" || path.ends_with("/approve") || path.ends_with("/revoke") { "POST" } else {
+                    if path.starts_with("/v1/bootstrap/objects/") { "PUT" } else {
+                        if path.starts_with("/v1/objects/") { "GET, PUT" } else { "GET" }
+                    }
                 }
             } else { "" }
             error_reply(status, code, if allow.is_empty() { "" } else { "Allow: $allow\r\n" })
         },
+        Error.Limited { milliseconds } => limited_reply(milliseconds),
         Error.Storage | Error.Unsafe => error_reply(500, "INTERNAL"),
     }
 }
 
-priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], request: Request) -> Reply
+priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     let path = request.path.split("?")[0]
     if path == "/v1/capabilities" {
@@ -26,6 +29,14 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], requ
     if path == "/v1/health" {
         method(request, "GET")?
         return json_reply("{\"protocolVersion\":1,\"status\":\"ok\"}")
+    }
+    if path == "/v1/bootstrap/status" {
+        method(request, "GET")?
+        return json_reply("{\"protocolVersion\":1,\"status\":\"${bootstrap_status(database)?}\"}")
+    }
+    if path.starts_with("/v1/bootstrap/") { return bootstrap_route(database, disk, state, request, path)? }
+    if path.starts_with("/v1/auth/") || path.starts_with("/v1/admin/") || path == "/v1/recovery-wrap" || path == "/v1/vaults" {
+        return auth_route(database, pepper, mut state, request, path)?
     }
     if !(path == "/v1/head" || path.starts_with("/v1/head/") || path.starts_with("/v1/revisions/") || path.starts_with("/v1/objects/")) {
         fail Error.Api { status: 404, code: "NOT_FOUND" }
@@ -72,6 +83,8 @@ priv fn serve_owned(root: str, port: u16)
         let bytes = pepper.items.slice_mut(0, pepper.len())
         std.mem.volatile_zero(mut bytes)
     }
+    let state = AuthState { bootstrap_proof: read_bootstrap_proof(root)? }
+    defer { let bytes = state.bootstrap_proof.items.slice_mut(0, state.bootstrap_proof.len()); std.mem.volatile_zero(mut bytes) }
     let packed = Native.listen(port)
     if packed < 0 { fail Error.Storage }
     let listener = (packed >> 16).to_i32()
@@ -88,9 +101,10 @@ priv fn serve_owned(root: str, port: u16)
             defer Native.connection_close(connection)
             let reply = decode_request(connection) catch {
                 Error.Api { status, code } => { write_reply(fd, error_reply(status, code)) ?? (); continue },
-                Error.Storage | Error.Unsafe => fail Error.Storage,
+                Error.Storage | Error.Unsafe | Error.Limited { .. } => fail Error.Storage,
             }
-            write_reply(fd, handle(database, disk, pepper, reply)) ?? ()
+            defer { let bytes = reply.body.items.slice_mut(0, reply.body.len()); std.mem.volatile_zero(mut bytes) }
+            write_reply(fd, handle(database, disk, pepper, mut state, reply)) ?? ()
         } else {
             let code = match error[0] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
             write_reply(fd, error_reply(if error[0] == 0 { 400 } else { 413 }, code)) ?? ()

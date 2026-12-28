@@ -1,0 +1,106 @@
+namespace nanosync_server_storage
+
+pub fn exact(root: std.json.Cursor, names: Vec<str>) fails { Error } {
+    let fields = root
+    let seen: Vec<str> = []
+    while (fields.next_field() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }) is .Some(field) {
+        let raw = std.text.from_utf8_slice(field.key_raw) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        let key = std.json.decode<str>("\"$raw\"") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if !names.contains(key) || seen.contains(key) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        seen.push(move key)
+    }
+    if seen.len() != names.len() || !fields.at_end() { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn string_field(root: std.json.Cursor, key: str) -> str fails { Error } {
+    let value = root.field(key) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    value.as_str() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn uuid_field(root: std.json.Cursor, key: str) -> str fails { Error } {
+    let value = string_field(root, key)?
+    if !nanosync_protocol.valid_uuid(value) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    value
+}
+
+pub fn protocol_one(root: std.json.Cursor) fails { Error } {
+    let value = root.field("protocolVersion") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let number = value.as_f64() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if number != 1.0 { fail Error.Api { status: 400, code: "UNSUPPORTED_PROTOCOL_VERSION" } }
+}
+
+pub fn bounded_text(value: str, maximum: u64) -> bool {
+    if value.is_empty() || value.len() > maximum { return false }
+    for character in value.chars() {
+        if character < 32 || (character >= 127 && character <= 159) { return false }
+    }
+    true
+}
+
+pub fn canonical_base64(value: str, length: u64) -> Vec<u8> fails { Error } {
+    let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if bytes.len() != length || std.enc.base64_str(bytes, .UrlNoPad) != value { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    bytes
+}
+
+pub fn parse_password(root: std.json.Cursor) -> Vec<u8> fails { Error } {
+    exact(root, ["protocolVersion", "password"])?
+    protocol_one(root)?
+    let value = string_field(root, "password")?
+    if value.is_empty() || value.len() > 1024 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    std.bytes.of_str(value)
+}
+
+pub struct Enrollment { pub device: str, pub name: str, pub platform: str, pub version: str, pub fingerprint: Vec<u8> }
+
+pub fn parse_enrollment(root: std.json.Cursor) -> Enrollment fails { Error } {
+    exact(root, ["protocolVersion", "deviceId", "displayName", "platform", "clientVersion", "fingerprint"])?
+    protocol_one(root)?
+    let device = uuid_field(root, "deviceId")?
+    let name = string_field(root, "displayName")?
+    let platform = string_field(root, "platform")?
+    let version = string_field(root, "clientVersion")?
+    if !bounded_text(name, 128) || !bounded_text(platform, 32) || !bounded_text(version, 64) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let fingerprint = canonical_base64(string_field(root, "fingerprint")?, 32)?
+    Enrollment { device, name, platform, version, fingerprint }
+}
+
+pub fn execute_blobs(database: nanosync_sqlite.Database, sql: str, values: Vec<str>, blobs: Vec<Vec<u8>>)
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let statement = query(database, sql, values)?
+    defer statement.finish() ?? ()
+    for index in 0..blobs.len() {
+        statement.bind_blob((values.len() + index + 1).to_i32(), blobs[index]) catch { _ => fail Error.Storage }
+    }
+    if step(mut statement)? { fail Error.Storage }
+}
+
+pub fn exists(database: nanosync_sqlite.Database, sql: str, values: Vec<str> = []) -> bool
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database, sql, values)?
+    defer row.finish() ?? ()
+    step(mut row)?
+}
+
+pub fn scalar(database: nanosync_sqlite.Database, sql: str, values: Vec<str> = []) -> i64
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database, sql, values)?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Storage }
+    integer(row, 0)?
+}
+
+pub fn blob(statement: nanosync_sqlite.Statement, column: i32, maximum: u64) -> Vec<u8>
+    needs { nanosync_sqlite.Native } fails { Error } {
+    statement.blob(column, maximum) catch { _ => fail Error.Storage }
+}
+
+pub fn equal_bytes(left: [u8], right: [u8]) -> bool needs { nanosync_sync.NativeCrypto } {
+    left.len() == right.len() && nanosync_sync.NativeCrypto.compare(left, right, std.ffi.CSize.from_u64(left.len())) == 0
+}
+
+pub fn random_bytes(length: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let bytes: Vec<u8> = Vec.filled(length, 0)
+    if Native.random(mut bytes.items.slice_mut(0, length)) != 0 { fail Error.Storage }
+    bytes
+}

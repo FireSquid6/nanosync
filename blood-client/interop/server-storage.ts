@@ -453,7 +453,10 @@ try {
   const wrongDevice = { ...next.proposedRevision, creatingDeviceId: randomUUID() };
   const invalid = await post('/v1/head/advance', { ...next, proposedRevision: wrongDevice });
   assert.equal(invalid.reasonCode, 'CREATING_DEVICE_MISMATCH');
-  for (const path of ['/v1/bootstrap/status', '/v1/auth/login', '/admin', '/v1/jobs']) {
+  assert.deepEqual(await (await request('/v1/bootstrap/status')).json(), {
+    protocolVersion: 1, status: 'sealed',
+  });
+  for (const path of ['/v1/auth/login', '/admin', '/v1/jobs']) {
     await error(path, 404, 'NOT_FOUND');
   }
 

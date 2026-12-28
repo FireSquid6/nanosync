@@ -4,8 +4,21 @@ pub fn main() -> u8 {
     provide { nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto,
         std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
+        if args.len() == 2 && (args[0] == "--disposable-init" || args[0] == "--disposable-upgrade" || args[0] == "--disposable-owner") {
+            let input: Vec<u8> = if args[0] == "--disposable-owner" {
+                let bytes = std.sys.Stdio.read_all_bytes(8_388_608) catch { _ => { std.sys.Stdio.eprintln("Invalid owner input"); return 2 } }
+                std.bytes.Bytes.into_vec(move bytes)
+            } else { [] }
+            defer { let bytes = input.items.slice_mut(0, input.len()); std.mem.volatile_zero(mut bytes) }
+            nanosync_server_storage.offline(args[1], args[0], input) catch {
+                nanosync_daemon.OwnershipError.Busy => { std.sys.Stdio.eprintln("Server storage ownership is already held"); return 3 },
+                nanosync_server_storage.Error.Api { status, code } => { std.sys.Stdio.eprintln("Owner request failed ($status $code)"); return 2 },
+                _ => { std.sys.Stdio.eprintln("Preview refused unsafe, unsupported or conflicting owner operation"); return 2 },
+            }
+            return 0
+        }
         if args.len() != 4 || args[0] != "--disposable-existing" || args[2] != "--port" {
-            std.sys.Stdio.eprintln("Usage: nanosync-server-preview --disposable-existing ABSOLUTE_DIRECTORY --port PORT (0 selects a free loopback port)")
+            std.sys.Stdio.eprintln("Usage: nanosync-server-preview --disposable-existing ABSOLUTE_DIRECTORY --port PORT | --disposable-init ABSOLUTE_NEW_DIRECTORY | --disposable-upgrade ABSOLUTE_DIRECTORY | --disposable-owner ABSOLUTE_DIRECTORY (owner JSON on stdin)")
             return 2
         }
         let port = std.num.parse_u64(args[3]) catch { _ => { std.sys.Stdio.eprintln("Invalid port"); return 2 } }

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <llhttp.h>
 #include <poll.h>
+#include <openssl/crypto.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,7 +16,8 @@
 #define BODY_LIMIT 8388608
 enum request_field {
     METHOD, PATH, AUTHORIZATION, VAULT, CONTENT_TYPE, CONTENT_LENGTH, PROTOCOL_VERSION,
-    OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT, FIELD_COUNT
+    OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT,
+    BOOTSTRAP_PROOF, FIELD_COUNT
 };
 struct server_connection {
     int fd;
@@ -114,7 +116,8 @@ static int header_end(llhttp_t *parser) {
     static const char *names[FIELD_COUNT] = { "", "", "authorization", "x-nanosync-vault-id",
         "content-type", "content-length", "x-nanosync-protocol-version",
         "x-nanosync-object-format-version",
-        "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect" };
+        "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect",
+        "x-nanosync-bootstrap-authorization" };
     for (size_t index = 2; index < FIELD_COUNT; index++) {
         if (strlen(names[index]) != conn->field_length ||
             strncasecmp(conn->field, names[index], conn->field_length)) continue;
@@ -185,8 +188,9 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
         if (result != HPE_OK) break;
     }
     *error = conn->error;
+    OPENSSL_cleanse(conn->body, conn->body_length);
     free(conn->body);
-    memset(conn, 0, sizeof(*conn));
+    OPENSSL_cleanse(conn, sizeof(*conn));
     free(conn);
     return NULL;
 }
@@ -217,7 +221,8 @@ int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t si
 }
 void nanosync_server_connection_close(void *handle) {
     struct server_connection *conn = handle;
+    OPENSSL_cleanse(conn->body, conn->body_length);
     free(conn->body);
-    memset(conn, 0, sizeof(*conn));
+    OPENSSL_cleanse(conn, sizeof(*conn));
     free(conn);
 }

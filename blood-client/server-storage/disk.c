@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/rand.h>
+#include <openssl/crypto.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,6 +121,80 @@ int32_t nanosync_server_pepper(const char *root, unsigned char *out, uint64_t ca
     unsigned char extra;
     if (!result && read(file, &extra, 1) != 0) result = -EINVAL;
     close(file);
+    return result;
+}
+
+int32_t nanosync_server_secret(const char *root, const char *name, unsigned char *out, uint64_t capacity) {
+    if (capacity != 64 || strcmp(name, "bootstrap.hex")) return -EINVAL;
+    int parent = root_open(root);
+    if (parent < 0) return parent;
+    int file = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int result = file < 0 ? -errno : private_stat(file, 0);
+    close(parent);
+    if (file < 0) return result;
+    size_t used = 0;
+    while (!result && used < capacity) {
+        ssize_t size = read(file, out + used, capacity - used);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) { result = -EIO; break; }
+        used += size;
+    }
+    unsigned char extra;
+    if (!result && read(file, &extra, 1) != 0) result = -EINVAL;
+    close(file);
+    return result;
+}
+
+static int new_private_file(int parent, const char *name, int secret) {
+    int file = openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) return -errno;
+    int result = fchmod(file, 0600) ? -errno : 0;
+    unsigned char random[32] = {0};
+    char hex[65] = {0};
+    if (!result && secret) {
+        if (RAND_bytes(random, sizeof(random)) != 1) result = -EIO;
+        for (size_t index = 0; index < sizeof(random); index++) {
+            snprintf(hex + 2 * index, 3, "%02x", random[index]);
+        }
+        size_t used = 0;
+        while (!result && used < 64) {
+            ssize_t size = write(file, hex + used, 64 - used);
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) { result = -EIO; break; }
+            used += size;
+        }
+    }
+    OPENSSL_cleanse(random, sizeof(random));
+    OPENSSL_cleanse(hex, sizeof(hex));
+    if (!result && fsync(file)) result = -errno;
+    if (close(file) && !result) result = -errno;
+    return result;
+}
+
+int32_t nanosync_server_initialize(const char *path) {
+    if (path[0] != '/' || strlen(path) >= PATH_MAX) return -EINVAL;
+    char parent_path[PATH_MAX];
+    strcpy(parent_path, path);
+    char *leaf = strrchr(parent_path, '/');
+    if (!leaf || !leaf[1] || !strcmp(leaf + 1, ".") || !strcmp(leaf + 1, "..")) return -EINVAL;
+    *leaf = 0;
+    char resolved[PATH_MAX];
+    const char *parent_name = parent_path[0] ? parent_path : "/";
+    if (!realpath(parent_name, resolved) || strcmp(resolved, parent_name)) return -EPERM;
+    int parent = open(parent_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (parent < 0) return -errno;
+    if (mkdirat(parent, leaf + 1, 0700)) { int error = errno; close(parent); return -error; }
+    int root = root_open(path);
+    if (root < 0) { close(parent); return root; }
+    int result = new_private_file(root, "metadata.sqlite", 0);
+    if (!result) result = new_private_file(root, "pepper.hex", 1);
+    if (!result) result = new_private_file(root, "bootstrap.hex", 1);
+    int objects = result ? -1 : directory_at(root, "objects", 1);
+    if (objects < 0 && !result) result = objects;
+    if (objects >= 0) close(objects);
+    if ((fsync(root) || fsync(parent)) && !result) result = -errno;
+    close(root);
+    close(parent);
     return result;
 }
 

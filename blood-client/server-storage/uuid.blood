@@ -1,0 +1,10 @@
+namespace nanosync_server_storage
+
+pub fn owner_uuid() -> str needs { Native } fails { Error } {
+    let bytes: [u8; 16] = [0; 16]
+    if Native.random(mut bytes) != 0 { fail Error.Storage }
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

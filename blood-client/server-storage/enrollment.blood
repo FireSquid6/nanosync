@@ -1,0 +1,156 @@
+namespace nanosync_server_storage
+
+pub struct Session { pub digest: Vec<u8>, pub device: Option<str> }
+
+pub fn session(database: nanosync_sqlite.Database, digest: [u8], time: i64) -> Option<Session>
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let rows = query(database, "SELECT token_digest,device_id FROM password_sessions WHERE expires_at_ms>?", ["$time"])?
+    defer rows.finish() ?? ()
+    let found: Option<Session> = .None
+    while step(mut rows)? {
+        let candidate = blob(rows, 0, 32)?
+        if candidate.len() != 32 { fail Error.Storage }
+        if equal_bytes(candidate, digest) {
+            if found.is_some() { fail Error.Storage }
+            found = .Some(Session { digest: candidate, device: nullable(rows, 1)? })
+        }
+    }
+    found
+}
+
+pub fn digest_query(database: nanosync_sqlite.Database, sql: str, digest: [u8]) -> nanosync_sqlite.Statement
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database, sql)?
+    errdefer row.finish() ?? ()
+    row.bind_blob(1, digest) catch { _ => fail Error.Storage }
+    row
+}
+
+pub fn bootstrap_authorize(state: AuthState, request: Request) needs { nanosync_sync.NativeCrypto } fails { Error } {
+    if state.bootstrap_proof.len() != 64 || request.bootstrap_proof.len() != 64 ||
+        !equal_bytes(state.bootstrap_proof, request.bootstrap_proof) { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+}
+
+pub fn create_enrollment(database: nanosync_sqlite.Database, pepper: [u8], state: AuthState, request: Request, time: i64) -> Reply
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    method(request, "POST")?
+    let digest = token_digest(request, pepper)?
+    json_body(request, 2048)?
+    let input = parse_enrollment(std.json.Cursor.new(request.body))?
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    cleanup_auth(database, time)?
+    let .Some(session) = session(database, digest, time)? else { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    let existing = digest_query(database, "SELECT device_id,display_name,platform,client_version,fingerprint,state FROM enrollment_requests WHERE token_digest=?", session.digest)?
+    defer existing.finish() ?? ()
+    if step(mut existing)? {
+        if text(existing, 0)? != input.device || text(existing, 1)? != input.name || text(existing, 2)? != input.platform ||
+            text(existing, 3)? != input.version || !equal_bytes(blob(existing, 4, 32)?, input.fingerprint) { fail Error.Api { status: 409, code: "CONFLICT" } }
+        let status = text(existing, 5)?
+        control(database, "COMMIT")?
+        return enrollment_reply(status, input.device, if status == "approved" { 200 } else { 202 })
+    }
+    if scalar(database, "SELECT count(*) FROM enrollment_requests WHERE state='pending' AND expires_at_ms>?", ["$time"])? >= 32 {
+        fail Error.Api { status: 429, code: "RATE_LIMITED" }
+    }
+    if exists(database, "SELECT 1 FROM devices d WHERE d.device_id<>? AND ((d.state='active' AND d.display_name=? COLLATE NOCASE) OR EXISTS(SELECT 1 FROM enrollment_requests e WHERE e.device_id=d.device_id AND e.state='pending' AND e.expires_at_ms>? AND e.display_name=? COLLATE NOCASE))", [input.device.clone(), input.name.clone(), "$time", input.name.clone()])? {
+        fail Error.Api { status: 409, code: "CONFLICT" }
+    }
+    let initial = exists(database, "SELECT 1 FROM initial_devices WHERE singleton=1 AND device_id=?", [input.device.clone()])?
+    let current = query(database, "SELECT state,role,credential_digest FROM devices WHERE device_id=?", [input.device.clone()])?
+    defer current.finish() ?? ()
+    let present = step(mut current)?
+    let current_state = if present { text(current, 0)? } else { "" }
+    if initial {
+        bootstrap_authorize(state, request)?
+        if !present || current_state != "pending" || text(current, 1)? != "administrator" ||
+            !(current.is_null(2) catch { _ => fail Error.Storage }) { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    }
+    if current_state == "active" || (current_state == "pending" && !initial) { fail Error.Api { status: 409, code: "CONFLICT" } }
+    if current_state == "revoked" {
+        if initial || text(current, 1)? == "administrator" { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+        execute(database, "DELETE FROM enrollment_requests WHERE device_id=?", [input.device.clone()])?
+    }
+    if !present {
+        if scalar(database, "SELECT count(*) FROM devices")? >= 64 { fail Error.Api { status: 429, code: "RATE_LIMITED" } }
+        execute_blobs(database, "INSERT INTO devices(device_id,principal_id,vault_id,state,role,display_name,platform,client_version,created_at_ms,fingerprint) SELECT ?,a.principal_id,b.vault_id,'pending','member',?,?,?,?,? FROM accounts a LEFT JOIN bootstrap_state b ON b.singleton=1 WHERE a.singleton=1",
+            [input.device.clone(), input.name.clone(), input.platform.clone(), input.version.clone(), "$time"], [input.fingerprint.clone()])?
+    }
+    let status = if initial { "approved" } else { "pending" }
+    execute_blobs(database, "INSERT INTO enrollment_requests(device_id,display_name,platform,client_version,state,created_at_ms,expires_at_ms,decided_at_ms,fingerprint,token_digest) VALUES(?,?,?,?,?,?,?,NULLIF(?,''),?,?)",
+        [input.device.clone(), input.name.clone(), input.platform.clone(), input.version.clone(), status.clone(), "$time", "${time + 86_400_000}", if initial { "$time" } else { "" }], [input.fingerprint.clone(), session.digest.clone()])?
+    execute_blobs(database, "UPDATE password_sessions SET device_id=?,expires_at_ms=? WHERE token_digest=?", [input.device.clone(), "${time + 86_400_000}"], [session.digest.clone()])?
+    if initial {
+        execute_blobs(database, "UPDATE devices SET state='active',display_name=?2,platform=?3,client_version=?4,approved_at_ms=?5,fingerprint=?6,credential_digest=?7 WHERE device_id=?1 AND state='pending'",
+            [input.device.clone(), input.name.clone(), input.platform.clone(), input.version.clone(), "$time"], [input.fingerprint.clone(), session.digest.clone()])?
+    }
+    audit_auth(database, if initial { "device.initial_activated" } else { "enrollment.created" }, time, if initial { input.device.clone() } else { "" }, input.device)?
+    control(database, "COMMIT")?
+    enrollment_reply(status, input.device, if initial { 200 } else { 202 })
+}
+
+pub fn enrollment_reply(status: str, device: str, code: u64 = 200) -> Reply {
+    json_reply("{\"protocolVersion\":1,\"status\":${std.json.encode(status)},\"deviceId\":\"$device\"}", code)
+}
+
+pub fn enrollment_status(database: nanosync_sqlite.Database, pepper: [u8], request: Request, time: i64) -> Reply
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    method(request, "GET")?
+    let digest = token_digest(request, pepper)?
+    let .Some(session) = session(database, digest, time)? else { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    let .Some(device) = session.device else { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    let row = digest_query(database, "SELECT state,expires_at_ms FROM enrollment_requests WHERE token_digest=?", session.digest)?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    let status = text(row, 0)?
+    if status == "pending" && integer(row, 1)? <= time { status = "expired" }
+    enrollment_reply(status, device)
+}
+
+pub fn require_admin(database: nanosync_sqlite.Database, device: str) needs { nanosync_sqlite.Native } fails { Error } {
+    if !exists(database, "SELECT 1 FROM devices WHERE device_id=? AND state='active' AND role='administrator' AND length(credential_digest)=32", [device.clone()])? {
+        fail Error.Api { status: 403, code: "FORBIDDEN" }
+    }
+}
+
+pub fn decide_enrollment(database: nanosync_sqlite.Database, target: str, approve: bool, time: i64, actor: str = "")
+    needs { nanosync_sqlite.Native } fails { Error } {
+    if !nanosync_protocol.valid_uuid(target) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    if !actor.is_empty() { require_admin(database, actor)? }
+    let row = query(database, "SELECT state,expires_at_ms FROM enrollment_requests WHERE device_id=?", [target.clone()])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Api { status: 409, code: "CONFLICT" } }
+    let desired = if approve { "approved" } else { "denied" }
+    let status = text(row, 0)?
+    if status == desired { control(database, "COMMIT")?; return }
+    if status != "pending" || integer(row, 1)? <= time { fail Error.Api { status: 409, code: "CONFLICT" } }
+    if approve {
+        execute(database, "UPDATE devices SET state='active',credential_digest=e.token_digest,display_name=e.display_name,platform=e.platform,client_version=e.client_version,fingerprint=e.fingerprint,approved_at_ms=?,revoked_at_ms=NULL FROM enrollment_requests e WHERE devices.device_id=? AND e.device_id=devices.device_id AND devices.state IN ('pending','revoked')", ["$time", target.clone()])?
+        if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 409, code: "CONFLICT" } }
+    }
+    execute(database, "UPDATE enrollment_requests SET state=?,decided_at_ms=? WHERE device_id=? AND state='pending'", [desired.clone(), "$time", target.clone()])?
+    audit_auth(database, if approve { "enrollment.approved" } else { "enrollment.denied" }, time, actor, target)?
+    control(database, "COMMIT")?
+}
+
+pub fn revoke_device(database: nanosync_sqlite.Database, target: str, time: i64, actor: str = "")
+    needs { nanosync_sqlite.Native } fails { Error } {
+    if !nanosync_protocol.valid_uuid(target) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    if !actor.is_empty() {
+        require_admin(database, actor)?
+        if actor == target { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+        if exists(database, "SELECT 1 FROM devices WHERE device_id=? AND role='administrator'", [target.clone()])? &&
+            scalar(database, "SELECT count(*) FROM devices WHERE state='active' AND role='administrator'")? <= 1 {
+            fail Error.Api { status: 403, code: "FORBIDDEN" }
+        }
+    }
+    execute(database, "UPDATE devices SET state='revoked',credential_digest=NULL,revoked_at_ms=? WHERE device_id=? AND state='active'", ["$time", target.clone()])?
+    if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 409, code: "CONFLICT" } }
+    execute(database, "DELETE FROM password_sessions WHERE device_id=?", [target.clone()])?
+    audit_auth(database, "device.revoked", time, actor, target)?
+    control(database, "COMMIT")?
+}

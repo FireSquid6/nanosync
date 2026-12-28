@@ -1,0 +1,52 @@
+namespace nanosync_server_storage
+
+test "password admission counts successes and rolls over at the exact fake-clock boundary" {
+    let state = AuthState {}
+    for _ in 0..5 { admit_password(mut state, 100)? }
+    assert((try admit_password(mut state, 60_099)).is_err())
+    admit_password(mut state, 60_100)?
+    assert(state.attempts == [60_100])
+}
+
+test "authentication JSON rejects duplicate unknown trailing and escaped duplicate fields" {
+    for body in [
+        "{\"protocolVersion\":1,\"password\":\"x\",\"extra\":true}",
+        "{\"protocolVersion\":1,\"password\":\"x\",\"password\":\"y\"}",
+        "{\"protocolVersion\":1,\"password\":\"x\",\"pass\\u0077ord\":\"y\"}",
+        "{\"protocolVersion\":1,\"password\":\"x\"} trailing",
+        "{\"protocolVersion\":1,\"password\":\"\"}",
+    ] { assert((try parse_password(std.json.Cursor.new(body))).is_err()) }
+    assert(parse_password(std.json.Cursor.new("{\"protocolVersion\":1,\"password\":\"x\"}"))? == [120])
+    assert(!bounded_text("\u{85}", 128))
+    assert((try canonical_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB", 32)).is_err())
+}
+
+test "OpenSSL Argon2id produces baseline records and verifies without custom crypto" {
+    provide { Native, nanosync_sync.NativeCrypto } {
+        let record = hash_password("fixture password")?
+        assert(baseline(record))
+        assert(verify_password("fixture password", record))
+        assert(!verify_password("wrong password", record))
+        assert(nanosync_protocol.valid_uuid(owner_uuid()?))
+    }
+}
+
+test "fresh baseline migrations preserve schema and persistent login failures transactionally" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let database = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        control(database, "PRAGMA foreign_keys=ON")?
+        upgrade_metadata(database)?
+        assert(bootstrap_status(database)? == "uninitialized")
+        assert(login_failed(database, 100)? == 0)
+        assert(login_failed(database, 101)? == 0)
+        assert(login_failed(database, 102)? == 0)
+        assert(login_failed(database, 103)? == 0)
+        assert(login_failed(database, 104)? == 900_000)
+        assert(lockout_remaining(database, 105)? == 899_999)
+        assert(login_failed(database, 106, true)? == 899_998)
+        assert(login_failed(database, 900_104)? == 0)
+        assert(scalar(database, "SELECT failed_attempts FROM authentication_rate_limit")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 7)
+    }
+}
