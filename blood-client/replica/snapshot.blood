@@ -21,7 +21,7 @@ pub struct FileIdentity {
 
 // The filesystem adapter must make the planned changes durable before calling this.
 pub fn finish_apply(database: nanosync_sqlite.Database, operations: Vec<str>, head: nanosync_protocol.Head,
-    entries: Vec<InventoryEntry>, identities: Vec<FileIdentity>)
+    entries: Vec<InventoryEntry>, identities: Vec<FileIdentity>, manifest: Option<nanosync_sync.Manifest> = .None)
     needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames }
     fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
     validate_head(head)?
@@ -32,6 +32,10 @@ pub fn finish_apply(database: nanosync_sqlite.Database, operations: Vec<str>, he
     if accepted != head || applied.sequence >= head.sequence { fail .Conflict }
     verify_apply_batch(database, operations, head)?
     replace_inventory(database, entries, identities, .Some(operations[0].clone()))?
+    if manifest is .Some(verified) {
+        if head.revision_id != .Some(verified.revision_id.clone()) { fail .Conflict }
+        reconcile_conflicts(database, verified)?
+    }
     upsert_head(database, .Applied, head)?
     for id in operations {
         set_apply_value(database, "UPDATE operations SET state='done' WHERE id=?1 AND kind='apply'", id, .None)?

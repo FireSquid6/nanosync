@@ -65,10 +65,11 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
         return mode == "layout-pull" && nanosync_replica.read_head(journal, .Applied)? == nanosync_http.get_head(remote)? &&
             nanosync_replica.pending_applies(journal)?.is_empty()
     }
+    let counts = nanosync_replica.SyncCounts {}
     if mode == "history-prepare" {
         let before = nanosync_replica.read_head(journal, .Applied)?
         let .Some(.Accepted { .. }) = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
-            fixture.merge_id, "2026-01-04T00:00:00.000Z")? else { return false }
+            fixture.merge_id, "2026-01-04T00:00:00.000Z", mut counts)? else { return false }
         return nanosync_replica.read_head(journal, .Applied)? == before &&
             nanosync_replica.read_head(journal, .Accepted)? == nanosync_http.get_head(remote)? &&
             (nanosync_replica.read_proposal(journal)?).is_some() && (nanosync_replica.read_reconciliation(journal)?).is_some()
@@ -76,7 +77,7 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
     if mode == "history-observe" {
         let before = nanosync_replica.read_head(journal, .Applied)?
         let result = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
-            fixture.merge_id, "2026-01-04T00:00:00.000Z")?
+            fixture.merge_id, "2026-01-04T00:00:00.000Z", mut counts)?
         return result.is_none() && nanosync_replica.read_head(journal, .Observed)? == nanosync_http.get_head(remote)? &&
             nanosync_replica.read_head(journal, .Applied)? == before
     }
@@ -98,7 +99,7 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
         nanosync_replica.record_head(journal, .Observed, newer)?
         let merge_id = "123e4567-e89b-42d3-a456-426614174099"
         let rejected = {
-            let _ = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore, merge_id, "2026-01-04T00:00:00.000Z")?
+            let _ = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore, merge_id, "2026-01-04T00:00:00.000Z", mut counts)?
             false
         } catch {
             nanosync_replica.ProposalError.Acceptance => true,

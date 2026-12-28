@@ -30,7 +30,7 @@ The native desktop shows servers, pending enrollment, and sync points; it can sy
 
 Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select another already configured state directory. The launcher finds `nanosync-desktop` beside the preview CLI executable. JSON successes go to stdout and errors to stderr. For human CLI output, the preview prints formatted JSON rather than the legacy tables.
 
-The Blood CLI directly implements `desktop`, `client status`, `client connections view`, `client connections remove --server`, `client vaults view`, `client vaults pause`, `client vaults resume`, `client vaults disconnect`, and `client sync`. The remaining command families (including enrollment, vault setup, server administration, and jobs) still execute the existing CLI. Do not pass credentials as command-line arguments.
+The Blood CLI directly implements `desktop`, `client status`, `client connections view`, `client connections remove --server`, `client vaults view`, `client vaults pause`, `client vaults resume`, `client vaults disconnect`, `client vaults repair --mode move|copy`, and `client sync`. The remaining command families (including enrollment, vault setup, server administration, and jobs) still execute the existing CLI. Do not pass credentials as command-line arguments.
 
 ## Checks
 
@@ -72,7 +72,7 @@ To include the opt-in foreground daemon in this disposable fixture:
 bun blood-client/interop/real-server.ts "$out/nanosync-interop" "$out/nanosync-daemon-preview"
 ```
 
-This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover. The opt-in daemon also implements legacy-compatible enrollment start/resume/status and local registration removal; see [daemon enrollment checks](daemon/README.md#enrollment-and-local-removal) for the pinned-Bun live fixture and remaining synchronous-host limitations. Production CLI routing, daemon/service defaults and release artifacts are unchanged.
+This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover. The opt-in daemon also implements legacy-compatible enrollment and guarded binding/registration removal, explicit copy/move repair, and local open-conflict status. See [binding checks](daemon/README.md#binding-mutation-and-local-status) and [enrollment checks](daemon/README.md#enrollment-and-local-removal) for the pinned-Bun live fixtures and remaining synchronous-host limitations. Production CLI routing, daemon/service defaults and release artifacts are unchanged.
 
 The real-server fixture requires the resume probe to die by `SIGKILL` after exchanging a replacement file, with SQLite handles still open. A new process verifies the installed file and retained backup before committing and cleaning up.
 

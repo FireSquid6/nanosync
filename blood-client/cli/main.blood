@@ -68,10 +68,13 @@ priv fn remove_server(directory: str, selector: str, input: Invocation) -> str n
 
 priv fn params(directory: str, rpc: str, input: Invocation) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     if rpc == "connections.remove" { return remove_server(directory, input.server ?? "", input)? }
-    if rpc != "sync" && rpc != "points.pause" && rpc != "points.resume" && rpc != "points.disconnect" { return "{}" }
+    if rpc != "sync" && rpc != "points.pause" && rpc != "points.resume" && rpc != "points.disconnect" && rpc != "points.repair" { return "{}" }
     let path = input.path ?? std.sys.Fs.resolve(".")?
     if path.is_empty() || path.len() > 8192 {
         fail Failure { code: "INVALID_INPUT", message: "Sync point path must be nonempty and at most 8192 bytes." }
+    }
+    if rpc == "points.repair" {
+        return "{\"path\":${std.json.encode(path)},\"mode\":${std.json.encode(input.repair_mode ?? "")},\"confirmNonempty\":${input.confirm_nonempty}}"
     }
     if rpc == "sync" { return "{\"path\":${std.json.encode(path)}}" }
     if rpc == "points.disconnect" {
@@ -93,7 +96,7 @@ priv fn run(args: Vec<str>, input: Invocation) -> u8 needs { std.sys.Env, std.sy
     let rpc = method(input)
     if rpc.is_empty() {
         if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
-            std.sys.Stdio.write_out("Nanosync (Blood preview)\n\nCommands: desktop | client status | client sync | client connections view/remove | client vaults view/pause/resume/disconnect\nOptions: --client-dir DIRECTORY, --json; sync/pause/resume/disconnect take --path DIRECTORY.\nConnection removal needs --server ALIAS_OR_ID. Only removal and disconnect accept --force.\nSet NANOSYNC_LEGACY_CLI to an absolute executable path for remaining commands.\n")?
+            std.sys.Stdio.write_out("Nanosync (Blood preview)\n\nCommands: desktop | client status | client sync | client connections view/remove | client vaults view/pause/resume/disconnect\nOptions: --client-dir DIRECTORY, --json; sync/pause/resume/disconnect take --path DIRECTORY.\nConnection removal needs --server ALIAS_OR_ID. Only removal and disconnect accept --force.\nExplicit repair: client vaults repair --path DIRECTORY --mode move|copy [--confirm-nonempty]. Copy requires confirmation and creates an independent replica; move requires the old root to be absent.\nSet NANOSYNC_LEGACY_CLI to an absolute executable path for remaining commands.\n")?
             return 0
         }
         return fallback(args)?

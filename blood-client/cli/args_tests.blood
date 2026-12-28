@@ -18,6 +18,20 @@ test "native dispatch cannot discard unknown or duplicate options" {
     assert(method(parse(extraneous)).is_empty())
 }
 
+test "repair requires an explicit mode and never leaks its flags to other commands" {
+    let copy: Vec<str> = ["client", "vaults", "repair", "--path", "/copied", "--mode", "copy", "--confirm-nonempty"]
+    let input = parse(copy)
+    assert(method(input) == "points.repair" && input.confirm_nonempty && input.repair_mode == .Some("copy"))
+    for args in [
+        "client vaults repair",
+        "client vaults repair --mode wrong",
+        "client vaults repair --mode move --force",
+        "client vaults repair --mode move --mode copy",
+        "client status --confirm-nonempty",
+        "client sync --mode move",
+    ] { assert(method(parse(args.split(" "))).is_empty()) }
+}
+
 test "force only routes to explicit remove or disconnect" {
     let pause: Vec<str> = ["client", "vaults", "pause", "--force"]
     let unspecified: Vec<str> = ["client", "connections", "remove", "--force"]

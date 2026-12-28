@@ -60,7 +60,7 @@ pub fn finish_verified_apply(database: nanosync_sqlite.Database, operations: Vec
         if !row.next()? || row.text(0, 36)? != verified.manifest.vault_id { fail ApplyError.Conflict }
     }
     let inventory = verified_inventory(root, verified.manifest, read_inventory(database)?, ignore, evict)?
-    finish_apply(database, operations, accepted, inventory.entries, inventory.identities)?
+    finish_apply(database, operations, accepted, inventory.entries, inventory.identities, .Some(verified.manifest.clone()))?
 }
 
 priv fn verified_inventory(root: str, manifest: nanosync_sync.Manifest, previous: Inventory,

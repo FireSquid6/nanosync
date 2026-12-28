@@ -3,6 +3,7 @@ namespace nanosync_replica
 pub struct ReconciliationMerge {
     pub tree: nanosync_sync.TreeMerge
     pub chunks: Vec<nanosync_sync.EncryptedObject>
+    pub auto_merged_files: u64 = 0
 }
 
 // Plan the merge without publishing. The caller must still validate the live local tree.
@@ -15,6 +16,7 @@ pub fn merge_reconciliation(database: nanosync_sqlite.Database, cache: Cache, re
         CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
         std.sys.IoError, std.os.Errno, std.Malformed, nanosync_protocol.FrameError } {
     let budget = nanosync_sync.TextMergeBudget.start()
+    let auto_merged_files: u64 = 0
     let chunks: Vec<nanosync_sync.EncryptedObject> = []
     let emitted: std.SecureMap<str, bool> = std.SecureMap.new()?
     let output = nanosync_sync.MergeRevision { id: revision_id.clone(), device: device.clone(),
@@ -42,10 +44,11 @@ pub fn merge_reconciliation(database: nanosync_sqlite.Database, cache: Cache, re
                     chunks.push(move encrypted)
                 }
             }
+            auto_merged_files += 1
             .Some(nanosync_sync.EntryData.File { size: text.len(), executable, chunks: move parts,
                 sha256: std.enc.hex_str(nanosync_sync.sha256(text)?) })
         })?
-    ReconciliationMerge { tree: move tree, chunks: move chunks }
+    ReconciliationMerge { tree: move tree, chunks: move chunks, auto_merged_files }
 }
 
 priv fn merge_input_by_id(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,

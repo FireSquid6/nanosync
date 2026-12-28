@@ -117,7 +117,7 @@ priv fn save_enrollment(client: str, item: Enrollment, replace: bool)
     else { replace_private_record(directory, path, name, enrollment_json(item))? }
 }
 
-priv fn replace_private_record(directory: std.os.DirFd, path: str, name: str, text: str)
+priv fn replace_private_record(directory: std.os.DirFd, path: str, name: str, text: str, worktree: bool = false)
     needs { std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
     let .Some(previous) = private_file_stamp(directory, name)? else { fail .Unsafe }
@@ -128,7 +128,10 @@ priv fn replace_private_record(directory: std.os.DirFd, path: str, name: str, te
     std.os.fchmod(file.borrow().raw_fd(), 0o600)?
     std.sys.Fs.write_all(file, text)?
     std.sys.Fs.sync(file, .Stable)?
-    check_schedule_directory(path, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    let stamp = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !worktree { check_schedule_directory(path, stamp)? }
+    else if std.sys.Fs.resolve(path)? != path || !same_schedule_stamp(stamp, std.os.lstat(path)?) ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail .Unsafe }
     let .Some(current) = private_file_stamp(directory, name)? else { fail .Unsafe }
     if !same_schedule_stamp(previous, current) { fail .Unsafe }
     directory.rename_at_bytes(staged, directory, name)?

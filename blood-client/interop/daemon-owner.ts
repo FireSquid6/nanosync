@@ -75,7 +75,9 @@ try {
       await unexpected.stop();
     }, /another live process owns/);
     assert.equal(readFileSync(owner, 'utf8'), record);
-    assert.deepEqual(await daemonRequest(directory, 'status', {}), expectedStatus);
+    assert.deepEqual(await daemonRequest(directory, 'status', {}), {
+      points: expectedStatus.points.map(point => ({ ...point, openConflicts: 0 })),
+    });
     assert.deepEqual(await daemonRequest(directory, 'points.list', {}), expectedBindings);
     assert.deepEqual(await daemonRequest(directory, 'connections.list', {}), expectedConnections);
     assert.equal(await blood.exited, 0);

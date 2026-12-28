@@ -56,7 +56,7 @@ library. Runtime status never exposes runner/server error text: it uses the same
 generic synchronization-failed message as TypeScript. Error completion events are
 also sanitized. `schedule_file.blood` reads and atomically replaces the legacy `sync-schedule.json` in a canonical 0700 directory. It requires owner-only 0600 files and rejects symlinks and hardlinks. The caller must hold the daemon ownership lock across writes. If publication succeeds but durability cannot be confirmed (`CommitUnknown`), the host must reload the state or stop rather than retry from stale memory.
 
-`control_socket.blood` binds `control.sock` in the private daemon directory, sets mode 0600, and checks Linux peer ownership before handing off an accepted connection. `with_owned_control_listener` holds the legacy-format `.sync-owner` record until the listener shuts down. Under that lock, it removes an old private socket only after a nonblocking connection is refused and the socket identity is rechecked. It refuses occupied ownership records rather than reclaiming them; stale-owner recovery is still outstanding. `rpc_http.blood` uses the pinned llhttp library to read one bounded HTTP request from an authenticated peer before decoding JSON RPC. The default 10-second deadline covers the entire request, not each read. The host must close the connection after replying. `serve_scheduler_request` serves the legacy status, pause, resume, `points.list`, `connections.list`, `connections.enroll`, `connections.remove`, `vaults.list`, `vaults.unlock`, and `points.connect` RPCs over that connection. Connection summaries include pending enrollment status and verification codes without returning credentials. Vault listing reports whether each remote vault has a valid local key. Unlock uses the server's recovery wrap and installs the key without replacing an existing record. `points.list` resolves aliases only for referenced registrations and never returns credentials. Pause and resume persist before replying. The host must drain queued actions and stop dispatching on uncertain persistence. Other RPC methods are not wired yet.
+`control_socket.blood` binds `control.sock` in the private daemon directory, sets mode 0600, and checks Linux peer ownership before handing off an accepted connection. `with_owned_control_listener` holds the legacy-format `.sync-owner` record until the listener shuts down. Under that lock, it removes an old private socket only after a nonblocking connection is refused and the socket identity is rechecked. It refuses occupied ownership records rather than reclaiming them; stale-owner recovery is still outstanding. `rpc_http.blood` uses the pinned llhttp library to read one bounded HTTP request from an authenticated peer before decoding JSON RPC. The default 10-second deadline covers the entire request, not each read. The host must close the connection after replying. `serve_scheduler_request` serves the legacy status, pause, resume, `points.list`, `connections.list`, `connections.enroll`, `connections.remove`, `vaults.list`, `vaults.unlock`, `points.connect`, `points.disconnect`, and the opt-in `points.repair` RPCs over that connection. Connection summaries include pending enrollment status and verification codes without returning credentials. Vault listing reports whether each remote vault has a valid local key. Unlock uses the server's recovery wrap and installs the key without replacing an existing record. `points.list` resolves aliases only for referenced registrations and never returns credentials. Pause and resume persist before replying. The host must drain queued actions and stop dispatching on uncertain persistence. The foreground host handles explicit `sync` separately.
 
 ## Enrollment and local removal
 
@@ -68,7 +68,7 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 
 ## Explicit gaps / differences
 
-- The file-backed scheduler is tested across reloads. The real-server fixture exercises one full pass, one unchanged-head skip, and one explicit full pass. The optional foreground-host check verifies startup sync, status and pause over IPC, explicit publishing from a paused worktree, and graceful SIGTERM cleanup. Background service setup, worker cancellation, filesystem watchers, and conflict-count reporting are outstanding. `Cancel` is a request, not proof
+- The file-backed scheduler is tested across reloads. The real-server fixture exercises one full pass, one unchanged-head skip, and one explicit full pass. The optional foreground-host check verifies startup sync, status and pause over IPC, explicit publishing from a paused worktree, and graceful SIGTERM cleanup. Background service setup, worker cancellation, and filesystem watchers are outstanding. `Cancel` is a request, not proof
   that work has stopped; the adapter must report both acknowledgment and completion.
 - Only one removal batch may be outstanding (`Busy` otherwise); TypeScript permits
   concurrent removal of disjoint batches. Normal scheduling of other points remains
@@ -88,7 +88,22 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 /tmp/nanosync-daemon-preview --client-dir /absolute/path/to/disposable-client-state
 ```
 
-The preview serves a subset of the legacy RPCs and runs one sync at a time. Explicit `sync` finds the nearest bound worktree and waits for a full pass, even when automatic sync is paused. Connect requires confirmation for nonempty worktrees and writes the saved binding before its marker. The preview can start syncing a new empty worktree, but does not yet import existing files on first sync or repair orphaned bindings. A pending RPC or full pass can delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
+The preview serves a subset of the legacy RPCs and runs one sync at a time. Explicit `sync` finds the nearest bound worktree and waits for a full pass, even when automatic sync is paused. Connect requires confirmation for nonempty worktrees and writes the saved binding before its marker. First sync imports populated worktrees without overwriting local-only or conflicting files. Explicit copy/move repair is available; a saved record without any marker still requires restoring that marker from backup. A pending RPC or full pass can delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
+
+## Binding mutation and local status
+
+`points.disconnect {path, force?}` discovers the nearest original marker. An unforced disconnect refuses a missing root, pending proposals/hydration/restores, unfinished operations/transfers, unapplied acceptance, and unscanned content, executable-mode, addition or deletion changes. Without a journal, any entry except the marker requires force. The read-only dirty check reuses the replica scanner and full-content verifier, not a network sync. Force explicitly discards journal/cache state and permits an exactly matched missing saved root; it never bypasses registry/replica ownership, canonical owned-root validation, copied markers, or private marker checks. Both forms leave user files, registration, vault key, and remote data untouched.
+
+`points.repair {path, mode: "move"|"copy", confirmNonempty?}` is an opt-in Blood extension. Move requires the old saved root to be absent and retains its connection ID, journal and pause/history settings. Copy always requires `confirmNonempty: true`, creates a distinct connection/journal, and leaves the source binding untouched. Both reject overlapping/private/nested roots, unsafe or unknown markers and active replica/registry ownership. Records are published before replacing copy markers; uncertain binding/schedule publication stops the preview rather than acknowledging success from stale memory.
+
+The preview CLI exposes repair without a legacy fallback:
+
+```sh
+nanosync client vaults repair --path /moved/root --mode move --client-dir /private/state
+nanosync client vaults repair --path /copied/root --mode copy --confirm-nonempty --client-dir /private/state
+```
+
+Status retains every existing field and adds `openConflicts` per point. It counts open rows in the private local journal under registry/replica locks; it never scans the worktree or fetches a head, and works with missing roots and an offline server. Authenticated applied manifests reconcile conflict creation, tombstone resolution and historical restoration in the same transaction as inventory/Applied. An unchanged full pass also backfills earlier Blood journals. Per-pass `conflictCopies` and `autoMergedFiles` are emitted only when nonzero, count locally accepted merges (not downloaded existing conflicts), and are not repeated by later idle full passes. Schedule persistence remains the exact baseline pause/last-success shape.
 
 ## Checks
 
@@ -101,7 +116,15 @@ bun=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
 nix develop path:./blood-client --command "$bun" blood-client/interop/daemon-enrollment.ts /tmp/nanosync-daemon-preview /tmp/nanosync-server-preview
 ```
 
-It exercises live pending/approved/denied enrollment, explicit wait/status, restart/resume, lost-reply byte-identical replay through the legacy daemon, legacy-to-Blood pending-state completion, both server runtimes, private file modes/hardlink refusal, TLS/redirect rejection, capability refusal/resume, synchronized shutdown interruption, alias/identity conflicts, deterministic saved expiry, and guarded local-only removal (including multi-replica contention and a missing root). Unit tests use explicit expiry boundaries and simulate a crash between registration publication and pending deletion without sleeping.
+The binding fixture uses the same pinned Bun and disposable TypeScript server:
+
+```sh
+nix develop path:./blood-client --command "$bun" blood-client/interop/daemon-bindings.ts /tmp/nanosync-daemon-preview /tmp/nanosync-blood-cli
+```
+
+It exercises nonempty connect/first sync, guarded and forced disconnect, file preservation, missing/replaced/copied roots, independent copy and journal-preserving move repair, lock/private-marker guards, real merge counters, offline local conflict counts, resolution/restart, CLI move repair, and durable schedule cleanup.
+
+The enrollment fixture exercises live pending/approved/denied enrollment, explicit wait/status, restart/resume, lost-reply byte-identical replay through the legacy daemon, legacy-to-Blood pending-state completion, both server runtimes, private file modes/hardlink refusal, TLS/redirect rejection, capability refusal/resume, synchronized shutdown interruption, alias/identity conflicts, deterministic saved expiry, and guarded local-only removal (including multi-replica contention and a missing root). Unit tests use explicit expiry boundaries and simulate a crash between registration publication and pending deletion without sleeping.
 
 ```sh
 cd blood-client/daemon

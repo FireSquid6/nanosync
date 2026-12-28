@@ -23,7 +23,12 @@ priv fn remove_connection(client: str, choice: str, force: bool, mut scheduler: 
         remove_locked_bindings(client, attached, server.id)?
         scheduler.remove_done(true) catch { _ => fail Error.PersistenceUncertain }
         result = "{\"serverId\":\"${server.id}\",\"removed\":true,\"remotelyRevoked\":false}"
-    })?
+    }) catch {
+        error => {
+            if !result.is_empty() { fail Error.PersistenceUncertain }
+            fail error
+        },
+    }
     result
 }
 
@@ -39,8 +44,10 @@ priv fn remove_locked_bindings(client: str, bindings: Vec<Binding>, server: str)
         leases.push_linear(acquire_owner(replica)?)
     }
     for binding in bindings { validate_removal_root(client, binding)? }
-    for binding in bindings { remove_binding_files(client, binding)? }
-    unlink_private_record(std.path.join(client, "servers"), "$server.json")?
+    {
+        for binding in bindings { remove_binding_files(client, binding)? }
+        unlink_private_record(std.path.join(client, "servers"), "$server.json")?
+    } catch { _ => fail Error.PersistenceUncertain }
     while !leases.is_empty() {
         let lease = leases.pop_linear() catch { NotFound { .. } => fail Error.Invalid }
         close_owner(move lease) catch { _ => fail ScheduleFileError.CommitUnknown }

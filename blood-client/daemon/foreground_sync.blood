@@ -25,7 +25,9 @@ priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: s
         return
     }
     let revision = std.json.encode(result.revision_id)
-    write_control_reply(peer, "{\"ok\":true,\"result\":{\"revisionId\":$revision,\"sequence\":${result.sequence}}}\n")?
+    let merged = if result.auto_merged_files is .Some(count) { ",\"autoMergedFiles\":$count" } else { "" }
+    let copies = if result.conflict_copies is .Some(count) { ",\"conflictCopies\":$count" } else { "" }
+    write_control_reply(peer, "{\"ok\":true,\"result\":{\"revisionId\":$revision,\"sequence\":${result.sequence}$merged$copies}}\n")?
 }
 
 priv fn binding_at_path(client: str, requested: str) -> Binding

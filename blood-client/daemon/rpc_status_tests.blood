@@ -2,7 +2,7 @@ namespace nanosync_daemon
 
 priv fn call_scheduler_rpc(listener: std.os.Fd, root: str, mut scheduler: Scheduler, json: str) -> str
     needs { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.Fs, ScheduleStore, nanosync_http.Native,
-        nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall, std.sys.Random }
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall, std.sys.Random, nanosync_sqlite.Native }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
     let request = "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\n\r\n$json"
     let client = std.os.unix_connect(std.path.join(root, "control.sock"))?
@@ -20,7 +20,7 @@ priv fn call_scheduler_rpc(listener: std.os.Fd, root: str, mut scheduler: Schedu
 
 test "a control peer receives the legacy status NDJSON envelope" {
     provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
+        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-status")?
         defer scratch.close_quiet()
         let root = scratch.path()
@@ -28,7 +28,7 @@ test "a control peer receives the legacy status NDJSON envelope" {
         with_control_listener(root, { listener =>
             let json = "{\"version\":1,\"method\":\"status\",\"params\":{}}"
             let response = provide { ScheduleStore.File(root) } { call_scheduler_rpc(listener, root, mut scheduler, json)? }
-            let expected = "{\"ok\":true,\"result\":{\"points\":[{\"connectionId\":\"point\",\"paused\":true,\"running\":false,\"status\":\"paused\",\"error\":null,\"lastSuccess\":null}]}}\n"
+            let expected = "{\"ok\":true,\"result\":{\"points\":[{\"connectionId\":\"point\",\"paused\":true,\"running\":false,\"status\":\"paused\",\"error\":null,\"lastSuccess\":null,\"openConflicts\":0}]}}\n"
             assert(response == "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: ${expected.len()}\r\nConnection: close\r\n\r\n$expected")
         })?
     }
@@ -36,7 +36,7 @@ test "a control peer receives the legacy status NDJSON envelope" {
 
 test "socket pause and resume persist before replying and schedule resumed work" {
     provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
+        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-pause")?
         defer scratch.close_quiet()
         let root = scratch.path()

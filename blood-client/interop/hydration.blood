@@ -42,8 +42,9 @@ priv fn hydration_probe(fixture: ResumeFixture, mode: str) -> bool
                 return false
             }
             if mode == "restore-stale" {
+                let counts = nanosync_replica.SyncCounts {}
                 let _ = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
-                    fixture.merge_id, "2026-01-05T00:00:00.000Z")?
+                    fixture.merge_id, "2026-01-05T00:00:00.000Z", mut counts)?
                 return false
             }
             nanosync_replica.prepare_restore(journal, remote, master, root, ignore, fixture.historical_id,

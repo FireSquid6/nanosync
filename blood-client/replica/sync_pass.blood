@@ -1,8 +1,14 @@
 namespace nanosync_replica
 
+@derive(Copy)
+pub struct SyncCounts {
+    pub auto_merged_files: u64 = 0
+    pub conflict_copies: u64 = 0
+}
+
 pub enum SyncPassResult {
-    Unchanged { head: nanosync_protocol.Head },
-    Applied { head: nanosync_protocol.Head },
+    Unchanged { head: nanosync_protocol.Head, counts: SyncCounts },
+    Applied { head: nanosync_protocol.Head, counts: SyncCounts },
     Deferred { reply: nanosync_protocol.AdvanceResult },
 }
 
@@ -28,7 +34,8 @@ pub fn sync_replica(database: nanosync_sqlite.Database, cache: Cache, remote: na
     if precedes(current, accepted) || precedes(current, observed) || precedes(accepted, applied) { fail JournalError.RollbackOrFork }
     recover_hydration(database, cache, remote, master, root, ignore)?
     let merge_id = apply_operation_id("merge-revision", revision_id, remote.vault_id)?
-    let prepared = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at)?
+    let counts = SyncCounts {}
+    let prepared = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at, mut counts)?
     if prepared is .Some(reply) {
         if !(reply is .Accepted { .. }) { return .Deferred { reply: reply.clone() } }
     } else {
@@ -38,7 +45,7 @@ pub fn sync_replica(database: nanosync_sqlite.Database, cache: Cache, remote: na
         if accepted == applied && applied.revision_id.is_some() &&
             (publish_local_changes(database, remote, master, root, ignore, revision_id, created_at)?) is .Some(published) {
             if published is .StaleHead { .. } {
-                let .Some(merged) = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at)? else {
+                let .Some(merged) = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at, mut counts)? else {
                     fail ProposalError.Missing
                 }
                 if !(merged is .Accepted { .. }) { return .Deferred { reply: merged.clone() } }
@@ -46,7 +53,16 @@ pub fn sync_replica(database: nanosync_sqlite.Database, cache: Cache, remote: na
         }
     }
     match pull_remote_revision(database, cache, remote, master, root, staging, ignore_rules)? {
-        .Unchanged { head } => .Unchanged { head: head.clone() },
-        .Applied { head } => .Applied { head: head.clone() },
+        .Unchanged { head } => {
+            if head.revision_id.is_some() {
+                let verified = fetch_pull_head(remote, head, master)?
+                database.exec("BEGIN IMMEDIATE")?
+                errdefer database.exec("ROLLBACK") ?? ()
+                reconcile_conflicts(database, verified.manifest)?
+                database.exec("COMMIT")?
+            }
+            .Unchanged { head: head.clone(), counts: move counts }
+        },
+        .Applied { head } => .Applied { head: head.clone(), counts: move counts },
     }
 }

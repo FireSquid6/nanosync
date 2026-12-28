@@ -42,12 +42,16 @@ pub fn dispatch_bound_head(mut scheduler: Scheduler, action: Action, client: str
 
 priv fn complete_run_dispatch(mut scheduler: Scheduler, id: str, token: u64,
     reply: Option<nanosync_replica.SyncPassResult>, now: u64) needs { ScheduleStore } fails { Error } {
-    let head = match reply {
-        .Some(.Applied { head }) | .Some(.Unchanged { head }) => head.clone(),
+    let result = match reply {
+        .Some(.Applied { head, counts }) | .Some(.Unchanged { head, counts }) => {
+            let .Some(revision) = head.revision_id else { scheduler.operation_failed(id, token, now)?; return }
+            SyncResult { revision_id: revision.clone(), sequence: head.sequence,
+                auto_merged_files: if counts.auto_merged_files > 0 { .Some(counts.auto_merged_files) } else { .None },
+                conflict_copies: if counts.conflict_copies > 0 { .Some(counts.conflict_copies) } else { .None } }
+        },
         _ => { scheduler.operation_failed(id, token, now)?; return },
     }
-    let .Some(revision) = head.revision_id else { scheduler.operation_failed(id, token, now)?; return }
-    scheduler.run_done(id, token, SyncResult { revision_id: revision.clone(), sequence: head.sequence }, now)?
+    scheduler.run_done(id, token, result, now)?
 }
 
 priv fn probe_remote_head(remote: nanosync_http.Remote) -> Head needs { nanosync_http.Native }

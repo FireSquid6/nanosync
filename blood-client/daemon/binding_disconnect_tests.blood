@@ -1,0 +1,40 @@
+namespace nanosync_daemon
+
+priv layer ScheduleStore.LoseRegistry(root: str): ScheduleStore needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    fn save(text: str) fails { Error } {
+        save_schedule_file(root, text) catch { _ => fail Error.PersistenceUncertain }
+        std.os.unlink(std.path.join(std.path.join(root, "registry-lock"), ".sync-owner")) catch { _ => fail Error.Persistence }
+    }
+}
+
+test "disconnect fails closed if registry ownership is lost after durable mutation" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+        nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall } {
+        let scratch = std.r#test.TempDir.with_prefix("binding-disconnect")?
+        defer scratch.close_quiet()
+        let client = ensure_state_directory(scratch.path(), "client")?
+        let root = ensure_state_directory(scratch.path(), "root")?
+        let id = "123e4567-e89b-42d3-a456-426614174010"
+        let binding = Binding { connection_id: id.clone(), root: root.clone(), server_id: id.clone(),
+            vault_id: id.clone(), device_id: id.clone() }
+        let path = ensure_state_directory(client, "connections")?
+        let records = open_schedule_directory(path)?
+        defer records.close() ?? ()
+        create_private_record(records, path, "$id.json", binding_record_json(binding))?
+        let worktree = open_schedule_directory(root)?
+        defer worktree.close() ?? ()
+        create_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"$id\"}")?
+        let file = std.path.join(root, "keep")
+        std.sys.write_text(file, "never remove user files")?
+        let scheduler = provide { ScheduleStore.File(client) } { load_bound_scheduler(client, 1000, 0)? }
+        provide { ScheduleStore.LoseRegistry(client) } {
+            let failed = { disconnect_binding(client, root, true, mut scheduler)?; false } catch {
+                Error.PersistenceUncertain => true,
+                _ => ?,
+            }
+            assert(failed)
+        }
+        assert(std.sys.Fs.read_text(file)? == "never remove user files")
+        assert(read_bindings(client)?.is_empty() && load_schedule_file(client)? == "{}")
+    }
+}

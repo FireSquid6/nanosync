@@ -431,8 +431,9 @@ priv fn resume_and_crash(fixture: ResumeFixture)
     }
     let cache = nanosync_replica.open_cache(stale, stale_path)?
     let ignore = nanosync_sync.IgnoreMatcher.parse("/Nested/")?
+    let counts = nanosync_replica.SyncCounts {}
     let .Some(.Accepted { sequence: merge_sequence, .. }) = nanosync_replica.prepare_sync(stale, cache, remote, master,
-        fixture.stale_worktree, ignore, fixture.merge_id, "2026-01-02T00:00:00.000Z")? else {
+        fixture.stale_worktree, ignore, fixture.merge_id, "2026-01-02T00:00:00.000Z", mut counts)? else {
         fail nanosync_http.HttpError.UnexpectedResponse
     }
     let inventory = nanosync_replica.read_inventory(stale)?
@@ -642,7 +643,7 @@ priv fn dispatch_time_300() -> u64 { 300 }
 // The fixture serves one real request while the legacy daemon attempts to acquire ownership.
 priv fn ownership_probe(root: str)
     needs { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, nanosync_http.Native, nanosync_sync.NativeCrypto,
-        nanosync_replica.NativeInstall, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+        nanosync_sync.UnicodeNames, nanosync_sqlite.Native, nanosync_replica.NativeInstall, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
     fails { nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, nanosync_daemon.Error,
         std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
     let client = std.path.parent(root) catch { NotFound { .. } => fail nanosync_daemon.Error.Invalid }

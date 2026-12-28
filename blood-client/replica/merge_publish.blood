@@ -3,7 +3,7 @@ namespace nanosync_replica
 // Caller holds the replica lock and has checked that the local tree still matches the preserved branch.
 pub fn publish_reconciliation(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
     inputs: ReconciliationInputs, merged: ReconciliationMerge, master: [u8], caps: nanosync_http.Capabilities,
-    created_at: str) -> nanosync_protocol.AdvanceResult
+    created_at: str, mut counts: SyncCounts) -> nanosync_protocol.AdvanceResult
     needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
         nanosync_sync.UnicodeNames, std.sys.Random }
     fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
@@ -58,6 +58,14 @@ pub fn publish_reconciliation(database: nanosync_sqlite.Database, remote: nanosy
     }
     freeze_proposal(database, proposal.wire, proposal.manifest_object.frame)?
     let .Some(result) = replay_proposal(database, remote, master)? else { fail ProposalError.Missing }
+    if result is .Accepted { .. } {
+        counts.auto_merged_files += merged.auto_merged_files
+        for notice in merged.tree.notices {
+            if notice is .Content { .. } || notice is .DeleteEdit { .. } || notice is .DirectoryDelete { .. } {
+                counts.conflict_copies += 1
+            }
+        }
+    }
     result
 }
 

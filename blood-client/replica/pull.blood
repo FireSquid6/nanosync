@@ -90,7 +90,7 @@ priv fn adopt_published_worktree(database: nanosync_sqlite.Database, head: nanos
     let inventory = verified_inventory(root, verified.manifest, read_inventory(database)?, ignore, evict)?
     prepare_apply(database, operation, head)?
     start_apply(database, operation)?
-    finish_apply(database, [operation.clone()], head, inventory.entries, inventory.identities)?
+    finish_apply(database, [operation.clone()], head, inventory.entries, inventory.identities, .Some(verified.manifest.clone()))?
 }
 
 priv fn fetch_pull_head(remote: nanosync_http.Remote, head: nanosync_protocol.Head, master: [u8]) -> nanosync_sync.RemoteManifest

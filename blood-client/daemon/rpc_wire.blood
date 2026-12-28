@@ -1,7 +1,7 @@
 namespace nanosync_daemon
 
 @derive(Copy, Eq)
-pub enum RpcMethod { ConnectionsList, Enroll, Remove, VaultsList, Unlock, PointsList, Connect, Disconnect, Pause, Resume, Sync, Status }
+pub enum RpcMethod { ConnectionsList, Enroll, Remove, VaultsList, Unlock, PointsList, Connect, Repair, Disconnect, Pause, Resume, Sync, Status }
 
 pub struct RpcRequest {
     pub method: RpcMethod
@@ -37,6 +37,7 @@ priv fn decode_rpc_json(body: str) -> RpcRequest fails { Error, std.json.Bad, st
         "points.list" => .PointsList,
         "points.connect" => .Connect,
         "points.disconnect" => .Disconnect,
+        "points.repair" => .Repair,
         "points.pause" => .Pause,
         "points.resume" => .Resume,
         "sync" => .Sync,
@@ -60,6 +61,7 @@ priv fn required_rpc_fields(method: RpcMethod) -> Vec<str> {
         .Remove | .VaultsList => ["server"],
         .Unlock => ["server", "vault", "recoverySecret"],
         .Connect => ["server", "vault", "path"],
+        .Repair => ["path", "mode"],
         .Disconnect | .Sync => ["path"],
         .Pause | .Resume => ["connectionId"],
     }
@@ -78,7 +80,7 @@ priv fn validate_rpc_params(method: RpcMethod, params: str) fails { Error, std.j
         } else if method == .Enroll && name == "waitMs" {
             let value = field.value.as_f64()?
             if value < 0.0 || value > 9_007_199_254_740_991.0 || value.floor() != value { fail .Invalid }
-        } else if (method == .Enroll && name == "fresh") || (method == .Connect && name == "confirmNonempty") ||
+        } else if (method == .Enroll && name == "fresh") || ((method == .Connect || method == .Repair) && name == "confirmNonempty") ||
             ((method == .Remove || method == .Disconnect) && name == "force") {
             let _ = field.value.as_bool()?
         } else { fail .Invalid }

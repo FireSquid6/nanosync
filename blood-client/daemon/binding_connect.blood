@@ -39,9 +39,16 @@ priv fn connect_binding(client: str, request: ConnectRequest) -> Binding
             !same_schedule_stamp(stamp, worktree.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
         // Record first: a crash can leave an orphan but never a marker without a saved binding.
         create_private_record(directory, path, "$id.json", binding_record_json(binding))?
-        create_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"$id\"}")?
+        create_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"$id\"}") catch {
+            _ => fail Error.PersistenceUncertain,
+        }
         created = .Some(move binding)
-    })?
+    }) catch {
+        error => {
+            if created.is_some() { fail Error.PersistenceUncertain }
+            fail error
+        },
+    }
     let .Some(binding) = created else { fail .Invalid }
     binding
 }
@@ -50,7 +57,7 @@ priv fn paths_overlap(left: str, right: str) -> bool {
     left == right || left == "/" || right == "/" || left.starts_with("$right/") || right.starts_with("$left/")
 }
 
-priv fn check_binding_overlap(client: str, root: str)
+priv fn check_binding_overlap(client: str, root: str, allow_marker: bool = false)
     needs { std.os.Libc, std.sys.Fs }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
     for binding in read_bindings(client)? {
@@ -59,7 +66,7 @@ priv fn check_binding_overlap(client: str, root: str)
     let current = root.clone()
     while true {
         let marker = std.path.join(current, ".nanosync")
-        if marker != client {
+        if marker != client && (!allow_marker || current != root) {
             let found = { std.os.lstat(marker)?; true } catch {
                 std.os.Errno { code } if code == std.os.ENOENT => false,
                 _ => ?,

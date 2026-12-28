@@ -5,6 +5,8 @@ pub struct Invocation {
     pub directory: Option<str> = .None
     pub path: Option<str> = .None
     pub server: Option<str> = .None
+    pub repair_mode: Option<str> = .None
+    pub confirm_nonempty: bool = false
     pub force: bool = false
     pub machine: bool = false
     pub supported: bool = true
@@ -32,17 +34,23 @@ pub fn parse(args: Vec<str>) -> Invocation {
         } else if arg == "--yes" {
             result.supported = result.supported && !yes
             yes = true
+        } else if arg == "--confirm-nonempty" {
+            result.supported = result.supported && !result.confirm_nonempty
+            result.confirm_nonempty = true
         } else if arg == "--force" {
             result.supported = result.supported && !result.force
             result.force = true
-        } else if arg == "--client-dir" || arg == "--path" || arg == "--server" {
+        } else if arg == "--client-dir" || arg == "--path" || arg == "--server" || arg == "--mode" {
             if i == args.len() || args[i].starts_with("--") {
                 result.supported = false
                 continue
             }
             let value = args[i].clone()
             i += 1
-            if arg == "--path" {
+            if arg == "--mode" {
+                result.supported = result.supported && result.repair_mode.is_none() && (value == "move" || value == "copy")
+                result.repair_mode = .Some(move value)
+            } else if arg == "--path" {
                 result.supported = result.supported && result.path.is_none()
                 result.path = .Some(move value)
             } else if arg == "--server" {
@@ -64,6 +72,10 @@ pub fn parse(args: Vec<str>) -> Invocation {
 pub fn method(args: Invocation) -> str {
     if !args.supported { return "" }
     let command = std.text.join(args.words, " ")
+    if args.words.len() == 3 && command == "client vaults repair" && args.repair_mode.is_some() && args.server.is_none() && !args.force {
+        return "points.repair"
+    }
+    if args.repair_mode.is_some() || args.confirm_nonempty { return "" }
     if args.words.len() == 3 && command == "client connections remove" && args.path.is_none() && args.server.is_some() {
         return "connections.remove"
     }

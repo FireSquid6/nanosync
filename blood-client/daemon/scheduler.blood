@@ -5,7 +5,7 @@ pub const FULL_SCAN_MS: u64 = 60_000
 pub const SYNC_ERROR: str = "Synchronization failed; check the connection and retry."
 
 @derive(Copy, Eq)
-pub enum Error { Invalid, Unknown, Duplicate, Stopped, Removing, Busy, Stale, Persistence, PersistenceUncertain }
+pub enum Error { Invalid, Unknown, Duplicate, Stopped, Removing, Busy, Stale, Unsynced, Persistence, PersistenceUncertain }
 
 /// Durably save before returning. Persistence leaves the prior snapshot intact;
 /// PersistenceUncertain requires the host to stop dispatching and reload or exit.

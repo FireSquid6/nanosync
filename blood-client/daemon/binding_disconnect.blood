@@ -1,0 +1,71 @@
+namespace nanosync_daemon
+
+priv fn disconnect_binding(client: str, path: str, force: bool, mut scheduler: Scheduler) -> str
+    needs { ScheduleStore, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let result = ""
+    with_daemon_owner(registry, { =>
+        let binding = disconnect_target(client, path, force)?
+        if scheduler.status(binding.connection_id)?.running { fail Error.Busy }
+        let replicas = ensure_state_directory(client, "replicas")?
+        let state = ensure_state_directory(replicas, binding.connection_id)?
+        with_daemon_owner(state, { =>
+            validate_removal_root(client, binding)?
+            if !force { guard_clean_disconnect(client, binding, state)? }
+            scheduler.begin_remove([binding.connection_id.clone()])?
+            errdefer scheduler.remove_done(false) ?? ()
+            // After the first unlink, only a reload can safely reconcile binding and schedule state.
+            remove_binding_files(client, binding) catch { _ => fail Error.PersistenceUncertain }
+            scheduler.remove_done(true) catch { _ => fail Error.PersistenceUncertain }
+            result = "{\"connectionId\":\"${binding.connection_id}\",\"disconnected\":true,\"filesPreserved\":true}"
+        })?
+    }) catch {
+        error => {
+            if !result.is_empty() { fail Error.PersistenceUncertain }
+            fail error
+        },
+    }
+    result
+}
+
+priv fn disconnect_target(client: str, requested: str, force: bool) -> Binding
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let absolute = if requested.starts_with("/") { requested.clone() }
+        else { std.path.join(std.sys.Fs.resolve(".")?, requested) }
+    let path = std.path.normalize(absolute)
+    let missing = { std.os.lstat(path)?; false } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => true,
+        _ => ?,
+    }
+    if missing && force {
+        let bindings = read_bindings(client)?
+        let .Some(saved) = bindings.find { entry => entry.root == path } else { fail .Unknown }
+        return saved.clone()
+    }
+    binding_at_path(client, path)?
+}
+
+priv fn guard_clean_disconnect(client: str, binding: Binding, state: str)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rules = read_bound_ignore_rules(client, binding)?
+    let directory = open_schedule_directory(state)?
+    defer directory.close() ?? ()
+    if (private_file_stamp(directory, "local.sqlite")?).is_none() {
+        let root = std.os.DirFd.open_dir_nofollow(binding.root)?
+        defer root.close() ?? ()
+        let raw = root.borrow_dir().raw_fd()
+        let listing = std.sys.Fs.list_lossless("/proc/self/fd/$raw")?
+        if !listing.invalid.is_empty() || (listing.entries.any { entry => entry.name != ".nanosync" }) { fail .Unsynced }
+        return
+    }
+    let clean: Option<bool> = try {
+        let database = nanosync_replica.open_replica(state, binding.vault_id, binding.device_id)?
+        defer database.close() ?? ()
+        !nanosync_replica.has_unsynced_work(database, binding.root, nanosync_sync.IgnoreMatcher.parse(rules)?)?
+    }
+    if clean != .Some(true) { fail .Unsynced }
+}
