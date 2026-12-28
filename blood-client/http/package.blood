@@ -4,7 +4,7 @@ Package {
     test_caps: [.Net, .Scheduler]
     deps: [Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }]
     ffi: Ffi {
-        symbols: ["nanosync_http_request", "nanosync_http_valid_base"]
+        symbols: ["nanosync_http_request", "nanosync_http_valid_base", "nanosync_http_canonical_base"]
         common: Link { c_sources: ["http.c"], libs: ["curl", "crypto"] }
     }
 }

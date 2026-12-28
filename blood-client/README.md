@@ -72,7 +72,7 @@ To include the opt-in foreground daemon in this disposable fixture:
 bun blood-client/interop/real-server.ts "$out/nanosync-interop" "$out/nanosync-daemon-preview"
 ```
 
-This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover.
+This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover. The opt-in daemon also implements legacy-compatible enrollment start/resume/status and local registration removal; see [daemon enrollment checks](daemon/README.md#enrollment-and-local-removal) for the pinned-Bun live fixture and remaining synchronous-host limitations. Production CLI routing, daemon/service defaults and release artifacts are unchanged.
 
 The real-server fixture requires the resume probe to die by `SIGKILL` after exchanging a replacement file, with SQLite handles still open. A new process verifies the installed file and retained backup before committing and cleaning up.
 

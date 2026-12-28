@@ -68,6 +68,41 @@ int32_t nanosync_http_valid_base(const char *url) {
     return valid;
 }
 
+int32_t nanosync_http_canonical_base(const char *input, uint8_t *out, size_t capacity) {
+    char *address = NULL;
+    int explicit_scheme = strncmp(input, "http://", 7) == 0 || strncmp(input, "https://", 8) == 0;
+    if (!explicit_scheme && strstr(input, "://")) return -1;
+    address = curl_maprintf("%s%s", explicit_scheme ? "" : "https://", input);
+    CURLU *parsed = curl_url();
+    char *host = NULL, *canonical = NULL;
+    int32_t result = -1;
+    if (!address || !parsed || !permitted_url(parsed, address) ||
+        curl_url_get(parsed, CURLUPART_HOST, &host, 0) != CURLUE_OK) goto done;
+    for (char *letter = host; *letter; letter++) {
+        if (*letter >= 'A' && *letter <= 'Z') *letter += 'a' - 'A';
+    }
+    if (curl_url_set(parsed, CURLUPART_HOST, host, 0) != CURLUE_OK) goto done;
+    int loopback = strcmp(host, "localhost") == 0 ||
+        strcmp(host, "127.0.0.1") == 0 || strcmp(host, "[::1]") == 0;
+    // Bare loopback authorities, but not paths, default to HTTP like the legacy CLI.
+    if (!explicit_scheme && loopback && !strchr(input, '/')) {
+        if (curl_url_set(parsed, CURLUPART_SCHEME, "http", 0) != CURLUE_OK) goto done;
+    }
+    if (curl_url_get(parsed, CURLUPART_URL, &canonical, CURLU_NO_DEFAULT_PORT) != CURLUE_OK ||
+        !nanosync_http_valid_base(canonical)) goto done;
+    size_t length = strlen(canonical);
+    if (length && canonical[length - 1] == '/') length--;
+    if (!length || length > capacity || length > INT32_MAX) goto done;
+    memcpy(out, canonical, length);
+    result = (int32_t)length;
+ done:
+    curl_free(canonical);
+    curl_free(host);
+    curl_free(address);
+    if (parsed) curl_url_cleanup(parsed);
+    return result;
+}
+
 static int is_json(const char *type) {
     static const char mime[] = "application/json";
     if (!type || !curl_strnequal(type, mime, sizeof mime - 1)) return 0;

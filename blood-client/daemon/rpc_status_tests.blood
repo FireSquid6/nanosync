@@ -1,7 +1,7 @@
 namespace nanosync_daemon
 
 priv fn call_scheduler_rpc(listener: std.os.Fd, root: str, mut scheduler: Scheduler, json: str) -> str
-    needs { NativeControl, NativeRpcHttp, std.os.Libc, std.sys.Fs, ScheduleStore, nanosync_http.Native,
+    needs { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.Fs, ScheduleStore, nanosync_http.Native,
         nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall, std.sys.Random }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
     let request = "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\n\r\n$json"
@@ -19,7 +19,7 @@ priv fn call_scheduler_rpc(listener: std.os.Fd, root: str, mut scheduler: Schedu
 }
 
 test "a control peer receives the legacy status NDJSON envelope" {
-    provide { NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+    provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-status")?
         defer scratch.close_quiet()
@@ -35,7 +35,7 @@ test "a control peer receives the legacy status NDJSON envelope" {
 }
 
 test "socket pause and resume persist before replying and schedule resumed work" {
-    provide { NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+    provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-pause")?
         defer scratch.close_quiet()

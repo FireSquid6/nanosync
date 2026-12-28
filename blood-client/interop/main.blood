@@ -641,7 +641,7 @@ priv fn dispatch_time_300() -> u64 { 300 }
 
 // The fixture serves one real request while the legacy daemon attempts to acquire ownership.
 priv fn ownership_probe(root: str)
-    needs { nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, nanosync_http.Native, nanosync_sync.NativeCrypto,
+    needs { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, nanosync_http.Native, nanosync_sync.NativeCrypto,
         nanosync_replica.NativeInstall, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
     fails { nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, nanosync_daemon.Error,
         std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
@@ -663,7 +663,7 @@ priv fn ownership_probe(root: str)
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall,
-        nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
         try {
             let input = std.sys.Stdio.read_all_bytes(8192)?.to_str()?
             let args = std.os.args()

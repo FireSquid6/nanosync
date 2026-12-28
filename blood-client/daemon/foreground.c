@@ -31,6 +31,12 @@ int32_t nanosync_foreground_wait(int32_t listener) {
 
 int32_t nanosync_foreground_stopping(void) { return stopping != 0; }
 
+int32_t nanosync_foreground_pause(uint32_t ms) {
+    if (stopping) return 1;
+    if (poll(NULL, 0, (int)ms) < 0 && errno != EINTR) return -errno;
+    return stopping != 0;
+}
+
 uint64_t nanosync_foreground_now(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now) < 0 || now.tv_sec < 0) return UINT64_MAX;

@@ -18,7 +18,7 @@ pub fn get_capabilities(remote: Remote) -> Capabilities needs { Native } fails {
     decode_capabilities(reply.bytes) catch { std.json.Bad { .. } => fail .UnexpectedResponse, _ => ? }
 }
 
-priv fn decode_capabilities(bytes: [u8]) -> Capabilities fails { HttpError, std.json.Bad } {
+pub fn decode_capabilities(bytes: [u8]) -> Capabilities fails { HttpError, std.json.Bad } {
     let root = std.json.Cursor.new(bytes)
     require_members(root, 6)?
     for key in ["protocolVersions", "revisionFormatVersions", "objectFormatVersions"] {

@@ -1,0 +1,47 @@
+namespace nanosync_daemon
+
+test "removal refuses bound vaults and force never bypasses replica ownership or marker identity" {
+    provide { NativeForeground, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+        nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
+        let scratch = std.r#test.TempDir.with_prefix("enrollment-remove")?
+        defer scratch.close_quiet()
+        let client = ensure_state_directory(scratch.path(), "client")?
+        let root = ensure_state_directory(scratch.path(), "worktree")?
+        let item = enrollment_fixture()
+        save_enrollment(client, item, false)?
+        let _ = complete_enrollment(client, item)?
+        let binding = Binding { connection_id: "123e4567-e89b-42d3-a456-426614174010", root: root.clone(),
+            server_id: item.server.clone(), vault_id: "123e4567-e89b-42d3-a456-426614174011", device_id: item.device.clone() }
+        let path = ensure_state_directory(client, "connections")?
+        let records = open_schedule_directory(path)?
+        defer records.close() ?? ()
+        create_private_record(records, path, "${binding.connection_id}.json", binding_record_json(binding))?
+        let worktree = open_schedule_directory(root)?
+        defer worktree.close() ?? ()
+        create_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"${binding.connection_id}\"}")?
+        std.sys.write_text(std.path.join(root, "keep.txt"), "user files survive")?
+        let replicas = ensure_state_directory(client, "replicas")?
+        let replica = ensure_state_directory(replicas, binding.connection_id)?
+        provide { ScheduleStore.File(client) } {
+            let scheduler = load_bound_scheduler(client, 1000, 0)?
+            assert(try { remove_connection(client, item.alias, false, mut scheduler)?; false } catch { Error.Removing => true, _ => ? })
+            with_daemon_owner(replica, { =>
+                assert(try { remove_connection(client, item.alias, true, mut scheduler)?; false } catch { OwnershipError.Busy => true, _ => ? })
+                assert(read_bindings(client)?.len() == 1)
+            })?
+            std.sys.write_text(std.path.join(root, ".nanosync"), "{\"version\":1,\"connectionId\":\"${item.device}\"}")?
+            assert(try { remove_connection(client, item.alias, true, mut scheduler)?; false } catch { Error.Invalid => true, _ => ? })
+            assert(read_bindings(client)?.len() == 1)
+            assert(select_registration(client, item.alias)?.token == item.token)
+            std.sys.write_text(std.path.join(root, ".nanosync"), "{\"version\":1,\"connectionId\":\"${binding.connection_id}\"}")?
+            std.sys.write_text(std.path.join(replica, "local.sqlite"), "discarded journal")?
+            let result = remove_connection(client, item.alias, true, mut scheduler)?
+            assert(result == "{\"serverId\":\"${item.server}\",\"removed\":true,\"remotelyRevoked\":false}")
+            assert(read_bindings(client)?.is_empty() && scheduler.list()?.is_empty())
+            assert(std.sys.Fs.read_text(std.path.join(root, "keep.txt"))? == "user files survive")
+            assert(!std.sys.Fs.exists(std.path.join(root, ".nanosync"))?)
+            assert(!std.sys.Fs.exists(std.path.join(replica, "local.sqlite"))?)
+            assert(!std.sys.Fs.exists(std.path.join(replica, ".sync-owner"))?)
+        }
+    }
+}

@@ -2,7 +2,7 @@ namespace nanosync_daemon
 
 // shortcut: remaining methods require daemon-owned handlers.
 pub fn serve_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, now: u64, client: str)
-    needs { NativeControl, NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
     fails { Error, ScheduleFileError, std.os.Errno, std.json.Bad, std.sys.IoError, std.Malformed } {
     let .Some(request) = receive_scheduler_request(peer)? else { return }
@@ -27,7 +27,7 @@ priv fn receive_scheduler_request(peer: std.os.Fd) -> Option<RpcRequest>
 }
 
 priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, now: u64, client: str, request: RpcRequest)
-    needs { NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
+    needs { NativeForeground, NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
     fails { Error, ScheduleFileError, std.os.Errno, std.json.Bad, std.sys.IoError, std.Malformed } {
     let result = match request.method {
@@ -39,6 +39,27 @@ priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, no
                 Error.Unknown => { write_rpc_failure(peer, "OPERATION_FAILED", "server not found; run nanosync client connections add")?; return },
                 Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "server is ambiguous; select by ID")?; return },
                 _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not list vaults")?; return },
+            }
+        },
+        .Remove => {
+            let params = std.json.Cursor.new(request.params)
+            remove_connection(client, params.field("server")?.as_str()?, params.bool_or("force", false)?, mut scheduler) catch {
+                Error.Removing => { write_rpc_failure(peer, "CONNECTION_IN_USE", "Vaults remain attached; disconnect them or explicitly use --force")?; return },
+                Error.PersistenceUncertain => fail Error.PersistenceUncertain,
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not remove connection; check binding identity and active ownership")?; return },
+            }
+        },
+        .Enroll => {
+            enroll_connection(client, request.params, now) catch {
+                EnrollmentError.InvalidInput => { write_rpc_failure(peer, "INVALID_INPUT", "Invalid server URL, connection alias or device name")?; return },
+                Error.Unknown => { write_rpc_failure(peer, "INPUT_REQUIRED", "owner password required for first enrollment")?; return },
+                Error.Duplicate => { write_rpc_failure(peer, "CONFLICT", "Connection alias or enrollment identity conflicts; resume the saved request")?; return },
+                Error.Stopped => { write_rpc_failure(peer, "INTERRUPTED", "Enrollment interrupted; retry the same command to resume", 130)?; return },
+                nanosync_http.HttpError.Transport { code } if code == 28 => { write_rpc_failure(peer, "REQUEST_TIMEOUT", "Server request timed out; retry the same command to resume", 5)?; return },
+                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "Server request failed ($status).", 5)?; return },
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not enroll; saved request retained for resume")?; return },
             }
         },
         .ConnectionsList => {
@@ -93,9 +114,9 @@ priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, no
     write_control_reply(peer, "{\"ok\":true,\"result\":$result}\n")?
 }
 
-priv fn write_rpc_failure(peer: std.os.Fd, code: str, message: str)
+priv fn write_rpc_failure(peer: std.os.Fd, code: str, message: str, exit_code: u64 = 2)
     needs { NativeRpcHttp } fails { Error, std.os.Errno } {
-    write_control_reply(peer, "{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"exitCode\":2}\n")?
+    write_control_reply(peer, "{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"exitCode\":$exit_code}\n")?
 }
 
 priv fn scheduler_status_json(scheduler: Scheduler) -> str fails { Error } {

@@ -11,6 +11,36 @@ pub fn with_daemon_owner(root: str, run: () -> () fails E)
     fails { OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, E } {
     let directory = open_schedule_directory(root)?
     defer directory.close() ?? ()
+    let original = publish_owner(directory, root)?
+    errdefer release_owner(directory, original) ?? ()
+    run()?
+    release_owner(directory, original)?
+}
+
+priv linear struct OwnerLease {
+    priv directory: std.os.DirFd
+    priv original: std.sys.CStat
+}
+
+priv fn close_owner(move lease: OwnerLease)
+    needs { std.os.Libc } fails { OwnershipError, std.os.Errno } {
+    let OwnerLease { directory, original } = move lease
+    defer directory.close() ?? ()
+    release_owner(directory, original)?
+}
+
+priv fn acquire_owner(root: str) -> OwnerLease
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let directory = open_schedule_directory(root)?
+    errdefer directory.close() ?? ()
+    let original = publish_owner(directory, root)?
+    OwnerLease { directory: move directory, original }
+}
+
+priv fn publish_owner(directory: std.os.DirFd, root: str) -> std.sys.CStat
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError } {
     let stat = std.sys.Fs.read_text("/proc/self/stat") catch {
         std.Malformed { .. } => fail OwnershipError.Unsafe,
         _ => ?,
@@ -38,8 +68,7 @@ pub fn with_daemon_owner(root: str, run: () -> () fails E)
     let current = directory.fstatat(OWNER_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
     if !same_owner_inode(original, current) || std.sys.stat_nlink(current) != 1 { fail OwnershipError.Unsafe }
     check_schedule_directory(root, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
-    run()?
-    release_owner(directory, original)?
+    original
 }
 
 priv fn release_owner(directory: std.os.DirFd, expected: std.sys.CStat)

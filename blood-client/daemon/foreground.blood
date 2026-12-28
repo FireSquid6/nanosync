@@ -5,6 +5,7 @@ pub extern service NativeForeground {
     fn wait(listener: i32) -> i32 = "nanosync_foreground_wait"
     fn stopping() -> i32 = "nanosync_foreground_stopping"
     fn now() -> u64 = "nanosync_foreground_now"
+    fn pause(ms: u32) -> i32 = "nanosync_foreground_pause"
     fn timestamp(mut output: [u8]) -> i32 = "nanosync_foreground_timestamp"
 }
 
