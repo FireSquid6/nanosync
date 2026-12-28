@@ -4,6 +4,7 @@ discovery=no
 enrollment=no
 recovery=no
 transport=no
+sync_crypto=no
 live_port=
 vault_id=
 vault_uuid='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
@@ -12,10 +13,11 @@ if [[ ${1:-} == --vault || ${1:-} == --enrollment ]]; then
     enrollment=yes
     discovery=yes
     shift
-elif [[ ${1:-} == --discovery || ${1:-} == --recovery || ${1:-} == --transport ]]; then
+elif [[ ${1:-} == --discovery || ${1:-} == --recovery || ${1:-} == --transport || ${1:-} == --sync-crypto ]]; then
     discovery=yes
     if [[ $1 == --recovery ]]; then recovery=yes; fi
     if [[ $1 == --transport ]]; then transport=yes; fi
+    if [[ $1 == --sync-crypto ]]; then sync_crypto=yes; fi
     shift
 fi
 if [[ $transport == yes && ${1:-} == --live-loopback-port ]]; then
@@ -24,6 +26,10 @@ if [[ $transport == yes && ${1:-} == --live-loopback-port ]]; then
 fi
 if [[ $recovery == yes && ${1:-} == --live-loopback-port ]]; then
     echo 'Recovery acceptance is offline only' >&2
+    exit 1
+fi
+if [[ $sync_crypto == yes && ${1:-} == --live-loopback-port ]]; then
+    echo 'Sync crypto acceptance is offline only' >&2
     exit 1
 fi
 if [[ $discovery == yes && ${1:-} == --live-loopback-port ]]; then
@@ -59,6 +65,12 @@ if [[ $discovery == yes ]]; then
     if [[ $transport == yes ]]; then
         app_id=org.nanosync.blood.transport.android
         test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncTransport-debug-androidTest.apk"
+    fi
+    if [[ $sync_crypto == yes ]]; then
+        app_id=org.nanosync.blood.synccrypto.android
+        test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncSyncCrypto-debug-androidTest.apk"
+        out=$(cd -- "${NANOSYNC_SYNC_CRYPTO_OUT:?provide an existing private scratch directory}" && pwd)
+        need /usr/bin/sandbox-exec
     fi
 else
     app_id=org.nanosync.blood.preview.android
@@ -108,6 +120,7 @@ if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
 if [[ $enrollment == yes ]]; then avd="NanosyncEnrollment_${run##*.}"; fi
 if [[ $recovery == yes ]]; then avd="NanosyncRecovery_${run##*.}"; fi
 if [[ $transport == yes ]]; then avd="NanosyncTransport_${run##*.}"; fi
+if [[ $sync_crypto == yes ]]; then avd="NanosyncSyncCrypto_${run##*.}"; fi
 if [[ -n $vault_id ]]; then avd="NanosyncVault_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
@@ -117,6 +130,11 @@ export ANDROID_ADB_SERVER_PORT="$server_port" ADB_USB=0 ADB_MDNS=0 ADB_MDNS_AUTO
 export ADB_LOCAL_TRANSPORT_MAX_PORT=5553
 unset ADB_SERVER_SOCKET ADB_VENDOR_KEYS ANDROID_SERIAL
 mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
+if [[ $sync_crypto == yes ]]; then
+    export TMPDIR="$HOME/tmp"
+    mkdir -p "$TMPDIR"
+    unset ADB_TRACE
+fi
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 
 on_avd() { timeout "${adb_timeout:-30}" "$adb_bin" -P "$server_port" -s "$serial" "$@" 3<&-; }
@@ -317,13 +335,16 @@ cleanup() {
             echo 'FAIL: could not confirm live adb reverse removal' >&2
             status=1
         fi
-        if [[ ${owned:-} == yes ]] && { [[ -z $live_port && $recovery == no && $transport == no ]] || owns_avd; }; then
+        if [[ ${owned:-} == yes ]] && { [[ -z $live_port && $recovery == no && $transport == no && $sync_crypto == no ]] || owns_avd; }; then
             for app in "$app_id.test" "$app_id"; do
                 if on_avd shell pm path "$app" | grep -q '^package:'; then
                     printf 'Uninstall %s: ' "$app"
                     on_avd uninstall "$app" || status=1
                 fi
             done
+        elif [[ ${owned:-} == yes && $sync_crypto == yes ]]; then
+            echo 'FAIL: could not confirm AVD ownership for uninstall' >&2
+            status=1
         fi
         if [[ -n ${emu_pid:-} ]]; then
             if kill -0 "$emu_pid" 2>/dev/null; then
@@ -364,7 +385,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if [[ $live_enrollment == yes ]]; then trap 'exit 129' HUP; fi
+if [[ $live_enrollment == yes || $sync_crypto == yes ]]; then trap 'exit 129' HUP; fi
 
 printf 'AVD: %s\nSerial: %s\nADB server port: %s\nImage: %s\n' "$avd" "$serial" "$server_port" "$image" > "$run/target.log"
 "$emulator" -version > "$run/emulator-version.log" 2>&1
@@ -374,7 +395,13 @@ adb_pid=$!
 # Avoid client commands until our server owns the port (adb otherwise auto-starts a daemon).
 timeout 15 bash -c 'until lsof -a -p "$1" -iTCP:"$2" -sTCP:LISTEN >/dev/null; do
     kill -0 "$1" || exit 1; sleep 0.2; done' _ "$adb_pid" "$server_port"
-"$emulator" -avd "$avd" -port "$port" -no-window -no-audio -no-snapshot -no-metrics -gpu swiftshader \
+emulator_cmd=("$emulator")
+if [[ $sync_crypto == yes ]]; then
+    # Block non-loopback egress from the emulator, including during guest boot.
+    emulator_cmd=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))'
+        "$emulator" -crash-report-mode disabled)
+fi
+"${emulator_cmd[@]}" -avd "$avd" -port "$port" -no-window -no-audio -no-snapshot -no-metrics -gpu swiftshader \
     3<&- > "$run/emulator.log" 2>&1 &
 emu_pid=$!
 
@@ -388,12 +415,19 @@ timeout 180 "$adb_bin" -P "$server_port" -s "$serial" shell 'while [ "$(getprop 
 on_avd shell getprop ro.product.cpu.abi | tee "$run/device-abi.log" | grep -Fx arm64-v8a
 on_avd shell getprop ro.build.version.sdk >> "$run/device-abi.log"
 if [[ $discovery == yes ]]; then
-    if [[ $recovery == yes || $transport == yes ]]; then owns_avd; fi
+    if [[ $recovery == yes || $transport == yes || $sync_crypto == yes ]]; then owns_avd; fi
+    if [[ $sync_crypto == yes ]]; then grep -Fxq 37 "$run/device-abi.log"; fi
     on_avd shell svc wifi disable
     on_avd shell svc data disable
     on_avd install -t "$apk" | tee "$run/install.log"
     on_avd install -t "$test_apk" | tee -a "$run/install.log"
     instrument=(shell am instrument -w -r)
+    if [[ $sync_crypto == yes ]]; then
+        adb_timeout=90 on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.synccrypto.CryptoCheck" | tee "$run/check.log"
+        grep -Fx 'PASS: Android shared sync crypto' "$run/check.log"
+        grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"
+        exit
+    fi
     if [[ $transport == yes ]]; then
         adb_timeout=100 on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.transport.TransportCheck" | tee "$run/check.log"
         grep -Fx 'PASS: Android shared transport' "$run/check.log"

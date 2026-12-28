@@ -10,6 +10,13 @@ need "$build_tools/aapt"
 need "$build_tools/apksigner"
 [[ $(blood --version) =~ ^blood\ 0\.0\.23\  ]] || { echo 'Requires Blood 0.0.23' >&2; exit 1; }
 
+if [[ ${1:-} == --sync-crypto ]]; then
+    shift
+    out=$(cd -- "${NANOSYNC_SYNC_CRYPTO_OUT:?provide an existing private scratch directory}" && pwd)
+    # shellcheck source=sync-crypto/build.sh
+    source "$src/sync-crypto/build.sh"
+    exit
+fi
 mkdir -p "$out"
 if [[ ${1:-} == --transport ]]; then
     shift

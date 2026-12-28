@@ -63,8 +63,9 @@ vaults and reloaded their protected keys offline after restart. The optional
 transports exercised shared HTTP requests and object transfers against synthetic
 fixtures. Neither is wired into the preview. The [shared sync provider split](sync-provider-evidence.md)
 also removes the engine's direct OpenSSL and libunistring linkage. The optional
-[iOS sync crypto provider](ios-sync-crypto-evidence.md) passed simulator fixtures;
-Android sync crypto and native Unicode providers remain unwired.
+[iOS](ios-sync-crypto-evidence.md) and [Android](android-sync-crypto-evidence.md)
+sync crypto providers passed shared fixtures on owned guests. Native Unicode
+providers and app integration remain open.
 
 ## Deterministic host checks
 

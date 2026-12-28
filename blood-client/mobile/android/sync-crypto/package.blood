@@ -1,0 +1,9 @@
+Package {
+    name: "nanosync_sync_android"
+    caps: [.Random]
+    deps: [Dep { name: "nanosync_sync", source: .Path { path: "../../../sync" }, caps: [.Random] }]
+    ffi: Ffi {
+        symbols: ["nanosync_android_sync_crypto_*"]
+        common: Link { c_sources: ["provider.c"] }
+    }
+}
