@@ -50,6 +50,8 @@ Separate [iOS simulator](ios-discovery-evidence.md) and
 [Android emulator](android-discovery-evidence.md) probes exercise capability
 discovery against synthetic loopback fixtures and an
 [authorized live Blood server](live-discovery-evidence.md); neither preview app uses them.
+A separate [iOS enrollment worker check](ios-enrollment-evidence.md) verifies
+Keychain-backed replay after a lost response against a synthetic fixture.
 
 ## Deterministic host checks
 
