@@ -52,7 +52,7 @@ discovery against synthetic loopback fixtures and an
 [authorized live Blood server](live-discovery-evidence.md); neither preview app uses them.
 Separate [iOS](ios-enrollment-evidence.md) and [Android](android-enrollment-evidence.md)
 enrollment worker checks verify secure-store replay after a synthetic lost response.
-The iOS worker also verified a live pending-to-approved restart against the disposable
+Both workers also verified a live pending-to-approved restart against the disposable
 Blood server.
 
 ## Deterministic host checks

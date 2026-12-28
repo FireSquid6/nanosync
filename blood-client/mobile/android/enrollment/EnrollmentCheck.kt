@@ -7,10 +7,14 @@ import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Process
 import android.security.NetworkSecurityPolicy
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -23,10 +27,12 @@ import kotlin.concurrent.thread
 
 class EnrollmentCheck : Instrumentation() {
     private var phase: String? = null
+    private var livePort: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         phase = arguments?.getString("phase")
+        livePort = arguments?.getString("liveLoopbackPort")
         start()
     }
 
@@ -37,6 +43,8 @@ class EnrollmentCheck : Instrumentation() {
             val summary = when (phase) {
                 "start" -> startCheck(proof)
                 "resume" -> resumeCheck(proof)
+                "live-start" -> liveCheck(start = true)
+                "live-resume" -> liveCheck(start = false)
                 else -> error("Missing phase")
             }
             report.putString("stream", "\n$summary\n")
@@ -48,6 +56,21 @@ class EnrollmentCheck : Instrumentation() {
             Activity.RESULT_CANCELED
         }
         finish(result, report)
+    }
+
+    private fun liveCheck(start: Boolean): String {
+        val port = checkNotNull(livePort?.toIntOrNull())
+        check(port in 1..65535 && port.toString() == livePort)
+        val worker = EnrollmentWorker(targetContext, "http://127.0.0.1:$port", developmentLoopbackPort = port)
+        val receipt = runBlocking {
+            if (start) {
+                val password = LivePasswordInput.consume(targetContext.dataDir)
+                worker.start(password, "Android enrollment fixture")
+            } else worker.resume()
+        }
+        val expected = if (start) EnrollmentReceipt.Status.PENDING else EnrollmentReceipt.Status.APPROVED
+        check(receipt.status == expected && receipt.deviceId.version() == 4)
+        return "$expected ${receipt.deviceId}\nPID ${Process.myPid()}"
     }
 
     private fun startCheck(proof: File): String = GuestFixture().use { fixture ->
@@ -175,6 +198,55 @@ class EnrollmentCheck : Instrumentation() {
             rejects("origin") { EnrollmentWorker(targetContext, origin, developmentLoopbackPort = port) }
         }
         check(scopedEnrollmentOrigin("HTTPS://Example.invalid:443/", null, false) == "https://example.invalid")
+    }
+}
+
+// Only the test APK contains this run-as entry point; the target app owns the sandbox.
+internal object LivePasswordInput {
+    private const val NAME = ".enrollment-check-password"
+    private const val MODE = 0x180 // 0600
+    private const val LIMIT = 1024
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        check(args.isEmpty())
+        val bytes = System.`in`.readNBytes(LIMIT + 1)
+        try {
+            check(bytes.size in 1..LIMIT)
+            val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW
+            val descriptor = Os.open(NAME, flags, MODE)
+            try {
+                Os.fchmod(descriptor, MODE)
+                FileOutputStream(descriptor).write(bytes)
+            } finally {
+                Os.close(descriptor)
+            }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun consume(sandbox: File): String {
+        val path = File(sandbox, NAME).path
+        val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
+        val descriptor = Os.open(path, flags, 0)
+        try {
+            val metadata = Os.fstat(descriptor)
+            check(OsConstants.S_ISREG(metadata.st_mode) && metadata.st_uid == Process.myUid())
+            check(metadata.st_nlink == 1L && metadata.st_mode and 0xfff == MODE)
+            check(metadata.st_size in 1L..LIMIT.toLong())
+            Os.remove(path)
+            val bytes = FileInputStream(descriptor).readNBytes(LIMIT + 1)
+            try {
+                check(bytes.size.toLong() == metadata.st_size)
+                check(bytes.none { it == 0.toByte() || it == 10.toByte() || it == 13.toByte() })
+                return bytes.decodeToString(throwOnInvalidSequence = true)
+            } finally {
+                bytes.fill(0)
+            }
+        } finally {
+            Os.close(descriptor)
+        }
     }
 }
 

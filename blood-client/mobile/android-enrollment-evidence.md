@@ -93,6 +93,95 @@ packages and the private AVD. Ports `5576`, `5577`, and `15077` were free again.
 The default and discovery-only APKs also rebuilt offline with the same hashes
 as their pre-enrollment builds.
 
-This is emulator process-restart evidence, not power-loss evidence. No
-TLS endpoint, release APK, physical device, live Blood auth, app UI, approved
-credential handoff, migration, explicit remove/re-enroll or vault work was tested.
+## Optional live enrollment and approval handshake
+
+Use the APK built by `build.sh --enrollment --offline`. From the checkout,
+spawn this command with stdin and stdout pipes (no TTY). Use a free even
+emulator console port and a separate free private adb server port:
+
+```sh
+bash blood-client/mobile/android/accept.sh --enrollment --live-loopback-port "$PORT" \
+  "$APK" 5584 15063
+```
+
+`PORT` must be canonical decimal (1–65535); the driver already owns the
+exact `127.0.0.1:PORT` listener and knows that it leads only to its private,
+disposable Blood fixture. The harness does not provision or authenticate the
+forward, administer the server, or approve requests. Never use personal or
+reusable credentials or a shared listener. The reverse mapping is created
+with `--no-rebind` on the owned arm64 AVD and the instrumented worker gets
+only that exact debug loopback port.
+
+1. On `READY: send disposable password`, write and flush the generated
+   fixture password followed by LF (1–1024 UTF-8 bytes, no NUL, CR, or embedded
+   LF; deadline 60 seconds). Android receives it via non-PTY `adb shell -T
+   run-as` as stdin data, not shell source, arguments, or environment. An
+   entry point in the installed test APK creates a mode-0600 one-shot file in
+   the instrumented target's private sandbox with `O_EXCL | O_NOFOLLOW`.
+   Instrumentation opens without following links, validates regular file,
+   UID, link count, mode and length, removes the path before reading, and
+   calls `start` once. No credential or bearer is emitted in instrumentation
+   output, logcat, or frames.
+2. On `PENDING <uuid>`, require the only pending request in the isolated Blood
+   fixture to match that exact lowercase v4 UUID and platform `android`.
+   Complete **private owner approval** of that request on the server before
+   replying. The target has already been force-stopped and checked absent;
+   the harness exports no verification code.
+3. Within 300 seconds after `PENDING`, write and flush `APPROVED <uuid>` plus
+   LF with exactly that UUID. This is only a driver confirmation. A fresh
+   target process calls passwordless `resume()` once. Require stdout
+   `APPROVED <uuid>` with the same UUID, `PASS: live Android enrollment
+   (fresh process; cleanup verified)`, and exit status 0. No polling or
+   automatic retry.
+
+Only validated UUID/PID markers are saved from live instrumentation. The
+runner checks consumption on success and removes any leftover file on
+failure. `cleanup.log` verifies adb reverse removal, uninstalls the two APKs,
+reaps the owned emulator and private adb, deletes their private home, and
+checks their listener ports. Closing the driver pipe aborts the handshake;
+forced kill or host failure can interrupt cleanup. The driver owns teardown
+of its fixture and forward.
+
+### Local handshake rehearsal
+
+Rebuilt offline (`discovery-build.MreWpg4x`) and reran synthetic enrollment
+(`accept.9fd7Zuhy`, guest PID 2502 → 2812, exit 0). A local HTTP mock, not Blood
+or a tunnel, verified one password POST with a generated UTF-8 and shell
+metacharacter input, then two byte-identical enrollment POSTs with the same
+bearer. It returned 202 pending, then 200 approved after the driver's exact
+confirmation (guest PID 2770 → 2994, `accept.HU12Hisa`, exit 0). A wrong UUID
+produced no resume POST (`accept.4zwb8bUN`); NUL input produced no traffic
+(`accept.C4wCItQY`) and verified the one-shot file absent. Both negative runs
+exited 1; all three verified reverse and private AVD/adb cleanup. The driver
+checked that the generated credentials did not appear in runner output or
+retained logs. Noncanonical/out-of-range ports and non-pipe stdin were rejected
+before AVD creation. Evidence paths are under `.cache/mobile-android/`.
+
+### Verified live Blood approval and restart
+
+Built and initialized the disposable server at `bc7358e` on `minibox-one` with
+Blood 0.0.23 and the [pinned Linux fixture commands](mac-server-evidence.md#linux-fallback-for-the-test-fixture-only).
+The driver generated a disposable password and sent setup through
+`--disposable-owner` stdin. It forwarded Mac loopback port `54454` to Linux
+loopback `58243` over the authorized private SSH peer with strict host-key
+checking and confirmed health before starting the test. The owned API 37 arm64
+AVD used `adb reverse --no-rebind tcp:54454 tcp:54454`.
+
+With the APKs rebuilt offline at `discovery-build.YCleBgDe`, guest PID `2861`
+enrolled and returned a pending UUID. The driver matched the fixture's sole
+pending request by UUID and platform, approved it through private local owner
+stdin, and returned the exact confirmation. After force-stop, fresh guest PID
+`3220` used the Keystore-backed record to resume without a password and received
+`approved` for the same UUID. The run exited 0. Sanitized markers and guest PIDs
+are in `.cache/mobile-android/accept.QWnFo1v5/`; the driver's log is
+`.cache/mobile-android/live-enrollment-review.log`.
+
+Cleanup verified the reverse mapping absent, uninstalled both test packages,
+reaped the emulator and private adb server, and removed their scratch home.
+Closed the SSH tunnel; the Linux server exited cleanly and released its lease,
+then the private fixture was deleted. The mapped and server ports no longer
+listened. Only disposable input was used; no verification-code UI was exercised.
+
+This is emulator process-restart evidence, not power-loss evidence. No TLS
+endpoint, release APK, physical device, app UI, approved credential handoff to
+sync, migration, explicit remove/re-enroll or vault work was tested.

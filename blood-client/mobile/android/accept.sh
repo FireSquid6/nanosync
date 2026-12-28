@@ -10,14 +10,21 @@ if [[ ${1:-} == --enrollment ]]; then
 elif [[ ${1:-} == --discovery ]]; then
     discovery=yes
     shift
-    if [[ ${1:-} == --live-loopback-port ]]; then
-        live_port=${2:-}
-        if [[ ! $live_port =~ ^[1-9][0-9]{0,4}$ || $live_port -gt 65535 ]]; then
-            echo 'Live loopback port must be in 1..65535' >&2
-            exit 1
-        fi
-        shift 2
+fi
+if [[ $discovery == yes && ${1:-} == --live-loopback-port ]]; then
+    live_port=${2:-}
+    if [[ ! $live_port =~ ^[1-9][0-9]{0,4}$ || $live_port -gt 65535 ]]; then
+        echo 'Live loopback port must be in 1..65535' >&2
+        exit 1
     fi
+    shift 2
+fi
+live_enrollment=no
+if [[ $enrollment == yes && -n $live_port ]]; then
+    live_enrollment=yes
+    [[ -p /dev/fd/0 ]] || { echo 'Live enrollment requires a non-tty stdin pipe' >&2; exit 1; }
+    exec 3<&0 </dev/null
+    unset ADB_TRACE
 fi
 apk=${1:?Pass the build.sh APK path}
 source "$(dirname -- "$0")/tools.sh"
@@ -42,9 +49,17 @@ for bind_port in "$port" "$((port + 1))" "$server_port"; do
         exit 1
     fi
 done
-if [[ -n $live_port ]] && ! lsof -nP -iTCP@127.0.0.1:"$live_port" -sTCP:LISTEN >/dev/null; then
-    echo 'Live loopback forward is not listening' >&2
-    exit 1
+if [[ -n $live_port ]]; then
+    if [[ $live_enrollment == yes ]]; then
+        need "$(command -v python3)"
+        if ! lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn | grep -Fx "n127.0.0.1:$live_port" >/dev/null; then
+            echo 'Expected an existing exact IPv4 loopback fixture listener' >&2
+            exit 1
+        fi
+    elif ! lsof -nP -iTCP@127.0.0.1:"$live_port" -sTCP:LISTEN >/dev/null; then
+        echo 'Live loopback forward is not listening' >&2
+        exit 1
+    fi
 fi
 adb_bin="$ANDROID_HOME/platform-tools/adb"
 emulator="$ANDROID_HOME/emulator/emulator"
@@ -72,7 +87,7 @@ unset ADB_SERVER_SOCKET ADB_VENDOR_KEYS ANDROID_SERIAL
 mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 
-on_avd() { timeout 30 "$adb_bin" -P "$server_port" -s "$serial" "$@"; }
+on_avd() { timeout "${adb_timeout:-30}" "$adb_bin" -P "$server_port" -s "$serial" "$@"; }
 
 owns_avd() {
     local name
@@ -85,6 +100,17 @@ live_reverse_target() {
     on_avd reverse --list | tr -d '\r' | awk -v endpoint="tcp:$live_port" '$2 == endpoint {print $3}'
 }
 
+add_live_reverse() {
+    local target
+    owns_avd
+    target=$(live_reverse_target)
+    [[ -z $target ]] # Never take over an existing mapping.
+    reverse_pending=yes
+    on_avd reverse --no-rebind "tcp:$live_port" "tcp:$live_port"
+    target=$(live_reverse_target)
+    [[ $target == "tcp:$live_port" ]]
+}
+
 remove_live_reverse() {
     local target
     owns_avd || return 1
@@ -94,11 +120,122 @@ remove_live_reverse() {
     echo 'CLEANUP: live adb reverse verified absent'
 }
 
+password_absent() {
+    on_avd shell -T "run-as $app_id sh -c 'test ! -e .enrollment-check-password && test ! -L .enrollment-check-password'"
+}
+
+read_live_line() {
+    python3 - "$@" <<'PY'
+import os
+import select
+import sys
+import time
+
+approval = sys.argv[1].encode("ascii") if len(sys.argv) == 2 else None
+limit = len(approval) if approval is not None else 1024
+label = "exact owner approval confirmation" if approval is not None else "disposable password"
+deadline = time.monotonic() + (300 if approval is not None else 60)
+line = bytearray()
+while len(line) <= limit:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not select.select([3], [], [], remaining)[0]:
+        raise SystemExit(f"Timed out waiting for {label}")
+    byte = os.read(3, 1)
+    if not byte:
+        raise SystemExit(f"Unterminated {label}")
+    if byte == b"\n":
+        break
+    line.extend(byte)
+else:
+    raise SystemExit(f"Oversized {label}")
+if approval is not None:
+    if line != approval:
+        raise SystemExit("Owner approval confirmation must name the exact pending UUID")
+else:
+    if not line or b"\0" in line or b"\r" in line:
+        raise SystemExit("Invalid password input")
+    try:
+        line.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SystemExit("Invalid password encoding") from None
+    sys.stdout.buffer.write(line)
+PY
+}
+
+live_phase() {
+    local phase=$1 status=$2 result marker pid
+    local uuid4='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    owns_avd
+    if ! result=$(on_avd shell -T am instrument -w -r -e phase "$phase" \
+        -e liveLoopbackPort "$live_port" "$runner" 2>/dev/null) ||
+        ! grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result" || grep -q '^FAIL:' <<< "$result"; then
+        echo "FAIL: $phase instrumentation did not succeed" >&2
+        return 1
+    fi
+    marker=$(grep -Ex "$status $uuid4" <<< "$result")
+    pid=$(grep -Ex 'PID [1-9][0-9]*' <<< "$result")
+    [[ $marker =~ ^$status\ $uuid4$ && $pid =~ ^PID\ [1-9][0-9]*$ ]]
+    live_id=${marker#* }
+    live_pid=${pid#* }
+    printf '%s\n%s\n' "$marker" "$pid" > "$run/enrollment-$phase.log"
+}
+
+live_enrollment_check() {
+    local test_path app_path pending start_pid processes
+    owns_avd
+    on_avd shell -T pm list instrumentation "$app_id" |
+        grep -Fx "instrumentation:$runner (target=$app_id)" >/dev/null
+    test_path=$(on_avd shell -T pm path "$app_id.test")
+    app_path=$(on_avd shell -T pm path "$app_id")
+    # Only a single installed base APK path per package can enter the fixed remote command.
+    local base_apk='^package:/data/app/[a-zA-Z0-9._/+=~-]+/base\.apk$'
+    [[ $test_path =~ $base_apk && $app_path =~ $base_apk ]]
+    password_absent
+    add_live_reverse >/dev/null
+    echo 'READY: send disposable password'
+    password_pending=yes
+    local classpath="${test_path#package:}:${app_path#package:}"
+    if ! read_live_line | adb_timeout=90 on_avd shell -T \
+        "run-as $app_id env CLASSPATH=$classpath app_process /system/bin dev.blood.mobile.enrollment.LivePasswordInput" \
+        >/dev/null 2>&1; then
+        echo 'FAIL: disposable password handoff failed' >&2
+        return 1
+    fi
+    live_phase live-start PENDING
+    password_absent
+    password_pending=no
+    pending=$live_id
+    start_pid=$live_pid
+    on_avd shell -T am force-stop "$app_id"
+    processes=$(on_avd shell -T ps -A -o PID,NAME)
+    if awk -v pid="$start_pid" -v app="$app_id" '$1==pid || $2==app || index($2, app ":")==1 { found=1 } END { exit !found }' <<< "$processes"; then
+        echo 'FAIL: enrollment target did not stop' >&2
+        return 1
+    fi
+    echo 'PASS: enrollment target process absent after force-stop' > "$run/process.log"
+    echo "PENDING $pending"
+    read_live_line "APPROVED $pending"
+    live_phase live-resume APPROVED
+    [[ $live_id == "$pending" && $live_pid != "$start_pid" ]] || {
+        echo 'FAIL: fresh process did not approve the exact pending UUID' >&2
+        return 1
+    }
+    echo "APPROVED $live_id"
+}
+
 cleanup() {
     local status=$?
     trap - EXIT
     set +e
     {
+        if [[ ${password_pending:-} == yes ]]; then
+            if owns_avd && on_avd shell -T run-as "$app_id" rm -f .enrollment-check-password && password_absent; then
+                echo 'CLEANUP: one-shot password input verified absent'
+            else
+                echo 'FAIL: could not confirm password input removal' >&2
+                status=1
+            fi
+        fi
         if [[ ${reverse_pending:-} == yes ]] && ! remove_live_reverse; then
             echo 'FAIL: could not confirm live adb reverse removal' >&2
             status=1
@@ -135,22 +272,31 @@ cleanup() {
         done
         printf 'Exit: %s\n' "$status"
     } > "$run/cleanup.log" 2>&1
+    if [[ $live_enrollment == yes ]]; then
+        if [[ $status == 0 && ${live_done:-} == yes ]]; then
+            echo 'PASS: live Android enrollment (fresh process; cleanup verified)'
+        else
+            printf 'FAIL: live Android enrollment; inspect %s/cleanup.log\n' "$run" >&2
+            status=1
+        fi
+    fi
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+if [[ $live_enrollment == yes ]]; then trap 'exit 129' HUP; fi
 
 printf 'AVD: %s\nSerial: %s\nADB server port: %s\nImage: %s\n' "$avd" "$serial" "$server_port" "$image" > "$run/target.log"
 "$emulator" -version > "$run/emulator-version.log" 2>&1
 printf 'no\n' | "$avdmanager" create avd -n "$avd" -k "$image" > "$run/avd.log" 2>&1
-"$adb_bin" -P "$server_port" nodaemon server > "$run/adb-server.log" 2>&1 &
+"$adb_bin" -P "$server_port" nodaemon server 3<&- > "$run/adb-server.log" 2>&1 &
 adb_pid=$!
 # Avoid client commands until our server owns the port (adb otherwise auto-starts a daemon).
 timeout 15 bash -c 'until lsof -a -p "$1" -iTCP:"$2" -sTCP:LISTEN >/dev/null; do
     kill -0 "$1" || exit 1; sleep 0.2; done' _ "$adb_pid" "$server_port"
 "$emulator" -avd "$avd" -port "$port" -no-window -no-audio -no-snapshot -no-metrics -gpu swiftshader \
-    > "$run/emulator.log" 2>&1 &
+    3<&- > "$run/emulator.log" 2>&1 &
 emu_pid=$!
 
 timeout 180 "$adb_bin" -P "$server_port" -s "$serial" wait-for-device
@@ -170,6 +316,11 @@ if [[ $discovery == yes ]]; then
     instrument=(shell am instrument -w -r)
     if [[ $enrollment == yes ]]; then
         runner="$app_id.test/dev.blood.mobile.enrollment.EnrollmentCheck"
+        if [[ $live_enrollment == yes ]]; then
+            live_enrollment_check
+            live_done=yes
+            exit
+        fi
         on_avd "${instrument[@]}" -e phase start "$runner" | tee "$run/enrollment-start.log"
         grep -Fx 'PASS: enrollment start (reply lost)' "$run/enrollment-start.log"
         grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/enrollment-start.log"
@@ -183,13 +334,7 @@ if [[ $discovery == yes ]]; then
         exit
     fi
     if [[ -n $live_port ]]; then
-        owns_avd
-        target=$(live_reverse_target)
-        [[ -z $target ]] # Never take over an existing mapping.
-        reverse_pending=yes
-        on_avd reverse --no-rebind "tcp:$live_port" "tcp:$live_port"
-        target=$(live_reverse_target)
-        [[ $target == "tcp:$live_port" ]]
+        add_live_reverse
         printf 'READY: live adb reverse tcp:%s to Mac loopback\n' "$live_port"
         instrument+=(-e liveLoopbackPort "$live_port")
     fi

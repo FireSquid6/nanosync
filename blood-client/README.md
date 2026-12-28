@@ -4,7 +4,7 @@ These opt-in clients use the shared Blood sync engine and Blood daemon with the 
 
 The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
 
-The independent [Blood Mobile platform preview](mobile/README.md) adds a read-only bridge and inventories baseline Android/iOS workflows, persisted formats and adapter gaps. Framework and native runtime source are locked to one upstream revision. It performs no enrollment, migration or file synchronization; native Android/iOS build/launch remain blocked on approved platform tooling. Existing native apps and defaults are unchanged.
+The opt-in [Blood Mobile platform preview](mobile/README.md) runs the read-only Nanosync bridge in an iOS simulator and an Android arm64 emulator. Separate test-only probes exercise discovery and enrollment; the preview apps do not enroll, migrate, or synchronize files. The framework and native runtime share one upstream pin. Existing native apps and defaults are unchanged.
 
 An independent [administration/storage server preview](server-preview/README.md) can open or explicitly initialize/upgrade a disposable deployment on loopback. It supports baseline setup, enrollment/owner decisions, recovery, vault operations, aggregate maintenance and volatile job coordination alongside sync storage. Explicit `--web-ui` serves the unchanged browser frontend with separate owner sessions and CSRF protection. It is opt-in; production commands and deployment defaults are unchanged. Job execution and approval remain local client operations, not server privileges.
 
