@@ -40,12 +40,16 @@ pub fn format_recovery_key(secret: [u8]) -> str needs { RecoveryCrypto } fails {
 }
 
 pub fn parse_recovery_key(display: str) -> [u8; 32] needs { RecoveryCrypto } fails { RecoveryKeyError, std.Malformed } {
+    parse_recovery_key_bytes(display)?
+}
+
+pub fn parse_recovery_key_bytes(display: [u8]) -> [u8; 32] needs { RecoveryCrypto } fails { RecoveryKeyError, std.Malformed } {
     if display.len() != 70 { fail .Encoding }
     let symbols: [u8; 59] = [0; 59]
     defer std.mem.volatile_zero(mut symbols)
     let offset: u64 = 0
     for index in 0..display.len() {
-        let byte = display.byte(index)
+        let byte = display[index]
         if index % 6 == 5 {
             if byte != '-' { fail .Encoding }
         } else {
@@ -60,6 +64,7 @@ pub fn parse_recovery_key(display: str) -> [u8; 32] needs { RecoveryCrypto } fai
     if std.enc.base32_decode_into(symbols[0..52], .StandardNoPad, mut secret)? != 32 ||
         std.enc.base32_decode_into(symbols[52..59], .StandardNoPad, mut check)? != 4 { fail .Encoding }
     let expected = recovery_checksum(secret)?
+    defer std.mem.volatile_zero(mut expected)
     if !RecoveryCrypto.checksum_equal(check, expected[0..4]) { fail .Checksum }
     secret
 }

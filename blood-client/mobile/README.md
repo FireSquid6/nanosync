@@ -53,7 +53,8 @@ discovery against synthetic loopback fixtures and an
 Separate [iOS](ios-enrollment-evidence.md) and [Android](android-enrollment-evidence.md)
 enrollment worker checks verify secure-store replay after a synthetic lost response.
 Both workers also verified a live pending-to-approved restart against the disposable
-Blood server.
+Blood server. A separate [iOS recovery probe](ios-recovery-evidence.md) unlocked the
+legacy recovery-wrap fixture with the shared Blood core and CryptoKit.
 
 ## Deterministic host checks
 
