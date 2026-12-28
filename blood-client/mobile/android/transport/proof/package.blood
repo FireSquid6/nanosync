@@ -1,0 +1,10 @@
+Package {
+    name: "nanosync_http_android_proof"
+    caps: []
+    deps: [
+        Dep { name: "nanosync_http", source: .Path { path: "../../../../http" }, caps: [] }
+        Dep { name: "nanosync_protocol", source: .Path { path: "../../../../protocol" }, caps: [] }
+        Dep { name: "nanosync_http_android", source: .Path { path: ".." }, caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["nanosync_android_http_proof", "nanosync_android_http_proof_bind"] }
+}

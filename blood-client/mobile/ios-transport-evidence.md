@@ -113,6 +113,10 @@ requests, including the held-request cancellation, on a fresh iOS 27.2 simulator
 (`647F8584-86B7-443B-B8B1-ED9268FF1376`). It removed that simulator's private set,
 FIFO, and scratch directory, and closed port 59059. Sanitized output:
 `.cache/mobile-platform/ios-shared-transport-review.log`.
+A subsequent regression also passed on a fresh simulator after rejecting raw and
+percent-encoded path delimiters that a peer might reinterpret as path parameters,
+queries, or fragments. Those cases sent no requests; the same 21 fixture requests
+passed and the simulator, FIFO, and port 59216 were cleaned up.
 
 This does not certify production TLS traffic, behavior under a managed proxy,
 actual deadline expiry under network stalls, app integration, device runtime,

@@ -53,6 +53,9 @@ struct Probe {
             require(blood("https://127.0.0.1:\(port)/sync", 10), "scheme confinement")
             require(blood(origin + "/sync/%2e%2e", 10), "encoded traversal")
             require(blood(origin + "/sync%2Fescape", 10), "encoded separator")
+            for suffix in ["..;param", "..%3bparam", "%3f", "%23"] {
+                require(blood(base + "/v1/" + suffix, 10), "reject remapped path delimiter")
+            }
             let rejected = [
                 "http://localhost:\(port)", "http://127.1:\(port)", "http://[::1]:\(port)",
                 "http://127.0.0.1:0\(port)", "http://127.0.0.1:0", "http://127.0.0.1",

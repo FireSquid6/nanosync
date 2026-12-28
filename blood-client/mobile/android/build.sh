@@ -11,6 +11,12 @@ need "$build_tools/apksigner"
 [[ $(blood --version) =~ ^blood\ 0\.0\.23\  ]] || { echo 'Requires Blood 0.0.23' >&2; exit 1; }
 
 mkdir -p "$out"
+if [[ ${1:-} == --transport ]]; then
+    shift
+    # shellcheck source=transport/build.sh
+    source "$src/transport/build.sh"
+    exit
+fi
 if [[ ${1:-} == --discovery || ${1:-} == --enrollment || ${1:-} == --recovery || ${1:-} == --vault ]]; then
     enrollment=no
     recovery=no

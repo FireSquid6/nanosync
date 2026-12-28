@@ -1,5 +1,7 @@
 import Foundation
 
+private let pathDelimiters = Set("%/\\;?#".utf8)
+
 struct Endpoint {
     let components: URLComponents
     let url: URL
@@ -40,7 +42,7 @@ struct Endpoint {
         guard rawPath.split(separator: "/").allSatisfy({ segment in
             guard let decoded = segment.removingPercentEncoding else { return false }
             return decoded != "." && decoded != ".." &&
-                decoded.utf8.allSatisfy { $0 >= 32 && ![37, 47, 92, 127].contains($0) }
+                decoded.utf8.allSatisfy { $0 >= 32 && $0 != 127 && !pathDelimiters.contains($0) }
         }) else { return nil }
         if canonicalize && rawPath.hasSuffix("/") { parsed.percentEncodedPath.removeLast() }
         guard let url = parsed.url, url.absoluteString.utf8.count <= 8192 else { return nil }

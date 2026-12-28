@@ -1,0 +1,44 @@
+namespace nanosync_http_android
+
+pub extern service AndroidRegistration {
+    fn register(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 = "nanosync_android_http_register"
+}
+
+priv shareable extern service AndroidABI {
+    fn cancel_fd(fd: i32) = "nanosync_android_http_cancel_fd"
+    fn peer_fd(fd: i32) = "nanosync_android_http_peer_fd"
+    fn valid_base(url: [u8]) -> i32 = "nanosync_android_http_valid_base"
+    fn canonical_base(url: [u8], mut output: [u8]) -> i32 = "nanosync_android_http_canonical_base"
+    fn request(url: [u8], token: [u8], vault: [u8], timeout_ms: u32, payload: [u8], kind: [u8], checksum: [u8],
+        expected_size: u64, idempotency: [u8], mut output: [u8], @ptr mut metadata: [u64]) -> i32 = "nanosync_android_http_request"
+}
+
+pub bundle Android = { AndroidABI, Live }
+
+priv layer Live: nanosync_http.Native needs { AndroidABI } {
+    fn cancel_fd(fd: i32) { AndroidABI.cancel_fd(fd) }
+    fn peer_fd(fd: i32) { AndroidABI.peer_fd(fd) }
+    fn valid_base(url: nanosync_http.Endpoint) -> bool { AndroidABI.valid_base(url.address()) == 1 }
+    fn canonical_base(url: nanosync_http.Endpoint) -> str fails { nanosync_http.HttpError, std.Malformed } {
+        let output: Vec<u8> = Vec.filled(8192, 0)
+        let size = AndroidABI.canonical_base(url.address(), mut output.items.slice_mut(0, 8192))
+        if size <= 0 || size.to_u64() > 8192 { fail .Input }
+        std.text.from_utf8_slice(output[0..size.to_u64()])?
+    }
+    fn request(input: nanosync_http.Request, payload: [u8]) -> nanosync_http.Response
+        fails { nanosync_http.HttpError, std.Malformed } {
+        let limit = input.response_limit()
+        let metadata: [u64; 3] = [0, 0, 0]
+        let body: Vec<u8> = Vec.filled(limit, 0)
+        let code = AndroidABI.request(input.url(), input.token(), input.vault(), input.timeout_ms(), payload,
+            input.object_kind(), input.checksum(), input.expected_size(), input.idempotency_key(),
+            mut body.items.slice_mut(0, limit), mut metadata)
+        if code == -2 { fail .Input }
+        if code == -3 { fail .Limit }
+        if code == -4 { fail .UnexpectedResponse }
+        if code != 0 { fail .Transport { code } }
+        if metadata[0] > limit || metadata[1] < 100 || metadata[1] > 599 { fail .UnexpectedResponse }
+        body.truncate(metadata[0])
+        nanosync_http.Response { status: metadata[1].to_i32(), json: metadata[2] == 1, bytes: move body }
+    }
+}

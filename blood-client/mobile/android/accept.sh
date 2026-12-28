@@ -3,6 +3,7 @@ set -euo pipefail
 discovery=no
 enrollment=no
 recovery=no
+transport=no
 live_port=
 vault_id=
 vault_uuid='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
@@ -11,10 +12,15 @@ if [[ ${1:-} == --vault || ${1:-} == --enrollment ]]; then
     enrollment=yes
     discovery=yes
     shift
-elif [[ ${1:-} == --discovery || ${1:-} == --recovery ]]; then
+elif [[ ${1:-} == --discovery || ${1:-} == --recovery || ${1:-} == --transport ]]; then
     discovery=yes
     if [[ $1 == --recovery ]]; then recovery=yes; fi
+    if [[ $1 == --transport ]]; then transport=yes; fi
     shift
+fi
+if [[ $transport == yes && ${1:-} == --live-loopback-port ]]; then
+    echo 'Transport acceptance is guest-only' >&2
+    exit 1
 fi
 if [[ $recovery == yes && ${1:-} == --live-loopback-port ]]; then
     echo 'Recovery acceptance is offline only' >&2
@@ -50,6 +56,10 @@ if [[ $discovery == yes ]]; then
     if [[ $recovery == yes ]]; then app_id=org.nanosync.blood.recovery.android; fi
     if [[ -n $vault_id ]]; then app_id=org.nanosync.blood.vault.android; fi
     test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncDiscovery-debug-androidTest.apk"
+    if [[ $transport == yes ]]; then
+        app_id=org.nanosync.blood.transport.android
+        test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncTransport-debug-androidTest.apk"
+    fi
 else
     app_id=org.nanosync.blood.preview.android
     test_apk="$(dirname -- "$apk")/../androidTest/debug/BloodMobile-debug-androidTest.apk"
@@ -97,6 +107,7 @@ avd="NanosyncPreview_${run##*.}"
 if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
 if [[ $enrollment == yes ]]; then avd="NanosyncEnrollment_${run##*.}"; fi
 if [[ $recovery == yes ]]; then avd="NanosyncRecovery_${run##*.}"; fi
+if [[ $transport == yes ]]; then avd="NanosyncTransport_${run##*.}"; fi
 if [[ -n $vault_id ]]; then avd="NanosyncVault_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
@@ -306,7 +317,7 @@ cleanup() {
             echo 'FAIL: could not confirm live adb reverse removal' >&2
             status=1
         fi
-        if [[ ${owned:-} == yes ]] && { [[ -z $live_port && $recovery == no ]] || owns_avd; }; then
+        if [[ ${owned:-} == yes ]] && { [[ -z $live_port && $recovery == no && $transport == no ]] || owns_avd; }; then
             for app in "$app_id.test" "$app_id"; do
                 if on_avd shell pm path "$app" | grep -q '^package:'; then
                     printf 'Uninstall %s: ' "$app"
@@ -377,12 +388,18 @@ timeout 180 "$adb_bin" -P "$server_port" -s "$serial" shell 'while [ "$(getprop 
 on_avd shell getprop ro.product.cpu.abi | tee "$run/device-abi.log" | grep -Fx arm64-v8a
 on_avd shell getprop ro.build.version.sdk >> "$run/device-abi.log"
 if [[ $discovery == yes ]]; then
-    if [[ $recovery == yes ]]; then owns_avd; fi
+    if [[ $recovery == yes || $transport == yes ]]; then owns_avd; fi
     on_avd shell svc wifi disable
     on_avd shell svc data disable
     on_avd install -t "$apk" | tee "$run/install.log"
     on_avd install -t "$test_apk" | tee -a "$run/install.log"
     instrument=(shell am instrument -w -r)
+    if [[ $transport == yes ]]; then
+        adb_timeout=100 on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.transport.TransportCheck" | tee "$run/check.log"
+        grep -Fx 'PASS: Android shared transport' "$run/check.log"
+        grep -Fx 'INSTRUMENTATION_CODE: -1' "$run/check.log"
+        exit
+    fi
     if [[ $recovery == yes ]]; then
         on_avd "${instrument[@]}" "$app_id.test/dev.blood.mobile.RecoveryCheck" | tee "$run/check.log"
         grep -Fx 'PASS: Android Blood + JCA legacy recovery and rejection isolation' "$run/check.log"
