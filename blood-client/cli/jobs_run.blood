@@ -148,7 +148,7 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
             for job in jobs {
                 if !job.events.contains(change.event) { continue }
                 if job.pattern is .Some(pattern) {
-                    if regex.is_match(pattern, change.path) { start_job(directory, binding, remote, group, lease, approved, job, change.event, change.path, mut children, timer, machine)? }
+                    if match_job_pattern(pattern, change.path)? { start_job(directory, binding, remote, group, lease, approved, job, change.event, change.path, mut children, timer, machine)? }
                 }
             }
         }

@@ -33,7 +33,7 @@ priv struct JobFixtureResult {
 }
 
 priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResult
-    needs { std.sys.Clock } fails { nanosync_cli.Failure, std.Malformed } {
+    needs { nanosync_cli.Native, std.sys.Clock } fails { nanosync_cli.Failure, std.Malformed } {
     let result = JobFixtureResult {}
     if request.count > 20 || request.paths.len() > 100 { fail invalid_jobs("Job fixture bounds exceeded") }
     if request.mode == "config" {
@@ -60,14 +60,14 @@ priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResu
         let groups = nanosync_cli.parse_jobs(source)?
         let .Some(jobs) = groups.lookup("dev") else { fail invalid_jobs("Missing fixture group") }
         let .Some(pattern) = jobs[0].pattern else { fail invalid_jobs("Missing fixture pattern") }
-        for path in request.paths { result.matches.push(regex.is_match(pattern, path)) }
+        for path in request.paths { result.matches.push(nanosync_cli.match_job_pattern(pattern, path)?) }
     } else { fail invalid_jobs("Unknown job fixture mode") }
     result
 }
 
 /// Test-only stdin/stdout probe; not dispatched or installed by the CLI, and never executes jobs.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { nanosync_cli.Native, std.sys.Host } {
         let output = {
             let input = std.sys.Stdio.read_all_bytes(65_536)?.to_str()?
             let requests = std.json.decode<Vec<JobFixtureRequest>>(input)?

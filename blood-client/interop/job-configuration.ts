@@ -24,7 +24,7 @@ interface Result {
   matches: boolean[];
   due: boolean[];
 }
-interface Case { label: string; request: Request; gap?: 'refused' | 'semantics' }
+interface Case { label: string; request: Request; gap?: 'refused' }
 
 function oracle(request: Request): Result {
   const result: Result = { accepted: true, message: '', groups: {}, times: [], matches: [], due: [] };
@@ -77,11 +77,6 @@ function compare(cases: Case[], expected: Result[], actual: Result[], zone: stri
     if (item.gap === 'refused') {
       assert(baseline.accepted && !blood.accepted, label);
       console.log(`GAP refused ${label}`);
-    } else if (item.gap === 'semantics') {
-      assert(baseline.accepted && blood.accepted, label);
-      assert.notDeepEqual(blood.matches, baseline.matches, label);
-      console.log(`GAP semantics ${label}: JS=${JSON.stringify(baseline.matches)} `
-        + `Blood=${JSON.stringify(blood.matches)}`);
     } else {
       assert.deepEqual({ ...blood, message: '' }, { ...baseline, message: '' }, label);
     }
@@ -123,19 +118,70 @@ if (process.argv[2] === '--oracle') {
   regex('^\\D+$', ['notes', '123', '١']);
   regex('^\\W+$', ['---', 'notes', 'λ']);
   regex('^\\S+$', ['notes', '\uFEFF', '\u0085']);
-  regex('^.$', ['a', '\n', '\r', '\u2028', '\u2029', '😀'], 'semantics');
-  regex('^..$', ['ab', '😀', 'éa'], 'semantics');
+  regex('^.$', ['a', '\n', '\r', '\u2028', '\u2029', '😀']);
+  regex('^..$', ['ab', '😀', 'éa']);
   regex('^\\w+$', ['notes', 'café', 'λ']);
-  regex('^\\Afile$', ['Afile', 'file'], 'refused');
-  regex('^\\p{L}+$', ['p{L}', 'notes', 'λ'], 'refused');
-  regex('^note(?=\\.md)', ['note.md', 'note.txt'], 'refused');
-  regex('(?<=docs/)note', ['docs/note.md', 'notes/note.md'], 'refused');
-  regex('^(note)\\1$', ['notenote', 'note'], 'refused');
+  regex('^\\Afile$', ['Afile', 'file']);
+  regex('^\\p{L}+$', ['p{L}', 'notes', 'λ']);
+  regex('^note(?=\\.md)', ['note.md', 'note.txt']);
+  regex('(?<=docs/)note', ['docs/note.md', 'notes/note.md']);
+  regex('^(note)\\1$', ['notenote', 'note']);
   regex('^a{2,3}?$', ['a', 'aa', 'aaa', 'aaaa']);
   regex('^a++$', ['aa']);
   regex('(?i)note', ['note']);
-  regex('^\\u{41}$', ['A'], 'refused');
+  regex('^\\u{41}$', ['A']);
   regex('[', ['note.md']);
+
+  const unitPaths = ['', 'a', 'aa', 'é', '😀', '😀😀', 'a😀', '😀a', '\n', '\r\n'];
+  for (const atom of ['.', '[^a]', '[😀]', '😀', '(?:😀)', '\\uD83D', '\\uDE00']) {
+    for (const repeat of ['', '?', '+', '*?', '{2}', '{1,2}?']) {
+      regex(`^(?:${atom}${repeat})$`, unitPaths);
+    }
+  }
+  const advanced: [string, string[]][] = [
+    ['^note(?!\\.md)', ['note.md', 'note.txt']],
+    ['(?<!docs/)note', ['docs/note', 'notes/note']],
+    ['^(?<word>note)\\k<word>$', ['note', 'notenote', 'notenotes']],
+    ['^(a)?\\1b$', ['b', 'ab', 'aab']],
+    ['^\\1(a)$', ['a', 'aa']],
+    ['(?<=([ab]+)([bc]+))$', ['abc', 'abbc', 'x']],
+    ['^\\bnote\\b$', ['note', 'notes', 'é note']],
+    ['\\Bnote', ['anote', 'note', 'é note']],
+    ['^[\\D]+$', ['123', 'é😀', 'a1']],
+    ['^[\\W]+$', ['notes', 'é😀', '---']],
+    ['^[\\S]+$', ['notes', '\uFEFF', '\u0085']],
+    ['[[:alpha:]]', ['a', 'a]', ':]', '[']],
+    ['^[]$', ['', 'a', ']']],
+    ['^[^]$', ['a', '\n', '😀']],
+    ['^a{word}$', ['a{word}', 'a']],
+    ['^\\u{2}$', ['uu', 'A']],
+    ['^\\1$', ['\x01', '1']],
+    ['^\\8$', ['8', '\b']],
+    ['^\\xZ$', ['xZ', 'Z']],
+    ['^\\cA$', ['\x01', 'cA']],
+    ['^[\\c0]$', ['\x10', '0']],
+    ['^a\0b$', ['a\0b', 'a', 'ab']],
+    ['^\\uD83D\\uDE00$', ['😀', '😀😀']],
+    ['^\\é$', ['é', 'e']],
+    ['^a$', ['a', 'a\n', 'a\r', 'a\u2028', 'a\u2029']],
+    ['(?<x>a)(?<x>b)', ['ab']],
+    ['(?:(?<x>a)|(?<x>b))\\k<x>', ['aa', 'bb', 'ab']],
+    ['(?<\\u0061>note)\\k<a>', ['notenote', 'note']],
+    ['(?=(a+))a*b\\1', ['aaba', 'aaaba', 'aba']],
+    ['[a-\\d]', ['-', 'a', '3', 'z']],
+    ['^\\😀$', ['😀', '😀😀']],
+    ['\\k<missing>(?<x>a)', ['a']],
+    ['(?i:note)', ['note', 'NOTE']],
+    ['(?i)note', ['note']],
+    ['^a{3,2}$', ['aa']],
+    ['^\\', ['a']],
+  ];
+  for (const [expression, paths] of advanced) regex(expression, paths);
+
+  cases.push({ label: 'RegExp 4097-byte compilation budget', gap: 'refused',
+    request: { mode: 'regex', expression: 'a'.repeat(4097), paths: ['a'] } });
+  cases.push({ label: 'RegExp bounded benign search work', gap: 'refused',
+    request: { mode: 'regex', expression: 'z', paths: ['a'.repeat(12_000)] } });
 
   const configs = [
     'jobs: null\njobs: {dev: []}',

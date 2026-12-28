@@ -3,7 +3,7 @@ namespace nanosync_cli
 pub struct Job {
     pub name: str
     pub argv: Vec<str>
-    pub pattern: Option<regex.Matcher> = .None
+    pub pattern: Option<JobPattern> = .None
     pub events: Vec<str> = []
     pub cron: Option<JobCron> = .None
     pub timeout_ms: Option<u64> = .None
@@ -57,7 +57,7 @@ priv fn yaml_strings(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> fails { Failu
     result
 }
 
-priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId) -> Job fails { Failure } {
+priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId) -> Job needs { Native } fails { Failure } {
     let .Some(node) = doc.resolve(source_node) else { fail invalid_jobs("Invalid YAML alias") }
     yaml_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"])?
     let name = yaml_string(doc, yaml_node(doc, node, "name")?)?
@@ -88,7 +88,7 @@ priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId) -> Job fails { Failur
     result
 }
 
-pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> fails { Failure } {
+pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Failure } {
     let options = yaml.Options.default()
     options.allow_duplicate_keys = true
     options.validate_aliases = true

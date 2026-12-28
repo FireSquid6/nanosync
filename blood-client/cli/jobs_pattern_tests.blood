@@ -1,39 +1,80 @@
 namespace nanosync_cli
 
-test "job file classes use JavaScript ASCII digit word and whitespace sets" {
-    let digits = compile_job_pattern(r"^\d+$")?
-    let words = compile_job_pattern(r"^[\w]+$")?
-    let spaces = compile_job_pattern(r"^[\s]+$")?
-    assert(regex.is_match(digits, "123") && !regex.is_match(digits, "١"))
-    assert(regex.is_match(words, "Notes_12") && !regex.is_match(words, "café"))
-    assert(regex.is_match(spaces, "\t\r\n ") && regex.is_match(spaces, "\u{feff}"))
-    assert(!regex.is_match(spaces, "\u{85}"))
-    assert(regex.is_match(compile_job_pattern(r"^\D+$")?, "notes"))
-    assert(!regex.is_match(compile_job_pattern(r"^\W+$")?, "notes"))
-    assert(!regex.is_match(compile_job_pattern(r"^\S+$")?, "\u{feff}"))
+priv fn job_pattern_test(source: str, path: str) -> bool needs { Native } fails { Failure } {
+    match_job_pattern(compile_job_pattern(source)?, path)?
 }
 
-test "job file dot excludes all JavaScript line terminators" {
-    let pattern = compile_job_pattern("^.$")?
-    for text in ["\n", "\r", "\u{2028}", "\u{2029}"] { assert(!regex.is_match(pattern, text)) }
-    assert(regex.is_match(pattern, "a") && regex.is_match(pattern, "é"))
-    assert(regex.is_match(compile_job_pattern(r"^\.$")?, "."))
-}
+test "job file classes use JavaScript ASCII digit word and whitespace sets" { provide { Native } {
+    assert(job_pattern_test(r"^\d+$", "123")? && !job_pattern_test(r"^\d+$", "١")?)
+    assert(job_pattern_test(r"^[\w]+$", "Notes_12")? && !job_pattern_test(r"^[\w]+$", "café")?)
+    assert(job_pattern_test(r"^[\s]+$", "\t\r\n ")? && job_pattern_test(r"^[\s]+$", "\u{feff}")?)
+    assert(!job_pattern_test(r"^[\s]+$", "\u{85}")?)
+    assert(job_pattern_test(r"^\D+$", "notes")?)
+    assert(!job_pattern_test(r"^\W+$", "notes")?)
+    assert(!job_pattern_test(r"^\S+$", "\u{feff}")?)
+    assert(job_pattern_test(r"^[\D]+$", "é😀")?)
+} }
 
-test "unsupported job regex constructs fail instead of using a different escape or flag meaning" {
-    for text in [r"\Afile", r"\p{L}", r"\u{41}", r"\é", "(?i)note", "(?=note)", "(?!note)", "(?<name>note)", r"[\D]", "[[:alpha:]]"] {
+test "job file dot excludes all JavaScript line terminators" { provide { Native } {
+    for text in ["\n", "\r", "\u{2028}", "\u{2029}"] { assert(!job_pattern_test("^.$", text)?) }
+    assert(job_pattern_test("^.$", "a")? && job_pattern_test("^.$", "é")?)
+    assert(job_pattern_test(r"^\.$", ".")?)
+} }
+
+test "job regex rejects malformed JavaScript without reinterpretation" { provide { Native } {
+    for text in ["[", "(?i)note", "^a++$", "^a{2}+$", "^a*??$", "^a?*$", "(?<x>a)(?<x>b)", r"\k<missing>(?<x>a)"] {
         assert((try compile_job_pattern(text)).is_err())
     }
-}
+} }
 
-test "job regex permits JavaScript greedy lazy and bounded repetitions but not stacked extensions" {
-    for text in ["^a++$", "^a{2}+$", "^a*??$", "^a?*$"] { assert((try compile_job_pattern(text)).is_err()) }
-    for text in ["^a{2,3}$", "^a{2,3}?$", "^a+?$", "^(?:a)+$"] {
-        assert(regex.is_match(compile_job_pattern(text)?, "aaa"))
-    }
-}
+test "job regex supports ECMAScript assertions references and Annex B" { provide { Native } {
+    assert(job_pattern_test(r"^note(?=\.md)", "note.md")?)
+    assert(!job_pattern_test(r"^note(?!\.md)", "note.md")?)
+    assert(job_pattern_test(r"(?<=docs/)note", "docs/note.md")?)
+    assert(!job_pattern_test(r"(?<!docs/)note", "docs/note.md")?)
+    assert(job_pattern_test(r"^(note)\1$", "notenote")?)
+    assert(job_pattern_test(r"^(?<word>note)\k<word>$", "notenote")?)
+    assert(job_pattern_test(r"^\Afile$", "Afile")?)
+    assert(job_pattern_test(r"^\p{L}+$", "p{L}")?)
+    assert(job_pattern_test(r"^\u{2}$", "uu")?)
+    assert(job_pattern_test(r"^\bnote\b$", "note")?)
+    assert(job_pattern_test(r"^\1$", "\u{1}")?)
+    assert(job_pattern_test("^a{2,3}?$", "aaa")?)
+} }
 
-test "job regex scalar width remains a documented UTF16 parity gap" {
-    assert(regex.is_match(compile_job_pattern("^.$")?, "😀"))
-    assert(!regex.is_match(compile_job_pattern("^..$")?, "😀"))
-}
+test "job regex consumes UTF16 units including literals classes and surrogate escapes" { provide { Native } {
+    assert(!job_pattern_test("^.$", "😀")?)
+    assert(job_pattern_test("^..$", "😀")?)
+    assert(job_pattern_test("^😀$", "😀")?)
+    assert(!job_pattern_test("^[😀]$", "😀")?)
+    assert(job_pattern_test("^[😀]{2}$", "😀")?)
+    assert(job_pattern_test(r"^\uD83D\uDE00$", "😀")?)
+    assert(job_pattern_test(r"\uDE00$", "😀")?)
+    assert(!job_pattern_test("^😀+$", "😀😀")?)
+    assert(job_pattern_test("^(?:😀)+$", "😀😀")?)
+} }
+
+test "job regex preserves NUL and compilation and input budgets" { provide { Native } {
+    assert(job_pattern_test("^a\0b$", "a\0b")?)
+    assert(!job_pattern_test("^a\0b$", "a")?)
+    let source = ""
+    for _ in 0..4096 { source.push("a") }
+    let limit = compile_job_pattern(source)?
+    assert(limit.bytecode.len() > 0)
+    source.push("a")
+    assert((try compile_job_pattern(source)).is_err())
+    let path = ""
+    for _ in 0..65_536 { path.push("a") }
+    assert(match_job_pattern(compile_job_pattern("^a")?, path)?)
+    path.push("a")
+    assert((try match_job_pattern(compile_job_pattern("a")?, path)).is_err())
+} }
+
+test "job regex execution budget exhaustion is an error with deterministic injection" { provide { Native } {
+    let pattern = compile_job_pattern("z")?
+    let path = ""
+    for _ in 0..6000 { path.push("a") }
+    assert((try match_job_pattern_with_budget(pattern, path, 0)).is_err())
+    assert(!match_job_pattern(pattern, path)?)
+    assert(job_pattern_test("^note$", "note")?)
+} }

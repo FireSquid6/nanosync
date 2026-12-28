@@ -2,7 +2,7 @@ namespace nanosync_cli
 
 priv const JOB_FIXTURE: str = "jobs:\n  dev:\n    - name: build\n      command: [echo, 'literal; not a shell', '']\n      timeoutMs: 60000\n      file:\n        pattern: '\\.ts$'\n        events: [create, update, delete]\n      cron: '0 9 * * *'\n  other: []\n"
 
-test "job YAML retains literal argv and group scope" {
+test "job YAML retains literal argv and group scope" { provide { Native } {
     let groups = parse_jobs(JOB_FIXTURE)?
     assert(groups.len() == 2)
     let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
@@ -11,9 +11,9 @@ test "job YAML retains literal argv and group scope" {
     assert(jobs[0].timeout_ms == .Some(60000))
     assert(groups.lookup("constructor").is_none())
     assert(jobs[0].cron.is_some() && jobs[0].pattern.is_some())
-}
+} }
 
-test "invalid job configuration cannot be approved" {
+test "invalid job configuration cannot be approved" { provide { Native } {
     for invalid in [
         "jobs: []", "jobs: {dev: null}", "jobs: {bad/group: []}",
         "jobs: {dev: [{name: x, command: []}]}",
@@ -29,9 +29,9 @@ test "invalid job configuration cannot be approved" {
         "jobs: {dev: [{name: x, command: [echo], timeoutMs: 1.5}]}",
         "jobs: {dev: [{name: x, command: [echo], timeoutMs: true}]}",
     ] { assert((try parse_jobs(invalid)).is_err()) }
-}
+} }
 
-test "job YAML duplicate fields and groups use the final value without executing shadowed values" {
+test "job YAML duplicate fields and groups use the final value without executing shadowed values" { provide { Native } {
     let source = "jobs: null\njobs:\n  dev: invalid-shadowed-list\n  other: []\n  dev:\n    - name: ignored\n      name: kept\n      command: invalid-shadowed-argv\n      command: [echo, literal]\n      timeoutMs: 0\n      timeoutMs: 12\n      file: invalid-shadowed-file\n      file: {pattern: '[', pattern: literal, events: [read], events: [create]}\n      cron: invalid-shadowed-cron\n      cron: '@daily'\n"
     let groups = parse_jobs(source)?
     assert(groups.keys_view() == ["dev", "other"])
@@ -40,7 +40,7 @@ test "job YAML duplicate fields and groups use the final value without executing
     assert(jobs[0].argv == ["echo", "literal"] && jobs[0].timeout_ms == .Some(12))
     assert(jobs[0].events == ["create"])
     let .Some(pattern) = jobs[0].pattern else { assert(false); return }
-    assert(regex.is_match(pattern, "literal"))
+    assert(match_job_pattern(pattern, "literal")?)
     let repeated = "jobs: {"
     for index in 0..101 {
         if index != 0 { repeated.push(",") }
@@ -49,9 +49,9 @@ test "job YAML duplicate fields and groups use the final value without executing
     repeated.push("}")
     assert(parse_jobs(repeated)?.len() == 1)
     assert((try parse_jobs("jobs: {dev: [{name: x, command: [echo], command: []}]}")).is_err())
-}
+} }
 
-test "job identifiers and timeout boundaries are explicit" {
+test "job identifiers and timeout boundaries are explicit" { provide { Native } {
     for valid in ["a", "1", "dev.build-1_x"] { assert(job_name(valid)) }
     for invalid in ["", ".hidden", "../outside", "group name", "x\n", "λ"] { assert(!job_name(invalid)) }
     assert(!job_expired(59999, 0, .Some(60000)))
@@ -63,7 +63,7 @@ test "job identifiers and timeout boundaries are explicit" {
         let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], timeoutMs: $value}]}")?
         assert(groups.len() == 1)
     }
-}
+} }
 
 test "job snapshots produce no startup or unchanged events" {
     let before: Map<str, str> = Map.new()
@@ -89,7 +89,7 @@ test "job protocol errors retain remote classification without leaking proxy bod
     }
 }
 
-test "group and job counts are bounded before approval" {
+test "group and job counts are bounded before approval" { provide { Native } {
     let source = "jobs: {"
     for index in 0..101 {
         if index != 0 { source.push(",") }
@@ -97,4 +97,4 @@ test "group and job counts are bounded before approval" {
     }
     source.push("}")
     assert((try parse_jobs(source)).is_err())
-}
+} }
