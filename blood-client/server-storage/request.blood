@@ -13,6 +13,10 @@ pub struct Request {
     pub checksum: str = ""
     pub idempotency_key: str = ""
     pub range: str = ""
+    pub host: str = ""
+    pub origin: str = ""
+    pub cookie: str = ""
+    pub csrf: str = ""
     pub body: Vec<u8> = []
 }
 
@@ -49,6 +53,7 @@ pub fn decode_request(handle: std.ffi.Ptr<u8>) -> Request needs { Native } fails
         content_type: request_field(handle, 4)?, content_length: request_field(handle, 5)?,
         protocol_version: request_field(handle, 6)?, object_version: request_field(handle, 7)?,
         checksum: request_field(handle, 8)?, idempotency_key: request_field(handle, 9)?, range: request_field(handle, 10)?,
+        host: request_field(handle, 14)?, origin: request_field(handle, 15)?, cookie: request_field(handle, 16)?, csrf: request_field(handle, 17)?,
         body: body.slice(0, size.to_u64()),
     }
 }
@@ -61,6 +66,7 @@ priv fn request_field(handle: std.ffi.Ptr<u8>, index: u32) -> str needs { Native
 }
 
 pub fn write_reply(fd: i32, reply: Reply) needs { Native } fails { Error } {
-    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\n$cache\r\n"
     if Native.reply(fd, header) != 0 || Native.reply(fd, reply.body) != 0 { fail Error.Storage }
 }

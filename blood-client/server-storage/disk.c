@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/rand.h>
+#include <openssl/evp.h>
 #include <openssl/crypto.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -260,6 +261,102 @@ int64_t nanosync_server_read(void *handle, const char *key, unsigned char *out, 
     }
     close(file);
     return result ? result : (int64_t)used;
+}
+
+int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected, unsigned char *out, uint64_t capacity) {
+    if (capacity != 112) return -EINVAL;
+    struct server_disk *disk = handle;
+    char leaf[256];
+    int parent = object_parent(disk, key, leaf, 0);
+    if (parent < 0) return parent;
+    int file = openat(parent, leaf, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int result = file < 0 ? -errno : private_stat(file, 0);
+    close(parent);
+    if (file < 0) return result;
+    struct stat info;
+    if (!result && fstat(file, &info)) result = -errno;
+    if (result || info.st_size < 0 || (uint64_t)info.st_size != expected) {
+        close(file);
+        return result ? result : (info.st_size < 0 ? -EIO : info.st_size);
+    }
+    EVP_MD_CTX *hash = EVP_MD_CTX_new();
+    if (!hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1) result = -EIO;
+    uint64_t used = 0;
+    unsigned char buffer[65536];
+    memset(out, 0, capacity);
+    while (!result) {
+        size_t take_bytes = expected - used + 1;
+        if (take_bytes > sizeof(buffer)) take_bytes = sizeof(buffer);
+        ssize_t size = read(file, buffer, take_bytes);
+        if (size < 0 && errno == EINTR) continue;
+        if (size < 0) { result = -errno; break; }
+        if (!size) break;
+        size_t take = used < 80 ? 80 - used : 0;
+        if (take > (size_t)size) take = size;
+        if (take) memcpy(out + used, buffer, take);
+        if (EVP_DigestUpdate(hash, buffer, size) != 1) { result = -EIO; break; }
+        used += size;
+        if (used > expected) break;
+    }
+    unsigned int digest_length = 0;
+    if (!result && (EVP_DigestFinal_ex(hash, out + 80, &digest_length) != 1 || digest_length != 32)) result = -EIO;
+    EVP_MD_CTX_free(hash);
+    close(file);
+    return result ? result : (int64_t)used;
+}
+
+static int delete_tree_files(int directory, unsigned depth) {
+    if (depth > 5) return -EINVAL;
+    int scan = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (scan < 0) return -errno;
+    DIR *entries = fdopendir(scan);
+    if (!entries) { int error = errno; close(scan); return -error; }
+    int result = 0;
+    struct dirent *entry;
+    for (;;) {
+        errno = 0;
+        entry = readdir(entries);
+        if (!entry) { if (errno) result = -errno; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        struct stat info;
+        if (fstatat(directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW)) { result = -errno; break; }
+        if (S_ISDIR(info.st_mode)) {
+            int child = directory_at(directory, entry->d_name, 0);
+            if (child < 0) { result = child; break; }
+            result = delete_tree_files(child, depth + 1);
+            close(child);
+        } else {
+            int file = openat(directory, entry->d_name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            result = file < 0 ? -errno : private_stat(file, 0);
+            if (file >= 0) close(file);
+            if (!result && unlinkat(directory, entry->d_name, 0)) result = -errno;
+        }
+        if (result) break;
+    }
+    if (!result && fsync(directory)) result = -errno;
+    closedir(entries);
+    return result;
+}
+
+int32_t nanosync_server_cleanup(void *handle, const char *vault, int32_t legacy) {
+    struct server_disk *disk = handle;
+    if (strlen(vault) != 36) return -EINVAL;
+    for (size_t index = 0; index < 36; index++) {
+        char byte = vault[index];
+        if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || byte == '-')) return -EINVAL;
+    }
+    const char *kinds[] = { "chunk", "manifest", "revision-private" };
+    for (size_t index = 0; index < (legacy ? 3 : 1); index++) {
+        char key[128], leaf[256];
+        snprintf(key, sizeof(key), "objects/v1/%s/unused", legacy ? kinds[index] : vault);
+        int directory = object_parent(disk, key, leaf, 0);
+        if (directory == -ENOENT) continue;
+        if (directory < 0) return directory;
+        int result = delete_tree_files(directory, 0);
+        close(directory);
+        if (result) return result;
+    }
+    return 0;
 }
 
 int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {

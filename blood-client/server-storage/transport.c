@@ -17,7 +17,7 @@
 enum request_field {
     METHOD, PATH, AUTHORIZATION, VAULT, CONTENT_TYPE, CONTENT_LENGTH, PROTOCOL_VERSION,
     OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT,
-    BOOTSTRAP_PROOF, FIELD_COUNT
+    BOOTSTRAP_PROOF, HOST, ORIGIN, COOKIE, CSRF, FIELD_COUNT
 };
 struct server_connection {
     int fd;
@@ -81,6 +81,8 @@ int64_t nanosync_server_listen(uint16_t port) {
 int32_t nanosync_server_accept(int32_t listener) {
     for (;;) {
         if (stopping) return -ECANCELED;
+        int ready = wait_socket(listener, POLLIN, monotonic_ms() + 1000);
+        if (ready) return ready == -ETIMEDOUT ? -EAGAIN : ready;
         int fd = accept(listener, NULL, NULL);
         if (fd < 0 && errno == EINTR) continue;
         return fd < 0 ? -errno : fd;
@@ -117,7 +119,7 @@ static int header_end(llhttp_t *parser) {
         "content-type", "content-length", "x-nanosync-protocol-version",
         "x-nanosync-object-format-version",
         "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect",
-        "x-nanosync-bootstrap-authorization" };
+        "x-nanosync-bootstrap-authorization", "host", "origin", "cookie", "x-nanosync-csrf" };
     for (size_t index = 2; index < FIELD_COUNT; index++) {
         if (strlen(names[index]) != conn->field_length ||
             strncasecmp(conn->field, names[index], conn->field_length)) continue;
@@ -131,7 +133,7 @@ static int header_end(llhttp_t *parser) {
 static int headers_end(llhttp_t *parser) {
     struct server_connection *conn = parser->data;
     if (llhttp_get_upgrade(parser) || conn->lengths[TRANSFER_ENCODING] || conn->lengths[EXPECT] ||
-        parser->http_major != 1 || parser->http_minor != 1) return HPE_USER;
+        parser->http_major != 1 || parser->http_minor != 1 || !conn->lengths[HOST]) return HPE_USER;
     if (parser->content_length > BODY_LIMIT) {
         int object = !strncmp(conn->fields[PATH], "/v1/objects/", 12) &&
             strcmp(conn->fields[PATH], "/v1/objects/presence");

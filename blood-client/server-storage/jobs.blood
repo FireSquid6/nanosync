@@ -1,0 +1,107 @@
+namespace nanosync_server_storage
+
+pub struct JobTrigger { pub id: str, pub name: str }
+pub struct JobRunner { pub lease: str, pub device: str, pub principal: str, pub expires: i64, pub jobs: Vec<str> }
+pub struct JobGroup { pub vault: str, pub name: str, pub runner: Option<JobRunner> = .None, pub triggers: Vec<JobTrigger> = [] }
+
+pub fn one_of(value: str, values: Vec<str>) -> bool { values.contains(value) }
+
+pub fn job_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let alphanumeric = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+        if !alphanumeric && (index == 0 || (byte != 46 && byte != 95 && byte != 45)) { return false }
+    }
+    true
+}
+
+pub fn job_group(mut groups: Vec<JobGroup>, vault: str, name: str, time: i64) -> u64 fails { Error } {
+    if !job_name(name) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    for index in 0..groups.len() {
+        if groups[index].vault == vault && groups[index].name == name {
+            if groups[index].runner is .Some(runner) { if runner.expires <= time { groups[index].runner = .None } }
+            return index
+        }
+    }
+    let kept: Vec<JobGroup> = []
+    let count: u64 = 0
+    for group in groups {
+        let idle = group.triggers.is_empty() && (if group.runner is .Some(runner) { runner.expires <= time } else { true })
+        if group.vault == vault && idle { continue }
+        if group.vault == vault { count += 1 }
+        kept.push(group.clone())
+    }
+    groups = move kept
+    if count >= 100 { fail Error.Api { status: 429, code: "RATE_LIMITED" } }
+    groups.push(JobGroup { vault: vault.clone(), name: name.clone() })
+    groups.len() - 1
+}
+
+pub fn job_route(mut groups: Vec<JobGroup>, identity: Identity, request: Request, path: str, time: i64) -> Reply
+    needs { Native } fails { Error } {
+    let action = path.split("/")
+    if action.len() != 4 || !one_of(action[3], ["claim", "heartbeat", "release", "trigger", "poll"]) {
+        fail Error.Api { status: 404, code: "NOT_FOUND" }
+    }
+    method(request, "POST")?
+    if request.body.len() > 16_384 { fail Error.Api { status: 413, code: "BODY_LIMIT_EXCEEDED" } }
+    let root = std.json.Cursor.new(request.body)
+    let key = match action[3] { "claim" => "jobs", "trigger" => "name", _ => "lease" }
+    exact(root, ["group", key.clone()])?
+    let name = string_field(root, "group")?
+    let jobs: Vec<str> = []
+    let value = ""
+    if action[3] == "claim" {
+        let list = root.field("jobs") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        let raw = list.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        let decoded = std.json.decode<Vec<str>>(std.text.from_utf8_slice(raw) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if decoded.len() > 100 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        for job in decoded {
+            if !job_name(job) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            jobs.push(job.clone())
+        }
+    } else {
+        value = string_field(root, key)?
+        if action[3] == "trigger" {
+            if !job_name(value) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        } else {
+            if value.len() != 36 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            for byte in std.bytes.of_str(value) {
+                if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || byte == 45) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            }
+        }
+    }
+    let index = job_group(mut groups, identity.vault, name, time)?
+    if action[3] == "claim" {
+        let lease = owner_uuid()?
+        groups[index].runner = .Some(JobRunner { lease: lease.clone(), device: identity.device.clone(), principal: identity.principal.clone(), expires: time + 30_000, jobs })
+        return json_reply("{\"lease\":\"$lease\"}")
+    }
+    if action[3] == "trigger" {
+        if groups[index].triggers.len() >= 100 { fail Error.Api { status: 429, code: "RATE_LIMITED" } }
+        groups[index].triggers.push(JobTrigger { id: owner_uuid()?, name: value })
+        return json_reply("{}")
+    }
+    let .Some(runner) = groups[index].runner else { fail Error.Api { status: 409, code: "CONFLICT" } }
+    if runner.lease != value || runner.device != identity.device || runner.principal != identity.principal {
+        fail Error.Api { status: 409, code: "CONFLICT" }
+    }
+    if action[3] == "release" { groups[index].runner = .None; return json_reply("{}") }
+    if action[3] == "heartbeat" {
+        let updated = runner.clone()
+        updated.expires = time + 30_000
+        groups[index].runner = .Some(move updated)
+        return json_reply("{}")
+    }
+    let selected: Vec<str> = []
+    let kept: Vec<JobTrigger> = []
+    for trigger in groups[index].triggers {
+        if runner.jobs.contains(trigger.name) {
+            selected.push("{\"id\":\"${trigger.id}\",\"name\":${std.json.encode(trigger.name)}}")
+        } else { kept.push(trigger.clone()) }
+    }
+    // Baseline delivery is destructive at-most-once; unmatched names stay queued.
+    groups[index].triggers = move kept
+    json_reply("{\"triggers\":[${std.text.join(selected, ",")}]}")
+}

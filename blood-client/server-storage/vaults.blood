@@ -30,11 +30,11 @@ pub fn vault_name(root: std.json.Cursor) -> str fails { Error } {
     name
 }
 
-pub fn owner_audit(database: nanosync_sqlite.Database, event: str, vault: str, time: i64) needs { nanosync_sqlite.Native } fails { Error } {
-    execute(database, "INSERT INTO audit_events(event_type,occurred_at_ms,details_json,origin,actor_id,target_id) VALUES(?,?,'{}','server-local',NULL,?)", [event.clone(), "$time", vault.clone()])?
+pub fn owner_audit(database: nanosync_sqlite.Database, event: str, vault: str, time: i64, origin: str = "server-local") needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "INSERT INTO audit_events(event_type,occurred_at_ms,details_json,origin,actor_id,target_id) VALUES(?,?,'{}',?,NULL,?)", [event.clone(), "$time", origin.clone(), vault.clone()])?
 }
 
-pub fn create_vault(database: nanosync_sqlite.Database, disk: Disk, root: std.json.Cursor, time: i64) -> str
+pub fn create_vault(database: nanosync_sqlite.Database, disk: Disk, root: std.json.Cursor, time: i64, origin: str = "server-local") -> str
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     exact(root, ["vaultId", "name", "recoveryWrap", "genesisRevision", "frame"])?
     let vault = uuid_field(root, "vaultId")?
@@ -72,12 +72,12 @@ pub fn create_vault(database: nanosync_sqlite.Database, disk: Disk, root: std.js
     insert_revision(database, genesis, canonical, ZERO_DIGEST)?
     accept_genesis(database, genesis)?
     execute(database, "INSERT INTO vault_creations(vault_id,request_digest) VALUES(?,?)", [vault.clone(), creation_digest])?
-    owner_audit(database, "vault.created", vault, time)?
+    owner_audit(database, "vault.created", vault, time, origin)?
     control(database, "COMMIT")?
     "{\"vaultId\":\"$vault\"}"
 }
 
-pub fn rename_vault(database: nanosync_sqlite.Database, root: std.json.Cursor, time: i64) needs { nanosync_sqlite.Native } fails { Error } {
+pub fn rename_vault(database: nanosync_sqlite.Database, root: std.json.Cursor, time: i64, origin: str = "server-local") needs { nanosync_sqlite.Native } fails { Error } {
     exact(root, ["vaultId", "name"])?
     let vault = uuid_field(root, "vaultId")?
     let name = vault_name(root)?
@@ -86,20 +86,21 @@ pub fn rename_vault(database: nanosync_sqlite.Database, root: std.json.Cursor, t
     if exists(database, "SELECT 1 FROM vault_deletions WHERE vault_id=?", [vault.clone()])? { fail Error.Api { status: 410, code: "VAULT_DELETED" } }
     if exists(database, "SELECT 1 FROM server_state WHERE name=? COLLATE NOCASE AND vault_id<>?", [name.clone(), vault.clone()])? { fail Error.Api { status: 409, code: "CONFLICT" } }
     execute(database, "UPDATE server_state SET name=? WHERE vault_id=? AND name IS NOT NULL", [name.clone(), vault.clone()])?
-    if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 409, code: "CONFLICT" } }
-    owner_audit(database, "vault.renamed", vault, time)?
+    if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    owner_audit(database, "vault.renamed", vault, time, origin)?
     control(database, "COMMIT")?
 }
 
-pub fn delete_vault(database: nanosync_sqlite.Database, root: std.json.Cursor, time: i64) needs { nanosync_sqlite.Native } fails { Error } {
+pub fn delete_vault(database: nanosync_sqlite.Database, root: std.json.Cursor, time: i64, origin: str = "server-local", confirm_name: str = "") needs { nanosync_sqlite.Native } fails { Error } {
     exact(root, ["vaultId", "confirmDelete"])?
     let vault = uuid_field(root, "vaultId")?
     if string_field(root, "confirmDelete")? != vault { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
     control(database, "BEGIN IMMEDIATE")?
     defer control(database, "ROLLBACK") ?? ()
     if exists(database, "SELECT 1 FROM vault_deletions WHERE vault_id=?", [vault.clone()])? { control(database, "COMMIT")?; return }
-    if !exists(database, "SELECT 1 FROM server_state WHERE vault_id=?", [vault.clone()])? { fail Error.Api { status: 409, code: "CONFLICT" } }
+    if !exists(database, "SELECT 1 FROM server_state WHERE vault_id=?", [vault.clone()])? { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    if origin == "browser" && !exists(database, "SELECT 1 FROM server_state WHERE vault_id=? AND name=?", [vault.clone(), confirm_name.clone()])? { fail Error.Api { status: 409, code: "CONFLICT" } }
     execute(database, "INSERT INTO vault_deletions(vault_id,deleted_at_ms,cleanup_state) VALUES(?,?,'pending')", [vault.clone(), "$time"])?
-    owner_audit(database, "vault.deleted", vault, time)?
+    owner_audit(database, "vault.deleted", vault, time, origin)?
     control(database, "COMMIT")?
 }

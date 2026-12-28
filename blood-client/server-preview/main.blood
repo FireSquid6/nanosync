@@ -17,13 +17,13 @@ pub fn main() -> u8 {
             }
             return 0
         }
-        if args.len() != 4 || args[0] != "--disposable-existing" || args[2] != "--port" {
-            std.sys.Stdio.eprintln("Usage: nanosync-server-preview --disposable-existing ABSOLUTE_DIRECTORY --port PORT | --disposable-init ABSOLUTE_NEW_DIRECTORY | --disposable-upgrade ABSOLUTE_DIRECTORY | --disposable-owner ABSOLUTE_DIRECTORY (owner JSON on stdin)")
+        if (args.len() != 4 && args.len() != 5) || args[0] != "--disposable-existing" || args[2] != "--port" || (args.len() == 5 && args[4] != "--web-ui") {
+            std.sys.Stdio.eprintln("Usage: nanosync-server-preview --disposable-existing ABSOLUTE_DIRECTORY --port PORT [--web-ui] | --disposable-init ABSOLUTE_NEW_DIRECTORY | --disposable-upgrade ABSOLUTE_DIRECTORY | --disposable-owner ABSOLUTE_DIRECTORY (owner JSON on stdin)")
             return 2
         }
         let port = std.num.parse_u64(args[3]) catch { _ => { std.sys.Stdio.eprintln("Invalid port"); return 2 } }
         if port > 65535 { std.sys.Stdio.eprintln("Invalid port"); return 2 }
-        nanosync_server_storage.serve(args[1], port.to_u16()) catch {
+        nanosync_server_storage.serve(args[1], port.to_u16(), args.len() == 5) catch {
             nanosync_daemon.OwnershipError.Busy => { std.sys.Stdio.eprintln("Server storage ownership is already held; do not remove a live lock"); return 3 },
             _ => { std.sys.Stdio.eprintln("Preview refused unsafe, unsupported or unavailable server storage"); return 2 },
         }

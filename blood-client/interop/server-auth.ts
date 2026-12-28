@@ -194,7 +194,8 @@ try {
   await status('/v1/auth/password', 400, undefined, { protocolVersion: 2, password });
   await status('/v1/head', 403, saved.token, undefined, { 'x-nanosync-vault-id': randomUUID() });
   await status('/v1/head', 400, saved.token, undefined, { 'x-nanosync-vault-id': 'bad' });
-  for (const path of ['/admin', '/v1/jobs', '/v1/admin/storage']) await status(path, 404, saved.token);
+  for (const path of ['/admin', '/v1/jobs']) await status(path, 404, saved.token);
+  await status('/v1/admin/storage', 200, saved.token);
 
   const modernClient = join(scratch, 'modern-client');
   loseEnrollmentReply = true;

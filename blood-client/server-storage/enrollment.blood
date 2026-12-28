@@ -113,7 +113,7 @@ pub fn require_admin(database: nanosync_sqlite.Database, device: str) needs { na
     }
 }
 
-pub fn decide_enrollment(database: nanosync_sqlite.Database, target: str, approve: bool, time: i64, actor: str = "")
+pub fn decide_enrollment(database: nanosync_sqlite.Database, target: str, approve: bool, time: i64, actor: str = "", origin: str = "server-local")
     needs { nanosync_sqlite.Native } fails { Error } {
     if !nanosync_protocol.valid_uuid(target) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
     control(database, "BEGIN IMMEDIATE")?
@@ -131,11 +131,11 @@ pub fn decide_enrollment(database: nanosync_sqlite.Database, target: str, approv
         if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 409, code: "CONFLICT" } }
     }
     execute(database, "UPDATE enrollment_requests SET state=?,decided_at_ms=? WHERE device_id=? AND state='pending'", [desired.clone(), "$time", target.clone()])?
-    audit_auth(database, if approve { "enrollment.approved" } else { "enrollment.denied" }, time, actor, target)?
+    audit_auth(database, if approve { "enrollment.approved" } else { "enrollment.denied" }, time, actor, target, origin)?
     control(database, "COMMIT")?
 }
 
-pub fn revoke_device(database: nanosync_sqlite.Database, target: str, time: i64, actor: str = "")
+pub fn revoke_device(database: nanosync_sqlite.Database, target: str, time: i64, actor: str = "", origin: str = "server-local")
     needs { nanosync_sqlite.Native } fails { Error } {
     if !nanosync_protocol.valid_uuid(target) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
     control(database, "BEGIN IMMEDIATE")?
@@ -151,6 +151,6 @@ pub fn revoke_device(database: nanosync_sqlite.Database, target: str, time: i64,
     execute(database, "UPDATE devices SET state='revoked',credential_digest=NULL,revoked_at_ms=? WHERE device_id=? AND state='active'", ["$time", target.clone()])?
     if scalar(database, "SELECT changes()")? != 1 { fail Error.Api { status: 409, code: "CONFLICT" } }
     execute(database, "DELETE FROM password_sessions WHERE device_id=?", [target.clone()])?
-    audit_auth(database, "device.revoked", time, actor, target)?
+    audit_auth(database, "device.revoked", time, actor, target, origin)?
     control(database, "COMMIT")?
 }

@@ -49,7 +49,8 @@ pub fn offline(root: str, command: str, input: [u8])
     fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
     if command == "--disposable-init" { initialize_directory(root)? }
     let operation = if command == "--disposable-owner" { string_field(std.json.Cursor.new(input), "operation")? } else { "" }
-    if command == "--disposable-owner" && operation != "setup" && operation != "createVault" {
+    let report = one_of(operation, ["storage", "retention-dry-run", "gc-dry-run", "scan", "diagnostics"])
+    if command == "--disposable-owner" && operation != "setup" && operation != "createVault" && !report {
         let database = open_metadata(root)?
         defer database.close() ?? ()
         let result = owner_operation(database, input)?
@@ -63,7 +64,16 @@ pub fn offline(root: str, command: str, input: [u8])
             std.sys.Stdio.write_out("{\"protocolVersion\":1,\"status\":\"ready\"}\n")?
             return
         }
-        let result = if operation == "createVault" {
+        let result = if report {
+            let envelope = std.json.Cursor.new(input)
+            exact(envelope, ["operation", "input"])?
+            let field = envelope.field("input") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            exact(std.json.Cursor.new(bytes), [])?
+            let disk = Disk.open(root)?
+            defer disk.close()
+            maintenance_report(database, disk, operation, now()?)?
+        } else if operation == "createVault" {
             let disk = Disk.open(root)?
             defer disk.close()
             let envelope = std.json.Cursor.new(input)

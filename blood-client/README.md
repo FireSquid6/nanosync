@@ -4,7 +4,7 @@ These opt-in clients speak to the existing Nanosync daemon. They use the same cl
 
 The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
 
-An independent [auth/storage server preview](server-preview/README.md) can open or explicitly initialize/upgrade a disposable deployment on loopback. It supports baseline setup, enrollment/owner decisions, recovery and vault operations alongside sync storage. It is explicitly opt-in; production commands and deployment defaults are unchanged. Browser administration, maintenance and jobs are not ported here.
+An independent [administration/storage server preview](server-preview/README.md) can open or explicitly initialize/upgrade a disposable deployment on loopback. It supports baseline setup, enrollment/owner decisions, recovery, vault operations, aggregate maintenance and volatile job coordination alongside sync storage. Explicit `--web-ui` serves the unchanged browser frontend with separate owner sessions and CSRF protection. It is opt-in; production commands and deployment defaults are unchanged. Job execution and approval remain local client operations, not server privileges.
 
 ## Build and run
 

@@ -1,0 +1,133 @@
+namespace nanosync_server_storage
+
+priv const MAINTENANCE_VAULT: str = "12345678-1234-4234-9234-123456789abc"
+priv const MAINTENANCE_NOW: i64 = 1_790_640_000_000
+
+test "integrity pages are bounded preserve catalog and advance exclusively across missing objects" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-maintenance-pages")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+        for index in 0..101 {
+            let bytes: [u8; 32] = [0; 32]
+            bytes[31] = index.to_u8()
+            maintenance_catalog(database, std.enc.hex_str(bytes))?
+        }
+        let first = scan_batch(database, disk, MAINTENANCE_NOW)?
+        assert(!first.done && first.missing == 100 && first.verified == 0 && first.corrupt == 0)
+        let last = scan_batch(database, disk, MAINTENANCE_NOW, first.cursor)?
+        assert(last.done && last.missing == 1)
+        assert(scan_batch(database, disk, MAINTENANCE_NOW, last.cursor)?.missing == 0)
+        assert(scalar(database, "SELECT count(*) FROM object_catalog")? == 101)
+        assert(scalar(database, "SELECT count(*) FROM object_catalog WHERE integrity_status='missing' AND integrity_checked_at_ms=?", ["$MAINTENANCE_NOW"])? == 101)
+        assert(scalar(database, "SELECT count(*) FROM gc_candidates")? == 0)
+    }
+}
+
+test "retention refuses rather than truncating above ten thousand revisions" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+        maintenance_catalog(database, ZERO_DIGEST)?
+        execute(database, "WITH RECURSIVE numbers(value) AS(SELECT 1 UNION ALL SELECT value+1 FROM numbers WHERE value<10000) INSERT INTO revisions(vault_id,revision_id,creating_device_id,client_created_at,manifest_object_id,protocol_version,revision_format_version,reference_set_mac,canonical_envelope_json,request_digest,server_created_at_ms) SELECT ?,printf('00000000-0000-4000-8000-%012x',value),?,'2026-01-01T00:00:00.000Z',?,1,1,?,'{}',?,1 FROM numbers", [MAINTENANCE_VAULT.clone(), OWNER_AUTHOR.clone(), ZERO_DIGEST.clone(), ZERO_DIGEST.clone(), ZERO_DIGEST.clone()])?
+        assert(retention_report(database, MAINTENANCE_NOW)? == "{\"selected\":0,\"protected\":10000,\"notSelected\":0,\"deletableRevisions\":0}")
+        retention_revision(database, "11111111-1111-4111-8111-111111111111", 0, 1)?
+        let result = retention_report(database, MAINTENANCE_NOW) catch {
+            Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); "" },
+            _ => ?,
+        }
+        assert(result.is_empty())
+    }
+}
+
+test "deleted cleanup rolls back metadata after physical removal and does not starve another vault" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-cleanup-retry")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = auth_database()?
+        defer database.close() ?? ()
+        let (genesis, wrap, encrypted) = genesis_fixture()?
+        let vault = VAULT_TEST_ID
+        let input = "{\"vaultId\":\"$vault\",\"name\":\"Vault\",\"recoveryWrap\":$wrap,\"genesisRevision\":$genesis,\"frame\":\"${std.enc.base64_str(encrypted.frame, .UrlNoPad)}\"}"
+        let _ = create_vault(database, disk, std.json.Cursor.new(input), 100)?
+        let deletion = "{\"vaultId\":\"$vault\",\"confirmDelete\":\"$vault\"}"
+        delete_vault(database, std.json.Cursor.new(deletion), 101)?
+        execute(database, "INSERT INTO server_state(singleton,vault_id,name,current_sequence) VALUES(NULL,?,'second',0)", [MAINTENANCE_VAULT.clone()])?
+        execute(database, "INSERT INTO vault_deletions(vault_id,deleted_at_ms,cleanup_state) VALUES(?,102,'pending')", [MAINTENANCE_VAULT.clone()])?
+        control(database, "CREATE TEMP TRIGGER fixture_cleanup BEFORE UPDATE OF cleanup_state ON vault_deletions WHEN NEW.vault_id='$vault' BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+        assert(cleanup_deleted(database, disk)? == 1)
+        assert(exists(database, "SELECT 1 FROM vault_deletions WHERE vault_id=? AND cleanup_state='pending'", [vault.clone()])?)
+        assert(exists(database, "SELECT 1 FROM vault_deletions WHERE vault_id=? AND cleanup_state='complete'", [MAINTENANCE_VAULT.clone()])?)
+        assert(scalar(database, "SELECT count(*) FROM object_catalog")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM recovery_wraps")? == 1)
+        assert(disk.read(object_key(false, vault, .Manifest, encrypted.reference.object_id))?.is_none())
+        assert((try require_vault(database, vault)).is_err())
+        control(database, "DROP TRIGGER fixture_cleanup")?
+        assert(cleanup_deleted(database, disk)? == 0)
+        assert(cleanup_deleted(database, disk)? == 0)
+        assert(scalar(database, "SELECT count(*) FROM vault_deletions WHERE cleanup_state='complete'")? == 2)
+        for table in ["object_catalog", "revisions", "recovery_wraps", "vault_creations"] { assert(scalar(database, "SELECT count(*) FROM $table")? == 0) }
+    }
+}
+
+priv fn maintenance_catalog(database: nanosync_sqlite.Database, id: str, created: i64 = 0) needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status) VALUES(?,?,'manifest',?,109,1,?,'verified')", [MAINTENANCE_VAULT.clone(), id.clone(), ZERO_DIGEST.clone(), "$created"])?
+}
+
+priv fn retention_revision(database: nanosync_sqlite.Database, id: str, sequence: i64, created: i64) needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "INSERT INTO revisions(vault_id,revision_id,creating_device_id,client_created_at,manifest_object_id,protocol_version,revision_format_version,reference_set_mac,canonical_envelope_json,request_digest,accepted_sequence,server_created_at_ms) VALUES(?,?,?,'2026-01-01T00:00:00.000Z',?,1,1,?,'{}',?,NULL,?)", [MAINTENANCE_VAULT.clone(), id.clone(), OWNER_AUTHOR.clone(), ZERO_DIGEST.clone(), ZERO_DIGEST.clone(), ZERO_DIGEST.clone(), "$created"])?
+    execute(database, "INSERT INTO revision_objects(vault_id,revision_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version) VALUES(?,?,?,'manifest',?,109,1)", [MAINTENANCE_VAULT.clone(), id.clone(), ZERO_DIGEST.clone(), ZERO_DIGEST.clone()])?
+    if sequence > 0 { execute(database, "UPDATE revisions SET accepted_sequence=? WHERE vault_id=? AND revision_id=?", ["$sequence", MAINTENANCE_VAULT.clone(), id.clone()])? }
+}
+
+test "maintenance retention selects UTC boundaries and preserves all heads prepared parents future history" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+        maintenance_catalog(database, ZERO_DIGEST)?
+        let times: Vec<i64> = [MAINTENANCE_NOW - 259_200_000, MAINTENANCE_NOW - 259_200_001, MAINTENANCE_NOW - 259_200_002, MAINTENANCE_NOW - 2_592_000_000, MAINTENANCE_NOW - 2_592_000_001, MAINTENANCE_NOW - 31_536_000_000, MAINTENANCE_NOW - 31_536_000_001]
+        for index in 0..times.len() {
+            retention_revision(database, "00000000-0000-4000-8000-00000000000${index + 1}", (index + 1).to_i64(), times[index])?
+        }
+        assert(retention_report(database, MAINTENANCE_NOW)? == "{\"selected\":4,\"protected\":0,\"notSelected\":3,\"deletableRevisions\":0}")
+        retention_revision(database, "00000000-0000-4000-8000-000000000008", 0, MAINTENANCE_NOW)?
+        retention_revision(database, "00000000-0000-4000-8000-000000000009", 8, 9_007_199_254_740_991)?
+        execute(database, "INSERT INTO revision_parents(vault_id,revision_id,parent_revision_id,position) VALUES(?,?,?,0)", [MAINTENANCE_VAULT.clone(), "00000000-0000-4000-8000-000000000008", "00000000-0000-4000-8000-000000000007"])?
+        execute(database, "UPDATE server_state SET current_sequence=8,current_head_revision_id='00000000-0000-4000-8000-000000000009'")?
+        assert(retention_report(database, MAINTENANCE_NOW)? == "{\"selected\":5,\"protected\":3,\"notSelected\":2,\"deletableRevisions\":0}")
+    }
+}
+
+test "GC dry run never marks deletes or discards candidates and rechecks references transfers grace integrity" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+        maintenance_catalog(database, ZERO_DIGEST)?
+        execute(database, "INSERT INTO gc_candidates(vault_id,object_id,marked_at_ms) VALUES(?,?,?)", [MAINTENANCE_VAULT.clone(), ZERO_DIGEST.clone(), "${MAINTENANCE_NOW - 86_400_000}"])?
+        assert(gc_report(database, MAINTENANCE_NOW - 1)? == "{\"potential\":1,\"eligible\":0,\"pending\":1,\"graceMs\":86400000}")
+        assert(gc_report(database, MAINTENANCE_NOW)? == "{\"potential\":1,\"eligible\":1,\"pending\":1,\"graceMs\":86400000}")
+        execute(database, "UPDATE object_catalog SET integrity_status='corrupt'")?
+        assert(gc_report(database, MAINTENANCE_NOW)? == "{\"potential\":0,\"eligible\":0,\"pending\":1,\"graceMs\":86400000}")
+        execute(database, "UPDATE object_catalog SET integrity_status='verified'")?
+        execute(database, "INSERT INTO upload_sessions(vault_id,session_id,principal_id,device_id,object_id,object_type,state,created_at_ms,updated_at_ms,expires_at_ms) VALUES(?,?,?, ?,?,'manifest','active',1,1,?)", [MAINTENANCE_VAULT.clone(), OWNER_AUTHOR.clone(), OWNER_AUTHOR.clone(), OWNER_AUTHOR.clone(), ZERO_DIGEST.clone(), "$MAINTENANCE_NOW"])?
+        assert(gc_report(database, MAINTENANCE_NOW)? == "{\"potential\":0,\"eligible\":0,\"pending\":1,\"graceMs\":86400000}")
+        execute(database, "DELETE FROM upload_sessions")?
+        retention_revision(database, "00000000-0000-4000-8000-000000000001", 0, 1)?
+        assert(gc_report(database, MAINTENANCE_NOW)? == "{\"potential\":0,\"eligible\":0,\"pending\":1,\"graceMs\":86400000}")
+        assert(scalar(database, "SELECT count(*) FROM object_catalog")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM gc_candidates")? == 1)
+    }
+}

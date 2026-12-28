@@ -2,11 +2,11 @@ namespace nanosync_server_storage
 
 pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
-    route(database, disk, pepper, mut state, request) catch {
+    let reply = route(database, disk, pepper, mut state, request) catch {
         Error.Api { status, code } => {
             let path = request.path.split("?")[0]
             let allow = if status == 405 {
-                if path == "/v1/head/advance" || path == "/v1/objects/presence" || path == "/v1/auth/password" || path == "/v1/auth/enrollments" || path == "/v1/bootstrap/initialize" || path == "/v1/bootstrap/complete" || path.ends_with("/approve") || path.ends_with("/revoke") { "POST" } else {
+                if path.starts_with("/v1/jobs/") || path == "/v1/admin/integrity/scan" || path == "/v1/head/advance" || path == "/v1/objects/presence" || path == "/v1/auth/password" || path == "/v1/auth/enrollments" || path == "/v1/bootstrap/initialize" || path == "/v1/bootstrap/complete" || path.ends_with("/approve") || path.ends_with("/revoke") { "POST" } else {
                     if path.starts_with("/v1/bootstrap/objects/") { "PUT" } else {
                         if path.starts_with("/v1/objects/") { "GET, PUT" } else { "GET" }
                     }
@@ -17,14 +17,19 @@ pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
         Error.Limited { milliseconds } => limited_reply(milliseconds),
         Error.Storage | Error.Unsafe => error_reply(500, "INTERNAL"),
     }
+    let path = request.path.split("?")[0]
+    if path == "/admin" || path.starts_with("/admin/") { reply.headers.push(BROWSER_HEADERS) }
+    reply
 }
 
 priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     let path = request.path.split("?")[0]
+    if path == "/admin" || path.starts_with("/admin/") { return browser_route(database, disk, mut state, request, path, now()?)? }
     if path == "/v1/capabilities" {
         method(request, "GET")?
-        return json_reply("{\"webAdministration\":{\"enabled\":false},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
+        let enabled = !state.browser.origin.is_empty()
+        return json_reply("{\"webAdministration\":{\"enabled\":$enabled},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
     }
     if path == "/v1/health" {
         method(request, "GET")?
@@ -35,6 +40,13 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
         return json_reply("{\"protocolVersion\":1,\"status\":\"${bootstrap_status(database)?}\"}")
     }
     if path.starts_with("/v1/bootstrap/") { return bootstrap_route(database, disk, state, request, path)? }
+    if one_of(path, ["/v1/admin/storage", "/v1/admin/retention/dry-run", "/v1/admin/gc/dry-run", "/v1/admin/integrity/scan", "/v1/admin/diagnostics"]) {
+        return maintenance_route(database, disk, pepper, mut state, request, path)?
+    }
+    if path == "/v1/jobs" || path.starts_with("/v1/jobs/") {
+        let identity = authorize(database, request, pepper)?
+        return job_route(mut state.jobs, identity, request, path, now()?)?
+    }
     if path.starts_with("/v1/auth/") || path.starts_with("/v1/admin/") || path == "/v1/recovery-wrap" || path == "/v1/vaults" {
         return auth_route(database, pepper, mut state, request, path)?
     }
@@ -64,13 +76,13 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
     fail Error.Api { status: 404, code: "NOT_FOUND" }
 }
 
-pub fn serve(root: str, port: u16)
+pub fn serve(root: str, port: u16, web_ui: bool = false)
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
     fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
-    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port)? })?
+    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port, web_ui)? })?
 }
 
-priv fn serve_owned(root: str, port: u16)
+priv fn serve_owned(root: str, port: u16, web_ui: bool)
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Stdio }
     fails { Error, std.sys.IoError } {
     check_private_files(root)?
@@ -90,9 +102,29 @@ priv fn serve_owned(root: str, port: u16)
     let listener = (packed >> 16).to_i32()
     defer { let _ = Native.close_fd(listener) }
     let bound = packed & 65535
-    std.sys.Stdio.write_out("http://127.0.0.1:$bound\n")?
+    let origin = "http://127.0.0.1:$bound"
+    if web_ui { state.browser.origin = origin.clone() }
+    std.sys.Stdio.write_out("$origin\n")?
+    let periodic_cursor = ""
+    let next_scan: i64 = 0
+    let next_cleanup: i64 = 0
     loop {
+        let time = now()?
+        if time >= next_cleanup {
+            let failed = cleanup_deleted(database, disk) catch { Error.Storage | Error.Unsafe => 1, _ => ? }
+            if failed > 0 { std.sys.Stdio.eprintln("Vault deletion cleanup failed; will retry") }
+            next_cleanup = time + 1000
+        }
+        if time >= next_scan {
+            let batch = scan_batch(database, disk, time, periodic_cursor) catch {
+                _ => { std.sys.Stdio.eprintln("Integrity scan failed; investigate storage"); next_scan = time + 60_000; continue },
+            }
+            periodic_cursor = if batch.done { "" } else { batch.cursor.clone() }
+            if batch.missing > 0 || batch.corrupt > 0 { std.sys.Stdio.eprintln("Integrity failures: missing=${batch.missing}, corrupt=${batch.corrupt}") }
+            next_scan = time + 60_000
+        }
         let fd = Native.accept(listener)
+        if fd == -11 { continue }
         if fd == -125 { break }
         if fd < 0 { fail Error.Storage }
         defer { let _ = Native.close_fd(fd) }

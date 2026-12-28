@@ -25,6 +25,10 @@ pub extern service Native {
     fn argon2(password: [u8], salt: [u8], memory: u32, iterations: u32, lanes: u32, mut out: [u8]) -> i32 = "nanosync_server_argon2"
     fn secret(root: std.ffi.CStr, name: std.ffi.CStr, mut out: [u8]) -> i32 = "nanosync_server_secret"
     fn initialize(root: std.ffi.CStr) -> i32 = "nanosync_server_initialize"
+    fn inspect(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, expected: u64, mut out: [u8]) -> i64 = "nanosync_server_inspect"
+    fn cleanup(handle: std.ffi.Ptr<u8>, vault: std.ffi.CStr, legacy: i32) -> i32 = "nanosync_server_cleanup"
+    fn asset_type(path: std.ffi.CStr) -> u32 = "nanosync_server_asset_type"
+    fn asset(path: std.ffi.CStr, mut out: [u8]) -> i64 = "nanosync_server_asset"
 }
 
 pub linear struct Disk { priv handle: std.ffi.Ptr<u8> }
