@@ -9,6 +9,14 @@ Lock {
       path: "pkg/abi"
     }
     LockedDep {
+      name: "mobile"
+      url: "https://github.com/FireSquid6/blood-mobile.git"
+      version: "0.1.0"
+      commit: "3a38d458aedd8ffe67a973c8a4335eb111914897"
+      hash: "blake3:a62003f5ef386db2e82108e58038a7f6b5f4c9650c1e262f198c9e91dc147f94"
+      path: "framework"
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

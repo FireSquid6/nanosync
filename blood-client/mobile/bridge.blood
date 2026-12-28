@@ -1,0 +1,49 @@
+namespace nanosync_mobile
+
+priv fn preview(event: mobile.Event) -> Option<mobile.Frame> {
+    if event.app != "nanosync" { return .None }
+    let route = event.state.clone()
+    if route != "" && route != "android" && route != "ios" { return .None }
+    match event.action {
+        "" | "lifecycle" => ()
+        "android" | "ios" => route = event.action.clone()
+        "back" => route = ""
+        _ => return .None
+    }
+    let content = match route {
+        "android" => mobile.column("android", [
+            mobile.text("title", "Android adapter not connected"),
+            mobile.text("limits", "Needs approved SDK/NDK, folder and journal adapters, network policy and lifecycle ownership."),
+            mobile.button("back", "Back")
+        ])
+        "ios" => mobile.column("ios", [
+            mobile.text("title", "iOS adapter not connected"),
+            mobile.text("limits", "Needs Xcode, simulator, Files/bookmark and journal adapters, Keychain and background ownership."),
+            mobile.button("back", "Back")
+        ])
+        _ => mobile.column("overview", [
+            mobile.text("title", "Nanosync mobile platform preview"),
+            mobile.text("limits", "Read-only bridge. No enrollment, migration or file synchronization. Keep using the existing native apps."),
+            mobile.button("android", "Android platform gaps"),
+            mobile.button("ios", "iOS platform gaps")
+        ])
+    }
+    .Some(mobile.Frame { state: move route, root: move content })
+}
+
+@export("mobile_step")
+pub fn step(input: [u8], mut output: [u8]) -> u64 {
+    if input.len() > 16384 { return 0 }
+    let event: mobile.Event = std.json.decode_bytes(input) ?? return 0
+    let .Some(frame) = preview(event) else { return 0 }
+    mobile.write_frame(frame, mut output)
+}
+
+@export("mobile_dispatch")
+pub fn dispatch(input: [u8], state: [u8], mut output: [u8]) -> u64 {
+    if input.len() > 16384 || state.len() > 32 { return 0 }
+    let event: mobile.Event = std.json.decode_bytes(input) ?? return 0
+    event.state = std.text.from_utf8_slice(state) ?? return 0
+    let .Some(frame) = preview(event) else { return 0 }
+    mobile.write_packet(move frame, mut output)
+}

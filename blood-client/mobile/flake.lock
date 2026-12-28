@@ -1,0 +1,28 @@
+{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "runtime": "runtime"
+      }
+    },
+    "runtime": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798411941,
+        "narHash": "sha256-Pd3W5Zt7/+ZwUHWeAptZFxKb3qrqtOyaaGbQR/S6qLE=",
+        "owner": "FireSquid6",
+        "repo": "blood-mobile",
+        "rev": "3a38d458aedd8ffe67a973c8a4335eb111914897",
+        "type": "github"
+      },
+      "original": {
+        "owner": "FireSquid6",
+        "repo": "blood-mobile",
+        "rev": "3a38d458aedd8ffe67a973c8a4335eb111914897",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
