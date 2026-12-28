@@ -1,5 +1,10 @@
 # Native Blood desktop sync evidence — base `58fbb31`
 
+**Lifecycle continuation on `53bde35`:** [activation API and reopened Quit evidence](desktop-lifecycle-evidence.md)
+records rebuilt close/reopen/Quit verification, the unreproduced historical blank
+window, and the concrete pinned-UI blocker to standard Wayland activation.
+Duplicate refusal is still not activation.
+
 **Continuation on `16a5bef`:** see [the follow-up below](#follow-up-on-16a5bef).
 Duplicate windows are now refused (not activated), and automatic post-close sync
 passed in both directions on the final native stack. Activation and live Queue

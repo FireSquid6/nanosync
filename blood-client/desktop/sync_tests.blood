@@ -129,6 +129,29 @@ test "Open Folder targets only a current binding and uses a checked native argum
     assert (try folder_notice(failed)).is_err()
 }
 
+test "Quit exits and closes the runner after reopen without changing daemon work" {
+    provide { ui.WindowHost } {
+        let s = sync_state()
+        for _ in 0..2 {
+            let runner = ui.app.Runner.open_headless<u8, Msg>(.Scale1x)
+            defer runner.close()
+            runner.wake_now()
+            assert !runner.next(mut s, { _state, mut sh =>
+                sh.window(0, "nanosync lifecycle test", 1080.0, 760.0)
+                sh.at("quit", 0, .Quit)
+            }, { _id, state, mut v => draw(state, mut v) }, update)
+            assert runner.should_exit() && runner.open_error_count() == 0
+            assert runner.is_open(0)
+            assert !runner.next(mut s, shell, { _id, state, mut v => draw(state, mut v) }, update)
+            runner.close()
+            assert runner.open_count() == 0
+            assert s.request.is_none() && s.setup_request.is_none() && !s.busy
+            assert selected_binding(s) is .Some(binding) && binding.root == "/folder"
+            assert s.report.status is .Some(status) && status.points[0].paused
+        }
+    }
+}
+
 test "Quit affects only the window command sink" {
     let s = sync_state()
     let cmds = ui.Cmds.new<Msg>()

@@ -203,6 +203,11 @@ follow-up. Its same private client/server state was preserved for recovery, not
 reset. The later final dedicated-thread walkthrough used fresh disposable state
 and correct event barriers and passed on its first attempt.
 
+**Follow-up on `53bde35`:** [activation and Quit investigation](desktop-lifecycle-evidence.md)
+verifies two rebuilt reopened Quit exits without compositor close. The earlier
+blank window was not reproduced and its cause is not claimed fixed; activation
+remains blocked by the pinned UI's missing surface/token API.
+
 An earlier reopened GUI's **Quit button** left a blank live window until explicit
 ADM compositor close, which then exited 0. No activation/lifecycle workaround was
 added to production. The final run verifies native window close/reopen; it does

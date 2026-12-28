@@ -18,7 +18,8 @@ packages, production services or release defaults.
 export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
 cd blood-client/desktop
 nix develop "path:$PWD"
-blood test nanosync_desktop
+# The native offscreen runner regression needs Vulkan; software is sufficient.
+VK_DRIVER_FILES="$NANOSYNC_DESKTOP_SOFTWARE_ICD" blood test nanosync_desktop
 blood check nanosync_desktop
 blood lint nanosync_desktop
 blood build nanosync_desktop.main -o .blood/nanosync-desktop
@@ -141,6 +142,9 @@ from daemon downtime without resetting state.
   it is never unlinked/replaced, and the kernel releases its lock on process exit.
   Different directories/displays are independent. No activation IPC is added.
   **Existing-window activation is still unavailable** in the pinned native UI.
+  It exposes neither XDG token activation nor the native Wayland surface required
+  by that protocol. GApplication uniqueness alone cannot focus that foreign window.
+  See [activation API investigation and options](../desktop-lifecycle-evidence.md).
   The detached CLI's `launched:true` means spawned, not activated.
 
 ## Secrets and integration boundary
@@ -187,8 +191,12 @@ transfer in both directions with the independent `16a5bef` daemon fix, but does
 not certify full desktop parity. [Active-pass Queue Sync evidence](../desktop-queue-evidence.md)
 now includes a real native daemon/server barrier, live Queue Sync, Cancel/Confirm,
 exactly one coalesced follow-up and explicit unavailable conflict rendering. That
-run also records a reopened-window Quit limitation: compositor close was needed
-before final process exit; this does not certify native lifecycle parity. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
+run also records a historical reopened-window Quit limitation. The
+[lifecycle follow-up on `53bde35`](../desktop-lifecycle-evidence.md) verifies normal
+close and two reopened Quit exits on rebuilt binaries, zero remaining windows and
+a still-reachable real daemon, plus an offscreen runner regression. The earlier
+blank live window was not reproduced; its cause is not claimed fixed. Activation
+remains blocked, not passed as singleton prevention. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
 window while a dialog is open can leave the process waiting for that dialog.
 The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
 setup runtime or evidence for real-daemon interoperability.
