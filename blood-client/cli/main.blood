@@ -1,27 +1,21 @@
 namespace nanosync_cli
 
-priv fn fallback(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
-    let legacy = std.sys.Env.var("NANOSYNC_LEGACY_CLI") ?? ""
-    if !legacy.starts_with("/") || std.sys.Fs.resolve(legacy)? == std.sys.Process.self_path()? {
-        fail Failure { code: "NOT_PORTED", message: "This command still needs the existing CLI. Set NANOSYNC_LEGACY_CLI to its absolute executable path." }
-    }
-    let argv: Vec<str> = [legacy.clone()]
-    for arg in args { argv.push(arg.clone()) }
-    let _ = std.sys.ProcSys.execve(legacy, argv, std.sys.inherited_env()) catch {
-        std.os.Errno { .. } => fail Failure { code: "OPERATION_FAILED", message: "Could not execute NANOSYNC_LEGACY_CLI." },
-    }
-    fail Failure { code: "OPERATION_FAILED", message: "Could not execute NANOSYNC_LEGACY_CLI." }
-}
-
-priv fn launch(directory: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
+priv fn launch(directory: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
     let cli = std.sys.Process.self_path()?
     let parent = std.path.parent(cli) ?? "/"
-    let companion = std.path.join(parent, "nanosync-desktop")
-    if !std.sys.Fs.exists(companion)? { fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "Build the Blood desktop as nanosync-desktop alongside this executable." } }
+    let installed = std.path.normalize(std.path.join(parent, "../lib/nanosync-desktop/nanosync-desktop"))
+    let companion = if std.sys.Fs.exists(installed)? { installed } else { std.path.join(parent, "nanosync-desktop") }
+    let executable = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(companion) catch { _ => fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "desktop app not installed" } }
+        Native.executable(path) != 0
+    }
+    if !executable { fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "desktop app not installed" } }
     let env = std.sys.inherited_env().filter { item => !item.starts_with("NANOSYNC_CLI_PATH=") && !item.starts_with("NANOSYNC_CLIENT_DIRECTORY=") }
     env.push("NANOSYNC_CLI_PATH=$cli")
     env.push("NANOSYNC_CLIENT_DIRECTORY=$directory")
     let command = std.sys.command(companion)
+    command.args.push("--client-dir")
+    command.args.push(directory.clone())
     command.env = .Some(move env)
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: true,
@@ -74,12 +68,21 @@ priv fn lifecycle(directory: str, input: Invocation) -> str
     "{\"stopped\":true}"
 }
 
-priv fn run(args: Vec<str>, input: Invocation) -> u8
-    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock,
+priv fn run(input: Invocation) -> u8
+    needs { Native, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
-    if !input.words.is_empty() && (input.words[0] == "server" || input.words[0] == "job") { return fallback(args)? }
+    if (input.flags.contains("--help") || input.flags.contains("-h")) && !input.error.starts_with("duplicate flag:") {
+        let path = ""
+        for word in input.words {
+            let next = if path.is_empty() { word.clone() } else { "$path $word" }
+            if command_help(next).is_none() { break }
+            path = next
+            if !command_group(path) { break }
+        }
+        if command_help(path) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+    }
     if !input.error.is_empty() {
         let hint = if input.machine { "" } else { "\nRun nanosync --help to see available commands and flags." }
         fail Failure { code: "INVALID_INPUT", message: "${input.error}$hint" }
@@ -87,26 +90,36 @@ priv fn run(args: Vec<str>, input: Invocation) -> u8
     let words = input.words.clone()
     let help = input.flags.contains("--help") || input.flags.contains("-h")
     for index in 0..words.len() {
-        if words[index] == "help" {
+        if words[index] == "help" && command_group(std.text.join(words.slice(0, index), " ")) {
             let _ = words.remove(index) ?? ""
+            words = words.slice(0, std.num.min(index + 1, words.len()))
             help = true
             break
         }
     }
     let command = std.text.join(words, " ")
-    let group = command.is_empty() || among(command, ["client", "client connections", "client vaults"])
+    let group = command_group(command)
     if help || group {
-        if command_help(command) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+        let help_command = if words.len() >= 2 && words[0] == "job" && words[1] == "trigger" { "job trigger" } else { command.clone() }
+        if command_help(help_command) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+        if help {
+            let hint = if input.machine { "" } else { "\nRun nanosync --help to see available commands and flags." }
+            fail Failure { code: "INVALID_INPUT", message: "(outputHelp)$hint" }
+        }
     }
     let rpc = method(input)
     if rpc.is_empty() {
         if command == "client vaults repair" { fail Failure { code: "INPUT_REQUIRED", message: "--mode move|copy is required for repair" } }
-        fail Failure { code: "INVALID_INPUT", message: unknown_command(words) }
+        let error = unknown_command(words)
+        let hint = if !input.machine && error.starts_with("error:") { "\nRun nanosync --help to see available commands and flags." } else { "" }
+        fail Failure { code: "INVALID_INPUT", message: "$error$hint" }
     }
     let home = std.sys.Env.var("HOME") ?? "."
     let raw = input.directory ?? std.path.join(home, ".nanosync")
     let directory = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw)) }
     let data = match rpc {
+        "server" => server_command(input)?,
+        "job" => job_command(directory, input)?,
         "desktop" => launch(directory)?,
         "daemon" => lifecycle(directory, input)?,
         "connections.enroll" => enroll(directory, input)?,
@@ -128,14 +141,14 @@ priv fn run(args: Vec<str>, input: Invocation) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
+    provide { Native, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames } {
         let args = std.os.args()
         let input = parse(args)
         if Native.signals() != 0 { return report(Failure { code: "OPERATION_FAILED", message: "Could not install interruption handlers" }, input.machine) }
         defer Native.finish()
-        run(args, input) catch {
+        run(input) catch {
             Failure { code, message, exit_code } => report(Failure { code: move code, message: move message, exit_code }, input.machine),
             std.sys.IoError { .. } => report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine),
             std.json.Bad { .. } => report(Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }, input.machine),

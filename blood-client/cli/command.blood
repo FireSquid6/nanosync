@@ -1,5 +1,9 @@
 namespace nanosync_cli
 
+pub fn command_group(command: str) -> bool {
+    among(command, ["", "client", "client connections", "client vaults", "server", "server devices", "server vaults", "server admin", "job"])
+}
+
 pub fn unknown_command(words: Vec<str>) -> str {
     let parent = ""
     for index in 0..words.len() {
@@ -8,7 +12,7 @@ pub fn unknown_command(words: Vec<str>) -> str {
             let invocation = if parent.is_empty() { "nanosync" } else { "nanosync $parent" }
             return "Unknown subcommand: ${words[index]}. Run $invocation --help."
         }
-        if !among(current, ["client", "client connections", "client vaults"]) && index + 1 < words.len() {
+        if !command_group(current) && index + 1 < words.len() {
             return "error: too many arguments for '${words[index]}'. Expected 0 arguments but got ${words.len() - index - 1}."
         }
         parent = current

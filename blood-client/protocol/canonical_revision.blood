@@ -23,7 +23,7 @@ pub fn canonical_advance_identity(bytes: [u8]) -> str fails { RevisionError } {
     text(out)?
 }
 
-priv fn canonical_revision_text(revision: Revision) -> str fails { RevisionError } {
+pub fn canonical_revision_text(revision: Revision) -> str fails { RevisionError } {
     let out = std.bytes.Bytes.new()
     append_revision(mut out, revision, true)
     text(out)?

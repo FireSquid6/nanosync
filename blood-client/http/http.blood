@@ -37,9 +37,9 @@ pub fn canonical_base(url: str) -> str needs { Native } fails { HttpError, std.M
     std.text.from_utf8_slice(output[0..size.to_u64()])?
 }
 
-pub fn post_json(url: str, token: str, payload: str, timeout_ms: u32 = 10_000) -> Response
+pub fn post_json(url: str, token: str, payload: str, timeout_ms: u32 = 10_000, vault: str = "") -> Response
     needs { Native } fails { HttpError, std.Malformed } {
-    transfer(url, token, "", 65_536, timeout_ms, payload)?
+    transfer(url, token, vault, 65_536, timeout_ms, payload)?
 }
 
 pub fn get(url: str, token: str, vault: str, limit: u64, timeout_ms: u32 = 30_000) -> Response

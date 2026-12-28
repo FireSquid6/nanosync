@@ -26,7 +26,13 @@ priv fn decode_bound_remote(binding: Binding, text: str) -> nanosync_http.Remote
     nanosync_http.Remote { base_url: registration.url.clone(), token: registration.token.clone(), vault_id: binding.vault_id.clone() }
 }
 
-priv struct Registration {
+pub fn read_registrations(client: str) -> Vec<Registration>
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    read_connection_records<Registration, Error>(client, false, { text, id => decode_registration(text, id) catch { _ => fail Error.Invalid } })?
+}
+
+pub struct Registration {
     pub id: str
     pub alias: str
     pub device: str

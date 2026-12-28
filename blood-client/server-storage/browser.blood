@@ -1,7 +1,7 @@
 namespace nanosync_server_storage
 
 pub struct BrowserSession { pub id: str, pub csrf: str, pub created: i64, pub touched: i64 }
-pub struct BrowserState { pub origin: str = "", pub sessions: Vec<BrowserSession> = [], pub attempts: Vec<i64> = [] }
+pub struct BrowserState { pub origin: str = "", pub advertised: bool = false, pub trusted_proxy: str = "", pub sessions: Vec<BrowserSession> = [], pub attempts: Vec<i64> = [] }
 
 pub const BROWSER_HEADERS: str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n"
 
@@ -94,8 +94,9 @@ pub fn browser_route(database: nanosync_sqlite.Database, disk: Disk, mut state: 
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     if state.browser.origin.is_empty() { fail Error.Api { status: 404, code: "NOT_FOUND" } }
     let mutation = request.method != "GET" && request.method != "HEAD"
-    // This preview has one direct loopback origin, no TLS/proxy/forwarding-header trust.
-    if "http://${request.host}" != state.browser.origin { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    let trusted = !state.browser.trusted_proxy.is_empty() && request.peer == state.browser.trusted_proxy
+    if !trusted && "http://${request.host}" != state.browser.origin { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    let secure = if state.browser.origin.starts_with("https:") { "; Secure" } else { "" }
     browser_expire(mut state.browser, time)
     if !request.authorization.is_empty() { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
     if (!request.origin.is_empty() && request.origin != state.browser.origin) ||
@@ -113,7 +114,7 @@ pub fn browser_route(database: nanosync_sqlite.Database, disk: Disk, mut state: 
         let id = std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
         let csrf = std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
         state.browser.sessions.push(BrowserSession { id: id.clone(), csrf: csrf.clone(), created: time, touched: time })
-        return browser_result("\"authenticated\":true,\"csrfToken\":\"$csrf\"", "Set-Cookie: nanosync_admin=$id; HttpOnly; SameSite=Strict; Path=/admin\r\n")
+        return browser_result("\"authenticated\":true,\"csrfToken\":\"$csrf\"", "Set-Cookie: nanosync_admin=$id; HttpOnly; SameSite=Strict; Path=/admin$secure\r\n")
     }
     let index = browser_session(state.browser, request.cookie, request.csrf, mutation)?
     state.browser.sessions[index].touched = time
@@ -122,7 +123,7 @@ pub fn browser_route(database: nanosync_sqlite.Database, disk: Disk, mut state: 
         let kept: Vec<BrowserSession> = []
         for offset in 0..state.browser.sessions.len() { if offset != index { kept.push(state.browser.sessions[offset].clone()) } }
         state.browser.sessions = move kept
-        return browser_result("\"authenticated\":false", "Set-Cookie: nanosync_admin=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0\r\n")
+        return browser_result("\"authenticated\":false", "Set-Cookie: nanosync_admin=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0$secure\r\n")
     }
     if path == "/admin/api/devices" && request.method == "GET" {
         return browser_result("\"devices\":${device_list(database, time)?},\"enrollments\":${device_list(database, time, true, true)?}")

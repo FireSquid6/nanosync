@@ -27,9 +27,9 @@ pub fn parse(args: Vec<str>) -> Invocation {
         if !arg.starts_with("-") { result.words.push(arg.clone()); continue }
         let split = arg.split("=")
         let key = split[0]
-        let boolean = among(key, ["--json", "--non-interactive", "--yes", "--force", "--confirm-nonempty", "--fresh", "--make-systemd", "--help", "-h"])
-        let valued = among(key, ["--client-dir", "--server-dir", "--path", "--server", "--mode", "--url", "--alias", "--device-name", "--password-file", "--wait-ms", "--vault", "--recovery-file"])
-        if key == "--json" { result.machine = true }
+        let boolean = among(key, ["--json", "--non-interactive", "--yes", "--force", "--confirm-nonempty", "--fresh", "--make-systemd", "--acknowledge-exposure", "--web-ui", "--help", "-h"])
+        let valued = among(key, ["--client-dir", "--server-dir", "--path", "--server", "--mode", "--url", "--alias", "--device-name", "--password-file", "--wait-ms", "--vault", "--recovery-file", "--host", "--port", "--external-origin", "--trusted-proxy", "--device-id", "--name", "--recovery-output", "--confirm-delete", "--group"])
+        if arg == "--json" { result.machine = true }
         let local = allowed_option(std.text.join(result.words, " "), key)
         if (!boolean && !valued) || !local {
             if result.error.is_empty() { result.error = "error: unknown option '$arg'" }
@@ -45,7 +45,7 @@ pub fn parse(args: Vec<str>) -> Invocation {
         }
         let value = if split.len() > 1 { arg[key.len() + 1..arg.len()].clone() } else {
             if index == args.len() || (args[index].starts_with("-") && args[index] != "-" && (try std.num.parse_f64(args[index])).is_err()) {
-                if result.error.is_empty() { result.error = "error: option '$key <${option_operand(key)}>' argument missing" }
+                if result.error.is_empty() { result.error = "error: option '$key <${option_operand(key, std.text.join(result.words, " "))}>' argument missing" }
                 continue
             }
             let text = args[index].clone()
@@ -76,7 +76,10 @@ pub fn parse(args: Vec<str>) -> Invocation {
 
 pub fn method(input: Invocation) -> str {
     if !input.supported { return "" }
-    match std.text.join(input.words, " ") {
+    let command = std.text.join(input.words, " ")
+    if command_help(command).is_some() && command.starts_with("server ") && !command_group(command) { return "server" }
+    if command == "job approve" || command == "job run" || (input.words.len() >= 2 && input.words[0] == "job" && input.words[1] == "trigger") { return "job" }
+    match command {
         "desktop" => "desktop",
         "client daemon" => "daemon",
         "client status" => "status",
@@ -94,9 +97,19 @@ pub fn method(input: Invocation) -> str {
     }
 }
 
-pub fn allowed_option(command: str, option: str) -> bool {
+pub fn allowed_option(raw_command: str, option: str) -> bool {
     if among(option, ["--client-dir", "--server-dir", "--json", "--non-interactive", "--yes", "--help", "-h"]) { return true }
+    let command = if raw_command.starts_with("job trigger ") { "job trigger" } else { raw_command }
     match command {
+        "server init" => option == "--password-file",
+        "server run" => among(option, ["--host", "--port", "--acknowledge-exposure", "--web-ui", "--external-origin", "--trusted-proxy"]),
+        "server devices approve" | "server devices deny" | "server devices revoke" => option == "--device-id",
+        "server vaults create" => option == "--name" || option == "--recovery-output",
+        "server vaults rename" => option == "--vault" || option == "--name",
+        "server vaults delete" => option == "--vault" || option == "--confirm-delete",
+        "job approve" => option == "--path",
+        "job run" => option == "--path" || option == "--group",
+        "job trigger" => among(option, ["--path", "--group", "--server", "--vault"]),
         "client daemon" => option == "--make-systemd",
         "client connections add" => among(option, ["--url", "--alias", "--device-name", "--password-file", "--wait-ms", "--fresh"]),
         "client connections remove" => option == "--server" || option == "--force",
@@ -110,16 +123,22 @@ pub fn allowed_option(command: str, option: str) -> bool {
 
 pub fn among(value: str, choices: Vec<str>) -> bool { choices.contains(value) }
 
-pub fn option_operand(option: str) -> str {
+pub fn option_operand(option: str, command: str = "") -> str {
     match option {
         "--client-dir" | "--server-dir" | "--path" => "directory",
         "--server" => "alias-or-id",
         "--url" => "url",
         "--alias" => "alias",
         "--device-name" => "name",
-        "--password-file" | "--recovery-file" => "file",
+        "--password-file" | "--recovery-file" | "--recovery-output" => "file",
+        "--device-id" | "--confirm-delete" => "uuid",
+        "--host" => "host",
+        "--port" => "port",
+        "--external-origin" => "origin",
+        "--trusted-proxy" => "ip",
+        "--name" | "--group" => "name",
         "--wait-ms" => "milliseconds",
-        "--vault" => "name-or-uuid",
+        "--vault" => if command.starts_with("server ") || command.starts_with("job ") { "uuid" } else { "name-or-uuid" },
         "--mode" => "move|copy",
         _ => "value",
     }

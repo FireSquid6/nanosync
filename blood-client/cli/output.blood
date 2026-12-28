@@ -61,6 +61,21 @@ pub fn label(key: str) -> str {
 
 priv fn heading(command: str) -> str {
     match command {
+        "server init" => "Server initialized.",
+        "server run" => "Server stopped.",
+        "server devices view" => "Server devices",
+        "server devices approve" => "Device approved.",
+        "server devices deny" => "Device denied.",
+        "server devices revoke" => "Device revoked.",
+        "server vaults view" => "Server vaults",
+        "server vaults create" => "Vault created.",
+        "server vaults rename" => "Vault renamed.",
+        "server vaults delete" => "Vault deleted.",
+        "server admin storage" => "Storage report",
+        "server admin retention-dry-run" => "Retention dry run (no changes made)",
+        "server admin gc-dry-run" => "Garbage collection dry run (no changes made)",
+        "server admin scan" => "Integrity scan batch",
+        "server admin diagnostics" => "Server diagnostics",
         "client connections view" => "Server connections",
         "client connections add" => "Server enrollment result",
         "client connections remove" => "Local server connection removed.",
@@ -73,6 +88,11 @@ priv fn heading(command: str) -> str {
 }
 
 priv fn empty_state(command: str, key: str) -> str {
+    if command == "server devices view" {
+        if key == "devices" { return "No devices enrolled. Run nanosync client connections add on a client." }
+        if key == "pending" { return "No pending requests. Run nanosync client connections add on a client to enroll." }
+    }
+    if command == "server vaults view" && key == "vaults" { return "No vaults. Create one with nanosync server vaults create." }
     if command == "client connections view" {
         if key == "connections" { return "No server connections. Run nanosync client connections add." }
         if key == "pending" { return "No pending enrollments. Run nanosync client connections add to enroll." }

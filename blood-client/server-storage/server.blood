@@ -29,7 +29,8 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
     if path == "/v1/capabilities" {
         method(request, "GET")?
         let enabled = !state.browser.origin.is_empty()
-        return json_reply("{\"webAdministration\":{\"enabled\":$enabled},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
+        let advertised = if enabled && state.browser.advertised { ",\"url\":${std.json.encode("${state.browser.origin}/admin")}" } else { "" }
+        return json_reply("{\"webAdministration\":{\"enabled\":$enabled$advertised},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
     }
     if path == "/v1/health" {
         method(request, "GET")?
@@ -76,17 +77,26 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
     fail Error.Api { status: 404, code: "NOT_FOUND" }
 }
 
-pub fn serve(root: str, port: u16, web_ui: bool = false)
-    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
-    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
-    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port, web_ui)? })?
+pub struct ListenOptions {
+    pub host: str = "127.0.0.1"
+    pub external_origin: str = ""
+    pub trusted_proxy: str = ""
+    pub cli_output: bool = false
+    pub upgrade: bool = false
+    pub machine: bool = false
 }
 
-priv fn serve_owned(root: str, port: u16, web_ui: bool)
+pub fn serve(root: str, port: u16, web_ui: bool = false, options: ListenOptions = ListenOptions {})
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port, web_ui, options)? })?
+}
+
+priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Stdio }
     fails { Error, std.sys.IoError } {
     check_private_files(root)?
-    let database = open_metadata(root)?
+    let database = open_metadata(root, options.upgrade)?
     defer database.close() ?? ()
     let disk = Disk.open(root)?
     defer disk.close()
@@ -95,16 +105,33 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool)
         let bytes = pepper.items.slice_mut(0, pepper.len())
         std.mem.volatile_zero(mut bytes)
     }
-    let state = AuthState { bootstrap_proof: read_bootstrap_proof(root)? }
+    let proof = read_bootstrap_proof(root)?
+    if options.upgrade && proof.is_empty() {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+            if Native.provision_bootstrap(path) != 0 { fail Error.Unsafe }
+        }
+        proof = read_bootstrap_proof(root)?
+    }
+    let state = AuthState { bootstrap_proof: move proof }
     defer { let bytes = state.bootstrap_proof.items.slice_mut(0, state.bootstrap_proof.len()); std.mem.volatile_zero(mut bytes) }
-    let packed = Native.listen(port)
+    let packed = provide { std.mem.Arena } {
+        let host = std.ffi.CStr.from_str(options.host) catch { _ => fail Error.Unsafe }
+        Native.listen_at(host, port)
+    }
     if packed < 0 { fail Error.Storage }
     let listener = (packed >> 16).to_i32()
     defer { let _ = Native.close_fd(listener) }
     let bound = packed & 65535
-    let origin = "http://127.0.0.1:$bound"
-    if web_ui { state.browser.origin = origin.clone() }
-    std.sys.Stdio.write_out("$origin\n")?
+    let host = if options.host.contains(":") && !options.host.starts_with("[") { "[${options.host}]" } else { options.host.clone() }
+    let origin = "http://$host:$bound"
+    if web_ui {
+        state.browser.origin = if options.external_origin.is_empty() { origin.clone() } else { options.external_origin.clone() }
+        state.browser.trusted_proxy = options.trusted_proxy.clone()
+        state.browser.advertised = !options.external_origin.is_empty()
+    }
+    let message = if options.cli_output { "Server listening at $origin" } else { origin.clone() }
+    if options.machine { std.sys.Stdio.eprintln(message) } else { std.sys.Stdio.write_out("$message\n")? }
     let periodic_cursor = ""
     let next_scan: i64 = 0
     let next_cleanup: i64 = 0

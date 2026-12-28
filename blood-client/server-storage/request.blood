@@ -14,6 +14,7 @@ pub struct Request {
     pub idempotency_key: str = ""
     pub range: str = ""
     pub host: str = ""
+    pub peer: str = ""
     pub origin: str = ""
     pub cookie: str = ""
     pub csrf: str = ""
@@ -54,7 +55,7 @@ pub fn decode_request(handle: std.ffi.Ptr<u8>) -> Request needs { Native } fails
         protocol_version: request_field(handle, 6)?, object_version: request_field(handle, 7)?,
         checksum: request_field(handle, 8)?, idempotency_key: request_field(handle, 9)?, range: request_field(handle, 10)?,
         host: request_field(handle, 14)?, origin: request_field(handle, 15)?, cookie: request_field(handle, 16)?, csrf: request_field(handle, 17)?,
-        body: body.slice(0, size.to_u64()),
+        peer: request_field(handle, 18)?, body: body.slice(0, size.to_u64()),
     }
 }
 

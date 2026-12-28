@@ -1,0 +1,81 @@
+namespace nanosync_cli
+
+priv const JOB_FIXTURE: str = "jobs:\n  dev:\n    - name: build\n      command: [echo, 'literal; not a shell', '']\n      timeoutMs: 60000\n      file:\n        pattern: '\\.ts$'\n        events: [create, update, delete]\n      cron: '0 9 * * *'\n  other: []\n"
+
+test "job YAML retains literal argv and group scope" {
+    let groups = parse_jobs(JOB_FIXTURE)?
+    assert(groups.len() == 2)
+    let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+    assert(jobs.len() == 1)
+    assert(jobs[0].argv == ["echo", "literal; not a shell", ""])
+    assert(jobs[0].timeout_ms == .Some(60000))
+    assert(groups.lookup("constructor").is_none())
+    assert(jobs[0].cron.is_some() && jobs[0].pattern.is_some())
+}
+
+test "invalid job configuration cannot be approved" {
+    for invalid in [
+        "jobs: []", "jobs: {dev: null}", "jobs: {bad/group: []}",
+        "jobs: {dev: [{name: x, command: []}]}",
+        "jobs: {dev: [{name: x, command: [false]}]}",
+        "jobs: {dev: [{name: x, command: [echo], file: {pattern: '[', events: [create]}}]}",
+        "jobs: {dev: [{name: x, command: [echo], cron: nonsense}]}",
+        "jobs: {dev: [{name: x, command: [echo]}, {name: x, command: [echo]}]}",
+        "jobs: {dev: [{name: x, command: [echo], timezone: UTC}]}",
+        "jobs: {dev: [{name: x, command: [echo], file: {pattern: x, events: [read]}}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 0}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 2147483648}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: '1000'}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 1.5}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: true}]}",
+        "jobs: {dev: [{name: x, command: [echo], command: [other]}]}",
+    ] { assert((try parse_jobs(invalid)).is_err()) }
+}
+
+test "job identifiers and timeout boundaries are explicit" {
+    for valid in ["a", "1", "dev.build-1_x"] { assert(job_name(valid)) }
+    for invalid in ["", ".hidden", "../outside", "group name", "x\n", "λ"] { assert(!job_name(invalid)) }
+    assert(!job_expired(59999, 0, .Some(60000)))
+    assert(job_expired(60000, 0, .Some(60000)))
+    assert(job_expired(60001, 0, .Some(60000)))
+    assert(!job_expired(9, 10, .Some(1)))
+    assert(!job_expired(std.u64.MAX, 0, .None))
+    for value in ["1", "2147483647"] {
+        let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], timeoutMs: $value}]}")?
+        assert(groups.len() == 1)
+    }
+}
+
+test "job snapshots produce no startup or unchanged events" {
+    let before: Map<str, str> = Map.new()
+    before.insert("same", "1")
+    before.insert("updated", "1")
+    before.insert("deleted", "1")
+    let after: Map<str, str> = Map.new()
+    after.insert("same", "1")
+    after.insert("updated", "2")
+    after.insert("created", "1")
+    assert(file_changes(before, before).is_empty())
+    let changes = file_changes(before, after)
+    assert(changes.len() == 3)
+    assert(changes[0].path == "updated" && changes[0].event == "update")
+    assert(changes[1].path == "created" && changes[1].event == "create")
+    assert(changes[2].path == "deleted" && changes[2].event == "delete")
+}
+
+test "job protocol errors retain remote classification without leaking proxy bodies" {
+    assert(job_error_code("{\"code\":\"CONFLICT\"}") == "CONFLICT")
+    for body in ["", "<html>private proxy details</html>", "{}", "{\"code\":null}"] {
+        assert(job_error_code(body) == "ERROR")
+    }
+}
+
+test "group and job counts are bounded before approval" {
+    let source = "jobs: {"
+    for index in 0..101 {
+        if index != 0 { source.push(",") }
+        source.push("g$index: []")
+    }
+    source.push("}")
+    assert((try parse_jobs(source)).is_err())
+}

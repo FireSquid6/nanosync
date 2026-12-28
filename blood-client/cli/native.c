@@ -19,6 +19,7 @@ static volatile sig_atomic_t interrupted;
 static struct sigaction previous_int, previous_term;
 
 static void interrupt_command(int signal) { interrupted = signal; }
+int32_t nanosync_cli_interrupted(void) { return interrupted; }
 int32_t nanosync_cli_signals(void) {
     struct sigaction action = { .sa_handler = interrupt_command };
     interrupted = 0;
@@ -35,6 +36,7 @@ void nanosync_cli_finish(void) {
     sigaction(SIGTERM, &previous_term, NULL);
 }
 int32_t nanosync_cli_interactive(int32_t output) { return isatty(0) && isatty(output); }
+int32_t nanosync_cli_executable(const char *path) { return access(path, X_OK) == 0; }
 int32_t nanosync_cli_hostname(char *output, uint64_t capacity) {
     if (gethostname(output, capacity)) return -errno;
     size_t length = strnlen(output, capacity);
@@ -206,7 +208,7 @@ int32_t nanosync_cli_prompt(int32_t output, int32_t secret, const char *title, u
     return error ? -error : (int32_t)size;
 }
 
-int32_t nanosync_cli_secret(const char *path, char *buffer, uint64_t capacity) {
+static int32_t read_secret(const char *path, char *buffer, uint64_t capacity, int durable) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -errno;
     struct stat before, after, named;
@@ -223,6 +225,22 @@ int32_t nanosync_cli_secret(const char *path, char *buffer, uint64_t capacity) {
         if (!count) break;
         size += count;
     }
+    if (!error && durable) {
+        if (fsync(fd)) error = errno;
+        char *parent = strdup(path);
+        if (!parent) error = ENOMEM;
+        if (parent) {
+            char *slash = strrchr(parent, '/');
+            if (!slash) error = EINVAL;
+            else {
+                if (slash == parent) slash[1] = 0; else *slash = 0;
+                int directory = open(parent, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+                if (directory < 0) error = errno;
+                else { if (fsync(directory)) error = errno; close(directory); }
+            }
+            free(parent);
+        }
+    }
     if (!error && (fstat(fd, &after) || lstat(path, &named))) error = errno;
     if (!error && (before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
         before.st_mode != after.st_mode || before.st_uid != after.st_uid || after.st_nlink != 1 ||
@@ -231,4 +249,10 @@ int32_t nanosync_cli_secret(const char *path, char *buffer, uint64_t capacity) {
         after.st_dev != named.st_dev || after.st_ino != named.st_ino)) error = EACCES;
     close(fd);
     return error ? -error : (int32_t)size;
+}
+int32_t nanosync_cli_secret(const char *path, char *buffer, uint64_t capacity) {
+    return read_secret(path, buffer, capacity, 0);
+}
+int32_t nanosync_cli_secret_sync(const char *path, char *buffer, uint64_t capacity) {
+    return read_secret(path, buffer, capacity, 1);
 }

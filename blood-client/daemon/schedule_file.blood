@@ -18,11 +18,19 @@ pub layer ScheduleStore.File(root: str): ScheduleStore needs { std.os.Libc, std.
 pub fn load_schedule_file(root: str) -> str
     needs { std.os.Libc, std.sys.Fs }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let text = load_private_file(root, SCHEDULE_NAME, SCHEDULE_LIMIT)? ?? "{}"
+    let _ = decode_schedule(text)?
+    text
+}
+
+pub fn load_private_file(root: str, name: str, max_bytes: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." || name.contains("\0") { fail .Unsafe }
     let dir = open_schedule_directory(root)?
     defer dir.close() ?? ()
-    let text = read_private_state(dir, SCHEDULE_NAME, SCHEDULE_LIMIT)? ?? "{}"
+    let text = read_private_state(dir, name, max_bytes)?
     check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
-    let _ = decode_schedule(text)?
     text
 }
 
@@ -50,9 +58,16 @@ pub fn save_schedule_file(root: str, text: str)
     needs { std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError } {
     let _ = decode_schedule(text)?
+    save_private_file(root, SCHEDULE_NAME, text)?
+}
+
+pub fn save_private_file(root: str, target: str, text: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if target.is_empty() || target.contains("/") || target == "." || target == ".." || target.contains("\0") { fail .Unsafe }
     let dir = open_schedule_directory(root)?
     defer dir.close() ?? ()
-    let previous = private_file_stamp(dir, SCHEDULE_NAME)?
+    let previous = private_file_stamp(dir, target)?
     let suffix = std.enc.hex_str(std.sys.Random.bytes(16)?)
     let name = ".sync-schedule-$suffix"
     let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
@@ -64,10 +79,10 @@ pub fn save_schedule_file(root: str, text: str)
     std.sys.Fs.sync(fd, .Stable)?
     check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
     if previous is .Some(expected) {
-        let .Some(current) = private_file_stamp(dir, SCHEDULE_NAME)? else { fail .Unsafe }
+        let .Some(current) = private_file_stamp(dir, target)? else { fail .Unsafe }
         if !same_schedule_stamp(expected, current) { fail .Unsafe }
-    } else if (private_file_stamp(dir, SCHEDULE_NAME)?).is_some() { fail .Unsafe }
-    dir.rename_at_bytes(name, dir, SCHEDULE_NAME)?
+    } else if (private_file_stamp(dir, target)?).is_some() { fail .Unsafe }
+    dir.rename_at_bytes(name, dir, target)?
     staged = false
     {
         dir.sync()?

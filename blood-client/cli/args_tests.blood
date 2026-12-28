@@ -42,3 +42,10 @@ test "force only routes to explicit remove or disconnect" {
     assert(method(parse(removal)) == "connections.remove")
     assert(method(parse(disconnect)) == "points.disconnect")
 }
+
+test "JSON presentation requires the exact option before the terminator" {
+    assert(!parse(["--json=true"]).machine)
+    assert(!parse(["--", "--json"]).machine)
+    assert(parse(["--json=true", "--json"]).machine)
+    assert(parse(["--json=true"]).error == "error: unknown option '--json=true'")
+}

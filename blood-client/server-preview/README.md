@@ -23,7 +23,7 @@ The directory and object directories must be real, owned, mode 0700; metadata, p
 
 ## Explicit setup and local owner boundary
 
-`--disposable-init ABSOLUTE_NEW_DIRECTORY` requires a nonexistent directory beneath a real existing parent. It creates private, fsynced `pepper.hex`, independent `bootstrap.hex`, objects directory and empty baseline v6 metadata. It never replaces existing state. Failed partial initialization is retained for inspection, not automatically deleted or reused.
+`--disposable-init ABSOLUTE_NEW_DIRECTORY` requires a new or empty private directory beneath a real existing parent. It creates private, fsynced `pepper.hex`, independent `bootstrap.hex`, objects directory and empty baseline v6 metadata. It never replaces existing state. Failed partial initialization is retained for inspection, not automatically deleted or reused.
 
 `--disposable-upgrade ABSOLUTE_DIRECTORY` explicitly upgrades a disposable v1–v5 database using the byte-exact baseline migrations. Each prior schema fingerprint and ledger is validated before writing; v5 table rebuilds retain the baseline foreign-key disable/check/re-enable transaction boundary. Existing ledger rows, credentials, identities and ciphertext are preserved. `interop/server-schema.ts --check` verifies the checked-in SQL against the TypeScript baseline.
 
@@ -48,7 +48,7 @@ Alternatively, the legacy bootstrap HTTP flow uses `bootstrap.hex` for initializ
 
 ## Administration, maintenance and jobs
 
-Without `--web-ui`, all `/admin` assets and APIs return 404. With it, use the **exact printed origin** (including `127.0.0.1` and port). This preview supports direct loopback HTTP only; it has no TLS, external-origin or trusted-proxy mode. Host/Origin mismatches and forwarding-header spoofing cannot establish browser authority. Capability discovery reports availability without publishing a Host-derived URL.
+Without `--web-ui`, all `/admin` assets and APIs return 404. With it, use the **exact printed origin** (including `127.0.0.1` and port). This preview executable supports direct loopback HTTP only. The opt-in Blood CLI additionally exposes baseline host/exposure/external-origin/exact-peer proxy flags through the same server module; neither executable provides TLS. Host/Origin mismatches and forwarding-header spoofing cannot establish browser authority. Capability discovery reports availability without publishing a Host-derived URL.
 
 The `/admin/api` baseline contract includes login/session inspection/logout, devices/pending requests, approve/deny/revoke, encrypted vault creation, rename, exact-name/password-confirmed deletion and bounded recent activity. Cookies are HttpOnly, SameSite=Strict, Path=/admin, nonpersistent and runtime-only. Idle/absolute expiry is 30 minutes/12 hours, capped at 1,000 sessions. All mutations, including login, require the exact Origin and a nonempty custom CSRF header; authenticated mutations additionally require the session token. Browser sessions never mint or authorize sync/enrollment credentials, and bearer credentials never authorize browser administration. Browser login/deletion share a five-attempt/minute browser budget and the existing password-admission/persistent lockout safeguards. Browser audit provenance is fixed by the route, never caller-supplied.
 

@@ -172,7 +172,7 @@ static int new_private_file(int parent, const char *name, int secret) {
     return result;
 }
 
-int32_t nanosync_server_initialize(const char *path) {
+static int32_t initialize_directory(const char *path, int bootstrap) {
     if (path[0] != '/' || strlen(path) >= PATH_MAX) return -EINVAL;
     char parent_path[PATH_MAX];
     strcpy(parent_path, path);
@@ -184,18 +184,38 @@ int32_t nanosync_server_initialize(const char *path) {
     if (!realpath(parent_name, resolved) || strcmp(resolved, parent_name)) return -EPERM;
     int parent = open(parent_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (parent < 0) return -errno;
-    if (mkdirat(parent, leaf + 1, 0700)) { int error = errno; close(parent); return -error; }
+    if (mkdirat(parent, leaf + 1, 0700) && errno != EEXIST) {
+        int error = errno; close(parent); return -error;
+    }
     int root = root_open(path);
     if (root < 0) { close(parent); return root; }
+    struct stat existing;
+    const char *names[] = { "metadata.sqlite", "pepper.hex", "bootstrap.hex" };
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
+        if (!fstatat(root, names[index], &existing, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+            close(root); close(parent); return -EEXIST;
+        }
+    }
     int result = new_private_file(root, "metadata.sqlite", 0);
     if (!result) result = new_private_file(root, "pepper.hex", 1);
-    if (!result) result = new_private_file(root, "bootstrap.hex", 1);
+    if (!result && bootstrap) result = new_private_file(root, "bootstrap.hex", 1);
     int objects = result ? -1 : directory_at(root, "objects", 1);
     if (objects < 0 && !result) result = objects;
     if (objects >= 0) close(objects);
     if ((fsync(root) || fsync(parent)) && !result) result = -errno;
     close(root);
     close(parent);
+    return result;
+}
+
+int32_t nanosync_server_initialize(const char *path) { return initialize_directory(path, 1); }
+int32_t nanosync_server_initialize_owner(const char *path) { return initialize_directory(path, 0); }
+int32_t nanosync_server_provision_bootstrap(const char *path) {
+    int root = root_open(path);
+    if (root < 0) return root;
+    int result = new_private_file(root, "bootstrap.hex", 1);
+    if (!result && fsync(root)) result = -errno;
+    close(root);
     return result;
 }
 

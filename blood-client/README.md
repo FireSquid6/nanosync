@@ -17,7 +17,7 @@ mkdir -p "$out"
 (cd blood-client/desktop && nix develop path:. --command blood build -o "$out/nanosync-desktop")
 ```
 
-Run the opt-in Blood daemon through the CLI. Only the out-of-scope `server` and `job` command families still require `NANOSYNC_LEGACY_CLI` pointing at an absolute existing executable; client commands never invoke it.
+Run the opt-in Blood commands directly. Server, administration, client, job and launcher commands are native; there is no legacy CLI fallback. `NANOSYNC_LEGACY_CLI` is ignored. Production executables, service/release routing and defaults are unchanged.
 
 ```sh
 "$out/nanosync" client daemon                             # foreground; use another terminal below
@@ -27,11 +27,21 @@ nix develop path:./blood-client/desktop --command "$out/nanosync" desktop
 
 The native desktop shows servers, pending enrollment, and sync points; it can sync, pause, and resume an existing point. Setup and recovery remain CLI workflows. Opening or closing the window does not manage the daemon.
 
-Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select disposable or existing private state. `client daemon` creates a missing client directory privately. The launcher finds `nanosync-desktop` beside the preview CLI executable. Human results, prompts, warnings and errors use stdout; `--json` keeps results on stdout and prompts/diagnostics/errors on stderr. Client command help/flags and JSON v1 envelopes follow [the baseline reference](../packages/cli/README.md).
+Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select disposable or existing private state. `client daemon` creates a missing client directory privately. The launcher uses the installed `../lib/nanosync-desktop/nanosync-desktop` companion, with the existing sibling `nanosync-desktop` layout retained for Blood previews. It forwards `--client-dir` and replaces the companion's CLI/state environment variables. Human results, prompts, warnings and errors use stdout; `--json` keeps results on stdout and prompts/diagnostics/errors on stderr. Client command help/flags and JSON v1 envelopes follow [the baseline reference](../packages/cli/README.md).
 
 The Blood CLI implements all `client` groups: foreground daemon and opt-in `--make-systemd` installation, status, connections add/remove/view, vault connect/disconnect/view/pause/resume, and sync. Explicit `client vaults repair --mode move|copy` remains a Blood-only extension. Enrollment preserves pending identities across interruption and lost responses, streams the approval command and verification code, and requests passwords only for new/fresh enrollment. Connect selects remote vaults and requests recovery only for missing local keys. Secrets use hidden terminal input, existing environment variables, or owned regular mode-0600 files (bounded, no symlinks/hardlinks); never argv or helper subprocesses. Nonterminal, `TERM=dumb`, and `--non-interactive` execution never prompt. Native text/numbered selection/confirmation prompts require an explicit choice and restore hidden-input terminal settings on interruption; they do not reproduce Inquirer styling or spinners.
 
 Binding, synchronization, unsynced-work checks, ownership locks, and guarded removal remain daemon/shared-engine operations. Neither `--yes` nor `--force` bypasses locks or deletes plaintext. The opt-in service targets this CLI's `client daemon`, is never automatically enabled/started, and refuses customized units.
+
+## Server, administration and local jobs
+
+`server init|run`, `server devices view|approve|deny|revoke`, `server vaults view|create|rename|delete`, and all five `server admin` reports reuse the Blood storage/owner APIs. Every server operation requires an explicit server directory or a terminal prompt. Init never replaces existing credentials; run explicitly upgrades validated baseline metadata and holds storage ownership through shutdown. Metadata-only owner operations remain available while serving; provisioning and offline reports refuse a live owner. Missing pepper is never regenerated.
+
+Creation preserves the baseline encrypted-only receipt paths, delivery phases, absolute-output-path digest, recovery proof and idempotent publication. Recovery output is no-replace, private and fsynced before publication; retry verifies existing protected output on the same descriptor, including interrupted delivery. Deletion requires exact UUID confirmation in scripts or exact name entry in a terminal; yes/force never substitutes. Browser administration remains opt-in. Exposure acknowledgement, external-origin validation, exact peer-IP proxy trust and Secure cookies apply to the CLI runtime; forwarding headers never establish trust.
+
+`job approve` stores the exact bounded YAML privately per binding, only after explicit approval. `job run --group` claims only that group's lease and runs locally approved argv in the validated vault root—never a command supplied by the coordinator or an implicit shell. YAML changes, lost leases, signals and failures stop active process groups. Monotonic per-job deadlines kill timed-out groups independently of blocked coordinator HTTP requests; overlapping runs retain independent deadlines. Deadline watchers are joined before reaping so they cannot signal a reused process ID. File snapshots do not follow symlinks, and JSON mode sends subprocess output to stderr. Triggering without a binding still requires an existing enrolled connection and exact vault UUID.
+
+**Job language parity is not complete:** the pinned Blood libraries accept POSIX five-field cron/presets and a bounded regular-expression dialect, not all Croner extensions or JavaScript regexp syntax. Unsupported expressions fail before approval/claim. Cron matching uses local civil time, but Croner's exact DST gap/fold behavior is not reproduced or certified. Do not replace production job runners until these gaps are resolved. See [verification and remaining limits](cli-server-evidence.md).
 
 ## Checks
 
@@ -39,6 +49,13 @@ Binding, synchronization, unsynced-work checks, ownership locks, and guarded rem
 (cd blood-client && nix develop path:. --command sh -ec 'blood test; blood check; blood lint')
 # Client parity against a disposable Blood server, including PTYs; pinned baseline Bun is the oracle only.
 bun blood-client/interop/cli-client.ts "$out/nanosync" "$out/nanosync-server-preview"
+bun blood-client/interop/cli-matrix.ts "$out/nanosync"
+# Optional native benign-job/launcher fixture and deterministic process-group check:
+(cd blood-client && nix develop path:. --command sh -ec '
+  clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o /tmp/ns-job-fixture
+  clang -Wall -Wextra -Werror -O2 -pthread -DNANOSYNC_TESTS interop/job-process-test.c cli/jobs.c -o /tmp/ns-job-process-test
+  /tmp/ns-job-process-test /tmp/ns-job-fixture')
+bun blood-client/interop/cli-server.ts "$out/nanosync" /tmp/ns-job-fixture
 # Existing cross-version fixture against a disposable TypeScript daemon:
 bash blood-client/test-cli.sh "$out/nanosync" "$NANOSYNC_LEGACY_CLI"
 ```

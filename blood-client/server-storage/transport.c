@@ -2,6 +2,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <llhttp.h>
+#include <netdb.h>
+#include <stdio.h>
 #include <poll.h>
 #include <openssl/crypto.h>
 #include <signal.h>
@@ -17,7 +19,7 @@
 enum request_field {
     METHOD, PATH, AUTHORIZATION, VAULT, CONTENT_TYPE, CONTENT_LENGTH, PROTOCOL_VERSION,
     OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT,
-    BOOTSTRAP_PROOF, HOST, ORIGIN, COOKIE, CSRF, FIELD_COUNT
+    BOOTSTRAP_PROOF, HOST, ORIGIN, COOKIE, CSRF, PEER, FIELD_COUNT
 };
 struct server_connection {
     int fd;
@@ -58,25 +60,38 @@ static int wait_socket(int fd, short events, int64_t deadline) {
         return result == 0 ? -ETIMEDOUT : -errno;
     }
 }
-int64_t nanosync_server_listen(uint16_t port) {
+int64_t nanosync_server_listen_at(const char *host, uint16_t port) {
     struct sigaction action = { .sa_handler = stop_server };
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return -errno;
     stopping = 0;
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
-    struct sockaddr_in address = {
-        .sin_family = AF_INET, .sin_port = htons(port),
-        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
-    };
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) || listen(fd, 16)) {
-        int error = errno;
+    char service[6];
+    snprintf(service, sizeof(service), "%u", port);
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *addresses = NULL;
+    if (getaddrinfo(host, service, &hints, &addresses)) return -EINVAL;
+    int fd = -1, error = EADDRNOTAVAIL;
+    for (struct addrinfo *address = addresses; address; address = address->ai_next) {
+        fd = socket(address->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) { error = errno; continue; }
+        if (!bind(fd, address->ai_addr, address->ai_addrlen) && !listen(fd, 16)) break;
+        error = errno;
         close(fd);
-        return -error;
+        fd = -1;
     }
+    freeaddrinfo(addresses);
+    if (fd < 0) return -error;
+    struct sockaddr_storage address;
     socklen_t length = sizeof(address);
     if (getsockname(fd, (struct sockaddr *)&address, &length)) { close(fd); return -EIO; }
-    return ((int64_t)fd << 16) | ntohs(address.sin_port);
+    uint16_t bound = address.ss_family == AF_INET
+        ? ((struct sockaddr_in *)&address)->sin_port : ((struct sockaddr_in6 *)&address)->sin6_port;
+    return ((int64_t)fd << 16) | ntohs(bound);
+}
+int64_t nanosync_server_listen(uint16_t port) { return nanosync_server_listen_at("127.0.0.1", port); }
+int32_t nanosync_server_ip(const char *host) {
+    unsigned char address[16];
+    return inet_pton(AF_INET, host, address) == 1 || inet_pton(AF_INET6, host, address) == 1;
 }
 int32_t nanosync_server_accept(int32_t listener) {
     for (;;) {
@@ -119,8 +134,8 @@ static int header_end(llhttp_t *parser) {
         "content-type", "content-length", "x-nanosync-protocol-version",
         "x-nanosync-object-format-version",
         "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect",
-        "x-nanosync-bootstrap-authorization", "host", "origin", "cookie", "x-nanosync-csrf" };
-    for (size_t index = 2; index < FIELD_COUNT; index++) {
+        "x-nanosync-bootstrap-authorization", "host", "origin", "cookie", "x-nanosync-csrf", "" };
+    for (size_t index = 2; index < PEER; index++) {
         if (strlen(names[index]) != conn->field_length ||
             strncasecmp(conn->field, names[index], conn->field_length)) continue;
         if (conn->lengths[index] || conn->value_length == 0) return HPE_USER;
@@ -160,6 +175,12 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
     struct server_connection *conn = calloc(1, sizeof(*conn));
     if (!conn) return NULL;
     conn->fd = fd;
+    struct sockaddr_storage peer;
+    socklen_t peer_length = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &peer_length) ||
+        getnameinfo((struct sockaddr *)&peer, peer_length, conn->fields[PEER],
+                    sizeof(conn->fields[PEER]), NULL, 0, NI_NUMERICHOST)) { free(conn); return NULL; }
+    conn->lengths[PEER] = strlen(conn->fields[PEER]);
     conn->body = malloc(BODY_LIMIT);
     if (!conn->body) { free(conn); return NULL; }
     llhttp_settings_t settings;

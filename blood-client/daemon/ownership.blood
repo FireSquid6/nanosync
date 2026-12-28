@@ -5,15 +5,16 @@ pub enum OwnershipError { Busy, Unsafe }
 
 priv const OWNER_NAME: str = ".sync-owner"
 
-pub fn with_daemon_owner(root: str, run: () -> () fails E)
+pub fn with_daemon_owner<T>(root: str, run: () -> T fails E) -> T
     needs { std.os.Libc, std.sys.Fs, std.sys.Random }
     fails { OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, E } {
     let directory = open_schedule_directory(root)?
     defer directory.close() ?? ()
     let original = publish_owner(directory, root)?
     errdefer release_owner(directory, original) ?? ()
-    run()?
+    let result = run()?
     release_owner(directory, original)?
+    result
 }
 
 priv linear struct OwnerLease {

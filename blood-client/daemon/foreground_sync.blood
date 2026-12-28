@@ -33,7 +33,7 @@ priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: s
     write_control_reply(peer, "{\"ok\":true,\"result\":{\"revisionId\":$revision,\"sequence\":${result.sequence}$merged$copies}}\n")?
 }
 
-priv fn binding_at_path(client: str, requested: str) -> Binding
+pub fn binding_at_path(client: str, requested: str) -> Binding
     needs { std.os.Libc, std.sys.Fs }
     fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
     let absolute = if requested.starts_with("/") { requested.clone() }

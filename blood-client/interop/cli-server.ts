@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
+  readFileSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { enrollServer, server } from '../../packages/cli/src/vault-client.ts';
+import { createConnection } from '../../packages/cli/src/connections.ts';
+import { unwrapMasterKey, decodeRecoverySecret, decryptManifest } from '../../packages/sync-core/src/index.ts';
+import { parsePersistedRevisionEnvelope } from '../../packages/protocol/src/index.ts';
+import { __unsafeOpenWithMigrationsForTests } from '../../packages/server-metadata/src/database.ts';
+import { METADATA_MIGRATIONS } from '../../packages/server-metadata/src/migrations.ts';
+import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index.ts';
+
+assert.equal(Bun.version, '1.4.2');
+assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE]');
+const scratch = mkdtempSync('/tmp/ns-cli-server-');
+const bin = join(scratch, 'bin');
+mkdirSync(bin);
+const cli = join(bin, 'nanosync');
+copyFileSync(resolve(process.argv[2]), cli);
+chmodSync(cli, 0o700);
+const root = join(scratch, 'server');
+const client = join(scratch, 'client');
+mkdirSync(root, { mode: 0o700 });
+mkdirSync(client, { mode: 0o700 });
+const password = 'benign local CLI server fixture password';
+const passwordFile = join(scratch, 'password');
+writeFileSync(passwordFile, `${password}\n`, { mode: 0o600 });
+const env: NodeJS.ProcessEnv = {
+  ...process.env, PATH: bin, HOME: scratch, TERM: 'dumb',
+  NANOSYNC_LEGACY_CLI: '/absent/legacy',
+};
+delete env.NANOSYNC_PASSWORD;
+delete env.NANOSYNC_RECOVERY_SECRET;
+const repository = resolve(import.meta.dir, '../..');
+const children: Bun.Subprocess<'ignore', 'pipe', 'pipe'>[] = [];
+let recovery = '';
+async function collect(child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>) {
+  const [exit, out, err] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ]);
+  assert(!out.includes(password) && !err.includes(password));
+  if (recovery) assert(!out.includes(recovery) && !err.includes(recovery));
+  return { exit, out, err };
+}
+function invoke(args: string[], baseline = false) {
+  const executable = baseline
+    ? [process.execPath, join(repository, 'packages/cli/src/main.ts')]
+    : [cli];
+  return collect(Bun.spawn([...executable, ...args, '--json', '--non-interactive'], {
+    cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  }));
+}
+async function success(args: string[], baseline = false) {
+  const result = await invoke(args, baseline);
+  assert.equal(result.exit, 0, `${args}: ${result.err}`);
+  assert.equal(JSON.parse(result.out).code, 'OK');
+  return JSON.parse(result.out).data;
+}
+async function failure(args: string[], code = 'OPERATION_FAILED', exit = 2) {
+  const result = await invoke(args);
+  assert.equal(result.exit, exit, `${args}: ${result.out} ${result.err}`);
+  assert.equal(result.out, '');
+  assert.equal(JSON.parse(result.err.trim().split('\n').at(-1)!).code, code);
+}
+const local = (args: string[]) => ['server', ...args, '--server-dir', root];
+async function same(args: string[]) {
+  assert.deepEqual(await success(args), await success(args, true), args.join(' '));
+}
+async function startServer(externalOrigin?: string, trustedProxy?: string, directory = root) {
+  const reserve = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+  const port = reserve.port;
+  reserve.stop();
+  const url = `http://127.0.0.1:${port}`;
+  const args = [
+    'server', 'run', '--server-dir', directory, '--port', String(port),
+    '--web-ui', '--external-origin', externalOrigin ?? url,
+    ...(trustedProxy ? ['--trusted-proxy', trustedProxy] : []),
+  ];
+  const child = Bun.spawn([cli, ...args, '--json', '--non-interactive'], {
+    cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  children.push(child);
+  const ready = Promise.withResolvers<void>();
+  const errors = (async () => {
+    let text = '';
+    for await (const bytes of child.stderr) {
+      text += new TextDecoder().decode(bytes);
+      if (text.includes(`Server listening at ${url}\n`)) ready.resolve();
+    }
+    return text;
+  })();
+  const output = new Response(child.stdout).text();
+  await Promise.race([
+    ready.promise,
+    child.exited.then(async code => { throw new Error(`server exited ${code}: ${await errors}`); }),
+  ]);
+  return { url, async stop() {
+    child.kill('SIGTERM');
+    assert.equal(await child.exited, 0, await errors);
+    assert.deepEqual(JSON.parse(await output), { ok: true, code: 'OK', data: { stopped: true } });
+  } };
+}
+try {
+  await failure(['server', 'devices', 'view'], 'INPUT_REQUIRED');
+  await failure(local(['init']), 'INPUT_REQUIRED');
+  assert(!existsSync(join(root, 'metadata.sqlite')));
+  await success(local(['init', '--password-file', passwordFile]));
+  const pepper = readFileSync(join(root, 'pepper.hex'));
+  assert(!existsSync(join(root, 'bootstrap.hex')), 'owner initialization must not provision bootstrap authority');
+  await failure(local(['init', '--password-file', passwordFile]));
+  assert.deepEqual(readFileSync(join(root, 'pepper.hex')), pepper);
+  await same(local(['devices', 'view']));
+  await same(local(['vaults', 'view']));
+  await failure(local(['vaults', 'create', '--name', 'notes', '--yes']), 'INPUT_REQUIRED');
+  const output = join(scratch, 'recovery');
+  const create = local(['vaults', 'create', '--name', 'notes', '--recovery-output', output]);
+  const vault = await success(create);
+  recovery = readFileSync(output, 'utf8').trimEnd();
+  assert.deepEqual(await success(create), vault);
+  assert.deepEqual(await success(create, true), vault, 'TypeScript replays Blood encrypted receipt');
+  const receiptPath = join(root, 'owner-creations', `${createHash('sha256').update(output).digest('hex')}.json`);
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+  assert(!JSON.stringify(receipt).includes(recovery));
+  const key = await unwrapMasterKey(receipt.request.recoveryWrap, await decodeRecoverySecret(recovery), vault.vaultId);
+  const revision = parsePersistedRevisionEnvelope(receipt.request.genesisRevision);
+  const manifest = await decryptManifest(new Uint8Array(Buffer.from(receipt.request.frame, 'base64url')), revision, key);
+  assert.equal(manifest.entries.length, 1);
+  key.fill(0);
+  writeFileSync(output, 'wrong recovery\n');
+  await failure(create);
+  writeFileSync(output, `${recovery}\n`);
+  chmodSync(output, 0o644);
+  await failure(create);
+  chmodSync(output, 0o600);
+  const prepared = { ...receipt, phase: 'prepared' };
+  writeFileSync(receiptPath, JSON.stringify(prepared));
+  assert.deepEqual(await success(create), vault, 'prepared receipt verifies and flushes original delivery');
+  const secondOutput = join(scratch, 'second-recovery');
+  const secondCreate = local(['vaults', 'create', '--name', 'second', '--recovery-output', secondOutput]);
+  const second = await success(secondCreate, true);
+  assert.deepEqual(await success(secondCreate), second, 'Blood replays TypeScript receipt');
+  await success(local(['vaults', 'rename', '--vault', vault.vaultId, '--name', 'renamed']));
+  await same(local(['vaults', 'view']));
+  for (const name of ['storage', 'retention-dry-run', 'gc-dry-run', 'diagnostics']) await same(local(['admin', name]));
+  await success(local(['admin', 'scan']));
+  for (const flags of [['--port', '0'], ['--port', '1.5'], ['--host', '0.0.0.0'], ['--external-origin', 'http://remote.example'],
+    ['--trusted-proxy', '127.0.0.1'], ['--external-origin', 'https://sync.example', '--trusted-proxy', 'hostname']]) {
+    await failure(local(['run', ...flags]));
+  }
+  const running = await startServer();
+  assert.equal(readFileSync(join(root, 'bootstrap.hex')).length, 64);
+  const capabilities = await (await fetch(`${running.url}/v1/capabilities`)).json();
+  assert.deepEqual(capabilities.webAdministration, { enabled: true, url: `${running.url}/admin` });
+  await same(local(['vaults', 'view']));
+  await failure(local(['admin', 'storage']));
+  const busyOutput = join(scratch, 'busy-recovery');
+  await failure(local(['vaults', 'create', '--name', 'busy', '--recovery-output', busyOutput]));
+  assert(!existsSync(busyOutput));
+  const pending = await enrollServer(client, running.url, password, 'Fixture device', 0, { alias: 'home' });
+  assert.equal(pending.status, 'pending');
+  const deviceId = pending.deviceId;
+  assert(typeof deviceId === 'string');
+  await success(local(['devices', 'approve', '--device-id', deviceId]));
+  assert.equal((await enrollServer(client, running.url, undefined, 'Fixture device', 0, { alias: 'home' })).status, 'approved');
+  await same(local(['devices', 'view']));
+  const deniedClient = join(scratch, 'denied');
+  mkdirSync(deniedClient, { mode: 0o700 });
+  const denied = await enrollServer(deniedClient, running.url, password, 'Denied fixture', 0);
+  const deniedId = denied.deviceId;
+  assert(typeof deniedId === 'string');
+  await success(local(['devices', 'deny', '--device-id', deniedId]));
+  assert.equal((await enrollServer(deniedClient, running.url, undefined, 'Denied fixture', 0)).status, 'denied');
+  await failure(local(['devices', 'approve', '--device-id', 'display-name']));
+  await failure(local(['vaults', 'delete', '--vault', second.vaultId, '--yes']), 'INPUT_REQUIRED');
+  await failure(local(['vaults', 'delete', '--vault', second.vaultId, '--confirm-delete', vault.vaultId]), 'INVALID_INPUT');
+  await success(local(['vaults', 'delete', '--vault', second.vaultId, '--confirm-delete', second.vaultId]));
+  const files = join(scratch, 'files');
+  mkdirSync(files, { mode: 0o700 });
+  const info = server(client, 'home');
+  const binding = createConnection(client, files, info.serverId, vault.vaultId, info.deviceId, false);
+  if (process.argv[3]) {
+    const job = join(bin, 'fixture-job');
+    copyFileSync(resolve(process.argv[3]), job);
+    chmodSync(job, 0o700);
+    const config = JSON.stringify({ jobs: {
+      dev: [{ name: 'check', command: [job, 'result'] }],
+      other: [{ name: 'wrong', command: [job, 'wrong'] }],
+    } });
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), config);
+    const jobArgs = (args: string[]) => ['job', ...args, '--client-dir', client, '--path', files];
+    await failure(jobArgs(['run', '--group', 'dev']), 'INPUT_REQUIRED');
+    await failure(jobArgs(['approve']), 'INPUT_REQUIRED');
+    assert.deepEqual(await success(jobArgs(['approve', '--yes'])), { approved: { dev: ['check'], other: ['wrong'] } });
+    assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), config);
+    await failure(jobArgs(['run', '--group', 'missing']));
+    await success(['job', 'trigger', 'check', '--group', 'dev', '--server', 'home', '--vault', vault.vaultId, '--client-dir', client]);
+    const args = [...jobArgs(['run', '--group', 'dev']), '--json', '--non-interactive'];
+    const child = Bun.spawn([cli, ...args], {
+      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(child);
+    const exitedJob = Promise.withResolvers<void>();
+    const diagnostics = (async () => {
+      let text = '';
+      for await (const bytes of child.stderr) {
+        text += new TextDecoder().decode(bytes);
+        if (text.includes('Job check exited with code 0\n')) exitedJob.resolve();
+      }
+      return text;
+    })();
+    const output = new Response(child.stdout).text();
+    await Promise.race([
+      exitedJob.promise,
+      child.exited.then(async code => {
+        throw new Error(`runner exited ${code}: ${await diagnostics}`);
+      }),
+    ]);
+    assert.equal(readFileSync(join(files, 'result'), 'utf8'), 'check:manual:');
+    assert(!existsSync(join(files, 'wrong')));
+    child.kill('SIGTERM');
+    assert.equal(await child.exited, 0, await diagnostics);
+    assert.deepEqual(JSON.parse(await output).data, { stopped: true });
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), `${config}\n`);
+    await failure(jobArgs(['run', '--group', 'dev']));
+
+    const holdConfig = JSON.stringify({ jobs: {
+      dev: [{ name: 'hold', command: [job, '--hold-group'] }],
+    } });
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), holdConfig);
+    await success(jobArgs(['approve', '--yes']));
+    await success(jobArgs(['trigger', 'hold', '--group', 'dev']));
+    const holding = Bun.spawn([cli, ...args], {
+      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(holding);
+    const groupReady = Promise.withResolvers<void>();
+    const holdErrors = (async () => {
+      let text = '';
+      for await (const bytes of holding.stderr) {
+        text += new TextDecoder().decode(bytes);
+        if (text.includes('fixture-ready\n')) groupReady.resolve();
+      }
+      return text;
+    })();
+    const holdOutput = new Response(holding.stdout).text();
+    await Promise.race([
+      groupReady.promise,
+      holding.exited.then(async code => {
+        throw new Error(`holding runner exited ${code}: ${await holdErrors}`);
+      }),
+    ]);
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), `${holdConfig}\n`);
+    assert.equal(await holding.exited, 2);
+    const stopped = await holdErrors;
+    assert.equal(JSON.parse(stopped.trim().split('\n').at(-1)!).code, 'OPERATION_FAILED');
+    assert(stopped.includes('Job configuration changed'));
+    assert.equal(await holdOutput, '');
+    // EOF above also requires the holding grandchild's inherited diagnostic pipe to close.
+
+  }
+  await failure(local(['devices', 'revoke', '--device-id', deviceId]), 'INPUT_REQUIRED');
+  await success(local(['devices', 'revoke', '--device-id', deviceId, '--yes']));
+  await running.stop();
+
+  const external = 'https://sync.example';
+  const proxy = await startServer(external, '127.0.0.1');
+  const proxiedLogin = await fetch(`${proxy.url}/admin/api/session`, {
+    method: 'POST',
+    headers: { origin: external, host: 'untrusted-forwarded.example',
+      'content-type': 'application/json', 'x-nanosync-csrf': 'fixture' },
+    body: JSON.stringify({ password }),
+  });
+  assert.equal(proxiedLogin.status, 200, await proxiedLogin.clone().text());
+  assert.match(proxiedLogin.headers.get('set-cookie')!, /; Secure/);
+  const advertised = await (await fetch(`${proxy.url}/v1/capabilities`)).json();
+  assert.equal(advertised.webAdministration.url, `${external}/admin`);
+  await proxy.stop();
+
+  const untrusted = await startServer(external, '192.0.2.1');
+  const spoof = await fetch(`${untrusted.url}/admin/api/session`, {
+    headers: { origin: external, 'x-forwarded-host': 'sync.example', 'x-forwarded-proto': 'https' },
+  });
+  assert.equal(spoof.status, 403, 'forwarding headers cannot create exact-peer trust');
+  await untrusted.stop();
+
+  const older = join(scratch, 'v4');
+  mkdirSync(older, { mode: 0o700 });
+  mkdirSync(join(older, 'objects'), { mode: 0o700 });
+  writeFileSync(join(older, 'pepper.hex'), pepper, { mode: 0o600 });
+  const oldDatabase = __unsafeOpenWithMigrationsForTests(
+    join(older, 'metadata.sqlite'), METADATA_MIGRATIONS.slice(0, 4),
+  );
+  const oldLedger = oldDatabase.all('SELECT * FROM metadata_migrations ORDER BY version');
+  oldDatabase.close();
+  const upgraded = await startServer(undefined, undefined, older);
+  assert.equal((await fetch(`${upgraded.url}/v1/health`)).status, 200);
+  await upgraded.stop();
+  const upgradedDatabase = new ServerMetadataDatabase(join(older, 'metadata.sqlite'));
+  try {
+    assert.deepEqual(upgradedDatabase.all(
+      'SELECT * FROM metadata_migrations WHERE version<=4 ORDER BY version',
+    ), oldLedger);
+  } finally { upgradedDatabase.close(); }
+  assert.deepEqual(readFileSync(join(older, 'pepper.hex')), pepper);
+  await failure(['desktop', '--client-dir', client], 'DESKTOP_NOT_INSTALLED');
+  if (process.argv[3]) {
+    const received = Promise.withResolvers<string>();
+    let text = '';
+    const socket = join(scratch, 'launcher.sock');
+    const listener = Bun.listen({ unix: socket, socket: {
+      data(connection, bytes) {
+        text += bytes.toString();
+        if (text.split('\n').length === 4) { received.resolve(text); connection.end(); }
+      },
+    } });
+    try {
+      const companion = join(scratch, 'lib/nanosync-desktop/nanosync-desktop');
+      mkdirSync(join(scratch, 'lib/nanosync-desktop'), { recursive: true });
+      copyFileSync(resolve(process.argv[3]), companion);
+      chmodSync(companion, 0o600);
+      await failure(['desktop', '--client-dir', client], 'DESKTOP_NOT_INSTALLED');
+      chmodSync(companion, 0o700);
+      env.NANOSYNC_TEST_LAUNCH_SOCKET = socket;
+      env.NANOSYNC_CLI_PATH = '/wrong/cli';
+      env.NANOSYNC_CLIENT_DIRECTORY = '/wrong/directory';
+      assert.deepEqual(await success(['desktop', '--client-dir', client]), { launched: true });
+      assert.equal(await received.promise, `${cli}\n${client}\n${client}\n`);
+    } finally { listener.stop(true); }
+  }
+  console.log('CLI server: helper-free init/run/admin; encrypted receipt interoperability; '
+    + 'live owner decisions; guarded deletion; locally approved group argv jobs; clean stop');
+} finally {
+  for (const child of children) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+  }
+  rmSync(scratch, { recursive: true, force: true });
+}
