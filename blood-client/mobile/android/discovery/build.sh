@@ -2,6 +2,7 @@
 # Sourced by ../build.sh for opt-in instrumentation checks.
 kind=discovery
 if [[ $recovery == yes ]]; then kind=recovery; fi
+if [[ $vault == yes ]]; then kind=vault; fi
 project=$(mktemp -d "$out/$kind-build.XXXXXXXX")
 echo "Instrumentation build: $project"
 exec > >(tee "$project/build.log") 2>&1
@@ -29,21 +30,32 @@ cp "$upstream/"{Services,Folders,Binary}.kt "$kotlin/"
     printf 'package dev.blood.mobile\n\n'
     grep -E '^internal (class HostFailure|fun failHost)\(' "$upstream/MobileRuntime.kt"
 } > "$kotlin/HostFailure.kt"
-if [[ $recovery == yes ]]; then
+if [[ $recovery == yes || $vault == yes ]]; then
     recovery_src="$src/recovery"
     cp "$recovery_src/Recovery.kt" "$kotlin/"
-    cp "$recovery_src/RecoveryCheck.kt" "$test_src/"
     patch --batch --forward --fuzz=0 -d "$kotlin" -p0 < "$recovery_src/binary-hkdf.patch"
-    awk '{ sub("dev.blood.mobile.DiscoveryCheck", "dev.blood.mobile.RecoveryCheck");
-           sub("org.nanosync.blood.discovery.android", "org.nanosync.blood.recovery.android"); print }' \
-        "$discovery_src/build.gradle" > "$project/build.gradle"
 else
     cp "$discovery_src/CapabilityDiscovery.kt" "$kotlin/"
 fi
-if [[ $enrollment == yes ]]; then
+if [[ $recovery == yes ]]; then
+    cp "$recovery_src/RecoveryCheck.kt" "$test_src/"
+    awk '{ sub("dev.blood.mobile.DiscoveryCheck", "dev.blood.mobile.RecoveryCheck");
+           sub("org.nanosync.blood.discovery.android", "org.nanosync.blood.recovery.android"); print }' \
+        "$discovery_src/build.gradle" > "$project/build.gradle"
+elif [[ $enrollment == yes ]]; then
     cp "$src/enrollment/"Enrollment{Worker,Transport}.kt "$kotlin/"
     cp "$src/enrollment/EnrollmentCheck.kt" "$test_src/"
-    awk '{ sub("dev.blood.mobile.DiscoveryCheck", "dev.blood.mobile.enrollment.EnrollmentCheck"); print }' \
+    runner=EnrollmentCheck
+    app_kind=discovery
+    if [[ $vault == yes ]]; then
+        cp "$recovery_src/VaultRecovery.kt" "$kotlin/"
+        cp "$recovery_src/VaultCheck.kt" "$test_src/"
+        runner=VaultCheck
+        app_kind=vault
+    fi
+    awk -v runner="$runner" -v kind="$app_kind" '{
+        sub("dev.blood.mobile.DiscoveryCheck", "dev.blood.mobile.enrollment." runner);
+        sub("org.nanosync.blood.discovery.android", "org.nanosync.blood." kind ".android"); print }' \
         "$discovery_src/build.gradle" > "$project/build.gradle"
 elif [[ $recovery == no ]]; then
     cp "$discovery_src/"{DiscoveryCheck,LoopbackFixture}.kt "$test_src/"
@@ -54,7 +66,7 @@ printf 'Runtime: %s\nSDK: %s\nNDK: %s\nJDK: %s\nGradle: %s\n' \
 blood --version
 cc=("$ndk_bin/aarch64-linux-android28-clang" -shared -fPIC -Wall -Wextra -Werror
     -Wl,-z,max-page-size=16384 -Wl,--no-undefined -I"$project" -L"$libs")
-if [[ $recovery == yes ]]; then
+if [[ $recovery == yes || $vault == yes ]]; then
     (cd blood-client && blood --db "$project/blood-db" build nanosync_android_recovery \
         --target aarch64-linux-android --emit cdylib --emit-header "$project/recovery_internal.h" \
         --rt-prefix nanosync_recovery_blood -o "$libs/librecovery.so")

@@ -56,8 +56,9 @@ Both workers also verified a live pending-to-approved restart against the dispos
 Blood server. Separate [iOS](ios-recovery-evidence.md) and
 [Android](android-recovery-evidence.md) probes unlocked the legacy recovery-wrap
 fixture with the shared Blood core and platform cryptography. The
-[standalone iOS vault check](ios-live-vault-evidence.md) also unlocked a live,
-disposable vault and reloaded its Keychain key after restart.
+[standalone iOS](ios-live-vault-evidence.md) and
+[Android](android-live-vault-evidence.md) checks also unlocked live disposable
+vaults and reloaded their protected keys offline after restart.
 
 ## Deterministic host checks
 

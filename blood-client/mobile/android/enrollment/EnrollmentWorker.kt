@@ -34,9 +34,9 @@ internal class EnrollmentWorker(
     allowsCellularAccess: Boolean = false,
     developmentLoopbackPort: Int? = null
 ) {
-    private val app = context.applicationContext
+    internal val app = context.applicationContext
     private val transport = EnrollmentTransport(app, origin, allowsCellularAccess, developmentLoopbackPort)
-    private val origin = transport.origin
+    internal val origin = transport.origin
     private val key = "nanosync.enrollment.v1:" + base64Url(
         MessageDigest.getInstance("SHA-256").digest(this.origin.encodeToByteArray())
     )
@@ -44,9 +44,13 @@ internal class EnrollmentWorker(
     suspend fun start(password: String, deviceName: String): EnrollmentReceipt = locked { services ->
         if (load(services) != null) fail("already_recorded")
         if (password.length !in 1..1024 || !validName(deviceName)) fail("input")
-        if (inputBytes(password).size > 1024) fail("input")
+        val passwordBytes = inputBytes(password)
+        val passwordSize = passwordBytes.size
+        passwordBytes.fill(0)
+        if (passwordSize > 1024) fail("input")
         val authBody = jsonBytes(JSONObject().put("protocolVersion", 1).put("password", password))
-        val auth = decodeObject(transport.post(EnrollmentRoute.PASSWORD, authBody).body, "invalid_reply")
+        val reply = try { transport.post(EnrollmentRoute.PASSWORD, authBody).body } finally { authBody.fill(0) }
+        val auth = try { decodeObject(reply, "invalid_reply") } finally { reply.fill(0) }
         val token = auth["sessionToken"] as? String ?: fail("invalid_reply")
         val expiry = auth["expiresAtMs"] as? Long ?: fail("invalid_reply")
         if (auth["protocolVersion"] != 1L || auth["status"] != "authenticated" ||
@@ -86,7 +90,8 @@ internal class EnrollmentWorker(
         val stored = storage(services, "secure.get", mapOf("key" to key))
         if (stored.isEmpty()) return null
         if (stored.length > 4096) fail("secure_storage")
-        val record = decodeObject(stored.encodeToByteArray(), "secure_storage")
+        val bytes = stored.encodeToByteArray()
+        val record = try { decodeObject(bytes, "secure_storage") } finally { bytes.fill(0) }
         val token = (record["session"] as? String)?.takeIf(::tokenShape) ?: fail("secure_storage")
         val encoded = record["body"] as? String ?: fail("secure_storage")
         if (record["origin"] != origin || encoded.length !in 1..((REQUEST_LIMIT * 4 + 2) / 3)) {
@@ -103,7 +108,17 @@ internal class EnrollmentWorker(
         return Record(id, token, body)
     }
 
-    private suspend fun <T> locked(operation: suspend (Services) -> T): T = withContext(Dispatchers.IO) {
+    // The vault worker shares this lock without ever receiving the bearer.
+    internal suspend fun fetchRecoveryWrap(services: Services, vault: String): ByteArray {
+        val record = load(services) ?: fail("no_record")
+        try {
+            return transport.recoveryWrap(vault, record.token)
+        } finally {
+            record.body.fill(0)
+        }
+    }
+
+    internal suspend fun <T> locked(operation: suspend (Services) -> T): T = withContext(Dispatchers.IO) {
         // Services' put replaces an item. Own the check-to-POST interval even across app processes.
         if (!active.compareAndSet(false, true)) fail("busy")
         try {
@@ -127,12 +142,6 @@ internal class EnrollmentWorker(
         File(app.noBackupFilesDir, "nanosync-enrollment.lock").toPath(),
         StandardOpenOption.CREATE, StandardOpenOption.WRITE
     )
-
-    private suspend fun storage(services: Services, op: String, args: Map<String, String>): String = try {
-        services.run(op, args)
-    } catch (_: ServiceError) {
-        fail("secure_storage")
-    }
 
     private class Record(val id: UUID, val token: String, val body: ByteArray)
 
@@ -175,28 +184,33 @@ private fun jsonBytes(json: JSONObject): ByteArray = inputBytes(json.toString())
     if (it.size > REQUEST_LIMIT) fail("input")
 }
 
-private fun tokenShape(value: String): Boolean = value.length == 43 && decodeBase64(value)?.size == 32
-private fun base64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-private fun decodeBase64(value: String): ByteArray? = try {
-    Base64.getUrlDecoder().decode(value).takeIf { base64Url(it) == value }
+private fun tokenShape(value: String): Boolean {
+    if (value.length != 43) return false
+    val decoded = decodeBase64(value) ?: return false
+    val size = decoded.size
+    decoded.fill(0)
+    return size == 32
+}
+internal fun base64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+internal fun decodeBase64(value: String): ByteArray? = try {
+    val decoded = Base64.getUrlDecoder().decode(value)
+    if (base64Url(decoded) == value) decoded else {
+        decoded.fill(0)
+        null
+    }
 } catch (_: IllegalArgumentException) {
     null
 }
 
-private fun decodeObject(bytes: ByteArray, error: String): Map<String, Any?> = try {
+internal suspend fun storage(services: Services, op: String, args: Map<String, String>): String = try {
+    services.run(op, args)
+} catch (_: ServiceError) {
+    fail("secure_storage")
+}
+
+internal fun decodeObject(bytes: ByteArray, error: String, nested: String? = null): Map<String, Any?> = try {
     JsonReader(StringReader(bytes.decodeToString(throwOnInvalidSequence = true))).use { reader ->
-        val fields = mutableMapOf<String, Any?>()
-        reader.beginObject()
-        while (reader.hasNext()) {
-            val name = reader.nextName()
-            if (name in fields) fail(error)
-            fields[name] = when (reader.peek()) {
-                JsonToken.STRING -> reader.nextString()
-                JsonToken.NUMBER -> reader.nextString().toLongOrNull()
-                else -> reader.skipValue().let { null }
-            }
-        }
-        reader.endObject()
+        val fields = readFields(reader, error, nested)
         if (reader.peek() != JsonToken.END_DOCUMENT) fail(error)
         fields
     }
@@ -204,4 +218,22 @@ private fun decodeObject(bytes: ByteArray, error: String): Map<String, Any?> = t
     fail(error)
 } catch (_: IllegalStateException) {
     fail(error)
+}
+
+private fun readFields(reader: JsonReader, error: String, nested: String?): Map<String, Any?> {
+    val fields = mutableMapOf<String, Any?>()
+    reader.beginObject()
+    while (reader.hasNext()) {
+        val name = reader.nextName()
+        if (name in fields) fail(error)
+        fields[name] = when (reader.peek()) {
+            JsonToken.STRING -> reader.nextString()
+            JsonToken.NUMBER -> reader.nextString().toLongOrNull()
+            JsonToken.BEGIN_OBJECT -> if (name == nested) JSONObject(readFields(reader, error, null))
+                else reader.skipValue().let { null }
+            else -> reader.skipValue().let { null }
+        }
+    }
+    reader.endObject()
+    return fields
 }

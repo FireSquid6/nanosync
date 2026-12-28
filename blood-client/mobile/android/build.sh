@@ -11,10 +11,12 @@ need "$build_tools/apksigner"
 [[ $(blood --version) =~ ^blood\ 0\.0\.23\  ]] || { echo 'Requires Blood 0.0.23' >&2; exit 1; }
 
 mkdir -p "$out"
-if [[ ${1:-} == --discovery || ${1:-} == --enrollment || ${1:-} == --recovery ]]; then
+if [[ ${1:-} == --discovery || ${1:-} == --enrollment || ${1:-} == --recovery || ${1:-} == --vault ]]; then
     enrollment=no
     recovery=no
-    if [[ $1 == --enrollment ]]; then enrollment=yes; fi
+    vault=no
+    if [[ $1 == --vault ]]; then vault=yes; fi
+    if [[ $1 == --enrollment || $vault == yes ]]; then enrollment=yes; fi
     if [[ $1 == --recovery ]]; then recovery=yes; fi
     shift
     # shellcheck source=discovery/build.sh

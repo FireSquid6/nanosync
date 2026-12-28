@@ -14,8 +14,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
+private val vaultUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+internal fun validVaultId(text: String): Boolean = vaultUuid.matches(text)
+
 internal enum class EnrollmentRoute(val path: String) {
-    PASSWORD("/v1/auth/password"), ENROLLMENTS("/v1/auth/enrollments")
+    PASSWORD("/v1/auth/password"), ENROLLMENTS("/v1/auth/enrollments"), RECOVERY_WRAP("/v1/recovery-wrap")
 }
 
 internal class EnrollmentTransport(
@@ -31,7 +34,16 @@ internal class EnrollmentTransport(
 
     fun post(route: EnrollmentRoute, body: ByteArray, session: String? = null): Reply {
         if (body.size !in 1..REQUEST_LIMIT) fail("input")
-        check((route == EnrollmentRoute.ENROLLMENTS) == (session != null))
+        check(route != EnrollmentRoute.RECOVERY_WRAP && (route == EnrollmentRoute.ENROLLMENTS) == (session != null))
+        return request(route, body, session, null)
+    }
+
+    fun recoveryWrap(vault: String, session: String): ByteArray {
+        if (!validVaultId(vault)) fail("vault_id")
+        return request(EnrollmentRoute.RECOVERY_WRAP, null, session, vault).body
+    }
+
+    private fun request(route: EnrollmentRoute, body: ByteArray?, session: String?, vault: String?): Reply {
         if (CookieHandler.getDefault() != null) fail("cookie_handler")
         try {
             val socket = connect(route)
@@ -45,18 +57,24 @@ internal class EnrollmentTransport(
                 socket.useCaches = false
                 socket.connectTimeout = TIMEOUT_MS
                 socket.readTimeout = TIMEOUT_MS
-                socket.requestMethod = "POST"
-                socket.doOutput = true
-                // Streaming mode prevents automatic authentication/redirect replay of the POST body.
-                socket.setFixedLengthStreamingMode(body.size)
-                socket.setRequestProperty("Content-Type", "application/json")
+                socket.requestMethod = if (body == null) "GET" else "POST"
+                if (body != null) {
+                    socket.doOutput = true
+                    // Streaming mode prevents automatic authentication/redirect replay of the POST body.
+                    socket.setFixedLengthStreamingMode(body.size)
+                    socket.setRequestProperty("Content-Type", "application/json")
+                }
+                if (vault != null) socket.setRequestProperty("X-Nanosync-Vault-Id", vault)
                 socket.setRequestProperty("Accept", "application/json")
                 socket.setRequestProperty("Accept-Encoding", "identity")
                 socket.setRequestProperty("Connection", "close")
                 if (session != null) socket.setRequestProperty("Authorization", "Bearer $session")
-                socket.outputStream.use { it.write(body) }
+                if (body != null) socket.outputStream.use { it.write(body) }
                 val reply = read(socket, route)
-                if (expired.get()) fail("network")
+                if (expired.get()) {
+                    reply.body.fill(0)
+                    fail("network")
+                }
                 return reply
             } finally {
                 deadline.cancel(false)
@@ -101,17 +119,21 @@ internal class EnrollmentTransport(
         }
         if (length != null && length > REPLY_LIMIT) fail("body_size")
         val buffer = ByteArray(REPLY_LIMIT + 1)
-        var size = 0
-        socket.inputStream.use { input ->
-            while (size < buffer.size) {
-                val count = input.read(buffer, size, buffer.size - size)
-                if (count < 0) break
-                size += count
+        try {
+            var size = 0
+            socket.inputStream.use { input ->
+                while (size < buffer.size) {
+                    val count = input.read(buffer, size, buffer.size - size)
+                    if (count < 0) break
+                    size += count
+                }
+                if (size > REPLY_LIMIT) fail("body_size")
+                if (length != null && size.toLong() != length) fail("network")
             }
-            if (size > REPLY_LIMIT) fail("body_size")
-            if (length != null && size.toLong() != length) fail("network")
+            return Reply(status, buffer.copyOf(size))
+        } finally {
+            buffer.fill(0)
         }
-        return Reply(status, buffer.copyOf(size))
     }
 
     private companion object {

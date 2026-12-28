@@ -4,7 +4,10 @@ discovery=no
 enrollment=no
 recovery=no
 live_port=
-if [[ ${1:-} == --enrollment ]]; then
+vault_id=
+vault_uuid='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+if [[ ${1:-} == --vault || ${1:-} == --enrollment ]]; then
+    if [[ $1 == --vault ]]; then vault_id=required; fi
     enrollment=yes
     discovery=yes
     shift
@@ -25,6 +28,14 @@ if [[ $discovery == yes && ${1:-} == --live-loopback-port ]]; then
     fi
     shift 2
 fi
+if [[ -n $vault_id ]]; then
+    vault_id=${2:-}
+    if [[ -z $live_port || ${1:-} != --vault-id || ! $vault_id =~ ^$vault_uuid$ ]]; then
+        echo 'Use --vault --live-loopback-port PORT --vault-id canonical-uuid APK [CONSOLE_PORT ADB_PORT]' >&2
+        exit 1
+    fi
+    shift 2
+fi
 live_enrollment=no
 if [[ $enrollment == yes && -n $live_port ]]; then
     live_enrollment=yes
@@ -37,6 +48,7 @@ source "$(dirname -- "$0")/tools.sh"
 if [[ $discovery == yes ]]; then
     app_id=org.nanosync.blood.discovery.android
     if [[ $recovery == yes ]]; then app_id=org.nanosync.blood.recovery.android; fi
+    if [[ -n $vault_id ]]; then app_id=org.nanosync.blood.vault.android; fi
     test_apk="$(dirname -- "$apk")/../androidTest/debug/NanosyncDiscovery-debug-androidTest.apk"
 else
     app_id=org.nanosync.blood.preview.android
@@ -85,6 +97,7 @@ avd="NanosyncPreview_${run##*.}"
 if [[ $discovery == yes ]]; then avd="NanosyncDiscovery_${run##*.}"; fi
 if [[ $enrollment == yes ]]; then avd="NanosyncEnrollment_${run##*.}"; fi
 if [[ $recovery == yes ]]; then avd="NanosyncRecovery_${run##*.}"; fi
+if [[ -n $vault_id ]]; then avd="NanosyncVault_${run##*.}"; fi
 serial="emulator-$port"
 export HOME="$run/home" ANDROID_AVD_HOME="$run/home/avd" ANDROID_USER_HOME="$run/home/.android"
 export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME" ANDROID_PREFS_ROOT="$HOME" ANDROID_SDK_HOME="$HOME"
@@ -95,7 +108,7 @@ unset ADB_SERVER_SOCKET ADB_VENDOR_KEYS ANDROID_SERIAL
 mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 
-on_avd() { timeout "${adb_timeout:-30}" "$adb_bin" -P "$server_port" -s "$serial" "$@"; }
+on_avd() { timeout "${adb_timeout:-30}" "$adb_bin" -P "$server_port" -s "$serial" "$@" 3<&-; }
 
 owns_avd() {
     local name
@@ -128,68 +141,115 @@ remove_live_reverse() {
     echo 'CLEANUP: live adb reverse verified absent'
 }
 
-password_absent() {
-    on_avd shell -T "run-as $app_id sh -c 'test ! -e .enrollment-check-password && test ! -L .enrollment-check-password'"
+input_absent() {
+    local path=".enrollment-check-$1"
+    on_avd shell -T "run-as $app_id sh -c 'test ! -e $path && test ! -L $path'"
 }
 
 read_live_line() {
     python3 - "$@" <<'PY'
 import os
+import re
 import select
 import sys
 import time
 
-approval = sys.argv[1].encode("ascii") if len(sys.argv) == 2 else None
-limit = len(approval) if approval is not None else 1024
-label = "exact owner approval confirmation" if approval is not None else "disposable password"
+recovery = sys.argv[1:] == ["recovery"]
+approval = sys.argv[1].encode("ascii") if len(sys.argv) == 2 and not recovery else None
+limit = len(approval) if approval is not None else 70 if recovery else 1024
+label = "recovery key" if recovery else "exact owner approval confirmation" if approval else "disposable password"
 deadline = time.monotonic() + (300 if approval is not None else 60)
 line = bytearray()
-while len(line) <= limit:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0 or not select.select([3], [], [], remaining)[0]:
-        raise SystemExit(f"Timed out waiting for {label}")
-    byte = os.read(3, 1)
-    if not byte:
-        raise SystemExit(f"Unterminated {label}")
-    if byte == b"\n":
-        break
-    line.extend(byte)
-else:
-    raise SystemExit(f"Oversized {label}")
-if approval is not None:
-    if line != approval:
-        raise SystemExit("Owner approval confirmation must name the exact pending UUID")
-else:
-    if not line or b"\0" in line or b"\r" in line:
-        raise SystemExit("Invalid password input")
-    try:
-        line.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SystemExit("Invalid password encoding") from None
-    sys.stdout.buffer.write(line)
+try:
+    while len(line) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([3], [], [], remaining)[0]:
+            raise SystemExit(f"Timed out waiting for {label}")
+        byte = os.read(3, 1)
+        if not byte:
+            raise SystemExit(f"Unterminated {label}")
+        if byte == b"\n":
+            break
+        line.extend(byte)
+    else:
+        raise SystemExit(f"Oversized {label}")
+    if approval is not None:
+        if line != approval:
+            raise SystemExit("Owner approval confirmation must name the exact pending UUID")
+    else:
+        if recovery:
+            if not re.fullmatch(rb"(?:[a-z2-7]{5}-){11}[a-z2-7]{4}", line):
+                raise SystemExit("Invalid recovery key display")
+        else:
+            if not line or b"\0" in line or b"\r" in line:
+                raise SystemExit("Invalid password input")
+            try:
+                line.decode("utf-8")
+            except UnicodeDecodeError:
+                raise SystemExit("Invalid password encoding") from None
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+finally:
+    line[:] = bytes(len(line))
 PY
 }
 
 live_phase() {
     local phase=$1 status=$2 result marker pid
-    local uuid4='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    local id_pattern='[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    local args=(-e phase "$phase" -e liveLoopbackPort "$live_port")
+    if [[ -n $vault_id ]]; then args+=(-e vaultId "$vault_id"); fi
+    if [[ $status == UNLOCKED || $status == RECOVERED ]]; then id_pattern=$vault_uuid; fi
     owns_avd
-    if ! result=$(on_avd shell -T am instrument -w -r -e phase "$phase" \
-        -e liveLoopbackPort "$live_port" "$runner" 2>/dev/null) ||
+    if ! result=$(on_avd shell -T am instrument -w -r "${args[@]}" "$runner" 2>/dev/null) ||
         ! grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result" || grep -q '^FAIL:' <<< "$result"; then
         echo "FAIL: $phase instrumentation did not succeed" >&2
         return 1
     fi
-    marker=$(grep -Ex "$status $uuid4" <<< "$result")
+    marker=$(grep -Ex "$status $id_pattern" <<< "$result")
     pid=$(grep -Ex 'PID [1-9][0-9]*' <<< "$result")
-    [[ $marker =~ ^$status\ $uuid4$ && $pid =~ ^PID\ [1-9][0-9]*$ ]]
+    [[ $marker =~ ^$status\ $id_pattern$ && $pid =~ ^PID\ [1-9][0-9]*$ ]]
     live_id=${marker#* }
     live_pid=${pid#* }
     printf '%s\n%s\n' "$marker" "$pid" > "$run/enrollment-$phase.log"
 }
 
+stop_live_target() {
+    local pid=$1 processes
+    owns_avd
+    on_avd shell -T am force-stop "$app_id"
+    processes=$(on_avd shell -T ps -A -o PID,NAME)
+    if awk -v pid="$pid" -v app="$app_id" '$1==pid || $2==app || index($2, app ":")==1 { found=1 } END { exit !found }' <<< "$processes"; then
+        echo 'FAIL: enrollment target did not stop' >&2
+        return 1
+    fi
+}
+
+live_vault_check() {
+    local classpath=$1 approved_pid=$live_pid unlock_pid
+    input_absent recovery
+    echo 'READY: send recovery key'
+    recovery_pending=yes
+    if ! read_live_line recovery | adb_timeout=90 on_avd shell -T \
+        "run-as $app_id env CLASSPATH=$classpath app_process /system/bin dev.blood.mobile.enrollment.LivePasswordInput recovery" \
+        >/dev/null 2>&1; then
+        echo 'FAIL: recovery key handoff failed' >&2
+        return 1
+    fi
+    live_phase live-unlock UNLOCKED
+    [[ $live_id == "$vault_id" ]]
+    input_absent recovery
+    recovery_pending=no
+    unlock_pid=$live_pid
+    remove_live_reverse
+    stop_live_target "$unlock_pid"
+    live_phase live-offline RECOVERED
+    [[ $live_id == "$vault_id" && $live_pid != "$unlock_pid" && $live_pid != "$approved_pid" ]]
+    echo "RECOVERED $live_id"
+}
+
 live_enrollment_check() {
-    local test_path app_path pending start_pid processes
+    local test_path app_path pending start_pid
     owns_avd
     on_avd shell -T pm list instrumentation "$app_id" |
         grep -Fx "instrumentation:$runner (target=$app_id)" >/dev/null
@@ -198,7 +258,7 @@ live_enrollment_check() {
     # Only a single installed base APK path per package can enter the fixed remote command.
     local base_apk='^package:/data/app/[a-zA-Z0-9._/+=~-]+/base\.apk$'
     [[ $test_path =~ $base_apk && $app_path =~ $base_apk ]]
-    password_absent
+    input_absent password
     add_live_reverse >/dev/null
     echo 'READY: send disposable password'
     password_pending=yes
@@ -210,16 +270,11 @@ live_enrollment_check() {
         return 1
     fi
     live_phase live-start PENDING
-    password_absent
+    input_absent password
     password_pending=no
     pending=$live_id
     start_pid=$live_pid
-    on_avd shell -T am force-stop "$app_id"
-    processes=$(on_avd shell -T ps -A -o PID,NAME)
-    if awk -v pid="$start_pid" -v app="$app_id" '$1==pid || $2==app || index($2, app ":")==1 { found=1 } END { exit !found }' <<< "$processes"; then
-        echo 'FAIL: enrollment target did not stop' >&2
-        return 1
-    fi
+    stop_live_target "$start_pid"
     echo 'PASS: enrollment target process absent after force-stop' > "$run/process.log"
     echo "PENDING $pending"
     read_live_line "APPROVED $pending"
@@ -229,21 +284,24 @@ live_enrollment_check() {
         return 1
     }
     echo "APPROVED $live_id"
+    if [[ -n $vault_id ]]; then live_vault_check "$classpath"; fi
 }
 
 cleanup() {
-    local status=$?
+    local status=$? secret
     trap - EXIT
     set +e
     {
-        if [[ ${password_pending:-} == yes ]]; then
-            if owns_avd && on_avd shell -T run-as "$app_id" rm -f .enrollment-check-password && password_absent; then
-                echo 'CLEANUP: one-shot password input verified absent'
+        for secret in password recovery; do
+            if [[ $secret == password && ${password_pending:-} != yes ||
+                  $secret == recovery && ${recovery_pending:-} != yes ]]; then continue; fi
+            if owns_avd && on_avd shell -T run-as "$app_id" rm -f ".enrollment-check-$secret" && input_absent "$secret"; then
+                echo "CLEANUP: one-shot $secret input verified absent"
             else
-                echo 'FAIL: could not confirm password input removal' >&2
+                echo "FAIL: could not confirm $secret input removal" >&2
                 status=1
             fi
-        fi
+        done
         if [[ ${reverse_pending:-} == yes ]] && ! remove_live_reverse; then
             echo 'FAIL: could not confirm live adb reverse removal' >&2
             status=1
@@ -281,10 +339,12 @@ cleanup() {
         printf 'Exit: %s\n' "$status"
     } > "$run/cleanup.log" 2>&1
     if [[ $live_enrollment == yes ]]; then
+        local check_kind=enrollment
+        if [[ -n $vault_id ]]; then check_kind=vault; fi
         if [[ $status == 0 && ${live_done:-} == yes ]]; then
-            echo 'PASS: live Android enrollment (fresh process; cleanup verified)'
+            echo "PASS: live Android $check_kind (fresh process; cleanup verified)"
         else
-            printf 'FAIL: live Android enrollment; inspect %s/cleanup.log\n' "$run" >&2
+            printf 'FAIL: live Android %s; inspect %s/cleanup.log\n' "$check_kind" "$run" >&2
             status=1
         fi
     fi
@@ -331,6 +391,7 @@ if [[ $discovery == yes ]]; then
     fi
     if [[ $enrollment == yes ]]; then
         runner="$app_id.test/dev.blood.mobile.enrollment.EnrollmentCheck"
+        if [[ -n $vault_id ]]; then runner="$app_id.test/dev.blood.mobile.enrollment.VaultCheck"; fi
         if [[ $live_enrollment == yes ]]; then
             live_enrollment_check
             live_done=yes

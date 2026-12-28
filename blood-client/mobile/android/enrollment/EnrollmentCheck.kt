@@ -25,14 +25,17 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-class EnrollmentCheck : Instrumentation() {
+open class EnrollmentCheck : Instrumentation() {
     private var phase: String? = null
+    internal var vaultId: String? = null
+        private set
     private var livePort: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         phase = arguments?.getString("phase")
         livePort = arguments?.getString("liveLoopbackPort")
+        vaultId = arguments?.getString("vaultId")
         start()
     }
 
@@ -45,7 +48,7 @@ class EnrollmentCheck : Instrumentation() {
                 "resume" -> resumeCheck(proof)
                 "live-start" -> liveCheck(start = true)
                 "live-resume" -> liveCheck(start = false)
-                else -> error("Missing phase")
+                else -> extraPhase(phase)
             }
             report.putString("stream", "\n$summary\n")
             Activity.RESULT_OK
@@ -58,20 +61,29 @@ class EnrollmentCheck : Instrumentation() {
         finish(result, report)
     }
 
-    private fun liveCheck(start: Boolean): String {
+    internal fun liveWorker(): EnrollmentWorker {
         val port = checkNotNull(livePort?.toIntOrNull())
         check(port in 1..65535 && port.toString() == livePort)
-        val worker = EnrollmentWorker(targetContext, "http://127.0.0.1:$port", developmentLoopbackPort = port)
+        return EnrollmentWorker(targetContext, "http://127.0.0.1:$port", developmentLoopbackPort = port)
+    }
+
+    private fun liveCheck(start: Boolean): String {
+        val worker = liveWorker()
+        val expected = if (start) EnrollmentReceipt.Status.PENDING else EnrollmentReceipt.Status.APPROVED
         val receipt = runBlocking {
-            if (start) {
+            val result = if (start) {
                 val password = LivePasswordInput.consume(targetContext.dataDir)
                 worker.start(password, "Android enrollment fixture")
             } else worker.resume()
+            check(result.status == expected && result.deviceId.version() == 4)
+            afterLiveReceipt(worker, expected)
+            result
         }
-        val expected = if (start) EnrollmentReceipt.Status.PENDING else EnrollmentReceipt.Status.APPROVED
-        check(receipt.status == expected && receipt.deviceId.version() == 4)
         return "$expected ${receipt.deviceId}\nPID ${Process.myPid()}"
     }
+
+    internal open suspend fun afterLiveReceipt(worker: EnrollmentWorker, status: EnrollmentReceipt.Status) = Unit
+    internal open fun extraPhase(phase: String?): String = error("Missing phase")
 
     private fun startCheck(proof: File): String = GuestFixture().use { fixture ->
         val worker = worker(fixture)
@@ -203,18 +215,23 @@ class EnrollmentCheck : Instrumentation() {
 
 // Only the test APK contains this run-as entry point; the target app owns the sandbox.
 internal object LivePasswordInput {
-    private const val NAME = ".enrollment-check-password"
     private const val MODE = 0x180 // 0600
-    private const val LIMIT = 1024
+    private val password = Input(".enrollment-check-password", 1..1024)
+    private val recovery = Input(".enrollment-check-recovery", 70..70)
+    private class Input(val name: String, val size: IntRange)
 
     @JvmStatic
     fun main(args: Array<String>) {
-        check(args.isEmpty())
-        val bytes = System.`in`.readNBytes(LIMIT + 1)
+        val input = when {
+            args.isEmpty() -> password
+            args.contentEquals(arrayOf("recovery")) -> recovery
+            else -> error("Unknown input")
+        }
+        val bytes = System.`in`.readNBytes(input.size.last + 1)
         try {
-            check(bytes.size in 1..LIMIT)
+            check(bytes.size in input.size)
             val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW
-            val descriptor = Os.open(NAME, flags, MODE)
+            val descriptor = Os.open(input.name, flags, MODE)
             try {
                 Os.fchmod(descriptor, MODE)
                 FileOutputStream(descriptor).write(bytes)
@@ -226,21 +243,28 @@ internal object LivePasswordInput {
         }
     }
 
-    fun consume(sandbox: File): String {
-        val path = File(sandbox, NAME).path
+    fun consume(sandbox: File): String = consume(sandbox, password) { bytes ->
+        check(bytes.none { it == 0.toByte() || it == 10.toByte() || it == 13.toByte() })
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    }
+
+    suspend fun consumeRecovery(sandbox: File, use: suspend (ByteArray) -> Unit) =
+        consume(sandbox, recovery) { bytes -> use(bytes) }
+
+    private inline fun <T> consume(sandbox: File, input: Input, use: (ByteArray) -> T): T {
+        val path = File(sandbox, input.name).path
         val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
         val descriptor = Os.open(path, flags, 0)
         try {
             val metadata = Os.fstat(descriptor)
             check(OsConstants.S_ISREG(metadata.st_mode) && metadata.st_uid == Process.myUid())
             check(metadata.st_nlink == 1L && metadata.st_mode and 0xfff == MODE)
-            check(metadata.st_size in 1L..LIMIT.toLong())
+            check(metadata.st_size in input.size.first.toLong()..input.size.last.toLong())
             Os.remove(path)
-            val bytes = FileInputStream(descriptor).readNBytes(LIMIT + 1)
+            val bytes = FileInputStream(descriptor).readNBytes(input.size.last + 1)
             try {
                 check(bytes.size.toLong() == metadata.st_size)
-                check(bytes.none { it == 0.toByte() || it == 10.toByte() || it == 13.toByte() })
-                return bytes.decodeToString(throwOnInvalidSequence = true)
+                return use(bytes)
             } finally {
                 bytes.fill(0)
             }
