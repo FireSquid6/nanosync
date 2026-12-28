@@ -40,11 +40,11 @@ over 32 bytes fail closed. There are no secret-entry fields or credential-bearin
 callbacks. A masked control would **not** make a snapshot or preferences safe for
 secrets; future integration must retain native secret ownership.
 
-The upstream example hosts/scripts only select `counter`, `todos`, `kit`, `sync`
-and build the upstream `demo` package. They do **not** load this `nanosync` bridge.
-Running `scripts/android run sync` or `scripts/ios run sync` would run an upstream
-enrollment demo, not this preview and not file synchronization. Host allowlisting,
-application packaging and native adapters are outstanding; none are extended here.
+The unmodified upstream example hosts only load `demo`, not this bridge.
+Use the [Nanosync iOS preview build](ios/README.md) to launch the actual bridge
+in an Apple Silicon simulator; see [iOS evidence](ios-evidence.md). Running
+upstream `scripts/android run sync` or `scripts/ios run sync` is not a Nanosync
+preview check. Android launch and mobile sync adapters are still outstanding.
 
 ## Deterministic host checks
 
@@ -70,9 +70,9 @@ secret non-echo and both source pins. Tests use explicit inputs, no clocks/sleep
 accounts, devices or real client state. The package does not depend on a new sync
 engine or pull desktop/native sync adapters into its ABI.
 
-## Evidence and blocked platforms
+## Historical Linux handoff evidence
 
-Verified in this checkout on Linux x86_64:
+Verified before the macOS continuation on Linux x86_64:
 
 | Check | Result |
 | --- | --- |
