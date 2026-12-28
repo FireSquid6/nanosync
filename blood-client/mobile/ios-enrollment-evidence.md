@@ -98,11 +98,81 @@ authorization afterward. It then stopped the fixture, verified lease release, an
 removed scratch. No secrets were printed or passed in argv. No simulator or
 tunnel participated in that rehearsal.
 
+## Optional disposable Blood fixture run
+
+On the same Mac/Xcode setup, start the runner from an external driver with
+`python3 blood-client/mobile/ios/enrollment/check.py --live-port PORT`. Use a
+canonical decimal port (1–65535, no leading zeroes). The driver must already
+control the authorized disposable Blood fixture and know that the exact
+`127.0.0.1:PORT` listener leads only to that fixture. The runner does not
+provision or authenticate a forward, select a server, or send owner approvals.
+Do not use reusable credentials or a shared listener.
+
+Use a child process with stdin and stdout pipes (no TTY, file redirection, or
+credential arguments/environment). Read stdout by line and keep stdin open:
+
+1. On `READY: send disposable password`, write and flush the generated fixture
+   password as 1–1024 UTF-8 bytes followed by LF (no NUL, CR, or embedded LF).
+   The runner waits up to 60 seconds for this line.
+2. Wait for `PENDING <uuid>` with the canonical lowercase v4 enrollment UUID.
+   The first app process has called `start` once and exited. The driver must
+   identify this exact pending request on its isolated fixture and complete
+   owner approval there. No verification code is exported by this harness.
+3. Only after the owner operation succeeds, write and flush the ASCII line
+   `APPROVED <uuid>\n` with that exact UUID (within 300 seconds after `PENDING`).
+   This line does not approve anything on the server. The runner launches a
+   fresh process, which calls `resume()` once without a password and checks
+   for an approved reply with the same UUID. Require `APPROVED <uuid>` on
+   stdout **and a zero runner exit status**; a cleanup failure is not a pass.
+
+Live mode installs only the standalone DEBUG simulator app in a newly created
+private device set. The runner exclusively creates a mode-0600 password file
+inside the new app data container; native Check opens it without following
+links, checks owner/type/mode/link count, and unlinks it before reading. No
+app console stream is forwarded; only validated enrollment UUID markers are
+emitted. There is no polling or automatic retry and deadlines only bound hangs.
+The runner removes leftover input on failure, deletes the simulator, and
+checks the private device set is empty. A forced kill or host crash can interrupt
+cleanup; the driver owns any follow-up cleanup of the fixture and its listener.
+
+Rechecked on Xcode 27.3 (`27C47`) / iOS 27.2: the default synthetic suite
+passed. A local two-phase HTTP mock saw one password POST followed by two
+byte-identical enrollment POSTs with the same bearer, returning 202 pending
+then 200 approved after the driver's explicit confirmation. A separate run
+sent a different UUID and got no resume POST; both runs verified the private
+simulator set empty. Malformed port/options and non-pipe stdin were rejected
+before simulator creation. No real Blood fixture or tunnel was used in these
+checks.
+
+## Verified live approval and restart
+
+On `minibox-one`, built the disposable Blood server from `3bd1c8e` with the
+[pinned Linux fixture commands](mac-server-evidence.md#linux-fallback-for-the-test-fixture-only).
+Set the generated password using `--disposable-owner` with `setup` on stdin,
+started the fixture on Linux loopback port `52445`, and forwarded Mac loopback
+port `52864` through the strict-host-key-checked private SSH peer. A Mac health
+probe confirmed the tunnel before starting the standalone iOS runner.
+
+The runner passed the generated password via the private one-shot input path.
+The first process returned a pending UUID. The external driver queried the
+fixture with `--disposable-owner` `pending`, required its only pending request
+to match the simulator UUID and `ios` platform, and approved that exact UUID
+with `decide` on stdin. A fresh iOS process resumed from Keychain without a
+password and returned `approved` for the same UUID. This automation was scoped
+to a one-client disposable fixture; it did not test user verification-code UI.
+
+The run exited 0, consumed its password input, deleted the private simulator and
+verified its device set was empty. The owned tunnel was closed and the Linux
+fixture exited 0, released `.sync-owner`, and was deleted with its private state.
+Neither port was still listening. Sanitized local log:
+`.cache/mobile-platform/live-ios-enrollment.log`.
+
 ## Still open
 
-No live **mobile** authentication, runtime TLS, signing identity or license changes,
-personal device checks, or production work. Next: connect the native worker to a
-disposable live fixture; integrate native credential entry, approval polling and
-approved-session handoff, explicit cleanup/re-enrollment, and vault recovery.
+The live-mode handshake is a standalone acceptance path, not app integration.
+Runtime TLS, signing identity and license changes, physical device checks, and
+production work remain outside this slice. Native credential entry, approval
+polling and approved-session handoff, explicit cleanup/re-enrollment, and vault
+recovery remain open.
 Legacy Keychain migration, app network-policy parity, and mobile shared-engine
 sync remain separate work.

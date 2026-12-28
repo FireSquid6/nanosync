@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 import base64
 import json
+import os
 import plistlib
 import re
+import select
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -16,6 +21,9 @@ PASSWORD = "fixture-\u00a3"
 TOKEN = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
 PASSWORD_PATH = "/v1/auth/password"
 ENROLLMENT_PATH = "/v1/auth/enrollments"
+LIVE_INPUT = ".enrollment-check-password"
+PASSWORD_LIMIT = 1024
+UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
 
 class Fixture(HTTPServer):
@@ -210,11 +218,105 @@ def probe(sim, udid, bundle, release, debug):
     print("CLEANUP: closed IPv4 loopback listener")
 
 
-def check(work):
-    swiftc("iphoneos", "arm64-apple-ios18.0", "-D", "DEBUG", "-typecheck")
-    print("PASS: iOS device DEBUG typecheck (not a device run)", flush=True)
+def live_port(args):
+    if not args:
+        return None
+    if len(args) != 2 or args[0] != "--live-port" or not re.fullmatch(r"[1-9][0-9]{0,4}", args[1]):
+        raise SystemExit("Usage: check.py [--live-port PORT]")
+    port = int(args[1])
+    if port > 65535:
+        raise SystemExit("Live port must be in 1..65535")
+    if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
+        raise SystemExit("Live mode requires a non-tty stdin pipe")
+    return port
+
+
+def pipe_line(fd, limit, timeout, label):
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    # Read only as far as LF; a buffered reader can hide bytes from select().
+    while len(line) <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise SystemExit(f"Timed out waiting for {label}")
+        byte = os.read(fd, 1)
+        if not byte:
+            raise SystemExit(f"Unterminated {label}")
+        if byte == b"\n":
+            return line
+        line.extend(byte)
+    raise SystemExit(f"Oversized {label}")
+
+
+def write_password(path, input_fd):
+    print("READY: send disposable password", flush=True)
+    password = pipe_line(input_fd, PASSWORD_LIMIT, 60, "password")
+    if not password or b"\r" in password or b"\0" in password:
+        raise SystemExit("Invalid password input")
+    try:
+        password.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SystemExit("Invalid password encoding") from None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as secret:
+        os.fchmod(secret.fileno(), 0o600)
+        secret.write(password)
+
+
+def live_launch(sim, udid, bundle, port, phase, expected_id=None):
+    command = sim + [
+        "launch", "--console-pty", "--terminate-running-process", udid, bundle, phase, str(port),
+    ]
+    if expected_id is not None:
+        command.append(expected_id)
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"Timed out waiting for {phase}") from None
+
+    lines = result.stdout.splitlines()
+    status = b"APPROVED" if expected_id else b"PENDING"
+    pattern = status + b" (" + UUID4.encode("ascii") + b")"
+    matches = [match[1].decode("ascii") for line in lines if (match := re.fullmatch(pattern, line))]
+    failed = any(line.startswith(b"FAIL:") for line in lines)
+    if result.returncode or failed or len(matches) != 1:
+        raise SystemExit(f"{phase} did not return its expected enrollment marker")
+    if expected_id is not None and matches[0] != expected_id:
+        raise SystemExit("Approved UUID does not match pending UUID")
+    return matches[0]
+
+
+def live_probe(sim, udid, bundle, debug, device_set, live):
+    port, input_fd = live
+    subprocess.run(sim + ["install", udid, debug], check=True, timeout=60)
+    container = subprocess.check_output(sim + ["get_app_container", udid, bundle, "data"],
+                                        text=True, timeout=30).strip()
+    sandbox = Path(container).resolve(strict=True)
+    if not sandbox.is_dir() or not sandbox.is_relative_to((device_set / udid).resolve(strict=True)):
+        raise SystemExit("App data container is outside the owned simulator")
+    secret = sandbox / LIVE_INPUT
+    try:
+        write_password(secret, input_fd)
+        pending = live_launch(sim, udid, bundle, port, "live-start")
+        if os.path.lexists(secret):
+            raise SystemExit("App did not consume its one-shot input")
+    finally:
+        secret.unlink(missing_ok=True)
+
+    print(f"PENDING {pending}", flush=True)
+    confirmation = f"APPROVED {pending}".encode("ascii")
+    if pipe_line(input_fd, len(confirmation), 300, "owner approval confirmation") != confirmation:
+        raise SystemExit("Owner approval confirmation must name the exact pending UUID")
+    approved = live_launch(sim, udid, bundle, port, "live-resume", pending)
+    print(f"APPROVED {approved}", flush=True)
+
+
+def check(work, live=None):
     bundle = "org.nanosync.enrollment.check." + uuid.uuid4().hex
-    release = build(work, "release", bundle)
+    if live is None:
+        swiftc("iphoneos", "arm64-apple-ios18.0", "-D", "DEBUG", "-typecheck")
+        print("PASS: iOS device DEBUG typecheck (not a device run)", flush=True)
+        release = build(work, "release", bundle)
     debug = build(work, "debug", bundle)
     device_set = work / "devices"
     device_set.mkdir()
@@ -223,11 +325,16 @@ def check(work):
         "create", "Nanosync Enrollment Check", "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
         "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
     ], text=True, timeout=60).strip()
+    if live is not None and not re.fullmatch(UUID4, udid.lower()):
+        raise SystemExit("simctl did not return a simulator UUID")
     try:
         print(f"OWNED: simulator {udid}", flush=True)
         subprocess.run(sim + ["boot", udid], check=True, timeout=120)
         subprocess.run(sim + ["bootstatus", udid], check=True, timeout=240)
-        probe(sim, udid, bundle, release, debug)
+        if live is None:
+            probe(sim, udid, bundle, release, debug)
+        else:
+            live_probe(sim, udid, bundle, debug, device_set, live)
     finally:
         subprocess.run(sim + ["delete", udid], check=True, timeout=120)
         listing = subprocess.check_output(sim + ["list", "devices", "-j"], text=True, timeout=30)
@@ -241,6 +348,13 @@ def interrupted(signum, _frame):
 
 
 if __name__ == "__main__":
+    port = live_port(sys.argv[1:])
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="nanosync-enrollment-") as scratch:
-        check(Path(scratch))
+        if port is None:
+            check(Path(scratch))
+        else:
+            # Keep the driver pipe out of xcrun and other subprocesses' stdin.
+            with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as driver, open(os.devnull, "rb") as null:
+                os.dup2(null.fileno(), sys.stdin.fileno())
+                check(Path(scratch), (port, driver.fileno()))

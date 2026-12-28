@@ -51,7 +51,8 @@ Separate [iOS simulator](ios-discovery-evidence.md) and
 discovery against synthetic loopback fixtures and an
 [authorized live Blood server](live-discovery-evidence.md); neither preview app uses them.
 A separate [iOS enrollment worker check](ios-enrollment-evidence.md) verifies
-Keychain-backed replay after a lost response against a synthetic fixture.
+Keychain-backed replay after a synthetic lost response, and a live pending-to-approved
+restart against the disposable Blood server.
 
 ## Deterministic host checks
 

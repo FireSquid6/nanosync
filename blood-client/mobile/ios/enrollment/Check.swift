@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 
 @main
@@ -22,6 +23,12 @@ struct EnrollmentCheck: App {
     @MainActor
     private static func check() async throws {
         let args = CommandLine.arguments
+        #if DEBUG && targetEnvironment(simulator)
+        if args.count > 1, args[1] == "live-start" || args[1] == "live-resume" {
+            try await liveCheck(args)
+            return
+        }
+        #endif
         guard args.count == 3, let port = UInt16(args[2]), port > 0 else {
             print("FAIL: missing fixture arguments")
             exit(2)
@@ -72,6 +79,53 @@ struct EnrollmentCheck: App {
             exit(2)
         }
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    private static func liveCheck(_ args: [String]) async throws {
+        let starting = args[1] == "live-start"
+        guard args.count == (starting ? 3 : 4),
+              let port = UInt16(args[2]), port > 0, args[2] == String(port) else {
+            throw EnrollmentFailure.input
+        }
+        let worker = try EnrollmentWorker(origin: "http://127.0.0.1:\(port)", developmentLoopbackPort: port)
+        if starting {
+            let receipt = try await worker.start(password: takePassword(), deviceName: "iOS fixture")
+            guard receipt.status == .pending else { throw EnrollmentFailure.invalidReply }
+            print("PENDING \(receipt.deviceID.uuidString.lowercased())")
+            return
+        }
+        let expected = args[3]
+        guard expected.wholeMatch(of: /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/)
+                != nil else { throw EnrollmentFailure.input }
+        let receipt = try await worker.resume()
+        guard receipt.status == .approved, receipt.deviceID.uuidString.lowercased() == expected else {
+            throw EnrollmentFailure.invalidReply
+        }
+        print("APPROVED \(expected)")
+    }
+
+    private static func takePassword() throws -> String {
+        let path = NSHomeDirectory() + "/.enrollment-check-password"
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw EnrollmentFailure.input }
+        defer { close(fd) }
+        var info = stat()
+        let limit = 1024
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7777 == 0o600, info.st_uid == geteuid(), info.st_nlink == 1,
+              (1...Int64(limit)).contains(info.st_size) else { throw EnrollmentFailure.input }
+        let size = Int(info.st_size)
+        guard unlink(path) == 0, fstat(fd, &info) == 0, info.st_nlink == 0 else {
+            throw EnrollmentFailure.input
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try handle.read(upToCount: limit + 1), data.count == size,
+              !data.contains(0), !data.contains(10), !data.contains(13),
+              let password = String(data: data, encoding: .utf8) else { throw EnrollmentFailure.input }
+        return password
+    }
+    #endif
 
     @MainActor
     private static func rejectsOrigin(_ origin: String, port: UInt16?) throws {
