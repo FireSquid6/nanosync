@@ -129,6 +129,9 @@ or force was submitted.
    undiagnosed, not attributed to the UI, and no sync-core/server/daemon changes
    or state resets were made to hide it. Full bidirectional lifecycle convergence
    is **not certified**. The blocked filesystem wait was not called a passing run.
+   **Follow-up after `2692438`:** [daemon reverse-sync evidence](daemon-reverse-sync-evidence.md)
+   diagnoses and fixes the journaled-apply/new-local-file boundary with a deterministic
+   real Blood regression. It does not retroactively certify this GUI walkthrough.
 3. Queue-during-active is covered by desktop state tests and existing deterministic
    Blood scheduler tests, plus baseline scheduler fixtures, **not** a synchronized
    live GUI Queue Sync walkthrough. No artificial slow server/test-only UI mode.

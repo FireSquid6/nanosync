@@ -11,6 +11,8 @@ priv struct StationaryApplyPlan {
     pub children: Option<Vec<str>> = .None
     @std.Json(omit_empty)
     pub layout_staged: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub local_additions: Option<Vec<ApplyAddition>> = .None
 }
 
 // The replica lock spans this preflight, all mutations, and the verified commit.
@@ -51,6 +53,7 @@ priv fn prepare_stationary_apply(database: nanosync_sqlite.Database, verified: n
         let saved = decode_stationary_plan(intent)?
         saved.children = .None
         saved.layout_staged = .None
+        saved.local_additions = .None
         if std.json.encode(saved) != wire { fail ApplyError.Conflict }
         verify_install_head(database, intent, verified)?
     } else {
@@ -120,14 +123,15 @@ pub fn apply_stationary_revision(database: nanosync_sqlite.Database, cache: Cach
         expected.sort()
         actual.sort()
         if expected != actual { fail ApplyError.Conflict }
-    } else {
-        plan.children = .Some(children.clone())
-        update_apply_plan(database, operation, std.json.encode(plan))?
-    }
+    } else { plan.children = .Some(children.clone()) }
+    plan.local_additions = .Some(capture_apply_additions(root, verified.manifest, previous, ignore,
+        plan.local_additions ?? [])?)
+    update_apply_plan(database, operation, std.json.encode(plan))?
+    let .Some(additions) = plan.local_additions else { fail ApplyError.Invalid }
     let operations: Vec<str> = [move operation]
     for id in children { operations.push(id.clone()) }
     let evict: Set<str> = Set.new()
-    finish_verified_apply(database, operations, root, verified, ignore, evict)?
+    finish_apply_with_additions(database, operations, root, verified, ignore, evict, additions)?
     clean_stationary_revision(database, intent.head, verified.manifest.vault_id, staging)?
 }
 

@@ -49,6 +49,14 @@ pub fn finish_verified_apply(database: nanosync_sqlite.Database, operations: Vec
     needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
     fails { ApplyError, JournalError, ProjectionError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
         PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    finish_apply_with_additions(database, operations, root, verified, ignore, evict, [])?
+}
+
+priv fn finish_apply_with_additions(database: nanosync_sqlite.Database, operations: Vec<str>, root: str,
+    verified: nanosync_sync.RemoteManifest, ignore: nanosync_sync.IgnoreMatcher, evict: Set<str>, additions: Vec<ApplyAddition>)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ApplyError, JournalError, ProjectionError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
     let accepted = read_head(database, .Accepted)?
     if accepted.revision_id != .Some(verified.manifest.revision_id.clone()) || verified.sequence != .Some(accepted.sequence) {
         fail ApplyError.Conflict
@@ -59,12 +67,12 @@ pub fn finish_verified_apply(database: nanosync_sqlite.Database, operations: Vec
         defer row.finish() ?? ()
         if !row.next()? || row.text(0, 36)? != verified.manifest.vault_id { fail ApplyError.Conflict }
     }
-    let inventory = verified_inventory(root, verified.manifest, read_inventory(database)?, ignore, evict)?
+    let inventory = verified_inventory(root, verified.manifest, read_inventory(database)?, ignore, evict, additions)?
     finish_apply(database, operations, accepted, inventory.entries, inventory.identities, .Some(verified.manifest.clone()))?
 }
 
 priv fn verified_inventory(root: str, manifest: nanosync_sync.Manifest, previous: Inventory,
-    ignore: nanosync_sync.IgnoreMatcher, requested: Set<str>) -> Inventory
+    ignore: nanosync_sync.IgnoreMatcher, requested: Set<str>, additions: Vec<ApplyAddition> = []) -> Inventory
     needs { std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
     fails { ProjectionError, PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
         nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
@@ -73,7 +81,7 @@ priv fn verified_inventory(root: str, manifest: nanosync_sync.Manifest, previous
     for entry in projection.desired {
         if entry.evicted { let _ = evicted.insert(entry.id.clone()) }
     }
-    let snapshot = verify_local_branch(root, manifest, ignore, evicted)?
+    let snapshot = verify_local_branch_with_additions(root, manifest, ignore, evicted, previous, additions)?
     let paths: std.SecureMap<str, u64> = std.SecureMap.new()?
     for index in 0..snapshot.len() { paths.insert(snapshot[index].path.clone(), index) }
     let identities: Vec<FileIdentity> = []

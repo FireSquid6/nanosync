@@ -50,6 +50,8 @@ Creation preserves the baseline encrypted-only receipt paths, delivery phases, a
 (cd blood-client && nix develop path:./desktop --command sh -ec 'blood test; blood check; blood lint')
 # Client parity against a disposable Blood server, including PTYs; pinned baseline Bun is the oracle only.
 bun blood-client/interop/cli-client.ts "$out/nanosync" "$out/nanosync-server-preview"
+# Deterministic real Blood daemon bidirectional apply/write/restart regression:
+bun blood-client/interop/daemon-bidirectional.ts "$out/nanosync" "$out/nanosync-server-preview"
 bun blood-client/interop/cli-matrix.ts "$out/nanosync"
 # Optional native benign-job/launcher fixture and deterministic process-group check:
 (cd blood-client && nix develop path:. --command sh -ec '
@@ -94,6 +96,8 @@ bun blood-client/interop/real-server.ts "$out/nanosync-interop" "$out/nanosync-d
 ```
 
 The preview also supports explicit `--client-dir DIRECTORY --make-systemd` installation without activation or overwriting an existing unit; see [service safeguards and verification limits](daemon/README.md#opt-in-user-systemd-installation). Verified stale-owner recovery remains mutually exclusive with the legacy daemon.
+
+The same-registration `daemon-bidirectional.ts` fixture replays conflict resolution, daemon restart and server outage, then writes a new local file after an incoming file becomes visible but before apply commits. It verifies convergence, binary plaintext/inode preservation, durable local-addition observations, changed-observation refusal and interrupted-finalization recovery without sleeps. See [reverse-sync root cause, journal invariants and evidence](daemon-reverse-sync-evidence.md).
 
 This checks real daemon RPC and scheduler dispatch, not desktop runtime or release cutover. The opt-in daemon also implements legacy-compatible enrollment and guarded binding/registration removal, explicit copy/move repair, and local open-conflict status. See [binding checks](daemon/README.md#binding-mutation-and-local-status) and [enrollment checks](daemon/README.md#enrollment-and-local-removal) for the pinned-Bun live fixtures and remaining synchronous-host limitations. Production CLI routing, daemon/service defaults and release artifacts are unchanged.
 

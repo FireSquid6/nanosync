@@ -5,6 +5,14 @@ pub fn verify_local_branch(root: str, manifest: nanosync_sync.Manifest, ignore: 
     needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
     fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
         nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    verify_local_branch_with_additions(root, manifest, ignore, evicted, Inventory { entries: [], identities: [] }, [])?
+}
+
+priv fn verify_local_branch_with_additions(root: str, manifest: nanosync_sync.Manifest,
+    ignore: nanosync_sync.IgnoreMatcher, evicted: Set<str>, previous: Inventory, additions: Vec<ApplyAddition>) -> Vec<ScannedPath>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
     let paths = nanosync_sync.materialized_paths(manifest)?
     let expected: Vec<u64> = []
     for index in 0..manifest.entries.len() {
@@ -16,7 +24,11 @@ pub fn verify_local_branch(root: str, manifest: nanosync_sync.Manifest, ignore: 
     }
     expected.sort_unstable_by { a, b => path_order(paths[a], paths[b]) }
     let snapshot = scan_tree(root, ignore)?
-    let ordered = snapshot.clone()
+    let allowed = verify_apply_additions(root, manifest, previous, snapshot, additions)?
+    let ordered: Vec<ScannedPath> = []
+    for actual in snapshot {
+        if !allowed.contains(actual.path) { ordered.push(actual.clone()) }
+    }
     ordered.sort_unstable_by { a, b => path_order(a.path, b.path) }
     for index in 0..ordered.len() {
         let actual = ordered[index]
