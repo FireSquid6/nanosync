@@ -113,7 +113,27 @@ bun=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
 
 The fixture uses disposable state only. Readiness lines, process exit and real RPC replies synchronize live exclusion, SIGTERM/SIGINT shutdown, restart, Blood/TypeScript crash handoff in both directions, interrupted publication recovery, private modes, malformed/ambiguous ownership refusal and install/customization/symlink behavior. It never invokes a user manager. The scheduler fixture below separately verifies draining an active local mutation.
 
-Real isolated user-manager enable/start/stop/restart and automatic crash-restart remain **unverified on the current host**: `unshare --user --map-current-user --mount --pid --fork --mount-proc /usr/lib/systemd/systemd --user` fails writing `/proc/self/uid_map` with `Operation not permitted`; independent mount and cgroup namespace creation also return `Operation not permitted`. No test contacted or modified the existing user manager. Offline `systemd-analyze --user verify` checks the generated unit, including spaces/`%`/`$` in the executable and escaped client-path characters. That syntax check and foreground lifecycle fixtures are not substitutes for the missing systemd execution evidence.
+`interop/daemon-service-vm.nix` additionally exercises the **generated installed unit under a real systemd user manager** in a disposable x86-64 NixOS/KVM guest, using the nixpkgs revision in `blood-client/flake.lock`. From the repository root:
+
+```sh
+export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
+mkdir -p .cache/daemon-service-vm/runtime
+(cd blood-client && nix develop path:. --command blood build nanosync_daemon_preview.main -o ../.cache/daemon-service-vm/daemon-preview)
+nix build --impure --file blood-client/interop/daemon-service-vm.nix \
+  --argstr binary "$PWD/.cache/daemon-service-vm/daemon-preview" \
+  --out-link .cache/daemon-service-vm/result
+set -o pipefail
+TMPDIR="$PWD/.cache/daemon-service-vm/runtime" USE_TMPDIR=1 QEMU_OPTS="-monitor none" \
+  .cache/daemon-service-vm/result/bin/run-nanosync-service-test-vm </dev/null \
+  | tee .cache/daemon-service-vm/console.log
+grep -q DAEMON_SERVICE_VM_PASS .cache/daemon-service-vm/console.log
+```
+
+The guest has a tmpfs root, a read-only store image containing its closure, no shared host directories, no network interface, no host certificates and no credentials. It starts its own UID-1000 user manager; the Python fixture refuses execution without a guest marker. Only guest units are installed or activated. No global installation, sudo or host manager access is needed. User/mount namespace creation on the verification host still returns `EPERM`; KVM API/version and VM creation succeeded, and cached QEMU 11.1.1 initialized both KVM and TCG. The full guest test used KVM, Linux 6.18.54 and systemd 261.3 against the preview built at `185243b`.
+
+The fixture creates an empty 0700 client root only after checking install-only behavior. Verified: installation leaves the unit disabled/inactive and does not create client state; explicit enable/start serves a real status RPC; stop exits successfully and removes ownership/socket; start and graceful restart regain readiness; SIGKILL causes exactly one automatic restart with a new owner and a working RPC. A separately awaited foreground SIGKILL leaves the owner record and refused socket intact, then the installed service recovers both. Executable spaces/`%`/`$` and client-path spaces/`%`/`$`/quotes/backslash are exercised during actual execution. Readiness consumes retained/followed journal records and matches the daemon PID to the manager and owner, followed by RPC; foreground readiness and process exit synchronize stale-state assertions. There are no sleeps or elapsed-time assertions. After stop/disable, `DAEMON_SERVICE_VM_PASS` is printed and the disposable guest powers off directly (guest OS shutdown itself is not under test).
+
+This does not verify login persistence, lingering, production packaging, other systemd versions or other platforms. Active-local-mutation draining is covered separately by the scheduler fixture below. Offline `systemd-analyze --user verify` remains a syntax-only check, not the basis for the VM lifecycle evidence.
 
 ## Binding mutation and local status
 
