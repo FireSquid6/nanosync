@@ -329,6 +329,20 @@ priv fn shell(_s: State, mut sh: ui.app.Shell<u8, Msg>) {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost, nanosync_cli.Rpc, nanosync_http.Native, std.os.Libc } {
         let cfg = config(std.sys.Env.var("NANOSYNC_CLI_PATH"), std.sys.Env.var("NANOSYNC_CLIENT_DIRECTORY"))
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let directory = cfg.directory ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".nanosync")
+        let owner = instance_lock(runtime, directory, instance_display(runtime)) catch {
+            InstanceError.Busy => {
+                // shortcut: pinned pkg/ui has no activation API; refuse duplicates until it does.
+                std.sys.Stdio.eprintln("Desktop already open for this client directory and display. Native window activation is unavailable; use the existing window.")
+                return 3
+            }
+            _ => {
+                std.sys.Stdio.eprintln("Cannot safely acquire desktop ownership. Check the private XDG_RUNTIME_DIR and client directory.")
+                return 2
+            }
+        }
+        defer std.os.close_quiet(move owner)
         let s = State { cfg }
         if s.cfg.error.is_empty() {
             s.request = .Some(.Refresh)

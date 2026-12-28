@@ -1,0 +1,96 @@
+namespace nanosync_desktop
+
+priv fn instance_refused(runtime: str, directory: str, display: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let fd = instance_lock(runtime, directory, display) catch {
+        InstanceError.Unsafe | InstanceError.Busy => return true,
+        std.os.Errno { .. } => return true,
+        std.sys.IoError { .. } => return true,
+    }
+    std.os.close_quiet(move fd)
+    false
+}
+
+test "desktop ownership scopes client and display and releases without removing its inode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-desktop-owner")?
+        defer scratch.close() ?? ()
+        let root = scratch.path()
+        let client = std.path.join(root, "client")
+        let stamp = {
+            let first = instance_lock(root, client, "wayland:/runtime/display")?
+            defer std.os.close_quiet(move first)
+            let busy = { let fd = instance_lock(root, "$client/./", "wayland:/runtime/display")?; std.os.close_quiet(move fd); false } catch {
+                InstanceError.Busy => true,
+                _ => ?,
+            }
+            assert busy
+            let other_client = instance_lock(root, std.path.join(root, "other-client"), "wayland:/runtime/display")?
+            std.os.close_quiet(move other_client)
+            let other_display = instance_lock(root, client, "wayland:/runtime/other")?
+            std.os.close_quiet(move other_display)
+            let stamp = first.fstat()?
+            assert (std.sys.stat_mode(stamp) & 0o177777) == 0o100600
+            stamp
+        }
+        {
+            let reopened = instance_lock(root, client, "wayland:/runtime/display")?
+            defer std.os.close_quiet(move reopened)
+            assert std.sys.stat_ino(stamp) == std.sys.stat_ino(reopened.fstat()?)
+        }
+        std.sys.Fs.make_dir_all(client)?
+        let alias = std.path.join(root, "alias")
+        std.os.symlink(client, alias)?
+        let owner = instance_lock(root, client, "display")?
+        defer std.os.close_quiet(move owner)
+        let refused = { let fd = instance_lock(root, alias, "display")?; std.os.close_quiet(move fd); false } catch {
+            InstanceError.Busy => true,
+            _ => ?,
+        }
+        assert refused
+        assert instance_name("/a", "bc") != instance_name("/ab", "c")
+    }
+}
+
+test "desktop ownership refuses unsafe runtime directories and sentinel nodes without altering them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-desktop-unsafe")?
+        defer scratch.close() ?? ()
+        let root = scratch.path()
+        let client = std.path.join(root, "client")
+        let unsafe_dir = std.path.join(root, "public")
+        std.os.mkdir(unsafe_dir, 0o700)?
+        let public_dir = std.os.open(unsafe_dir, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move public_dir)
+        std.os.fchmod(public_dir.borrow().raw_fd(), 0o755)?
+        assert instance_refused(unsafe_dir, client, "display")
+        let alias = std.path.join(root, "alias")
+        std.os.symlink(root, alias)?
+        assert instance_refused(alias, client, "display")
+        for bad in ["", "relative", "/bad\0runtime"] {
+            assert instance_refused(bad, client, "display")
+        }
+        assert instance_refused(root, "relative", "display")
+        assert instance_refused(root, client, "")
+        let target = std.path.join(root, "target")
+        std.sys.write_text(target, "preserved")?
+        let sentinel = std.path.join(root, instance_name(client, "display"))
+        std.os.symlink(target, sentinel)?
+        assert instance_refused(root, client, "display")
+        assert std.sys.Fs.read_text(target)? == "preserved"
+        std.os.unlink(sentinel)?
+        std.os.link(target, sentinel)?
+        assert instance_refused(root, client, "display")
+        std.os.unlink(sentinel)?
+        std.os.mkdir(sentinel, 0o700)?
+        assert instance_refused(root, client, "display")
+        std.os.rmdir(sentinel)?
+        let file = std.os.open(sentinel, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+        defer std.os.close_quiet(move file)
+        std.os.fchmod(file.borrow().raw_fd(), 0o644)?
+        assert instance_refused(root, client, "display")
+        std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+        std.sys.Fs.write_all(file, "not a sentinel")?
+        assert instance_refused(root, client, "display")
+        assert std.sys.Fs.read_text(sentinel)? == "not a sentinel"
+    }
+}

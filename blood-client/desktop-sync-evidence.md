@@ -1,5 +1,10 @@
 # Native Blood desktop sync evidence — base `58fbb31`
 
+**Continuation on `16a5bef`:** see [the follow-up below](#follow-up-on-16a5bef).
+Duplicate windows are now refused (not activated), and automatic post-close sync
+passed in both directions on the final native stack. Activation and live Queue
+Sync remain explicit gaps. The original walkthrough below remains historical.
+
 **Partial parity, not desktop cutover certification.** Implements desktop-sync
 only: grouped dashboard/status, conflict presentation, explicit sync/pause/resume,
 Open Folder and status/lifecycle recovery. Two remaining live gaps are recorded
@@ -157,3 +162,165 @@ gone (`cleanup.json`). The blocked disposable driver and private accessibility
 services were removed with ADM. All Herdr terminals launched for gates/fixtures
 were collected and removed. No unrelated workspace, display, service or agent was
 stopped. Evidence/gaps were reported to `t1s3` with `hc send`.
+
+## Follow-up on `16a5bef`
+
+Still **partial parity**, not desktop-sync cutover certification. The independent
+reverse-transfer fix is already in `16a5bef`; this continuation changes no daemon,
+server, replica, CLI, production defaults, schemas, goal files or dependencies.
+No staging, commits, pushes, delegation, user units or human display were used.
+
+### Minimal duplicate-window guard; activation is not claimed
+
+- `desktop/instance.blood` and the entry boundary in `desktop/main.blood` use the
+  maintained native `std.os` directory/descriptor/flock APIs. No new C shim,
+  compositor command, PID signaling protocol or activation socket is introduced.
+- Identity is a BLAKE3 digest of an unambiguous JSON pair: canonical existing
+  client directory (normalized absolute path if absent) and display. Wayland
+  display names become normalized absolute socket paths under `XDG_RUNTIME_DIR`;
+  X11 uses the display string. Directory aliases of an existing root coalesce.
+- Require a canonical, real, same-UID 0700 runtime directory. Open the sentinel
+  relative to its directory descriptor, nonblocking and no-follow; require an
+  empty same-UID 0600 regular file with one link. Recheck file/directory inode
+  identities after the nonblocking exclusive lock. Never remove/replace it.
+  The lock covers runner/worker shutdown and is released by descriptor/process
+  lifetime, not a PID record or a stale-file deletion heuristic.
+- Contention exits **3** before opening a window and explicitly says activation
+  is unavailable. Unsafe ownership state exits **2**, not an unlocked fallback.
+  Different client directories/displays remain independent. An unsafe/missing
+  `XDG_RUNTIME_DIR` therefore cannot open this desktop.
+- Two deterministic Blood tests cover contention, scope separation, normalized
+  paths, existing-directory aliases, release/reopen on the same inode, private
+  modes, unsafe runtime paths, symlinks, hardlinks, directories and nonempty files.
+
+`blood pkg info ui` / `ui.app` identify the upstream GitHub Blood v0.0.23
+`f3fc22cb0bea` packages (ui digest `2d8c5fc9…`, app digest `477c6b5b…`). Inspected
+public `Runner`/`Window` APIs and native `linux/{shell,wayland}_linux.c` provide no
+supported existing-window activation/token/surface API. `set_visible` only changes
+mapping, not activation. Private UI internals/cache sources were not patched, and
+hide/show/recreate tricks were not used. `native-api.txt` records the inspected
+public signatures.
+
+**Live activation gap:** after opening a disposable Zenity foreground window,
+launching the copied-prefix native companion again left that foreground window
+focused. The existing nanosync window remained the sole nanosync window. Retained
+`03-activation-gap.png` and `windows-activation-gap.json` show this; it is not
+counted as baseline activation. The detached CLI still returns `launched:true`
+when spawning a companion that subsequently refuses contention; that envelope is
+not an activation acknowledgment and was not changed in this desktop-only scope.
+
+### Final SDK gates and affected fixtures
+
+All Blood commands ran from `blood-client` in `nix develop path:./desktop` with
+`PATH=$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH`:
+
+```sh
+blood test --all-reaching
+blood check
+blood lint
+blood build nanosync_cli.main -o desktop/.blood/nanosync-followup
+blood build nanosync_daemon_preview.main -o desktop/.blood/nanosync-daemon-followup
+blood build nanosync_server_preview.main -o desktop/.blood/nanosync-server-followup
+blood build nanosync_desktop.main -o desktop/.blood/nanosync-desktop-followup
+blood build nanosync_interop.main -o desktop/.blood/nanosync-interop-followup
+```
+
+**258 passed**, zero failed/skipped/refused (148 executed, 110 cached); clean check,
+**0 lint findings**, all five builds succeeded. Final gate log:
+`/tmp/ns-desktop-followup-final-gates.log`, copied as `gates.log` in the artifact
+directory. The final rerun followed test-only hardening to use exclusively owned
+scratch paths and explicit permissions, independent of host paths/umask. All four
+runtime binaries were byte-identical to those exercised live (`live-binaries.sha256`).
+Earlier iteration runs exposed test type/linear-lifetime errors and a catch-all
+lint; those were corrected before the full passing gates.
+
+From the repository root, the pinned `nix develop .` Bun **1.4.2** environment ran:
+
+- The five desktop dashboard/single-instance/readiness and CLI launcher/scheduler
+  test files: **25 passed**. The legacy activation test is an oracle, not proof of
+  native activation.
+- `interop/daemon-bindings.ts` with final daemon/CLI binaries: passed.
+- `interop/cli-client.ts` with final CLI/server: passed, including hidden PTY
+  prompts, enrollment/recovery, two replicas and preservation/service guards.
+- `interop/cli-matrix.ts`: **2,551 exact cases** passed with legacy/helper
+  executables absent.
+- `interop/daemon-bidirectional.ts`: both ordinary and interrupted forward/reverse
+  scenarios passed, including injected additions, preserved source inode,
+  convergence, clear journals and stable idle checks.
+
+Log: `/tmp/ns-desktop-followup-fixtures-final.log` (retained as `fixtures.log`).
+The first fixture attempt accidentally selected profile Bun 1.3.3 and failed its
+readiness test; it was stopped, not counted, and the complete suite above reran
+successfully in the pinned project shell. No baseline code/test was altered.
+
+`git diff --check` passed. Blood files are unsupported by codehygiene; the three
+local Python evidence drivers passed syntax checks and codehygiene 0.5.0 with no
+squiggles (NumPy supplied transiently through the same pinned upstream Nix input).
+It advertised 0.8.0; nothing was globally installed or updated.
+
+### New owned ADM walkthrough
+
+Only **`n-nanosync-desktop-followup`**, directory
+`/tmp/awi-1000/n-nanosync-desktop-followup`, was created/used and resized to
+1280×900. All native launches, owner/CLI calls and real disposable Blood services
+ran through `adm exec`, in its private HOME/XDG/Wayland/D-Bus environment. The
+server selected an ephemeral loopback port. Real CLI initialization, vault
+creation, device enrollment/approval and two-root binding/sync populated the
+state. The actual daemon control socket was verified **0600**, unchanged.
+
+Ignored local artifacts: **`desktop/.blood/evidence/desktop-sync-followup/`**.
+All **seven** retained screenshots were opened with the image-capable read tool.
+Readiness used native listening/READY/IDLE lines, real windows, process exits and
+inotify/content barriers. No sleeps or timing/performance assertions were used.
+
+| Check | Observed final-stack result / retained evidence |
+| --- | --- |
+| Baseline | Real server and two paused roots, UTC success values, no errors/conflicts; `01-baseline.png`. |
+| Duplicate refusal | Two concurrently started companions both exited 3 without READY; original GUI PID/window stayed the only nanosync window. Copied-prefix CLI launch from outside the checkout also refused the duplicate. Sentinel was 0600, one link. `duplicates.json`, `windows-after-duplicates.json`, `02-no-duplicate.png`. |
+| Activation limitation | Foreground Zenity kept focus after copied-prefix CLI second launch; no new nanosync window. `03-activation-gap.png`, `windows-activation-gap.json`. |
+| Resume / external state | Confirmed GUI Resume changed the first actual point to enabled while the second stayed paused. Real CLI then enabled both; GUI Refresh showed both Watching with no failures. `04-resume-consent.png`, `05-both-watching.png`. |
+| Normal close / both directions | Normal window-close exited final GUI 0; windows were empty. With **no GUI and no explicit sync/retry**, wrote `normal-close-first-to-second.txt` on first, awaited identical bytes on second, then wrote `normal-close-second-to-first.txt` on second and awaited identical bytes on first. Both sources remained byte-identical; real status ended enabled/idle/error-null for both. `normal-close-result.json`, `windows-after-normal-close.json`, `06-normal-closed.png`. |
+| Reopen / Quit | Same final desktop reopened successfully on the same client/display, rereading both healthy Watching points. Clicked Quit; native process exited 0, windows became empty and real CLI still reached both enabled/healthy points. `07-reopened.png`, `reopened.exit`, `windows-after-quit.json`, `after-quit-status.out`. |
+
+The normal-close control call exceeded the **outer shell tool's 60-second
+operational timeout**, not a test assertion. The independent inotify driver
+continued, saved the successful two-direction assertion/status record, then hit
+BrokenPipe while replying to the disconnected controller and exited. The result
+was inspected on disk, not inferred from a launch or timeout. No files, state or
+services were reset and no manual sync was issued to force convergence. A fresh
+ADM launch of the same final desktop then performed the documented reopen/Quit.
+`apps.log` retains the controller failure; bounded convergence latency is not
+claimed. This run supersedes only the prior post-close reverse-transfer gap,
+not the original walkthrough's other untested platforms/workflows.
+
+### Live Queue Sync remains unverified for an architectural reason
+
+The final native foreground host has one synchronous worker:
+`daemon/foreground.blood:foreground` drains `drive_foreground_actions` before
+accepting a control peer, and `serve_foreground_peer` invokes
+`run_foreground_sync` synchronously. That function drains actions before replying.
+A `status` request sent during a real pass therefore waits behind it; it cannot
+supply this GUI a live `running:true` snapshot. A slower/gated server would block
+status too, not expose a genuine Queue Sync control. No fake status, artificial
+production UI mode, new daemon hooks, private-IPC relaxation or scheduler changes
+were added to manufacture that screenshot. Existing deterministic native desktop
+and scheduler tests plus baseline scheduler fixtures pass; **live GUI Queue Sync
+is not certified**, and concurrent daemon dispatch is outside this change.
+
+### Sanitization and cleanup
+
+Only disposable identifiers/paths and fixture filenames appear in inspected
+screenshots. Retained runtime text artifacts were checked against the actual owner
+password, recovery key, registration token and cached master key: **zero matches**
+after sanitization (`redaction.json`). No secret files, private client/server
+state, SQLite journals or browser profiles were retained.
+
+After Quit, only the two known owned services received SIGTERM through their
+exact Linux pidfds; both terminated and the private daemon socket disappeared
+(`shutdown.json`). Because their original probe parent had exited after the
+controller disconnect, service exit codes were unavailable and are **not**
+claimed to be 0. The daemon remained reachable before that explicit shutdown.
+Only this owned ADM workspace was destroyed; `cleanup.json` records workspace
+removal and checks that every recorded owned PID is gone. All Herdr terminals
+started for gates/fixtures/hygiene were collected and removed. Evidence and
+remaining gaps were reported to `t1s3` with `hc send`.

@@ -130,8 +130,14 @@ from daemon downtime without resetting state.
   an in-flight worker finish its bounded CLI operation; it never stops a separate
   daemon. Reopening rereads the actual daemon, not a persisted GUI snapshot.
   The existing CLI companion resolver forwards the explicit client directory.
-  Baseline same-directory/display second-launch activation is **not implemented**
-  by this native client; do not treat multiple launches as singleton activation.
+  A private native file lock now refuses another window for the same canonical
+  client directory and display (companion exit 3 with an explicit diagnostic).
+  It requires a canonical, owned 0700 `XDG_RUNTIME_DIR`; unsafe ownership state
+  fails closed with exit 2. The owned 0600 sentinel stays in that runtime directory;
+  it is never unlinked/replaced, and the kernel releases its lock on process exit.
+  Different directories/displays are independent. No activation IPC is added.
+  **Existing-window activation is still unavailable** in the pinned native UI.
+  The detached CLI's `launched:true` means spawned, not activated.
 
 ## Secrets and integration boundary
 
@@ -160,19 +166,22 @@ are introduced. GUI stdout emits only `NANOSYNC_DESKTOP_READY` and
 
 See [desktop setup evidence](../desktop-setup-evidence.md) for commands, inspected
 screenshots, real-service behavior and cleanup. See [desktop sync evidence](../desktop-sync-evidence.md)
-for the current dashboard/control/lifecycle run, including its failed reverse-sync
-checkpoint. The unit tests cover consent,
+for the dashboard/control/lifecycle run and its follow-up on `16a5bef`: duplicate
+refusal, remaining activation/Queue Sync gaps, and successful automatic post-close
+transfer in both directions against the final native stack. The unit tests cover consent,
 cancellation, one-shot submission, pending/fresh identity selection, force/nonempty
 opt-ins, stale state, secret-safe errors and administration-link eligibility.
 
 Linux x86-64/ADM software Vulkan is the tested target. No successful live systemd
 activation/login persistence, browser rendering, physical GPU, screen-reader,
 macOS/Windows/mobile or installed-release certification is claimed. Tray,
-notifications and single-instance activation remain unimplemented. The live
-walkthrough verified post-close first-to-second automatic transfer but the reverse
-edit failed at the daemon/CLI too; full bidirectional lifecycle parity is not
-certified. Queue-during-active behavior has deterministic unit/scheduler coverage,
-not a synchronized live GUI proof. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
+notifications and existing-window activation remain unimplemented; duplicate
+windows are refused, not activated. The follow-up verified automatic post-close
+transfer in both directions with the independent `16a5bef` daemon fix, but does
+not certify full desktop parity. Queue-during-active has deterministic unit/scheduler
+coverage, not live GUI proof: the native foreground daemon serves status/control
+requests only between synchronous passes, so its active state cannot be observed
+by this GUI. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
 window while a dialog is open can leave the process waiting for that dialog.
 The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
 setup runtime or evidence for real-daemon interoperability.

@@ -1,0 +1,49 @@
+namespace nanosync_desktop
+
+@derive(Copy)
+priv enum InstanceError { Unsafe, Busy }
+
+priv fn instance_name(directory: str, display: str) -> str {
+    let parts: Vec<str> = [directory.clone(), display.clone()]
+    let identity = std.json.encode(parts)
+    "nanosync-desktop-${std.enc.hex_str(std.hash.blake3(identity))}.lock"
+}
+
+// Never unlink the sentinel: a replacement inode could admit a second owner.
+priv fn instance_lock(runtime: str, directory: str, display: str) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Fs } fails { InstanceError, std.os.Errno, std.sys.IoError } {
+    if !absolute(runtime) || !absolute(directory) || display.is_empty() { fail .Unsafe }
+    let dir = std.os.DirFd.open_dir_nofollow(runtime)?
+    defer dir.close() ?? ()
+    let stamp = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(stamp) & 0o177777) != 0o040700 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) || std.sys.Fs.resolve(runtime)? != runtime {
+        fail .Unsafe
+    }
+    let canonical = if std.sys.Fs.exists(directory)? { std.sys.Fs.resolve(directory)? } else { std.path.normalize(directory) }
+    let name = instance_name(canonical, display)
+    let flags = std.sys.open_flags(.ReadWriteCreateNoFollow) | std.os.O_NONBLOCK
+    let fd = dir.open_at_bytes(name, flags, 0o600)?
+    errdefer std.os.close_quiet(move fd)
+    let file = fd.fstat()?
+    if (std.sys.stat_mode(file) & 0o177777) != 0o100600 || std.sys.stat_nlink(file) != 1 ||
+        std.sys.stat_size(file) != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(file)) { fail .Unsafe }
+    std.os.flock(fd, .ExclusiveNonBlocking) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => fail .Busy,
+        _ => ?,
+    }
+    let current = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+    let root = std.os.lstat(runtime)?
+    if std.sys.stat_dev(file) != std.sys.stat_dev(current) || std.sys.stat_ino(file) != std.sys.stat_ino(current) ||
+        std.sys.stat_dev(stamp) != std.sys.stat_dev(root) || std.sys.stat_ino(stamp) != std.sys.stat_ino(root) { fail .Unsafe }
+    fd
+}
+
+priv fn instance_display(runtime: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty() {
+        let path = if display.starts_with("/") { display.clone() } else { std.path.join(runtime, display) }
+        return "wayland:${std.path.normalize(path)}"
+    }
+    if std.sys.Env.var("DISPLAY") is .Some(display) && !display.is_empty() { return "x11:$display" }
+    ""
+}
