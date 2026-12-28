@@ -1,0 +1,9 @@
+namespace nanosync_mobile
+
+/// Validate a bounded capability body and return its maximum object size, or zero on rejection.
+@export("nanosync_decode_capabilities")
+pub fn decode_capability_body(bytes: [u8]) -> u64 {
+    if bytes.is_empty() || bytes.len() > 16384 { return 0 }
+    let caps = nanosync_protocol.decode_capabilities(bytes) ?? return 0
+    caps.object_bytes
+}

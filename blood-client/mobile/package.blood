@@ -8,6 +8,6 @@ Package {
             rev: "3a38d458aedd8ffe67a973c8a4335eb111914897"
             path: "framework"
         }
-    }]
-    ffi: Ffi { symbols: ["mobile_step", "mobile_dispatch"] }
+    }, Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }]
+    ffi: Ffi { symbols: ["mobile_step", "mobile_dispatch", "nanosync_decode_capabilities"] }
 }

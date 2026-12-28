@@ -46,6 +46,8 @@ to launch the actual bridge from an Apple Silicon Mac; see
 [iOS simulator evidence](ios-evidence.md) and [Android emulator evidence](android-evidence.md).
 Running upstream `scripts/android run sync` or `scripts/ios run sync` is not a
 Nanosync preview check. Mobile sync and physical-device verification remain open.
+A [separate iOS simulator probe](ios-discovery-evidence.md) exercises capability
+discovery against a synthetic loopback fixture; neither preview app uses it.
 
 ## Deterministic host checks
 

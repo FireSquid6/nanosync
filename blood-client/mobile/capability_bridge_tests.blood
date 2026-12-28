@@ -1,0 +1,30 @@
+namespace nanosync_mobile
+
+priv const CAPABILITY_BODY: str = """
+{"protocolVersions":[1],"revisionFormatVersions":[1],"objectFormatVersions":[1],
+ "objectTypes":["chunk","manifest"],"webAdministration":{"enabled":false},
+ "limits":{"maximumObjectCiphertextBytes":4194412,"maximumReferencesPerRevision":20000,
+ "maximumParents":2,"maximumPresenceQuery":1000,"maximumPageSize":1000,
+ "maximumJsonMetadataBytes":8388608,"maximumIdempotencyKeyLength":32,"chunkSizeBytes":4194304}}
+"""
+
+test "capability bridge returns the decoded peer limit" {
+    assert(decode_capability_body(CAPABILITY_BODY) == 4194412)
+    let larger = CAPABILITY_BODY.replace("4194412", "8388608")
+    assert(decode_capability_body(larger) == 8388608)
+}
+
+test "capability bridge rejects malformed and unsupported bodies" {
+    assert(decode_capability_body("") == 0)
+    assert(decode_capability_body("{broken") == 0)
+    let unsupported = CAPABILITY_BODY.replace("[1]", "[2]")
+    assert(decode_capability_body(unsupported) == 0)
+}
+
+test "capability bridge caps otherwise valid bodies at 16 KiB" {
+    let bytes = std.bytes.of_str(CAPABILITY_BODY)
+    for _ in bytes.len()..16384 { bytes.push(32) }
+    assert(decode_capability_body(bytes) == 4194412)
+    bytes.push(32)
+    assert(decode_capability_body(bytes) == 0)
+}
