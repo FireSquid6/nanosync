@@ -28,8 +28,27 @@ test "invalid job configuration cannot be approved" {
         "jobs: {dev: [{name: x, command: [echo], timeoutMs: '1000'}]}",
         "jobs: {dev: [{name: x, command: [echo], timeoutMs: 1.5}]}",
         "jobs: {dev: [{name: x, command: [echo], timeoutMs: true}]}",
-        "jobs: {dev: [{name: x, command: [echo], command: [other]}]}",
     ] { assert((try parse_jobs(invalid)).is_err()) }
+}
+
+test "job YAML duplicate fields and groups use the final value without executing shadowed values" {
+    let source = "jobs: null\njobs:\n  dev: invalid-shadowed-list\n  other: []\n  dev:\n    - name: ignored\n      name: kept\n      command: invalid-shadowed-argv\n      command: [echo, literal]\n      timeoutMs: 0\n      timeoutMs: 12\n      file: invalid-shadowed-file\n      file: {pattern: '[', pattern: literal, events: [read], events: [create]}\n      cron: invalid-shadowed-cron\n      cron: '@daily'\n"
+    let groups = parse_jobs(source)?
+    assert(groups.keys_view() == ["dev", "other"])
+    let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept")
+    assert(jobs[0].argv == ["echo", "literal"] && jobs[0].timeout_ms == .Some(12))
+    assert(jobs[0].events == ["create"])
+    let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+    assert(regex.is_match(pattern, "literal"))
+    let repeated = "jobs: {"
+    for index in 0..101 {
+        if index != 0 { repeated.push(",") }
+        repeated.push("dev: []")
+    }
+    repeated.push("}")
+    assert(parse_jobs(repeated)?.len() == 1)
+    assert((try parse_jobs("jobs: {dev: [{name: x, command: [echo], command: []}]}")).is_err())
 }
 
 test "job identifiers and timeout boundaries are explicit" {

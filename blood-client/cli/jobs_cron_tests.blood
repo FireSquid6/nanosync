@@ -1,0 +1,90 @@
+namespace nanosync_cli
+
+priv layer JobClock(transition: i64, before: i64, after: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(at: std.time.Timestamp) -> i64 { if at.ns < transition { before } else { after } }
+}
+
+priv layer JobClockUnavailable: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "test timezone" }
+    }
+}
+
+priv fn cron_ns(text: str) -> i64 fails { std.Malformed } { std.time.parse_rfc3339(text)?.ns }
+
+test "job cron normalizes narrow Croner syntax and refuses unsupported precision" {
+    provide { std.sys.Clock.Fixed } {
+        for text in ["0 9 * * *", "0 0 9 ? * ?", "0 0 9 ? * ? *"] {
+            let cron = parse_job_cron(text)?
+            assert(cron.fixed_time)
+            assert(next_job_cron(cron, 0)? == .Some(32_400_000_000_000))
+        }
+        for text in ["*/5 * * * *", "30 1,2 * * *", "30 0-23/2 * * *"] {
+            assert(!parse_job_cron(text)?.fixed_time)
+        }
+        for text in ["30-30 2,2 * * *", "@DAILY"] { assert(parse_job_cron(text)?.fixed_time) }
+        for text in ["*/5 * * * * *", "0 0 9 * * * 2026", "0 9 L * *", "0 9 * * MON#2", "0 9 1 * +MON", "5/10 * * * *", "*/61 * * * *"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+}
+
+test "job cron spring gap shifts fixed time and skips interval time" {
+    let transition = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(transition, -18000, -14400) } {
+        let fixed = parse_job_cron("30 2 * * *")?
+        let interval = parse_job_cron("30 2,14 * * *")?
+        assert(next_job_cron(fixed, cron_ns("2026-03-08T06:59:59Z")?)? == .Some(transition))
+        assert(job_cron_due(fixed, transition + 999_000_000)?)
+        assert(!job_cron_due(fixed, transition + 60_000_000_000)?)
+        assert(!job_cron_due(interval, transition)?)
+        assert(next_job_cron(interval, cron_ns("2026-03-08T06:59:59Z")?)? == .Some(cron_ns("2026-03-08T18:30:00Z")?))
+    }
+}
+
+test "job cron fall fold runs fixed time once and intervals twice" {
+    let transition = cron_ns("2026-11-01T06:00:00Z")?
+    provide { JobClock(transition, -14400, -18000) } {
+        let fixed = parse_job_cron("30 1 * * *")?
+        let interval = parse_job_cron("30 1,2 * * *")?
+        let first = cron_ns("2026-11-01T05:30:00Z")?
+        let second = cron_ns("2026-11-01T06:30:00Z")?
+        assert(job_cron_due(fixed, first)?)
+        assert(!job_cron_due(fixed, second)?)
+        assert(job_cron_due(interval, first)? && job_cron_due(interval, second)?)
+        assert(next_job_cron(interval, first)? == .Some(second))
+    }
+}
+
+test "job cron failures never substitute UTC or replay missed minutes" {
+    provide { JobClockUnavailable } {
+        assert((try job_cron_due(parse_job_cron("0 9 * * *")?, 0)).is_err())
+    }
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("0 9 * * *")?
+        assert(!job_cron_due(cron, cron_ns("2026-01-01T09:01:00Z")?)?)
+        assert((try job_cron_due(cron, -1)).is_err())
+    }
+}
+
+test "job cron refuses shifted gaps crossing calendar days" {
+    let transition = cron_ns("2011-12-30T10:00:00Z")?
+    provide { JobClock(transition, -36000, 50400) } {
+        assert((try next_job_cron(parse_job_cron("30 12 30 DEC *")?, transition - 1)).is_err())
+    }
+}
+
+test "job cron day steps use Croner OR rather than POSIX star-prefix logic" {
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("0 0 */2 * MON")?
+        assert(job_cron_due(cron, cron_ns("2026-02-02T00:00:00Z")?)?)
+        assert(job_cron_due(cron, cron_ns("2026-02-03T00:00:00Z")?)?)
+        assert(!job_cron_due(cron, cron_ns("2026-02-04T00:00:00Z")?)?)
+    }
+}

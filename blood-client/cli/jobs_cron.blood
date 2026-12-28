@@ -1,0 +1,94 @@
+namespace nanosync_cli
+
+@derive(Copy)
+pub struct JobCron {
+    pub schedule: schedule.CronSchedule
+    pub fixed_time: bool
+}
+
+priv fn cron_single_value(field: str) -> bool {
+    let value: Option<u64> = .None
+    for part in field.split(",") {
+        let range = part.split("-")
+        if range.is_empty() || range.len() > 2 { return false }
+        let first = std.num.parse_u64(range[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if range.len() == 2 {
+            let last = std.num.parse_u64(range[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+            if first != last { return false }
+        }
+        if value is .Some(previous) { if previous != first { return false } }
+        value = .Some(first)
+    }
+    value.is_some()
+}
+
+pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
+    let text = source.trim()
+    if text.len() > 256 { fail invalid_jobs("Cron expression exceeds 256 bytes") }
+    let expression = match std.text.ascii_lower_str(text) {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ => text.clone(),
+    }
+    let fields: Vec<str> = []
+    for field in std.text.split_whitespace(expression) { fields.push(field.replace("?", "*")) }
+    if fields.len() == 7 {
+        if fields[6] != "*" { fail invalid_jobs("Cron year restrictions are not supported") }
+        let _ = fields.pop() ?? ""
+    }
+    if fields.len() == 6 {
+        if fields[0] != "0" { fail invalid_jobs("Only zero seconds are supported in job cron") }
+        let _ = fields.remove(0) ?? ""
+    }
+    if fields.len() != 5 { fail invalid_jobs("Expected five-field cron or zero-second cron with unrestricted year") }
+    let limits: Vec<u64> = [60, 24, 31, 12, 7]
+    for index in 0..5 {
+        for part in fields[index].split(",") {
+            let step = part.split("/")
+            if step.len() > 1 {
+                if step.len() != 2 || (step[0] != "*" && !step[0].contains("-")) { fail invalid_jobs("Cron steps require a wildcard or range prefix") }
+                let amount = std.num.parse_u64(step[1]) catch { _ => fail invalid_jobs("Invalid cron step") }
+                if amount == 0 || amount > limits[index] { fail invalid_jobs("Invalid cron step") }
+            }
+        }
+    }
+    let fixed_time = cron_single_value(fields[0]) && cron_single_value(fields[1])
+    // Croner treats only a whole-field wildcard as DOM_STAR/DOW_STAR, unlike POSIX.
+    if fields[2] != "*" { fields[2] = fields[2].replace("*", "1-31") }
+    if fields[4] != "*" { fields[4] = fields[4].replace("*", "0-6") }
+    let schedule = schedule.CronSchedule.parse(std.text.join(fields, " ")) catch { _ => fail invalid_jobs("Invalid or unsupported Croner expression") }
+    JobCron { schedule, fixed_time }
+}
+
+pub fn next_job_cron(cron: JobCron, after_ns: i64) -> Option<i64>
+    needs { std.sys.Clock } fails { Failure } {
+    let failed = false
+    let next = cron.schedule.next_after_with_offset(after_ns, { ns =>
+        let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) catch {
+            std.sys.IoError { .. } => { failed = true; 0 },
+        }
+        if offset < -64800 || offset > 64800 { failed = true; return 0 }
+        offset.to_i32()
+    }, if cron.fixed_time { .ShiftForward } else { .Skip }, if cron.fixed_time { .First } else { .Both })
+    if failed { fail invalid_jobs("Could not resolve local cron timezone") }
+    if cron.fixed_time && next is .Some(at) {
+        let local = std.time.local(std.time.Timestamp { ns: at }) catch { _ => fail invalid_jobs("Could not resolve local cron timezone") }
+        if !cron.schedule.matches(local) {
+            let before = std.sys.Clock.zone_offset(std.time.Timestamp { ns: at - 1 }) catch { _ => fail invalid_jobs("Could not resolve local cron timezone") }
+            let skipped = std.time.at_offset(std.time.Timestamp { ns: at }, before)
+            if skipped.date != local.date { fail invalid_jobs("Cron gaps spanning calendar days are not supported") }
+        }
+    }
+    next
+}
+
+pub fn job_cron_due(cron: JobCron, wall_ns: i64) -> bool needs { std.sys.Clock } fails { Failure } {
+    if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
+    let minute = (wall_ns / 60_000_000_000) * 60_000_000_000
+    let next = next_job_cron(cron, minute - 1)?
+    let .Some(at) = next else { fail invalid_jobs("Local cron search exhausted its bounds") }
+    at == minute
+}

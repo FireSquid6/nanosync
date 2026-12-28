@@ -5,7 +5,7 @@ pub struct Job {
     pub argv: Vec<str>
     pub pattern: Option<regex.Matcher> = .None
     pub events: Vec<str> = []
-    pub cron: Option<schedule.CronSchedule> = .None
+    pub cron: Option<JobCron> = .None
     pub timeout_ms: Option<u64> = .None
 }
 
@@ -76,21 +76,21 @@ priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId) -> Job fails { Failur
         let file = yaml_node(doc, node, "file")?
         yaml_fields(doc, file, ["pattern", "events"])?
         let pattern = yaml_string(doc, yaml_node(doc, file, "pattern")?)?
-        result.pattern = .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch { _ => fail invalid_jobs("Invalid or unsupported file trigger regular expression") })
+        result.pattern = .Some(compile_job_pattern(pattern)?)
         result.events = yaml_strings(doc, yaml_node(doc, file, "events")?)?
         if result.events.is_empty() { fail invalid_jobs("Invalid file trigger events") }
         for event in result.events { if !among(event, ["create", "update", "delete"]) { fail invalid_jobs("Invalid file trigger events") } }
     }
     if doc.get(node, "cron").is_some() {
         let cron = yaml_string(doc, yaml_node(doc, node, "cron")?)?
-        result.cron = .Some(schedule.CronSchedule.parse(cron) catch { _ => fail invalid_jobs("Invalid or unsupported cron expression") })
+        result.cron = .Some(parse_job_cron(cron)?)
     }
     result
 }
 
 pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> fails { Failure } {
     let options = yaml.Options.default()
-    options.allow_duplicate_keys = false
+    options.allow_duplicate_keys = true
     options.validate_aliases = true
     options.max_input_bytes = 65_536
     options.max_nodes = 65_536
@@ -100,13 +100,21 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> fails { Failure } {
     let .Some(root) = doc.root_id() else { fail invalid_jobs("Expected jobs: mapping of group names to job arrays") }
     yaml_fields(doc, root, ["jobs"])?
     let groups = yaml_node(doc, root, "jobs")?
-    if doc.kind(groups) != .Map || doc.pair_count(groups) > 100 { fail invalid_jobs("Expected jobs mapping with at most 100 job groups") }
-    let result: Map<str, Vec<Job>> = Map.new()
+    if doc.kind(groups) != .Map { fail invalid_jobs("Expected jobs mapping with at most 100 job groups") }
+    let group_nodes: Map<str, yaml.NodeId> = Map.new()
     let child = doc.first_child(groups)
     while child is .Some(key) {
         let group = yaml_string(doc, key)?
         if !job_name(group) { fail invalid_jobs("Invalid group: $group") }
         let .Some(value) = doc.next_child(groups, key) else { fail invalid_jobs("Invalid group mapping") }
+        // Keep a duplicate group's first insertion position, but only validate its final value.
+        group_nodes.insert(group, value)
+        if group_nodes.len() > 100 { fail invalid_jobs("Expected at most 100 job groups") }
+        child = doc.next_child(groups, value)
+    }
+    let result: Map<str, Vec<Job>> = Map.new()
+    for group in group_nodes.keys_view() {
+        let .Some(value) = group_nodes.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
         let .Some(list) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
         if doc.kind(list) != .Seq || doc.child_count(list) > 100 { fail invalid_jobs("Expected a job array (maximum 100 jobs per group)") }
         let jobs: Vec<Job> = []
@@ -117,8 +125,7 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> fails { Failure } {
             if !names.insert(job.name.clone()) { fail invalid_jobs("Invalid job: duplicate name") }
             jobs.push(move job)
         }
-        result.insert(group, move jobs)
-        child = doc.next_child(groups, value)
+        result.insert(group.clone(), move jobs)
     }
     result
 }

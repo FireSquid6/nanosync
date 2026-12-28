@@ -156,10 +156,9 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
         let wall = std.time.wall_ns()
         let minute = wall / 60_000_000_000
         if minute != last_minute {
-            let local = std.time.local(std.time.Timestamp { ns: wall })?
             for job in jobs {
                 if job.cron is .Some(cron) {
-                    if cron.matches(local) { start_job(directory, binding, remote, group, lease, approved, job, "cron", "", mut children, timer, machine)? }
+                    if job_cron_due(cron, wall)? { start_job(directory, binding, remote, group, lease, approved, job, "cron", "", mut children, timer, machine)? }
                 }
             }
             last_minute = minute

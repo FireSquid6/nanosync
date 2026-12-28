@@ -1,0 +1,39 @@
+namespace nanosync_cli
+
+test "job file classes use JavaScript ASCII digit word and whitespace sets" {
+    let digits = compile_job_pattern(r"^\d+$")?
+    let words = compile_job_pattern(r"^[\w]+$")?
+    let spaces = compile_job_pattern(r"^[\s]+$")?
+    assert(regex.is_match(digits, "123") && !regex.is_match(digits, "١"))
+    assert(regex.is_match(words, "Notes_12") && !regex.is_match(words, "café"))
+    assert(regex.is_match(spaces, "\t\r\n ") && regex.is_match(spaces, "\u{feff}"))
+    assert(!regex.is_match(spaces, "\u{85}"))
+    assert(regex.is_match(compile_job_pattern(r"^\D+$")?, "notes"))
+    assert(!regex.is_match(compile_job_pattern(r"^\W+$")?, "notes"))
+    assert(!regex.is_match(compile_job_pattern(r"^\S+$")?, "\u{feff}"))
+}
+
+test "job file dot excludes all JavaScript line terminators" {
+    let pattern = compile_job_pattern("^.$")?
+    for text in ["\n", "\r", "\u{2028}", "\u{2029}"] { assert(!regex.is_match(pattern, text)) }
+    assert(regex.is_match(pattern, "a") && regex.is_match(pattern, "é"))
+    assert(regex.is_match(compile_job_pattern(r"^\.$")?, "."))
+}
+
+test "unsupported job regex constructs fail instead of using a different escape or flag meaning" {
+    for text in [r"\Afile", r"\p{L}", r"\u{41}", r"\é", "(?i)note", "(?=note)", "(?!note)", "(?<name>note)", r"[\D]", "[[:alpha:]]"] {
+        assert((try compile_job_pattern(text)).is_err())
+    }
+}
+
+test "job regex permits JavaScript greedy lazy and bounded repetitions but not stacked extensions" {
+    for text in ["^a++$", "^a{2}+$", "^a*??$", "^a?*$"] { assert((try compile_job_pattern(text)).is_err()) }
+    for text in ["^a{2,3}$", "^a{2,3}?$", "^a+?$", "^(?:a)+$"] {
+        assert(regex.is_match(compile_job_pattern(text)?, "aaa"))
+    }
+}
+
+test "job regex scalar width remains a documented UTF16 parity gap" {
+    assert(regex.is_match(compile_job_pattern("^.$")?, "😀"))
+    assert(!regex.is_match(compile_job_pattern("^..$")?, "😀"))
+}
