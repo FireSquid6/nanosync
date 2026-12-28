@@ -8,7 +8,7 @@
       devShells = nixpkgs.lib.genAttrs systems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.mkShell {
-            packages = [ pkgs.clang ];
+            packages = [ pkgs.clang (pkgs.python3.withPackages (python: [ python.numpy ])) ];
             buildInputs = [ pkgs.libunistring pkgs.openssl pkgs.sqlite pkgs.curl pkgs.llhttp ];
             shellHook = ''
               export BLOOD_CC=${pkgs.clang}/bin/clang

@@ -1,0 +1,221 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <openssl/rand.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct server_disk { int root; int objects; int temporary; };
+
+static int private_stat(int fd, int directory) {
+    struct stat info;
+    if (fstat(fd, &info)) return -errno;
+    int type_ok = directory ? S_ISDIR(info.st_mode) : S_ISREG(info.st_mode) && info.st_nlink == 1;
+    if (!type_ok || info.st_uid != geteuid() ||
+        (info.st_mode & 07777) != (directory ? 0700 : 0600)) return -EPERM;
+    return 0;
+}
+
+static int directory_at(int parent, const char *name, int create) {
+    int made = create && mkdirat(parent, name, 0700) == 0;
+    if (create && !made && errno != EEXIST) return -errno;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    int result = private_stat(fd, 1);
+    if (!result && made && (fsync(fd) || fsync(parent))) result = -errno;
+    if (result) { close(fd); return result; }
+    return fd;
+}
+
+static int root_open(const char *path) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return -errno;
+    if (strcmp(resolved, path)) return -EPERM;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -errno;
+    int result = private_stat(fd, 1);
+    if (result) { close(fd); return result; }
+    return fd;
+}
+
+void *nanosync_server_disk_open(const char *path) {
+    struct server_disk *disk = calloc(1, sizeof(*disk));
+    if (!disk) return NULL;
+    disk->root = disk->objects = disk->temporary = -1;
+    disk->root = root_open(path);
+    if (disk->root < 0) goto failed;
+    disk->objects = directory_at(disk->root, "objects", 0);
+    if (disk->objects < 0) goto failed;
+    disk->temporary = directory_at(disk->objects, ".nanosync-tmp", 1);
+    if (disk->temporary < 0) goto failed;
+    // Recovery belongs to the legacy lifecycle; never guess whether staging is abandoned.
+    int scan = dup(disk->temporary);
+    if (scan < 0) goto failed;
+    DIR *entries = fdopendir(scan);
+    if (!entries) { close(scan); goto failed; }
+    int occupied = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(entries))) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) occupied = 1;
+    }
+    int scan_error = errno;
+    closedir(entries);
+    if (occupied || scan_error) goto failed;
+    return disk;
+failed:
+    if (disk->temporary >= 0) close(disk->temporary);
+    if (disk->objects >= 0) close(disk->objects);
+    if (disk->root >= 0) close(disk->root);
+    free(disk);
+    return NULL;
+}
+
+void nanosync_server_disk_close(void *handle) {
+    struct server_disk *disk = handle;
+    close(disk->temporary);
+    close(disk->objects);
+    close(disk->root);
+    free(disk);
+}
+
+int32_t nanosync_server_private_file(const char *root, const char *name, int32_t optional) {
+    int parent = root_open(root);
+    if (parent < 0) return parent;
+    // Closing another descriptor for SQLite's files would drop this process's POSIX locks.
+    struct stat info;
+    int result = 0;
+    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW)) {
+        result = errno == ENOENT && optional ? 0 : -errno;
+    } else if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
+               (info.st_mode & 07777) != 0600 || info.st_nlink != 1 ||
+               (!strcmp(name, "pepper.hex") && info.st_size != 64)) {
+        result = -EPERM;
+    }
+    close(parent);
+    return result;
+}
+
+int32_t nanosync_server_pepper(const char *root, unsigned char *out, uint64_t capacity) {
+    if (capacity != 64) return -EINVAL;
+    int parent = root_open(root);
+    if (parent < 0) return parent;
+    int file = openat(parent, "pepper.hex", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int result = file < 0 ? -errno : private_stat(file, 0);
+    close(parent);
+    if (file < 0) return result;
+    size_t used = 0;
+    while (!result && used < capacity) {
+        ssize_t size = read(file, out + used, capacity - used);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) { result = -EIO; break; }
+        used += size;
+    }
+    unsigned char extra;
+    if (!result && read(file, &extra, 1) != 0) result = -EINVAL;
+    close(file);
+    return result;
+}
+
+static int object_parent(struct server_disk *disk, const char *key, char *leaf, int create) {
+    if (strlen(key) >= 256 || key[0] == '/' || strchr(key, '\\')) return -EINVAL;
+    char copy[256];
+    strcpy(copy, key);
+    int parent = dup(disk->objects);
+    if (parent < 0) return -errno;
+    char *part = copy;
+    for (;;) {
+        char *slash = strchr(part, '/');
+        if (slash) *slash = 0;
+        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) { close(parent); return -EINVAL; }
+        if (!slash) { strcpy(leaf, part); return parent; }
+        int next = directory_at(parent, part, create);
+        close(parent);
+        if (next < 0) return next;
+        parent = next;
+        part = slash + 1;
+    }
+}
+
+int64_t nanosync_server_size(void *handle, const char *key) {
+    struct server_disk *disk = handle;
+    char leaf[256];
+    int parent = object_parent(disk, key, leaf, 0);
+    if (parent < 0) return parent;
+    int file = openat(parent, leaf, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int64_t result = file < 0 ? -errno : private_stat(file, 0);
+    close(parent);
+    if (file < 0) return result;
+    struct stat info;
+    if (!result && fstat(file, &info)) result = -errno;
+    if (!result) result = info.st_size < 0 ? -EIO : info.st_size;
+    close(file);
+    return result;
+}
+
+int64_t nanosync_server_read(void *handle, const char *key, unsigned char *out, uint64_t capacity) {
+    struct server_disk *disk = handle;
+    char leaf[256];
+    int parent = object_parent(disk, key, leaf, 0);
+    if (parent < 0) return parent;
+    int file = openat(parent, leaf, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    int64_t result = file < 0 ? -errno : private_stat(file, 0);
+    close(parent);
+    if (file < 0) return result;
+    struct stat info;
+    if (!result && fstat(file, &info)) result = -errno;
+    if (!result && (info.st_size < 0 || (uint64_t)info.st_size > capacity)) result = -EFBIG;
+    size_t used = 0;
+    while (!result && used < (size_t)info.st_size) {
+        ssize_t size = read(file, out + used, info.st_size - used);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) { result = size ? -errno : -EIO; break; }
+        used += size;
+    }
+    if (!result) {
+        unsigned char extra;
+        ssize_t size = read(file, &extra, 1);
+        if (size != 0) result = -EIO;
+    }
+    close(file);
+    return result ? result : (int64_t)used;
+}
+
+int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
+    struct server_disk *disk = handle;
+    char leaf[256];
+    int parent = object_parent(disk, key, leaf, 1);
+    if (parent < 0) return parent;
+    unsigned char random[16];
+    char staged[96];
+    if (RAND_bytes(random, sizeof(random)) != 1) { close(parent); return -EIO; }
+    char hex[33];
+    for (size_t index = 0; index < sizeof(random); index++) {
+        snprintf(hex + 2 * index, 3, "%02x", random[index]);
+    }
+    snprintf(staged, sizeof(staged), "%d-%.8s-%.4s-%.4s-%.4s-%.12s",
+             getpid(), hex, hex+8, hex+12, hex+16, hex+20);
+    int file = openat(disk->temporary, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) { close(parent); return -errno; }
+    int result = fchmod(file, 0600) ? -errno : 0;
+    uint64_t used = 0;
+    while (!result && used < length) {
+        ssize_t size = write(file, data + used, length - used);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) { result = size ? -errno : -EIO; break; }
+        used += size;
+    }
+    if (!result && fsync(file)) result = -errno;
+    if (close(file) && !result) result = -errno;
+    if (!result && linkat(disk->temporary, staged, parent, leaf, 0)) result = -errno;
+    if (unlinkat(disk->temporary, staged, 0) && !result) result = -errno;
+    if ((fsync(parent) || fsync(disk->temporary)) && !result) result = -errno;
+    close(parent);
+    return result;
+}

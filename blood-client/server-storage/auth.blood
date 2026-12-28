@@ -1,0 +1,67 @@
+namespace nanosync_server_storage
+
+pub struct Identity { pub principal: str, pub device: str, pub vault: str, pub legacy: bool }
+
+pub fn authorize(database: nanosync_sqlite.Database, request: Request, pepper: [u8]) -> Identity
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if !request.authorization.starts_with("Bearer ") || request.authorization.len() != 50 {
+        fail Error.Api { status: 401, code: "UNAUTHORIZED" }
+    }
+    let encoded = request.authorization[7..50]
+    let token = std.enc.base64_decode_vec(encoded, .UrlNoPad) catch { _ => fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    defer {
+        let bytes = token.items.slice_mut(0, token.len())
+        std.mem.volatile_zero(mut bytes)
+    }
+    if token.len() != 32 || std.enc.base64_str(token, .UrlNoPad) != encoded {
+        fail Error.Api { status: 401, code: "UNAUTHORIZED" }
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_str("nanosync/v1/bearer-token")
+    input.push_byte(0)
+    input.push_bytes(token)
+    let digest = nanosync_sync.hmac_sha256(pepper, input) catch { _ => fail Error.Storage }
+    let devices = query(database, "SELECT principal_id,device_id,vault_id,credential_digest FROM devices WHERE state='active'")?
+    defer devices.finish() ?? ()
+    let selected: Option<(str, str, Option<str>)> = .None
+    while step(mut devices)? {
+        let candidate = devices.blob(3, 32) catch { _ => fail Error.Storage }
+        if candidate.len() != 32 { fail Error.Storage }
+        if nanosync_sync.NativeCrypto.compare(candidate, digest, std.ffi.CSize.from_u64(32)) == 0 {
+            if selected.is_some() { fail Error.Storage }
+            selected = .Some((text(devices, 0)?, text(devices, 1)?, nullable(devices, 2)?))
+        }
+    }
+    let .Some((principal, device, default_vault)) = selected else { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    let vault = if !request.vault.is_empty() { request.vault.clone() } else { default_vault ?? "" }
+    if !nanosync_protocol.valid_uuid(vault) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    // Like the legacy server, an enrolled device has account-wide access to live vaults.
+    let legacy = require_vault(database, vault)?
+    Identity { principal, device, vault, legacy }
+}
+
+pub fn operation(identity: Identity, name: str) -> str {
+    if identity.legacy { name.clone() } else { "$name.${identity.vault}" }
+}
+
+pub fn replay(database: nanosync_sqlite.Database, identity: Identity, operation: str, key: str, digest: str) -> Option<str>
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let record = query(database,
+        "SELECT request_digest,result_json FROM idempotency_records WHERE principal_id=? AND device_id=? AND operation=? AND idempotency_key=?",
+        [identity.principal.clone(), identity.device.clone(), operation.clone(), key.clone()])?
+    defer record.finish() ?? ()
+    if !step(mut record)? { return .None }
+    if text(record, 0)? != digest { fail Error.Api { status: 409, code: "IDEMPOTENCY_KEY_REUSE" } }
+    .Some(text(record, 1)?)
+}
+
+pub struct TerminalRecord { pub operation: str, pub key: str, pub digest: str, pub result: str, pub outcome: str }
+
+pub fn persist_result(database: nanosync_sqlite.Database, identity: Identity, record: TerminalRecord)
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let created = now()?
+    let expires = std.num.min(9_007_199_254_740_991, created + 604_800_000)
+    execute(database,
+        "INSERT INTO idempotency_records(principal_id,device_id,operation,idempotency_key,request_digest,outcome,result_json,created_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?,?,?,?)",
+        [identity.principal.clone(), identity.device.clone(), record.operation.clone(), record.key.clone(), record.digest.clone(), record.outcome.clone(), record.result.clone(), "$created", "$expires"])?
+}

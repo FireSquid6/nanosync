@@ -1,0 +1,99 @@
+namespace nanosync_server_storage
+
+pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    route(database, disk, pepper, request) catch {
+        Error.Api { status, code } => {
+            let path = request.path.split("?")[0]
+            let allow = if status == 405 {
+                if path == "/v1/head/advance" || path == "/v1/objects/presence" { "POST" } else {
+                    if path.starts_with("/v1/objects/") { "GET, PUT" } else { "GET" }
+                }
+            } else { "" }
+            error_reply(status, code, if allow.is_empty() { "" } else { "Allow: $allow\r\n" })
+        },
+        Error.Storage | Error.Unsafe => error_reply(500, "INTERNAL"),
+    }
+}
+
+priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let path = request.path.split("?")[0]
+    if path == "/v1/capabilities" {
+        method(request, "GET")?
+        return json_reply("{\"webAdministration\":{\"enabled\":false},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
+    }
+    if path == "/v1/health" {
+        method(request, "GET")?
+        return json_reply("{\"protocolVersion\":1,\"status\":\"ok\"}")
+    }
+    if !(path == "/v1/head" || path.starts_with("/v1/head/") || path.starts_with("/v1/revisions/") || path.starts_with("/v1/objects/")) {
+        fail Error.Api { status: 404, code: "NOT_FOUND" }
+    }
+    let identity = authorize(database, request, pepper)?
+    if path == "/v1/head" { method(request, "GET")?; return head(database, identity)? }
+    if path == "/v1/head/advance" { return advance(database, disk, identity, request)? }
+    if path == "/v1/objects/presence" { return presence(database, disk, identity, request)? }
+    let parts = path.split("/")
+    if parts.len() == 4 && parts[2] == "revisions" {
+        method(request, "GET")?
+        return revision_reply(database, identity, parts[3])?
+    }
+    if parts.len() == 5 && parts[2] == "objects" {
+        let kind: nanosync_protocol.ObjectKind = match parts[3] {
+            "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate,
+            _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+        }
+        let id = parts[4]
+        if !nanosync_protocol.valid_hex256(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if request.method == "PUT" { return upload(database, disk, identity, request, kind, id)? }
+        if request.method == "GET" { return download(database, disk, identity, request, kind, id)? }
+        fail Error.Api { status: 405, code: "MALFORMED_REQUEST" }
+    }
+    fail Error.Api { status: 404, code: "NOT_FOUND" }
+}
+
+pub fn serve(root: str, port: u16)
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port)? })?
+}
+
+priv fn serve_owned(root: str, port: u16)
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Stdio }
+    fails { Error, std.sys.IoError } {
+    check_private_files(root)?
+    let database = open_metadata(root)?
+    defer database.close() ?? ()
+    let disk = Disk.open(root)?
+    defer disk.close()
+    let pepper = read_pepper(root)?
+    defer {
+        let bytes = pepper.items.slice_mut(0, pepper.len())
+        std.mem.volatile_zero(mut bytes)
+    }
+    let packed = Native.listen(port)
+    if packed < 0 { fail Error.Storage }
+    let listener = (packed >> 16).to_i32()
+    defer { let _ = Native.close_fd(listener) }
+    let bound = packed & 65535
+    std.sys.Stdio.write_out("http://127.0.0.1:$bound\n")?
+    loop {
+        let fd = Native.accept(listener)
+        if fd == -125 { break }
+        if fd < 0 { fail Error.Storage }
+        defer { let _ = Native.close_fd(fd) }
+        let error: [u32; 1] = [0]
+        if Native.request(fd, mut error) is .Some(connection) {
+            defer Native.connection_close(connection)
+            let reply = decode_request(connection) catch {
+                Error.Api { status, code } => { write_reply(fd, error_reply(status, code)) ?? (); continue },
+                Error.Storage | Error.Unsafe => fail Error.Storage,
+            }
+            write_reply(fd, handle(database, disk, pepper, reply)) ?? ()
+        } else {
+            let code = match error[0] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
+            write_reply(fd, error_reply(if error[0] == 0 { 400 } else { 413 }, code)) ?? ()
+        }
+    }
+}

@@ -1,0 +1,19 @@
+namespace nanosync_server_preview
+
+pub fn main() -> u8 {
+    provide { nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
+        let args = std.os.args()
+        if args.len() != 4 || args[0] != "--disposable-existing" || args[2] != "--port" {
+            std.sys.Stdio.eprintln("Usage: nanosync-server-preview --disposable-existing ABSOLUTE_DIRECTORY --port PORT (0 selects a free loopback port)")
+            return 2
+        }
+        let port = std.num.parse_u64(args[3]) catch { _ => { std.sys.Stdio.eprintln("Invalid port"); return 2 } }
+        if port > 65535 { std.sys.Stdio.eprintln("Invalid port"); return 2 }
+        nanosync_server_storage.serve(args[1], port.to_u16()) catch {
+            nanosync_daemon.OwnershipError.Busy => { std.sys.Stdio.eprintln("Server storage ownership is already held; do not remove a live lock"); return 3 },
+            _ => { std.sys.Stdio.eprintln("Preview refused unsafe, unsupported or unavailable server storage"); return 2 },
+        }
+        0
+    }
+}

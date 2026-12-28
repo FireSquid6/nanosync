@@ -1,0 +1,65 @@
+namespace nanosync_server_storage
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub authorization: str = ""
+    pub vault: str = ""
+    pub content_type: str = ""
+    pub content_length: str = ""
+    pub protocol_version: str = ""
+    pub object_version: str = ""
+    pub checksum: str = ""
+    pub idempotency_key: str = ""
+    pub range: str = ""
+    pub body: Vec<u8> = []
+}
+
+pub struct Reply { pub status: u64 = 200, pub headers: str = "", pub body: Vec<u8> }
+
+pub fn json_reply(body: str, status: u64 = 200, headers: str = "") -> Reply {
+    Reply { status, headers: "Content-Type: application/json; charset=utf-8\r\n$headers", body: std.bytes.of_str(body) }
+}
+
+pub fn error_reply(status: u64, code: str, headers: str = "") -> Reply {
+    json_reply("{\"protocolVersion\":1,\"code\":${std.json.encode(code)},\"message\":\"Request failed\"}", status, headers)
+}
+
+pub fn method(request: Request, allowed: str) fails { Error } {
+    if request.method != allowed { fail Error.Api { status: 405, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn json_body(request: Request, maximum: u64) fails { Error } {
+    if request.body.len() > maximum { fail Error.Api { status: 413, code: "BODY_LIMIT_EXCEEDED" } }
+    let content_type = std.text.ascii_lower_str(request.content_type.split(";")[0].trim())
+    if content_type != "application/json" { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if !request.content_length.is_empty() && request.content_length != "${request.body.len()}" {
+        fail Error.Api { status: 400, code: "MALFORMED_REQUEST" }
+    }
+}
+
+pub fn decode_request(handle: std.ffi.Ptr<u8>) -> Request needs { Native } fails { Error } {
+    let body: Vec<u8> = Vec.filled(OBJECT_LIMIT, 0)
+    let size = Native.body(handle, mut body.items.slice_mut(0, OBJECT_LIMIT))
+    if size < 0 || size.to_u64() > OBJECT_LIMIT { fail Error.Storage }
+    Request {
+        method: request_field(handle, 0)?, path: request_field(handle, 1)?,
+        authorization: request_field(handle, 2)?, vault: request_field(handle, 3)?,
+        content_type: request_field(handle, 4)?, content_length: request_field(handle, 5)?,
+        protocol_version: request_field(handle, 6)?, object_version: request_field(handle, 7)?,
+        checksum: request_field(handle, 8)?, idempotency_key: request_field(handle, 9)?, range: request_field(handle, 10)?,
+        body: body.slice(0, size.to_u64()),
+    }
+}
+
+priv fn request_field(handle: std.ffi.Ptr<u8>, index: u32) -> str needs { Native } fails { Error } {
+    let bytes: [u8; 1024] = [0; 1024]
+    let size = Native.field(handle, index, mut bytes)
+    if size < 0 || size > 1024 { fail Error.Storage }
+    std.text.from_utf8_slice(bytes[0..size.to_u64()]) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn write_reply(fd: i32, reply: Reply) needs { Native } fails { Error } {
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    if Native.reply(fd, header) != 0 || Native.reply(fd, reply.body) != 0 { fail Error.Storage }
+}

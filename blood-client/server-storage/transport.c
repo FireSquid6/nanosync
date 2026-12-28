@@ -1,0 +1,223 @@
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <errno.h>
+#include <llhttp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BODY_LIMIT 8388608
+enum request_field {
+    METHOD, PATH, AUTHORIZATION, VAULT, CONTENT_TYPE, CONTENT_LENGTH, PROTOCOL_VERSION,
+    OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT, FIELD_COUNT
+};
+struct server_connection {
+    int fd;
+    char fields[FIELD_COUNT][1024];
+    size_t lengths[FIELD_COUNT];
+    char field[128];
+    size_t field_length;
+    char value[1024];
+    size_t value_length;
+    size_t header_bytes;
+    unsigned char *body;
+    size_t body_length;
+    uint32_t error;
+};
+static volatile sig_atomic_t stopping;
+static void stop_server(int signal) { (void)signal; stopping = 1; }
+
+int64_t nanosync_server_now(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+static int wait_socket(int fd, short events, int64_t deadline) {
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (now < 0) return -EIO;
+        if (stopping) return -ECANCELED;
+        if (now >= deadline) return -ETIMEDOUT;
+        struct pollfd pollfd = { .fd = fd, .events = events };
+        int result = poll(&pollfd, 1, (int)(deadline - now));
+        if (result < 0 && errno == EINTR) continue;
+        if (result > 0) return 0;
+        return result == 0 ? -ETIMEDOUT : -errno;
+    }
+}
+int64_t nanosync_server_listen(uint16_t port) {
+    struct sigaction action = { .sa_handler = stop_server };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return -errno;
+    stopping = 0;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    struct sockaddr_in address = {
+        .sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) || listen(fd, 16)) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    socklen_t length = sizeof(address);
+    if (getsockname(fd, (struct sockaddr *)&address, &length)) { close(fd); return -EIO; }
+    return ((int64_t)fd << 16) | ntohs(address.sin_port);
+}
+int32_t nanosync_server_accept(int32_t listener) {
+    for (;;) {
+        if (stopping) return -ECANCELED;
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0 && errno == EINTR) continue;
+        return fd < 0 ? -errno : fd;
+    }
+}
+static int url_part(llhttp_t *parser, const char *text, size_t size) {
+    struct server_connection *conn = parser->data;
+    if (size > 1023 - conn->lengths[PATH]) return HPE_USER;
+    memcpy(conn->fields[PATH] + conn->lengths[PATH], text, size);
+    conn->lengths[PATH] += size;
+    return 0;
+}
+static int field_part(llhttp_t *parser, const char *text, size_t size) {
+    struct server_connection *conn = parser->data;
+    if (size > sizeof(conn->field) - conn->field_length) return HPE_USER;
+    memcpy(conn->field + conn->field_length, text, size);
+    conn->field_length += size;
+    conn->header_bytes += size;
+    return conn->header_bytes <= 16384 ? 0 : HPE_USER;
+}
+static int value_part(llhttp_t *parser, const char *text, size_t size) {
+    struct server_connection *conn = parser->data;
+    if (size > sizeof(conn->value) - 1 - conn->value_length) return HPE_USER;
+    memcpy(conn->value + conn->value_length, text, size);
+    conn->value_length += size;
+    conn->header_bytes += size;
+    return conn->header_bytes <= 16384 ? 0 : HPE_USER;
+}
+static int header_end(llhttp_t *parser) {
+    struct server_connection *conn = parser->data;
+    while (conn->value_length && (conn->value[conn->value_length - 1] == ' ' ||
+           conn->value[conn->value_length - 1] == '\t')) conn->value_length--;
+    static const char *names[FIELD_COUNT] = { "", "", "authorization", "x-nanosync-vault-id",
+        "content-type", "content-length", "x-nanosync-protocol-version",
+        "x-nanosync-object-format-version",
+        "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect" };
+    for (size_t index = 2; index < FIELD_COUNT; index++) {
+        if (strlen(names[index]) != conn->field_length ||
+            strncasecmp(conn->field, names[index], conn->field_length)) continue;
+        if (conn->lengths[index] || conn->value_length == 0) return HPE_USER;
+        memcpy(conn->fields[index], conn->value, conn->value_length);
+        conn->lengths[index] = conn->value_length;
+    }
+    conn->field_length = conn->value_length = 0;
+    return 0;
+}
+static int headers_end(llhttp_t *parser) {
+    struct server_connection *conn = parser->data;
+    if (llhttp_get_upgrade(parser) || conn->lengths[TRANSFER_ENCODING] || conn->lengths[EXPECT] ||
+        parser->http_major != 1 || parser->http_minor != 1) return HPE_USER;
+    if (parser->content_length > BODY_LIMIT) {
+        int object = !strncmp(conn->fields[PATH], "/v1/objects/", 12) &&
+            strcmp(conn->fields[PATH], "/v1/objects/presence");
+        conn->error = object ? 1 : 2;
+        return HPE_USER;
+    }
+    const char *method = llhttp_method_name(llhttp_get_method(parser));
+    conn->lengths[METHOD] = strlen(method);
+    memcpy(conn->fields[METHOD], method, conn->lengths[METHOD]);
+    return 0;
+}
+static int body_part(llhttp_t *parser, const char *text, size_t size) {
+    struct server_connection *conn = parser->data;
+    if (size > BODY_LIMIT - conn->body_length) return HPE_USER;
+    memcpy(conn->body + conn->body_length, text, size);
+    conn->body_length += size;
+    return 0;
+}
+static int message_end(llhttp_t *parser) { (void)parser; return HPE_PAUSED; }
+
+void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length) {
+    if (error_length != 1) return NULL;
+    *error = 0;
+    struct server_connection *conn = calloc(1, sizeof(*conn));
+    if (!conn) return NULL;
+    conn->fd = fd;
+    conn->body = malloc(BODY_LIMIT);
+    if (!conn->body) { free(conn); return NULL; }
+    llhttp_settings_t settings;
+    llhttp_settings_init(&settings);
+    settings.on_url = url_part;
+    settings.on_header_field = field_part;
+    settings.on_header_value = value_part;
+    settings.on_header_value_complete = header_end;
+    settings.on_headers_complete = headers_end;
+    settings.on_body = body_part;
+    settings.on_message_complete = message_end;
+
+    llhttp_t parser;
+    llhttp_init(&parser, HTTP_REQUEST, &settings);
+    parser.data = conn;
+
+    int64_t deadline = monotonic_ms() + 10000;
+    size_t total = 0;
+    char input[16384];
+    while (total <= BODY_LIMIT + 32768) {
+        if (wait_socket(fd, POLLIN, deadline)) break;
+        ssize_t size = recv(fd, input, sizeof(input), MSG_DONTWAIT);
+        if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (size <= 0) break;
+        total += size;
+        llhttp_errno_t result = llhttp_execute(&parser, input, size);
+        if (result == HPE_PAUSED && llhttp_get_error_pos(&parser) == input + size) return conn;
+        if (result != HPE_OK) break;
+    }
+    *error = conn->error;
+    free(conn->body);
+    memset(conn, 0, sizeof(*conn));
+    free(conn);
+    return NULL;
+}
+int32_t nanosync_server_field(void *handle, uint32_t index, char *out, uint64_t capacity) {
+    struct server_connection *conn = handle;
+    if (index >= FIELD_COUNT || conn->lengths[index] > capacity) return -EINVAL;
+    memcpy(out, conn->fields[index], conn->lengths[index]);
+    return conn->lengths[index];
+}
+int64_t nanosync_server_body(void *handle, unsigned char *out, uint64_t capacity) {
+    struct server_connection *conn = handle;
+    if (conn->body_length > capacity) return -EINVAL;
+    memcpy(out, conn->body, conn->body_length);
+    return conn->body_length;
+}
+int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t size) {
+    int64_t deadline = monotonic_ms() + 10000;
+    while (size) {
+        int result = wait_socket(fd, POLLOUT, deadline);
+        if (result) return result;
+        ssize_t written = send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (written <= 0) return -EIO;
+        data += written;
+        size -= written;
+    }
+    return 0;
+}
+void nanosync_server_connection_close(void *handle) {
+    struct server_connection *conn = handle;
+    free(conn->body);
+    memset(conn, 0, sizeof(*conn));
+    free(conn);
+}

@@ -4,6 +4,8 @@ These opt-in clients speak to the existing Nanosync daemon. They use the same cl
 
 The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
 
+An independent [server-storage preview](server-preview/README.md) can open a disposable existing TypeScript deployment on loopback for already enrolled clients. It is explicitly opt-in; production server commands, provisioning, auth management and deployment defaults are unchanged.
+
 ## Build and run
 
 Use Blood **0.0.23**, Clang 16+, and curl with Unix-socket support. The native desktop has a separate [Nix development shell](desktop/flake.nix) for graphics dependencies.

@@ -1,0 +1,160 @@
+namespace nanosync_server_storage
+
+pub struct StoredRevision { pub canonical: str, pub sequence: Option<i64> }
+
+pub fn head(database: nanosync_sqlite.Database, identity: Identity) -> Reply needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database, "SELECT current_head_revision_id,current_sequence FROM server_state WHERE vault_id=?", [identity.vault.clone()])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Storage }
+    let revision = nullable(row, 0)?
+    let sequence = integer(row, 1)?
+    let status = if revision.is_some() { "head" } else { "initializedWithoutHead" }
+    json_reply("{\"protocolVersion\":1,\"status\":\"$status\",\"revisionId\":${std.json.encode(revision)},\"sequence\":$sequence}")
+}
+
+pub fn stored_revision(database: nanosync_sqlite.Database, vault: str, id: str) -> Option<StoredRevision>
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database,
+        "SELECT canonical_envelope_json,accepted_sequence,creating_device_id,client_created_at,manifest_object_id,protocol_version,revision_format_version,reference_set_mac FROM revisions WHERE vault_id=? AND revision_id=?",
+        [vault.clone(), id.clone()])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { return .None }
+    let canonical = text(row, 0)?
+    let revision = nanosync_protocol.parse_persisted_revision(canonical) catch { _ => fail Error.Storage }
+    let encoded = nanosync_protocol.canonical_persisted_revision(canonical) catch { _ => fail Error.Storage }
+    if encoded != canonical || revision.vault_id != vault || revision.revision_id != id ||
+        text(row, 2)? != revision.creating_device_id || text(row, 3)? != revision.created_at || text(row, 4)? != revision.manifest_id ||
+        integer(row, 5)? != 1 || integer(row, 6)? != 1 || text(row, 7)? != revision.reference_set_mac { fail Error.Storage }
+    verify_children(database, revision)?
+    let empty = row.is_null(1) catch { _ => fail Error.Storage }
+    let sequence: Option<i64> = if empty { .None } else { .Some(integer(row, 1)?) }
+    .Some(StoredRevision { canonical, sequence })
+}
+
+priv fn verify_children(database: nanosync_sqlite.Database, revision: nanosync_protocol.Revision)
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let parents = query(database, "SELECT position,parent_revision_id FROM revision_parents WHERE vault_id=? AND revision_id=? ORDER BY position", [revision.vault_id.clone(), revision.revision_id.clone()])?
+    defer parents.finish() ?? ()
+    for index in 0..revision.parents.len() {
+        if !step(mut parents)? || integer(parents, 0)? != index.to_i64() || text(parents, 1)? != revision.parents[index] { fail Error.Storage }
+    }
+    if step(mut parents)? { fail Error.Storage }
+    let objects = query(database, "SELECT object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version FROM revision_objects WHERE vault_id=? AND revision_id=? ORDER BY object_id", [revision.vault_id.clone(), revision.revision_id.clone()])?
+    defer objects.finish() ?? ()
+    for reference in revision.references {
+        if !step(mut objects)? || text(objects, 0)? != reference.object_id || text(objects, 1)? != kind_text(reference.kind) ||
+            text(objects, 2)? != reference.checksum || integer(objects, 3)? != reference.ciphertext_length.to_i64() || integer(objects, 4)? != 1 { fail Error.Storage }
+    }
+    if step(mut objects)? { fail Error.Storage }
+}
+
+pub fn revision_reply(database: nanosync_sqlite.Database, identity: Identity, id: str) -> Reply needs { nanosync_sqlite.Native } fails { Error } {
+    if !nanosync_protocol.valid_uuid(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let .Some(stored) = stored_revision(database, identity.vault, id)? else { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    json_reply("{\"protocolVersion\":1,\"revision\":${stored.canonical},\"sequence\":${std.json.encode(stored.sequence)}}")
+}
+
+pub fn advance(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    method(request, "POST")?
+    json_body(request, nanosync_protocol.MAX_JSON_METADATA_BYTES)?
+    let parsed = nanosync_protocol.parse_advance_request(request.body) catch {
+        nanosync_protocol.RevisionError.UnsupportedVersion => {
+            let root = std.json.Cursor.new(request.body)
+            let version = root.field("protocolVersion") catch { _ => fail Error.Storage }
+            let protocol = version.as_f64() catch { _ => fail Error.Storage }
+            fail Error.Api { status: 400, code: if protocol != 1.0 { "UNSUPPORTED_PROTOCOL_VERSION" } else { "UNSUPPORTED_FORMAT_VERSION" } }
+        },
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    let revision = parsed.proposed_revision
+    if parsed.vault_id != identity.vault { return invalid_revision("VAULT_MISMATCH") }
+    if revision.creating_device_id != identity.device { return invalid_revision("CREATING_DEVICE_MISMATCH") }
+    let .Some(expected) = parsed.expected_revision_id else { return invalid_revision("GENESIS_REQUIRES_BOOTSTRAP") }
+    if !revision.parents.contains(expected) { return invalid_revision("EXPECTED_PARENT_MISMATCH") }
+    let canonical_identity = nanosync_protocol.canonical_advance_identity(request.body) catch { _ => fail Error.Storage }
+    let request_digest = digest(canonical_identity)?
+    let operation = operation(identity, "advance-head-v1")
+    let encoded = nanosync_protocol.encode_revision(revision) catch { _ => fail Error.Storage }
+    let canonical = nanosync_protocol.canonical_revision(encoded) catch { _ => fail Error.Storage }
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    let _ = require_vault(database, identity.vault)?
+    if replay(database, identity, operation, parsed.idempotency_key, request_digest)? is .Some(result) {
+        let reply = revision_replay(result)?
+        control(database, "COMMIT")?
+        return json_reply(reply)
+    }
+    for parent in revision.parents {
+        let row = query(database, "SELECT 1 FROM revisions WHERE vault_id=? AND revision_id=?", [identity.vault.clone(), parent.clone()])?
+        defer row.finish() ?? ()
+        if !step(mut row)? { return invalid_revision("PARENT_NOT_FOUND") }
+    }
+    let missing: Vec<str> = []
+    for reference in revision.references {
+        let available = catalog_matches(database, identity.vault, reference)?
+        if available {
+            let size = disk.size(object_key(identity.legacy, identity.vault, reference.kind, reference.object_id))?
+            available = size == .Some(reference.ciphertext_length)
+        }
+        if !available { missing.push(reference.object_id.clone()) }
+    }
+    if !missing.is_empty() { return json_reply("{\"status\":\"missingObjects\",\"objectIds\":${std.json.encode(missing)}}") }
+    let existing = stored_revision(database, identity.vault, revision.revision_id)?
+    if existing is .Some(stored) {
+        if stored.canonical != canonical { return invalid_revision("REVISION_ID_CONFLICT") }
+    } else {
+        insert_revision(database, revision, canonical, request_digest)?
+    }
+    let state = query(database, "SELECT current_head_revision_id,current_sequence FROM server_state WHERE vault_id=?", [identity.vault.clone()])?
+    defer state.finish() ?? ()
+    if !step(mut state)? { fail Error.Storage }
+    let current = nullable(state, 0)?
+    let status: str = ""
+    let result: str = ""
+    if current != .Some(expected) {
+        status = "staleHead"
+        result = "{\"status\":\"staleHead\",\"currentRevisionId\":${std.json.encode(current)}}"
+    } else {
+        if existing is .Some(stored) {
+            if stored.sequence.is_some() { return invalid_revision("REVISION_ALREADY_ACCEPTED") }
+        }
+        let sequence = integer(state, 1)? + 1
+        if sequence > 9_007_199_254_740_991 { fail Error.Storage }
+        execute(database, "UPDATE revisions SET accepted_sequence=? WHERE vault_id=? AND revision_id=?", ["$sequence", identity.vault.clone(), revision.revision_id.clone()])?
+        execute(database, "UPDATE server_state SET current_head_revision_id=?,current_sequence=? WHERE vault_id=?", [revision.revision_id.clone(), "$sequence", identity.vault.clone()])?
+        status = "accepted"
+        result = "{\"status\":\"accepted\",\"revisionId\":\"${revision.revision_id}\",\"sequence\":$sequence}"
+    }
+    persist_result(database, identity, TerminalRecord { operation, key: parsed.idempotency_key.clone(), digest: request_digest, result: result.clone(), outcome: status })?
+    control(database, "COMMIT")?
+    json_reply(result)
+}
+
+priv fn insert_revision(database: nanosync_sqlite.Database, revision: nanosync_protocol.Revision, canonical: str, request_digest: str)
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    execute(database,
+        "INSERT INTO revisions(vault_id,revision_id,creating_device_id,client_created_at,manifest_object_id,protocol_version,revision_format_version,reference_set_mac,canonical_envelope_json,request_digest,server_created_at_ms) VALUES(?,?,?,?,?,1,1,?,?,?,?)",
+        [revision.vault_id.clone(), revision.revision_id.clone(), revision.creating_device_id.clone(), revision.created_at.clone(), revision.manifest_id.clone(), revision.reference_set_mac.clone(), canonical.clone(), request_digest.clone(), "${now()?}"])?
+    for index in 0..revision.parents.len() {
+        execute(database, "INSERT INTO revision_parents(vault_id,revision_id,position,parent_revision_id) VALUES(?,?,?,?)", [revision.vault_id.clone(), revision.revision_id.clone(), "$index", revision.parents[index].clone()])?
+    }
+    for reference in revision.references {
+        execute(database,
+            "INSERT INTO revision_objects(vault_id,revision_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version) VALUES(?,?,?,?,?,?,1)",
+            [revision.vault_id.clone(), revision.revision_id.clone(), reference.object_id.clone(), kind_text(reference.kind), reference.checksum.clone(), "${reference.ciphertext_length}"])?
+    }
+}
+
+priv fn invalid_revision(reason: str) -> Reply {
+    json_reply("{\"status\":\"invalidRevision\",\"reasonCode\":\"$reason\"}")
+}
+
+pub fn revision_replay(result: str) -> str fails { Error } {
+    let parsed = nanosync_protocol.parse_advance_result(result) catch { _ => fail Error.Storage }
+    match parsed {
+        .Accepted { revision_id, sequence, .. } => "{\"status\":\"alreadyAccepted\",\"revisionId\":\"$revision_id\",\"sequence\":$sequence}",
+        .StaleHead { .. } => result.clone(),
+        _ => fail Error.Storage,
+    }
+}
