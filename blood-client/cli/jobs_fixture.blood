@@ -27,6 +27,7 @@ priv struct JobFixtureResult {
     accepted: bool = true
     message: str = ""
     groups: Map<str, Vec<JobFixtureSummary>> = Map.new()
+    group_order: Vec<str> = []
     times: Vec<i64> = []
     matches: Vec<bool> = []
     due: Vec<bool> = []
@@ -39,6 +40,7 @@ priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResu
     if request.mode == "config" {
         let groups = nanosync_cli.parse_jobs(request.source)?
         for group in groups.keys_view() {
+            result.group_order.push(group.clone())
             let summaries: Vec<JobFixtureSummary> = []
             let .Some(jobs) = groups.lookup(group) else { fail invalid_jobs("Missing fixture group") }
             for job in jobs {

@@ -20,17 +20,21 @@ interface Result {
     timeout_ms: number | null;
     events: string[];
   }[]>;
+  group_order: string[];
   times: number[];
   matches: boolean[];
   due: boolean[];
 }
-interface Case { label: string; request: Request; gap?: 'refused' }
+interface Case { label: string; request: Request; gap?: 'refused' | 'range' }
 
 function oracle(request: Request): Result {
-  const result: Result = { accepted: true, message: '', groups: {}, times: [], matches: [], due: [] };
+  const result: Result = {
+    accepted: true, message: '', groups: {}, group_order: [], times: [], matches: [], due: [],
+  };
   try {
     if (request.mode === 'config') {
       const groups = parseJobs(request.source!);
+      result.group_order = Object.keys(groups);
       result.groups = Object.fromEntries(Object.entries(groups).map(([group, jobs]) => [group,
         jobs.map(job => ({ name: job.name, command: job.command,
           timeout_ms: job.timeoutMs ?? null, events: job.file?.events ?? [] })),
@@ -54,7 +58,14 @@ function oracle(request: Request): Result {
   return result;
 }
 
-async function probe(argv: string[], requests: Request[], zone: string) {
+async function probe(argv: string[], requests: Request[], zone: string): Promise<Result[]> {
+  if (requests.length > 80) {
+    const results: Result[] = [];
+    for (let start = 0; start < requests.length; start += 80) {
+      results.push(...await probe(argv, requests.slice(start, start + 80), zone));
+    }
+    return results;
+  }
   const child = Bun.spawn(argv, {
     env: { ...process.env, TZ: zone, PATH: '/absent', NANOSYNC_LEGACY_CLI: '/absent/legacy' },
     stdin: new Blob([JSON.stringify(requests)]), stdout: 'pipe', stderr: 'pipe', timeout: 60_000,
@@ -77,6 +88,10 @@ function compare(cases: Case[], expected: Result[], actual: Result[], zone: stri
     if (item.gap === 'refused') {
       assert(baseline.accepted && !blood.accepted, label);
       console.log(`GAP refused ${label}`);
+    } else if (item.gap === 'range') {
+      assert(baseline.accepted && blood.accepted && baseline.times.length > 0, label);
+      assert.deepEqual(blood.times, [], label);
+      console.log(`GAP signed-nanosecond range ${label}`);
     } else {
       assert.deepEqual({ ...blood, message: '' }, { ...baseline, message: '' }, label);
     }
@@ -84,6 +99,8 @@ function compare(cases: Case[], expected: Result[], actual: Result[], zone: stri
 }
 
 assert.equal(Bun.version, '1.4.2');
+const cronerManifest = new URL('../../packages/cli/node_modules/croner/package.json', import.meta.url);
+assert.equal((await Bun.file(cronerManifest).json()).version, '11.0.1');
 if (process.argv[2] === '--oracle') {
   const requests = JSON.parse(await Bun.stdin.text()) as Request[];
   process.stdout.write(JSON.stringify(requests.map(oracle)));
@@ -102,10 +119,42 @@ if (process.argv[2] === '--oracle') {
   ]) cron(expression);
   for (const expression of ['*/5 * * * * *', '0 0 9 * * * 2026', '0 9 L * *',
     '0 9 LW * *', '0 9 15W * *', '0 9 * * MON#2', '0 9 * * FRI#L', '0 9 1 * +MON',
-    '2026-06-01T09:00:00Z', '0 0 30 FEB *']) cron(expression, undefined, 'refused');
+    '2026-06-01T09:00:00Z', '0 0 30 FEB *']) cron(expression);
   for (const expression of [
-    '5/10 * * * *', '*/61 * * * *', '*/0 * * * *', '0 9 * *', '@reboot',
+    '* * * * * *', '7,37 * * * * *', '*/60 * * * * *',
+    '0-59/17 10,20 9-10 * * *', '0 0 9 * * * 2026-2030/2',
+    '0 0 9 1 JAN * */2', '0 0 9 1 JAN * */3', '0 0 9 * * * */10000',
+    '0 0 0 29 FEB * 2096,2104', '0 0 0 1 * * 2027',
+    '0 9 L,15 * *', '0 9 1W,15W,31W * *', '0 9 31W FEB *',
+    '0 9 * * MON-FRI#2', '0 9 * * FRI-SUN#L', '0 9 * * 1-5/2#3',
+    '0 9 * * */2#L', '0 9 1 * +MON', '0 9 */2 * +MON',
+    '0 9 * * +MON', '0 9 30 FEB MON', '0 9 30 FEB +MON',
+    '0 9 31 APR *', '0 0 30 FEB *', '0 0 * * 7', '0 0 * * FRI-SUN',
+    '0 0 * * 0-7', '0 0 * * */7', '0 0 */31 * *', '0 0 * */12 *',
+    '2026-06-01T09:00:00.123Z', '2026-06-01T09:00:00.123456789Z',
+    '2026-06-01T09:00:00+05:45', '2026-06-01T09:00:00',
+    '2020-06-01T09:00:00Z', '0\u00a09\uFEFF* * *',
   ]) cron(expression);
+  for (const expression of [
+    '5/10 * * * *', '*/61 * * * *', '*/0 * * * *', '0 9 * *', '@reboot', '0 9 LW,L * *', '0 9 1W-5W * *',
+    '0 9 */2W * *', '0 9 * * MON#0', '0 9 * * MON#6', '0 9 * * MON#',
+    '0 9 * * *#2', '0 9 * * +', '0 9 * * MON##2', '0 9 * JANJAN *',
+    '0 9 * JAN1 *', '0 9 * * MONDAY', '0 9 * * 7-0', '0 9 * * 8',
+    '0 0 9 * * * 0', '0 0 9 * * * 10000', '0 0 9 * * * 2026/2',
+    '0 0 9 * * * */10001',
+  ]) cron(expression);
+
+  for (const day of ['L', 'LW', '1W', '15W', '28W', '29W', '30W', '31W', 'L,1', '*']) {
+    for (const weekday of ['*', 'MON#2', 'FRI#L', '+MON', '+SUN#1']) {
+      cron(`0 9 ${day} * ${weekday}`, '2026-01-30T00:00:00Z');
+    }
+  }
+  for (const expression of ['2026-06-01T09:00', '2026-02-30T09:00:00Z']) {
+    cron(expression, undefined, 'refused');
+  }
+
+  cron('0 0 9 * * * 2263', undefined, 'range');
+  cron('3000-06-01T09:00:00Z', undefined, 'refused');
 
   const regex = (expression: string, paths: string[], gap?: Case['gap']) => {
     cases.push({ label: `RegExp ${JSON.stringify(expression)}`, gap,
@@ -185,6 +234,7 @@ if (process.argv[2] === '--oracle') {
 
   const configs = [
     'jobs: null\njobs: {dev: []}',
+    'jobs:\n  &one 01: invalid\n  *one : []\n',
     'jobs: {dev: invalid, other: [], dev: [{name: ignored, name: kept, command: [], '
       + 'command: [echo, literal], timeoutMs: 0, timeoutMs: 12}]}',
     'jobs: {dev: [{name: x, command: [echo], command: []}]}',
@@ -197,34 +247,58 @@ if (process.argv[2] === '--oracle') {
   for (const [index, source] of configs.entries()) {
     cases.push({ label: `YAML ${index}`, request: { mode: 'config', source } });
   }
-  cases.push({ label: 'YAML non-string group key', gap: 'refused',
-    request: { mode: 'config', source: 'jobs: {1: []}' } });
+  for (const key of ['1', '01', '0x10', '0o10', '1.0', '1e2', '-0', 'true', 'False',
+    'NULL', '~', '.inf', '.nan', '1.5', '1e-6', '1e-7', '1.25e-5', '1_000', '0b10',
+    '4294967294', '4294967295', '9007199254740991', '1e21']) {
+    cases.push({ label: `YAML scalar group key ${key}`,
+      request: { mode: 'config', source: `jobs: {${key}: []}` } });
+  }
+  cases.push({ label: 'YAML coerced duplicates and integer enumeration', request: { mode: 'config',
+    source: 'jobs: {dev: [], 10: [], 2: invalid, "2": [], 01: invalid, "1": [], '
+      + 'true: invalid, "true": [], "01": [], 4294967295: [], 0: []}' } });
+  for (const key of ['9007199254740993', '1e20', '0x10000000000000000', '!!str 1']) {
+    cases.push({ label: `YAML unsupported numeric/tagged group key ${key}`, gap: 'refused',
+      request: { mode: 'config', source: `jobs: {${key}: []}` } });
+  }
   const utcRequests = cases.map(item => item.request);
   const utcOracle = await probe([process.execPath, import.meta.path, '--oracle'], utcRequests, 'UTC');
   compare(cases, utcOracle, await probe([executable], utcRequests, 'UTC'), 'UTC');
 
+  let total = cases.length;
   for (const [zone, after, expressions] of [
-    ['America/New_York', '2026-03-08T06:59:59Z', ['30 2 * * *', '30 2,14 * * *', '*/15 * * * *']],
-    ['America/New_York', '2026-11-01T04:59:59Z', ['30 1 * * *', '30 1,2 * * *', '*/15 * * * *']],
+    ['America/New_York', '2026-03-08T06:59:59Z', ['30 2 * * *', '30 2,14 * * *', '*/15 * * * *',
+      '15 30 2 * * *', '*/15 30 2 * * *', '15,45 30 2 * * *']],
+    ['America/New_York', '2026-11-01T04:59:59Z', ['30 1 * * *', '30 1,2 * * *', '*/15 * * * *',
+      '15 30 1 * * *', '*/15 30 1 * * *', '15,45 30 1 * * *']],
     ['Europe/Berlin', '2026-03-29T00:59:59Z', ['30 2 * * *', '30 2,14 * * *']],
     ['Europe/Berlin', '2026-10-25T00:00:00Z', ['30 2 * * *', '30 2,14 * * *']],
     ['Australia/Lord_Howe', '2026-10-03T15:29:59Z', ['15 2 * * *', '15 2,14 * * *']],
     ['Australia/Lord_Howe', '2026-04-04T14:00:00Z', ['45 1 * * *', '45 1,2 * * *']],
-    ['Asia/Kathmandu', '2026-02-01T00:00:00Z', ['0 9 * * *', '*/15 * * * *']],
+    ['Asia/Kathmandu', '2026-02-01T00:00:00Z', ['0 9 * * *', '*/15 * * * *', '7,37 * * * * *']],
+    ['America/New_York', '2026-03-08T06:59:59Z', ['2026-03-08T02:30:15.125', '2026-03-08T03:30:15']],
+    ['America/New_York', '2026-11-01T04:59:59Z', ['2026-11-01T01:30:15.125']],
+    ['Australia/Lord_Howe', '2026-10-03T15:29:59Z',
+      ['15 15 2 * * *', '*/15 15 2 * * *', '2026-10-04T02:15:15']],
+    ['Australia/Lord_Howe', '2026-04-04T14:00:00Z',
+      ['15 45 1 * * *', '*/15 45 1 * * *', '2026-04-05T01:45:15']],
   ] as const) {
     const localCases: Case[] = expressions.map(expression => ({ label: expression,
       request: { mode: 'cron', expression, after, count: 4 } }));
+    total += localCases.length;
     const requests = localCases.map(item => item.request);
     compare(localCases, await probe([process.execPath, import.meta.path, '--oracle'], requests, zone),
       await probe([executable], requests, zone), zone);
   }
-  const skippedDay: Case[] = [{ label: 'date-line gap spanning a calendar day', gap: 'refused',
-    request: { mode: 'cron', expression: '30 12 30 DEC *', after: '2011-12-30T09:59:59Z', count: 4 } }];
+  const skippedDay: Case[] = [{ label: 'date-line gap spanning a calendar day',
+    request: { mode: 'cron', expression: '30 12 30 DEC *', after: '2011-12-30T09:59:59Z', count: 4 } },
+    { label: 'local ISO date-line gap', request: { mode: 'cron', expression: '2011-12-30T12:30:15',
+      after: '2011-12-30T09:59:59Z', count: 4 } }];
   const skippedRequests = skippedDay.map(item => item.request);
   const skippedOracle = await probe(
     [process.execPath, import.meta.path, '--oracle'], skippedRequests, 'Pacific/Apia',
   );
-  compare(skippedDay, skippedOracle, await probe([executable], skippedRequests, 'Pacific/Apia'), 'Pacific/Apia');
-  console.log(`Job configuration: ${cases.length + 17} deterministic cases; `
+  const skippedActual = await probe([executable], skippedRequests, 'Pacific/Apia');
+  compare(skippedDay, skippedOracle, skippedActual, 'Pacific/Apia');
+  console.log(`Job configuration: ${total + skippedDay.length} deterministic cases; `
     + 'no job execution; explicit gaps remain above');
 }

@@ -128,7 +128,7 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
     defer { stop_jobs(children) }
     let timer = std.time.Timer.start()
     let next_poll: u64 = 0
-    let last_minute = std.time.wall_ns() / 60_000_000_000
+    let last_second = std.time.wall_ns() / 1_000_000_000
     while Native.interrupted() == 0 {
         let now_ms = timer.elapsed_ms()
         reap_jobs(mut children, now_ms, machine)?
@@ -154,14 +154,14 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
         }
         snapshot = move next
         let wall = std.time.wall_ns()
-        let minute = wall / 60_000_000_000
-        if minute != last_minute {
+        let second = wall / 1_000_000_000
+        if second != last_second {
             for job in jobs {
                 if job.cron is .Some(cron) {
                     if job_cron_due(cron, wall)? { start_job(directory, binding, remote, group, lease, approved, job, "cron", "", mut children, timer, machine)? }
                 }
             }
-            last_minute = minute
+            last_second = second
         }
         next_poll = timer.elapsed_ms() + 1000
     }
