@@ -2,7 +2,7 @@ namespace nanosync_daemon
 
 test "removal refuses bound vaults and force never bypasses replica ownership or marker identity" {
     provide { NativeForeground, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_http_curl.Curl, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall } {
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.with_prefix("enrollment-remove")?
         defer scratch.close_quiet()
         let client = ensure_state_directory(scratch.path(), "client")?

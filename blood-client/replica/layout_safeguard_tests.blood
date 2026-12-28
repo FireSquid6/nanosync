@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "ignored children block parent deletion while surviving descendants remain recoverable" {
-    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
         NativeInstall, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-layout-ignore")?
         defer scratch.close_quiet()
@@ -50,7 +50,7 @@ test "ignored children block parent deletion while surviving descendants remain 
 }
 
 test "directory layout projection retains evicted descendants without creating physical move intents" {
-    provide { nanosync_sync.UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE,
             entries: [
                 nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },

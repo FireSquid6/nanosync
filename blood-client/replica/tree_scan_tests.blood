@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "tree scan walks nested entries and skips ignored symlinks and directories" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.Unistring } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-scan")?
         defer scratch.close_quiet()
         std.sys.write_text(scratch.join("βeta")?, "unicode")?
@@ -25,7 +25,7 @@ test "tree scan walks nested entries and skips ignored symlinks and directories"
 
 test "tree scan rejects non-UTF-8 names before applying ignore rules on Linux" {
     if !std.os.linux() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.Unistring } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-raw-name")?
         defer scratch.close_quiet()
         let directory = std.os.DirFd.open_dir_nofollow(scratch.path())?
@@ -44,7 +44,7 @@ test "tree scan rejects non-UTF-8 names before applying ignore rules on Linux" {
 }
 
 test "inventory files reopen by descriptor and reject replacement or symlinked parents" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.Unistring } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-reopen")?
         defer scratch.close_quiet()
         let nested = scratch.join("nested")?
@@ -87,7 +87,7 @@ priv fn check_reopen(root: str, stamp: std.sys.CStat, file: ScannedPath) -> bool
 }
 
 test "tree scan refuses case-colliding sibling names" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.UnicodeNames } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.Unistring } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-collision")?
         defer scratch.close_quiet()
         std.sys.write_text(scratch.join("Report")?, "upper")?

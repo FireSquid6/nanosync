@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "initial import can merge across verified intermediate heads but rejects a broken path" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let base = fixture([root()])
         base.parents = []
         let local = fixture([root(), file(SECOND, "local.txt", 4, 4)])

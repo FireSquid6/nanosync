@@ -14,7 +14,7 @@ priv fn projection_manifest(path: str, executable: bool) -> nanosync_sync.Manife
 }
 
 test "apply projection reuses moves, stages mode changes, and preserves eviction" {
-    provide { nanosync_sync.UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let ignore = nanosync_sync.IgnoreMatcher.parse("")?
         let prior = file_entry(FIRST, "before")
         prior.executable = .Some(false)
@@ -39,7 +39,7 @@ test "apply projection reuses moves, stages mode changes, and preserves eviction
 }
 
 test "apply projection refuses identity changes before producing a mutation plan" {
-    provide { nanosync_sync.UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let ignore = nanosync_sync.IgnoreMatcher.parse("")?
         let evict: Set<str> = Set.new()
         let manifest = projection_manifest("included", false)
@@ -59,7 +59,7 @@ test "apply projection refuses identity changes before producing a mutation plan
 }
 
 test "apply projection preserves ignored inventory and rejects a move out of it" {
-    provide { nanosync_sync.UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let ignore = nanosync_sync.IgnoreMatcher.parse("*.local")?
         let old = file_entry(FIRST, "private.local")
         let evict: Set<str> = Set.new()

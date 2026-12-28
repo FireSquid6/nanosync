@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "dirty checks include local content, mode, missing paths and durable work without publishing" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
         std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("replica-status")?
         defer scratch.close_quiet()
@@ -52,7 +52,7 @@ test "dirty checks include local content, mode, missing paths and durable work w
 }
 
 test "applied conflict counts commit atomically, resolve tombstones and reject changed lineage" {
-    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         db.exec("PRAGMA foreign_keys=ON")?

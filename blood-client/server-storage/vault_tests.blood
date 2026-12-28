@@ -13,7 +13,7 @@ priv fn genesis_fixture() -> (str, str, nanosync_sync.EncryptedObject)
 }
 
 test "owner creation rolls back all metadata after durable ciphertext and retries exactly" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-vault-transaction")?
         defer temporary.close_quiet()
         let root = std.path.join(temporary.path(), "server")
@@ -40,7 +40,7 @@ test "owner creation rolls back all metadata after durable ciphertext and retrie
 }
 
 test "bootstrap missing objects and injected seal failure leave retryable durable state" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-bootstrap-transaction")?
         defer temporary.close_quiet()
         let root = std.path.join(temporary.path(), "server")

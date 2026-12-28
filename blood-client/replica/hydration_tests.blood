@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "hydration journals legacy intent atomically and commits identity suppression and operation together" {
-    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-hydration")?
         defer scratch.close_quiet()
         let intent = HydrationIntent { id: SECOND, entry_id: FIRST, revision: DEVICE, sequence: 1, direction: "evict",
@@ -47,7 +47,7 @@ test "hydration journals legacy intent atomically and commits identity suppressi
 }
 
 test "restore classification freezes with proposal and prevents stale reconciliation" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         migrate(db)?

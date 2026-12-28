@@ -8,7 +8,7 @@ priv fn ignore_scanned_chunk(object: nanosync_sync.EncryptedObject) fails { Scan
 }
 
 test "file scan emits full and final partial chunks and hashes their concatenation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.NativeCrypto } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.OpenSsl } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-file-scan")?
         defer scratch.close_quiet()
         let path = scratch.join("source")?
@@ -30,7 +30,7 @@ test "file scan emits full and final partial chunks and hashes their concatenati
 }
 
 test "file scan rejects a descriptor whose inventory stamp changed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync.NativeCrypto } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.OpenSsl } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-file-changed")?
         defer scratch.close_quiet()
         let path = scratch.join("source")?

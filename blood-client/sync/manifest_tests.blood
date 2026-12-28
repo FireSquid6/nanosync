@@ -33,7 +33,7 @@ test "manifest tree rejects unsafe names, duplicate siblings, invalid ancestry a
 }
 
 test "materialized paths follow parent identities regardless of entry order" {
-    provide { UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let deleted = Entry {
             id: FIRST, parent_id: .Some(SECOND), name: "gone.txt",
             data: .Tombstone { deleted_kind: .File },
@@ -44,7 +44,7 @@ test "materialized paths follow parent identities regardless of entry order" {
 }
 
 test "materialized paths reject paths beyond the replica inventory limit" {
-    provide { UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let name = ""
         for _ in 0..255 { name.push("x") }
         let parent = ROOT.clone()
@@ -83,7 +83,7 @@ priv fn envelope(length: u64) -> nanosync_protocol.Revision {
 
 test "manifest codec preserves canonical v1 bytes and rejects alternate representations" {
     let wire = "{\"creatingDeviceId\":\"$SECOND\",\"entries\":[{\"id\":\"$ROOT\",\"kind\":\"directory\",\"name\":\"\",\"parentId\":null},{\"chunks\":[{\"length\":4,\"objectId\":\"$DIGEST\"}],\"executable\":false,\"id\":\"$FIRST\",\"kind\":\"file\",\"name\":\"first\",\"parentId\":\"$ROOT\",\"sha256\":\"$DIGEST\",\"size\":4}],\"parents\":[],\"revisionId\":\"$FIRST\",\"vaultId\":\"$ROOT\",\"version\":1}"
-    provide { UnicodeNames } {
+    provide { nanosync_sync_native.Unistring } {
         let decoded = decode_manifest(wire)?
         assert(decoded.entries.len() == 2 && decoded.entries[1].name == "first")
         assert(encode_manifest(decoded)?.to_str()? == wire)

@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "parent recovery rebuilds missing directory ancestors and shares the rescue among siblings" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let base = fixture([root(), directory(FIRST, ROOT, "outer"), directory(SECOND, FIRST, "inner")])
         let first = file(ABSENT, "first.txt", 4, 4)
         first.parent_id = .Some(SECOND)

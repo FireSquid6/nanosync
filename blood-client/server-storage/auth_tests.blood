@@ -22,7 +22,7 @@ test "authentication JSON rejects duplicate unknown trailing and escaped duplica
 }
 
 test "OpenSSL Argon2id produces baseline records and verifies without custom crypto" {
-    provide { Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sync_native.OpenSsl } {
         let record = hash_password("fixture password")?
         assert(baseline(record))
         assert(verify_password("fixture password", record))
@@ -32,7 +32,7 @@ test "OpenSSL Argon2id produces baseline records and verifies without custom cry
 }
 
 test "fresh baseline migrations preserve schema and persistent login failures transactionally" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = nanosync_sqlite.Database.open_existing(":memory:")?
         defer database.close() ?? ()
         control(database, "PRAGMA foreign_keys=ON")?

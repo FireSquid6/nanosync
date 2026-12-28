@@ -33,7 +33,7 @@ priv fn enrollment_request(authorization: str, device: str, name: str = "Fixture
 }
 
 test "enrollment binds exact bytes denies idempotently and releases denied names" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         let token = auth_session(database, 1)?
@@ -71,7 +71,7 @@ test "enrollment binds exact bytes denies idempotently and releases denied names
 }
 
 test "session expiration and enrollment cleanup use exact fake-clock boundaries" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         let token = auth_session(database, 1, 200)?
@@ -92,7 +92,7 @@ test "session expiration and enrollment cleanup use exact fake-clock boundaries"
 }
 
 test "enrollment pending device and password-session limits fail without partial records" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         let state = AuthState {}
@@ -128,7 +128,7 @@ test "enrollment pending device and password-session limits fail without partial
 }
 
 test "self-revocation is refused and administrator authority is rechecked inside decisions" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         execute_blobs(database, "INSERT INTO devices(device_id,principal_id,state,role,is_initial,created_at_ms,approved_at_ms,credential_digest) VALUES(?,?,'active','administrator',0,100,100,?)", [TEST_ADMIN.clone(), TEST_PRINCIPAL.clone()], [Vec.filled(32, 91)])?

@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "exchange checks the old fingerprint and preserves the displaced inode" {
-    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-exchange")?
         defer scratch.close_quiet()
         let root = scratch.path()
@@ -62,7 +62,7 @@ test "exchange checks the old fingerprint and preserves the displaced inode" {
 }
 
 test "install preserves both files on collision and moves the stage once the name is free" {
-    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-install")?
         defer scratch.close_quiet()
         let source = scratch.join("staging")?

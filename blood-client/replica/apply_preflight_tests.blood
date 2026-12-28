@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "apply preflight rejects an in-place edit and an unexpected local file" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
         std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-preflight")?
         defer scratch.close_quiet()

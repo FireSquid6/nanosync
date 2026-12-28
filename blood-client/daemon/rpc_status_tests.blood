@@ -20,7 +20,7 @@ priv fn call_scheduler_rpc(listener: std.os.Fd, root: str, mut scheduler: Schedu
 
 test "a control peer receives the legacy status NDJSON envelope" {
     provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_http_curl.Curl, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-status")?
         defer scratch.close_quiet()
         let root = scratch.path()
@@ -36,7 +36,7 @@ test "a control peer receives the legacy status NDJSON envelope" {
 
 test "socket pause and resume persist before replying and schedule resumed work" {
     provide { NativeForeground, NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_http_curl.Curl, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, nanosync_replica.NativeInstall, nanosync_sqlite.Native } {
         let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-pause")?
         defer scratch.close_quiet()
         let root = scratch.path()

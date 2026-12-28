@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "file restore reuses live identity and immutable lineage but archives tombstones" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let historic = fixture([root(), file(FIRST, "hello", 4, 4)])
         let current = historic.clone()
         current.revision_id = SECOND
@@ -28,7 +28,7 @@ test "file restore reuses live identity and immutable lineage but archives tombs
 }
 
 test "restore tombstone archival matches the legacy per-character Unicode byte budget" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let prefix = ""
         for _ in 0..207 { prefix.push("a") }
         let name = "${prefix}界z"
@@ -44,7 +44,7 @@ test "restore tombstone archival matches the legacy per-character Unicode byte b
 }
 
 test "restore references require an authenticated source envelope and matching manifest lengths" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let manifest = fixture([root(), file(FIRST, "hello", 4, 4)])
         let master: [u8; 32] = [0; 32]
         let revision = envelope(100)
@@ -63,7 +63,7 @@ test "restore references require an authenticated source envelope and matching m
 }
 
 test "whole revision restore replaces the live tree without resurrecting deleted identities" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let leaf = file(FIRST, "hello", 4, 4)
         leaf.parent_id = .Some(SECOND)
         let historic = fixture([root(), leaf, directory(SECOND, ROOT, "folder")])

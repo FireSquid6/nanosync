@@ -5,7 +5,7 @@ priv const LEGACY_REVISION: str = "{\"protocolVersion\":1,\"revisionFormatVersio
 priv const LEGACY_FRAME: str = "4e534f424a30303100010001020c0000123e4567e89b42d3a45642661417400009acebeec65279fd0547e70252def0336949a3d005cf9a9e7768338a8c74e8f700000000000001200000000000000120c66aec8a16a976b260530c863d636e55a153427b04b52c54b4d67b712a58625f1eb9c857d5c22723bc56e8ce67ca3516f700c3c03ef8271ca512c926f5638280a96fe06ba1e92a79498b496bf48117ee2d9ba0007228518e1e75b57ee7cff2d86e1d8c44ae346f1e4336d07ea39314d1c5e28cfb098f670ebf8998c9d86188f046af7da67a40a2dcbb00a6a8a8a1a84dffe1971fb29ace38fbf53262934bc05cd0894b69efbf0c345b1e0d212d58d39e492e1a0799b717772fc25747a9b6a66e0b3d671a960d6017920838a425806c457c91aa8d5ce087eb32490e0efcb0b6eb51ce8d5ad102f0fb37c11b1a2763f3acdc200bc5c269e63c3b38b2e10999e4cd61de09c3e54d5519efbb45d6e55d3ffbe4eb8ae59d39d52060aa8240777525c0f33b54d426101a3e6f67c695d08f5a32987bf0b0e857a3e44e55d9ee"
 
 test "Blood opens a TypeScript manifest and authenticates its revision before release" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let master: [u8; 32] = [0; 32]
         for index in 0..32 { master[index] = index.to_u8() }
         let frame = std.enc.hex_decode_vec(LEGACY_FRAME)?

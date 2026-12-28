@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "stationary apply journals new local files without adopting them or relaxing branch validation" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-additions")?
         defer scratch.close_quiet()
@@ -83,7 +83,7 @@ test "stationary apply journals new local files without adopting them or relaxin
 }
 
 test "apply additions reject new directories and unsafe or replaced local files" {
-    provide { nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.SystemFs,
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-addition-safety")?
         defer scratch.close_quiet()
@@ -126,7 +126,7 @@ test "apply additions reject new directories and unsafe or replaced local files"
 }
 
 test "local additions cannot mask tombstones evictions or prior paths through Unicode aliases" {
-    provide { nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.SystemFs,
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
         std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-addition-reserved")?
         defer scratch.close_quiet()

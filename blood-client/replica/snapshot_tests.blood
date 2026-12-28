@@ -7,7 +7,7 @@ priv fn file_entry(id: str, path: str) -> InventoryEntry {
 }
 
 test "apply commits a path swap, file identities, suppression and applied head in one transaction" {
-    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         db.exec("PRAGMA foreign_keys=ON")?
@@ -38,7 +38,7 @@ test "apply commits a path swap, file identities, suppression and applied head i
 }
 
 test "inventory rejects unsafe stored paths before apply planning" {
-    provide { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         migrate(db)?

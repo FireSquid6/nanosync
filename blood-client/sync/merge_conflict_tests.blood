@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "conflict identities match the baseline and skip already reserved IDs" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
         let seed = "edited/123e4567-e89b-42d3-a456-426614174004/local"
         let identity = MergeIdentity { vault: ROOT, base: FIRST, local: SECOND, remote: ABSENT }

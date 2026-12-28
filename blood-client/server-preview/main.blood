@@ -1,7 +1,7 @@
 namespace nanosync_server_preview
 
 pub fn main() -> u8 {
-    provide { nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto,
+    provide { nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl,
         std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
         if args.len() == 2 && (args[0] == "--disposable-init" || args[0] == "--disposable-upgrade" || args[0] == "--disposable-owner") {

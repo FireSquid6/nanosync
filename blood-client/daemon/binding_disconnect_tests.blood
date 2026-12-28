@@ -9,7 +9,7 @@ priv layer ScheduleStore.LoseRegistry(root: str): ScheduleStore needs { std.os.L
 
 test "disconnect fails closed if registry ownership is lost after durable mutation" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
-        nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall } {
+        nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, nanosync_replica.NativeInstall } {
         let scratch = std.r#test.TempDir.with_prefix("binding-disconnect")?
         defer scratch.close_quiet()
         let client = ensure_state_directory(scratch.path(), "client")?

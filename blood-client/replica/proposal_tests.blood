@@ -10,7 +10,7 @@ priv fn legacy_request() -> str {
 }
 
 test "reconciliation preserves the original branch through stale proposal replacement" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         migrate(db)?
@@ -47,7 +47,7 @@ test "reconciliation preserves the original branch through stale proposal replac
 }
 
 test "frozen proposal retains the legacy journal bytes and accepts only one sequence" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let db = nanosync_sqlite.Database.open_existing(":memory:")?
         defer db.close() ?? ()
         migrate(db)?

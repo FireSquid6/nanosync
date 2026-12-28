@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "proposal construction rejects a wrong parent, missing chunks and oversized metadata" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let manifest = fixture([root(), file(SECOND, "fixture", 4, 4)])
         manifest.parents = [ABSENT]
         let limits = nanosync_protocol.Capabilities {

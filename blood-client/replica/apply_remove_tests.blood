@@ -1,12 +1,12 @@
 namespace nanosync_replica
 
 test "nested tombstones quarantine child before parent and replay after restart" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, NativeInstall,
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } { check_quarantine(false)? }
 }
 
 test "directory tombstone refuses nonempty directories before and after quarantine" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, NativeInstall,
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } { check_quarantine(true)? }
 }
 

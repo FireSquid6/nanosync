@@ -143,7 +143,7 @@ priv fn run(input: Invocation) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Threads.Live, Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
-        nanosync_sqlite.Native, nanosync_http_curl.Curl, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames } {
+        nanosync_sqlite.Native, nanosync_http_curl.Curl, nanosync_replica.NativeInstall, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring } {
         let args = std.os.args()
         let input = parse(args)
         if Native.signals() != 0 { return report(Failure { code: "OPERATION_FAILED", message: "Could not install interruption handlers" }, input.machine) }

@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "direct tree merge uses a clean text resolution instead of a conflict copy" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let base = fixture([root(), file(FIRST, "report.txt", 4, 4)])
         let local = fixture([root(), file(FIRST, "report.txt", 5, 5)])
         local.revision_id = SECOND
@@ -28,7 +28,7 @@ test "direct tree merge uses a clean text resolution instead of a conflict copy"
 }
 
 test "direct tree merge removes unchanged descendants only under a directory tombstone" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let folder = directory(SECOND, ROOT, "docs")
         let child = directory(ABSENT, SECOND, "nested")
         let leaf = file(FIRST, "notes.txt", 4, 4)
@@ -69,7 +69,7 @@ test "direct tree merge removes unchanged descendants only under a directory tom
 }
 
 test "direct tree merge coalesces identical imports and reparents unmatched children" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let base = fixture([root()])
         let local_file = file(FIRST, "same.txt", 4, 4)
         local_file.parent_id = .Some(SECOND)
@@ -95,7 +95,7 @@ test "direct tree merge coalesces identical imports and reparents unmatched chil
 }
 
 test "direct tree merge preserves a concurrent edit beside its tombstone" {
-    provide { NativeCrypto, UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let old = file(FIRST, "report.txt", 4, 4)
         let base = fixture([root(), old.clone()])
         let edited = old.clone()

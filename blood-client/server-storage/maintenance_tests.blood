@@ -4,7 +4,7 @@ priv const MAINTENANCE_VAULT: str = "12345678-1234-4234-9234-123456789abc"
 priv const MAINTENANCE_NOW: i64 = 1_790_640_000_000
 
 test "integrity pages are bounded preserve catalog and advance exclusively across missing objects" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-maintenance-pages")?
         defer temporary.close_quiet()
         let root = std.path.join(temporary.path(), "server")
@@ -31,7 +31,7 @@ test "integrity pages are bounded preserve catalog and advance exclusively acros
 }
 
 test "retention refuses rather than truncating above ten thousand revisions" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
@@ -48,7 +48,7 @@ test "retention refuses rather than truncating above ten thousand revisions" {
 }
 
 test "deleted cleanup rolls back metadata after physical removal and does not starve another vault" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-cleanup-retry")?
         defer temporary.close_quiet()
         let root = std.path.join(temporary.path(), "server")
@@ -92,7 +92,7 @@ priv fn retention_revision(database: nanosync_sqlite.Database, id: str, sequence
 }
 
 test "maintenance retention selects UTC boundaries and preserves all heads prepared parents future history" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
@@ -111,7 +111,7 @@ test "maintenance retention selects UTC boundaries and preserves all heads prepa
 }
 
 test "GC dry run never marks deletes or discards candidates and rechecks references transfers grace integrity" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = auth_database()?
         defer database.close() ?? ()
         execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?

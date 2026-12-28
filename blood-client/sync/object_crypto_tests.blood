@@ -11,7 +11,7 @@ priv fn vector_master() -> [u8; 32] {
 }
 
 test "chunk frame exactly matches the TypeScript v1 fixture" {
-    provide { NativeCrypto } {
+    provide { nanosync_sync_native.OpenSsl } {
         let master = vector_master()
         let chunk = encrypt_chunk(VECTOR_TEXT, master, VECTOR_VAULT)?
         assert(std.enc.hex_str(chunk.frame) == VECTOR_FRAME)
@@ -28,7 +28,7 @@ test "chunk frame exactly matches the TypeScript v1 fixture" {
 }
 
 test "randomized frame authenticates both payload and object kind" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let master = vector_master()
         let object = encrypt_randomized(.Manifest, VECTOR_TEXT, master, VECTOR_VAULT)?
         let header = nanosync_protocol.parse_object_header(object.frame.slice_mut(0, 80))?

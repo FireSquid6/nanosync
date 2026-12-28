@@ -664,7 +664,7 @@ priv fn ownership_probe(root: str)
 
 pub fn main() -> u8 {
     provide { std.sys.Threads.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
-        nanosync_http_curl.Curl, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall,
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, nanosync_replica.NativeInstall,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
         try {
             let input = std.sys.Stdio.read_all_bytes(8192)?.to_str()?

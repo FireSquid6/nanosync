@@ -5,7 +5,7 @@ priv fn merge_author(revision: str) -> MergeAuthor {
 }
 
 test "merge namespace keeps the remote name and skips an occupied conflict suffix" {
-    provide { UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let local = merge_author(SECOND)
         let remote = merge_author(ABSENT)
         let suffix = " (conflict 123e4567 20260102T030405006Z 123e4567 123e4567"
@@ -23,7 +23,7 @@ test "merge namespace keeps the remote name and skips an occupied conflict suffi
 }
 
 test "merge namespace preserves tombstone names and rejects colliding tombstones" {
-    provide { UnicodeNames, std.sys.Random.Live } {
+    provide { nanosync_sync_native.Unistring, std.sys.Random.Live } {
         let author = merge_author(SECOND)
         let deleted = file(SECOND, "report.txt", 4, 4)
         deleted.data = .Tombstone { deleted_kind: .File }

@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "file and empty directory moves preserve their inodes across whole-tree recovery" {
-    provide { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, NativeInstall,
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, NativeInstall,
         OfflineHttp, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-rename")?
         defer scratch.close_quiet()

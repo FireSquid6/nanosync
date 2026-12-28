@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "entry merge combines a local move with a remote content edit" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let base = file(FIRST, "before.txt", 4, 4)
         let local = base.clone()
         local.name = "after.txt"
@@ -15,7 +15,7 @@ test "entry merge combines a local move with a remote content edit" {
 }
 
 test "entry merge keeps the remote location and preserves incompatible local edits as a copy" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let base = file(FIRST, "before.txt", 4, 4)
         let local = file(FIRST, "left.txt", 5, 5)
         let remote = file(FIRST, "right.txt", 6, 6)

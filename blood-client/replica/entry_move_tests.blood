@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "entry move preserves occupied destinations and rejects edited content on replay" {
-    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-move")?
         defer scratch.close_quiet()
         let target = scratch.join("target")?
@@ -40,7 +40,7 @@ test "entry move preserves occupied destinations and rejects edited content on r
 }
 
 test "directory move preserves existing children across replay" {
-    provide { NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-move-directory")?
         defer scratch.close_quiet()
         std.sys.Fs.create_dir_mode(scratch.join("old")?, 0o700)?

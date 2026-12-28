@@ -1,7 +1,7 @@
 namespace nanosync_replica
 
 test "branch verification refuses same-size edits made after the proposal was frozen" {
-    provide { nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.SystemFs,
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
         std.sys.SystemEnv, std.os.Libc } {
         let scratch = std.r#test.TempDir.with_prefix("nanosync-branch-verify")?
         defer scratch.close_quiet()

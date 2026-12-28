@@ -1,7 +1,7 @@
 namespace nanosync_sync
 
 test "incremental SHA-256 preserves byte order across updates" {
-    provide { NativeCrypto } {
+    provide { nanosync_sync_native.OpenSsl } {
         let digest = Sha256.start()?
         defer digest.close()
         digest.update("nano")?
@@ -11,7 +11,7 @@ test "incremental SHA-256 preserves byte order across updates" {
 }
 
 test "native crypto matches Web Crypto on fixed public test inputs" {
-    provide { NativeCrypto } {
+    provide { nanosync_sync_native.OpenSsl } {
         let key: [u8; 32] = [7; 32]
         let nonce: [u8; 12] = [0; 12]
         let message = "nanosync interoperability"

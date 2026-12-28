@@ -61,7 +61,8 @@ fixture with the shared Blood core and platform cryptography. The
 vaults and reloaded their protected keys offline after restart. The optional
 [iOS](ios-transport-evidence.md) and [Android](android-transport-evidence.md)
 transports exercised shared HTTP requests and object transfers against synthetic
-fixtures. Neither is wired into the preview.
+fixtures. Neither is wired into the preview. The [shared sync provider split](sync-provider-evidence.md)
+also removes the engine's direct OpenSSL and libunistring linkage; platform sync providers are not wired yet.
 
 ## Deterministic host checks
 

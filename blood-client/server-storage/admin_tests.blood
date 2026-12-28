@@ -92,7 +92,7 @@ test "browser cookie boundary rejects duplicates and CSRF and expires at idle ab
 }
 
 test "browser routes fail closed on host origin CSRF authorization idle expiry and session cap" {
-    provide { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-browser-boundary")?
         defer temporary.close_quiet()
         let directory = std.path.join(temporary.path(), "server")

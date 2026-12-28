@@ -11,7 +11,7 @@ priv fn test_secret() -> [u8; 32] {
 }
 
 test "vault recovery keys match the baseline display and reject alternate encodings" {
-    provide { NativeCrypto } {
+    provide { nanosync_sync_native.OpenSsl } {
         let secret = test_secret()
         assert(format_recovery_key(secret)? == TEST_DISPLAY)
         assert(parse_recovery_key(TEST_DISPLAY)? == secret)
@@ -32,7 +32,7 @@ priv layer FixtureNonce(nonce: [u8; 12]): nanosync_protocol.RecoveryNonce {
 }
 
 test "recovery wrap opens existing TypeScript records only with the right vault and key" {
-    provide { NativeCrypto, std.sys.Random.Live } {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
         let secret = test_secret()
         let master: [u8; 32] = [0; 32]
         for index in 0..32 { master[index] = index.to_u8() }
