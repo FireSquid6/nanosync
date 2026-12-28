@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -22,8 +23,12 @@ TOKEN = base64.urlsafe_b64encode(bytes(range(32))).rstrip(b"=").decode()
 PASSWORD_PATH = "/v1/auth/password"
 ENROLLMENT_PATH = "/v1/auth/enrollments"
 LIVE_INPUT = ".enrollment-check-password"
+RECOVERY_INPUT = ".enrollment-check-recovery"
 PASSWORD_LIMIT = 1024
-UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+RECOVERY_LIMIT = 70
+UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-%s[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+UUID4 = UUID_PATTERN % "4"
+VAULT_UUID = UUID_PATTERN % "[1-8]"
 
 
 class Fixture(HTTPServer):
@@ -154,7 +159,16 @@ def swiftc(sdk, target, *args):
     subprocess.run([*command, SOURCE / "EnrollmentWorker.swift", *args], check=True, timeout=120)
 
 
-def build(work, mode, bundle):
+def recovery_flags(work):
+    recovery = SOURCE.parent / "recovery"
+    subprocess.run(["bash", recovery / "build.sh", work, "--simulator-only"], check=True, timeout=240)
+    artifact = work / "ios-sim-arm64"
+    return ["-D", "NANOSYNC_VAULT_RECOVERY", "-Xcc", "-D__STDC_WANT_LIB_EXT1__=1",
+            "-import-objc-header", artifact / "recovery.h", recovery / "VaultRecovery.swift",
+            artifact / "libnanosync_ios_recovery.a"]
+
+
+def build(work, mode, bundle, *, vault=None):
     app = work / mode / "EnrollmentCheck.app"
     app.mkdir(parents=True)
     (app / "Info.plist").write_bytes(plistlib.dumps({
@@ -167,6 +181,8 @@ def build(work, mode, bundle):
     entitlement = work / "Simulator.entitlements"
     entitlement.write_bytes(plistlib.dumps({"application-identifier": bundle}))
     flags = ["-D", "DEBUG"] if mode == "debug" else ["-O"]
+    if vault is not None:
+        flags += recovery_flags(work)
     swiftc("iphonesimulator", "arm64-apple-ios18.0-simulator", *flags,
            "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__entitlements",
            "-Xlinker", entitlement, SOURCE / "Check.swift", "-o", app / "EnrollmentCheck")
@@ -218,76 +234,120 @@ def probe(sim, udid, bundle, release, debug):
     print("CLEANUP: closed IPv4 loopback listener")
 
 
-def live_port(args):
+def live_options(args):
     if not args:
-        return None
-    if len(args) != 2 or args[0] != "--live-port" or not re.fullmatch(r"[1-9][0-9]{0,4}", args[1]):
-        raise SystemExit("Usage: check.py [--live-port PORT]")
+        return None, None
+    if (len(args) not in (2, 4) or args[0] != "--live-port"
+            or not re.fullmatch(r"[1-9][0-9]{0,4}", args[1])):
+        raise SystemExit("Usage: check.py [--live-port PORT [--vault-id UUID]]")
+    vault = None
+    if len(args) == 4:
+        if args[2] != "--vault-id" or not re.fullmatch(VAULT_UUID, args[3]):
+            raise SystemExit("Vault mode requires an exact lowercase vault UUID")
+        vault = args[3]
     port = int(args[1])
     if port > 65535:
         raise SystemExit("Live port must be in 1..65535")
     if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
         raise SystemExit("Live mode requires a non-tty stdin pipe")
-    return port
+    return port, vault
 
 
 def pipe_line(fd, limit, timeout, label):
     deadline = time.monotonic() + timeout
     line = bytearray()
-    # Read only as far as LF; a buffered reader can hide bytes from select().
-    while len(line) <= limit:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
-            raise SystemExit(f"Timed out waiting for {label}")
-        byte = os.read(fd, 1)
-        if not byte:
-            raise SystemExit(f"Unterminated {label}")
-        if byte == b"\n":
-            return line
-        line.extend(byte)
-    raise SystemExit(f"Oversized {label}")
+    complete = False
+    try:
+        # Do not buffer past LF: select() cannot see bytes held by a buffered reader.
+        while len(line) <= limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise SystemExit(f"Timed out waiting for {label}")
+            byte = os.read(fd, 1)
+            if not byte:
+                raise SystemExit(f"Unterminated {label}")
+            if byte == b"\n":
+                complete = True
+                return line
+            line.extend(byte)
+        raise SystemExit(f"Oversized {label}")
+    finally:
+        if not complete:
+            line[:] = bytearray(len(line))
 
 
 def write_password(path, input_fd):
     print("READY: send disposable password", flush=True)
     password = pipe_line(input_fd, PASSWORD_LIMIT, 60, "password")
-    if not password or b"\r" in password or b"\0" in password:
-        raise SystemExit("Invalid password input")
     try:
-        password.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SystemExit("Invalid password encoding") from None
+        if not password or b"\r" in password or b"\0" in password:
+            raise SystemExit("Invalid password input")
+        try:
+            password.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SystemExit("Invalid password encoding") from None
+        write_private_input(path, password)
+    finally:
+        password[:] = bytearray(len(password))
+
+
+def write_private_input(path, data):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags, 0o600), "wb") as secret:
-        os.fchmod(secret.fileno(), 0o600)
-        secret.write(password)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb", buffering=0) as secret:
+        os.fchmod(fd, 0o600)
+        if secret.write(data) != len(data):
+            raise SystemExit("Could not write complete private input")
 
 
-def live_launch(sim, udid, bundle, port, phase, expected_id=None):
+def write_recovery(path, input_fd):
+    print("READY: send recovery key", flush=True)
+    recovery = pipe_line(input_fd, RECOVERY_LIMIT, 60, "recovery key")
+    try:
+        if not re.fullmatch(rb"(?:[a-z2-7]{5}-){11}[a-z2-7]{4}", recovery):
+            raise SystemExit("Invalid recovery input")
+        write_private_input(path, recovery)
+    finally:
+        recovery[:] = bytearray(len(recovery))
+
+
+def live_launch(sim, udid, bundle, port, phase, marker, identifier=None):
     command = sim + [
         "launch", "--console-pty", "--terminate-running-process", udid, bundle, phase, str(port),
     ]
-    if expected_id is not None:
-        command.append(expected_id)
+    if identifier is not None:
+        command.append(identifier)
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
     except subprocess.TimeoutExpired:
         raise SystemExit(f"Timed out waiting for {phase}") from None
 
     lines = result.stdout.splitlines()
-    status = b"APPROVED" if expected_id else b"PENDING"
-    pattern = status + b" (" + UUID4.encode("ascii") + b")"
+    pattern = marker.encode("ascii") + b" (" + VAULT_UUID.encode("ascii") + b")"
     matches = [match[1].decode("ascii") for line in lines if (match := re.fullmatch(pattern, line))]
     failed = any(line.startswith(b"FAIL:") for line in lines)
     if result.returncode or failed or len(matches) != 1:
-        raise SystemExit(f"{phase} did not return its expected enrollment marker")
-    if expected_id is not None and matches[0] != expected_id:
-        raise SystemExit("Approved UUID does not match pending UUID")
+        raise SystemExit(f"{phase} did not return its expected marker")
+    if marker == "PENDING":
+        if not re.fullmatch(UUID4, matches[0]):
+            raise SystemExit("Pending UUID is not canonical UUIDv4")
+    elif matches[0] != identifier:
+        raise SystemExit(f"{phase} returned the wrong UUID")
     return matches[0]
 
 
+@contextmanager
+def one_shot_input(path):
+    try:
+        yield
+        if os.path.lexists(path):
+            raise SystemExit("App did not consume its one-shot input")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def live_probe(sim, udid, bundle, debug, device_set, live):
-    port, input_fd = live
+    port, input_fd, vault = live
     subprocess.run(sim + ["install", udid, debug], check=True, timeout=60)
     container = subprocess.check_output(sim + ["get_app_container", udid, bundle, "data"],
                                         text=True, timeout=30).strip()
@@ -295,20 +355,27 @@ def live_probe(sim, udid, bundle, debug, device_set, live):
     if not sandbox.is_dir() or not sandbox.is_relative_to((device_set / udid).resolve(strict=True)):
         raise SystemExit("App data container is outside the owned simulator")
     secret = sandbox / LIVE_INPUT
-    try:
+    with one_shot_input(secret):
         write_password(secret, input_fd)
-        pending = live_launch(sim, udid, bundle, port, "live-start")
-        if os.path.lexists(secret):
-            raise SystemExit("App did not consume its one-shot input")
-    finally:
-        secret.unlink(missing_ok=True)
+        pending = live_launch(sim, udid, bundle, port, "live-start", "PENDING", vault)
 
     print(f"PENDING {pending}", flush=True)
     confirmation = f"APPROVED {pending}".encode("ascii")
     if pipe_line(input_fd, len(confirmation), 300, "owner approval confirmation") != confirmation:
         raise SystemExit("Owner approval confirmation must name the exact pending UUID")
-    approved = live_launch(sim, udid, bundle, port, "live-resume", pending)
+    approved = live_launch(sim, udid, bundle, port, "live-resume", "APPROVED", pending)
     print(f"APPROVED {approved}", flush=True)
+    if vault is not None:
+        live_vault_probe(sim, udid, bundle, port, vault, sandbox / RECOVERY_INPUT, input_fd)
+
+
+def live_vault_probe(sim, udid, bundle, port, vault, secret, input_fd):
+    live_launch(sim, udid, bundle, port, "vault-reject", "REJECTED", vault)
+    with one_shot_input(secret):
+        write_recovery(secret, input_fd)
+        live_launch(sim, udid, bundle, port, "vault-recover", "STORED", vault)
+    recovered = live_launch(sim, udid, bundle, port, "vault-reload", "RECOVERED", vault)
+    print(f"RECOVERED {recovered}", flush=True)
 
 
 def check(work, live=None):
@@ -317,7 +384,7 @@ def check(work, live=None):
         swiftc("iphoneos", "arm64-apple-ios18.0", "-D", "DEBUG", "-typecheck")
         print("PASS: iOS device DEBUG typecheck (not a device run)", flush=True)
         release = build(work, "release", bundle)
-    debug = build(work, "debug", bundle)
+    debug = build(work, "debug", bundle, vault=live[2] if live else None)
     device_set = work / "devices"
     device_set.mkdir()
     sim = ["xcrun", "simctl", "--set", str(device_set)]
@@ -348,7 +415,7 @@ def interrupted(signum, _frame):
 
 
 if __name__ == "__main__":
-    port = live_port(sys.argv[1:])
+    port, vault = live_options(sys.argv[1:])
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="nanosync-enrollment-") as scratch:
         if port is None:
@@ -357,4 +424,4 @@ if __name__ == "__main__":
             # Keep the driver pipe out of xcrun and other subprocesses' stdin.
             with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as driver, open(os.devnull, "rb") as null:
                 os.dup2(null.fileno(), sys.stdin.fileno())
-                check(Path(scratch), (port, driver.fileno()))
+                check(Path(scratch), (port, driver.fileno(), vault))

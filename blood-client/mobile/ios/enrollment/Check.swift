@@ -24,6 +24,12 @@ struct EnrollmentCheck: App {
     private static func check() async throws {
         let args = CommandLine.arguments
         #if DEBUG && targetEnvironment(simulator)
+        #if NANOSYNC_VAULT_RECOVERY
+        if args.count > 1, ["vault-reject", "vault-recover", "vault-reload"].contains(args[1]) {
+            try await vaultCheck(args)
+            return
+        }
+        #endif
         if args.count > 1, args[1] == "live-start" || args[1] == "live-resume" {
             try await liveCheck(args)
             return
@@ -84,14 +90,19 @@ struct EnrollmentCheck: App {
     @MainActor
     private static func liveCheck(_ args: [String]) async throws {
         let starting = args[1] == "live-start"
-        guard args.count == (starting ? 3 : 4),
-              let port = UInt16(args[2]), port > 0, args[2] == String(port) else {
-            throw EnrollmentFailure.input
-        }
-        let worker = try EnrollmentWorker(origin: "http://127.0.0.1:\(port)", developmentLoopbackPort: port)
+        #if NANOSYNC_VAULT_RECOVERY
+        let validCount = args.count == (starting ? 3 : 4) || (starting && args.count == 4)
+        #else
+        let validCount = args.count == (starting ? 3 : 4)
+        #endif
+        guard validCount else { throw EnrollmentFailure.input }
+        let worker = try loopbackWorker(args[2])
         if starting {
             let receipt = try await worker.start(password: takePassword(), deviceName: "iOS fixture")
             guard receipt.status == .pending else { throw EnrollmentFailure.invalidReply }
+            #if NANOSYNC_VAULT_RECOVERY
+            if args.count == 4 { try await rejectRecovery(worker, vault: args[3], pending: true) }
+            #endif
             print("PENDING \(receipt.deviceID.uuidString.lowercased())")
             return
         }
@@ -105,25 +116,85 @@ struct EnrollmentCheck: App {
         print("APPROVED \(expected)")
     }
 
+    private static func loopbackWorker(_ input: String) throws -> EnrollmentWorker {
+        guard let port = UInt16(input), port > 0, input == String(port) else { throw EnrollmentFailure.input }
+        return try EnrollmentWorker(origin: "http://127.0.0.1:\(port)", developmentLoopbackPort: port)
+    }
+
+    #if NANOSYNC_VAULT_RECOVERY
+    private static func vaultCheck(_ args: [String]) async throws {
+        guard args.count == 4 else { throw EnrollmentFailure.input }
+        let worker = try loopbackWorker(args[2])
+        let vault = args[3]
+        switch args[1] {
+        case "vault-reject":
+            try await rejectRecovery(worker, vault: vault, pending: false)
+            print("REJECTED \(vault)")
+        case "vault-recover":
+            guard try !worker.hasRecoveredKey(vault) else { throw VaultRecoveryFailure.invalidKey }
+            let limit = Int(NANOSYNC_RECOVERY_DISPLAY_SIZE)
+            var recovery = Data(count: limit + 1)
+            defer { wipeBytes(&recovery) }
+            try consumeInput(".enrollment-check-recovery", sizes: Int64(limit)...Int64(limit)) { fd, size in
+                let count = recovery.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                    read(fd, bytes.baseAddress!, bytes.count)
+                }
+                guard count == size else { throw EnrollmentFailure.input }
+            }
+            recovery.removeLast()
+            try await worker.recoverVault(vault, recovery: recovery)
+            print("STORED \(vault)")
+        case "vault-reload":
+            let otherOrigin = try loopbackWorker(args[2] == "1" ? "2" : "1")
+            let otherVault = String(vault.dropLast()) + (vault.last == "0" ? "1" : "0")
+            guard try worker.hasRecoveredKey(vault), try !otherOrigin.hasRecoveredKey(vault),
+                  try !worker.hasRecoveredKey(otherVault) else { throw VaultRecoveryFailure.invalidKey }
+            print("RECOVERED \(vault)")
+        default:
+            throw EnrollmentFailure.input
+        }
+    }
+
+    private static func rejectRecovery(_ worker: EnrollmentWorker, vault: String, pending: Bool) async throws {
+        // Valid display of the synthetic zero key from the existing ABI check.
+        var wrong = Data("aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aajn3-izuq".utf8)
+        defer { wipeBytes(&wrong) }
+        do {
+            try await worker.recoverVault(vault, recovery: wrong)
+            throw VaultRecoveryFailure.invalidKey
+        } catch EnrollmentFailure.http(401) where pending {
+            guard try !worker.hasRecoveredKey(vault) else { throw VaultRecoveryFailure.invalidKey }
+        } catch VaultRecoveryFailure.rejected where !pending {
+            guard try !worker.hasRecoveredKey(vault) else { throw VaultRecoveryFailure.invalidKey }
+        }
+    }
+    #endif
+
     private static func takePassword() throws -> String {
-        let path = NSHomeDirectory() + "/.enrollment-check-password"
+        try consumeInput(".enrollment-check-password", sizes: 1...1024) { fd, size in
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            guard let data = try handle.read(upToCount: 1025), data.count == size,
+                  !data.contains(0), !data.contains(10), !data.contains(13),
+                  let password = String(data: data, encoding: .utf8) else { throw EnrollmentFailure.input }
+            return password
+        }
+    }
+
+    private static func consumeInput<T>(_ name: String, sizes: ClosedRange<Int64>,
+                                        body: (Int32, Int) throws -> T) throws -> T {
+        let path = NSHomeDirectory() + "/" + name
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw EnrollmentFailure.input }
         defer { close(fd) }
         var info = stat()
-        let limit = 1024
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_mode & 0o7777 == 0o600, info.st_uid == geteuid(), info.st_nlink == 1,
-              (1...Int64(limit)).contains(info.st_size) else { throw EnrollmentFailure.input }
+              sizes.contains(info.st_size) else { throw EnrollmentFailure.input }
         let size = Int(info.st_size)
         guard unlink(path) == 0, fstat(fd, &info) == 0, info.st_nlink == 0 else {
             throw EnrollmentFailure.input
         }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        guard let data = try handle.read(upToCount: limit + 1), data.count == size,
-              !data.contains(0), !data.contains(10), !data.contains(13),
-              let password = String(data: data, encoding: .utf8) else { throw EnrollmentFailure.input }
-        return password
+        return try body(fd, size)
     }
     #endif
 

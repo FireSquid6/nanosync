@@ -5,6 +5,11 @@ umask 077
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 client=$(cd -- "$src/../../.." && pwd)
 out=$(cd -- "${1:?provide an existing private scratch directory}" && pwd)
+mode=${2:-all}
+if [[ $# -gt 2 || ( $mode != all && $mode != --simulator-only ) ]]; then
+    printf 'Usage: %s OUT [--simulator-only]\n' "$0" >&2
+    exit 2
+fi
 
 build_slice() {
     local sdk=$1 target=$2 triple=$3 dir="$out/$2" sysroot
@@ -35,4 +40,6 @@ build_slice() {
 }
 
 build_slice iphonesimulator ios-sim-arm64 arm64-apple-ios18.0-simulator
-build_slice iphoneos ios-arm64 arm64-apple-ios18.0 -Xlinker -no_adhoc_codesign
+if [[ $mode == all ]]; then
+    build_slice iphoneos ios-arm64 arm64-apple-ios18.0 -Xlinker -no_adhoc_codesign
+fi

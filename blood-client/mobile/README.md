@@ -55,7 +55,9 @@ enrollment worker checks verify secure-store replay after a synthetic lost respo
 Both workers also verified a live pending-to-approved restart against the disposable
 Blood server. Separate [iOS](ios-recovery-evidence.md) and
 [Android](android-recovery-evidence.md) probes unlocked the legacy recovery-wrap
-fixture with the shared Blood core and platform cryptography.
+fixture with the shared Blood core and platform cryptography. The
+[standalone iOS vault check](ios-live-vault-evidence.md) also unlocked a live,
+disposable vault and reloaded its Keychain key after restart.
 
 ## Deterministic host checks
 

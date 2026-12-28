@@ -20,6 +20,7 @@ final class EnrollmentWorker {
     private let keychainService: String
     private let allowsCellularAccess: Bool
     private var busy = false
+    private nonisolated static let replyLimit = 4096
 
     init(origin: String, allowsCellularAccess: Bool = false, developmentLoopbackPort: UInt16? = nil) throws {
         self.origin = try Self.scopedOrigin(origin, developmentLoopbackPort)
@@ -37,7 +38,7 @@ final class EnrollmentWorker {
             throw EnrollmentFailure.input
         }
         let body = try Self.encode(PasswordRequest(password: password))
-        let (_, reply) = try await post(.password, body: body)
+        let (_, reply) = try await send(.password, body: body)
         let auth = try Self.decode(PasswordReply.self, reply, failure: .invalidReply)
         guard auth.protocolVersion == 1, auth.status == "authenticated", Self.validToken(auth.sessionToken),
               auth.expiresAtMs <= 9_007_199_254_740_991 else { throw EnrollmentFailure.invalidReply }
@@ -63,30 +64,72 @@ final class EnrollmentWorker {
     }
 
     private func submit(_ record: Record, expectedID: String) async throws -> EnrollmentReceipt {
-        let (status, body) = try await post(.enrollments, body: record.body, session: record.session)
+        let (status, body) = try await send(.enrollments, body: record.body, token: record.session)
         let reply = try Self.decode(EnrollmentReply.self, body, failure: .invalidReply)
         guard reply.protocolVersion == 1, reply.deviceId == expectedID, let deviceID = UUID(uuidString: expectedID),
               status == (reply.status == .approved ? 200 : 202) else { throw EnrollmentFailure.invalidReply }
         return EnrollmentReceipt(deviceID: deviceID, status: reply.status)
     }
 
+    #if NANOSYNC_VAULT_RECOVERY
+    func recoverVault(_ vault: String, recovery: borrowing Data) async throws {
+        let slot = try vaultSlot(vault)
+        guard recovery.count == Int(NANOSYNC_RECOVERY_DISPLAY_SIZE) else { throw EnrollmentFailure.input }
+        guard !busy else { throw EnrollmentFailure.busy }
+        busy = true
+        defer { busy = false }
+        guard let record = try load() else { throw EnrollmentFailure.noRecord }
+        _ = try record.requestID()
+        // The server, not a local receipt or the acceptance driver, authorizes this GET.
+        let (_, body) = try await send(.recoveryWrap, token: record.session, vault: vault)
+        try Task.checkCancellation()
+        let wrap = try RecoveryEnvelope.wrap(from: body)
+        guard wrap.count <= Self.replyLimit else { throw EnrollmentFailure.bodySize }
+        try slot.unlock(recovery: recovery, wrap: wrap, vault: vault)
+    }
+
+    func hasRecoveredKey(_ vault: String) throws -> Bool {
+        try vaultSlot(vault).exists()
+    }
+
+    private func vaultSlot(_ vault: String) throws -> VaultKeychain {
+        guard vault.utf8.count == Int(NANOSYNC_RECOVERY_VAULT_SIZE),
+              vault.wholeMatch(of: /[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/)
+                != nil else { throw EnrollmentFailure.input }
+        guard let bundleID = Bundle.main.bundleIdentifier else { throw EnrollmentFailure.keychain }
+        return VaultKeychain(service: bundleID + ".vault-master.v1", account: origin + "/" + vault)
+    }
+    #endif
+
     private enum Endpoint: String {
         case password = "/v1/auth/password"
         case enrollments = "/v1/auth/enrollments"
+        #if NANOSYNC_VAULT_RECOVERY
+        case recoveryWrap = "/v1/recovery-wrap"
+        #endif
     }
 
-    private func post(_ endpoint: Endpoint, body: Data, session token: String? = nil) async throws -> (Int, Data) {
-        guard body.count <= 2048, let url = URL(string: origin + endpoint.rawValue) else {
+    private func send(_ endpoint: Endpoint, body: Data? = nil, token: String? = nil, vault: String? = nil)
+        async throws -> (Int, Data) {
+        guard (body?.count ?? 0) <= 2048, let url = URL(string: origin + endpoint.rawValue) else {
             throw EnrollmentFailure.input
         }
+        #if NANOSYNC_VAULT_RECOVERY
+        if endpoint == .recoveryWrap {
+            guard body == nil, token != nil, vault != nil else { throw EnrollmentFailure.input }
+        }
+        #endif
         try Task.checkCancellation()
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = "POST"
-        request.httpBody = body
+        request.httpMethod = body == nil ? "GET" : "POST"
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let vault { request.setValue(vault, forHTTPHeaderField: "X-Nanosync-Vault-Id") }
         request.httpShouldHandleCookies = false
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token, endpoint == .enrollments {
+        if let token, endpoint != .password {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
 
@@ -131,11 +174,10 @@ final class EnrollmentWorker {
     }
 
     private nonisolated static func collect(_ bytes: URLSession.AsyncBytes, length: Int64) async throws -> Data {
-        let limit = 4096
-        guard length <= limit else { throw EnrollmentFailure.bodySize }
+        guard length <= replyLimit else { throw EnrollmentFailure.bodySize }
         var data = Data()
         for try await byte in bytes {
-            guard data.count < limit else { throw EnrollmentFailure.bodySize }
+            guard data.count < replyLimit else { throw EnrollmentFailure.bodySize }
             data.append(byte)
         }
         return data
