@@ -3,6 +3,9 @@ namespace nanosync_desktop
 @derive(Eq)
 pub enum Msg {
     Tick, Refresh, Select { id: str }, Prepare { action: Action }, Confirm, Cancel, Quit
+    Begin { panel: Panel, target: str }, SubmitSetup, PickFolder, Nonempty, Force
+    Url { value: str }, Alias { value: str }, Name { value: str }, Root { value: str }, Vault { id: str }
+    CheckEnrollment { id: str }, OpenAdmin { id: str }
 }
 
 pub struct State {
@@ -12,6 +15,8 @@ pub struct State {
     pending: Option<Action> = .None
     request: Option<Action> = .None
     busy: bool = false
+    form: SetupForm = SetupForm {}
+    setup_request: Option<SetupAction> = .None
 }
 
 pub fn selected_binding(s: State) -> Option<Binding> {
@@ -45,7 +50,45 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => {}
         .Quit => cmds.quit()
-        .Cancel => s.pending = .None
+        .Cancel => {
+            if !s.busy {
+                s.pending = .None
+                s.form = SetupForm {}
+            }
+        }
+        .Begin { panel, target } => begin_setup(mut s, panel, target)
+        .SubmitSetup => {
+            if !s.busy && (setup_available(s) || (s.form.panel == .Setup && s.cfg.directory.is_some())) && submit_setup(s) is .Some(action) { queue_setup(mut s, action) }
+        }
+        .PickFolder => { if !s.busy && s.form.panel == .Link { queue_setup(mut s, .PickFolder) } }
+        .Nonempty => { if !s.busy { s.form.nonempty = !s.form.nonempty } }
+        .Force => { if !s.busy { s.form.force = !s.form.force } }
+        .Url { value } => { if !s.busy && !s.form.fresh { s.form.url = value } }
+        .Alias { value } => { if !s.busy && !s.form.fresh { s.form.alias = value } }
+        .Name { value } => { if !s.busy { s.form.name = value } }
+        .Root { value } => { if !s.busy { s.form.root = value } }
+        .Vault { id } => { if !s.busy { s.form.vault = id } }
+        .CheckEnrollment { id } => {
+            if !s.busy && setup_available(s) && s.report.connections is .Some(data) {
+                for pending in data.pending {
+                    if pending.deviceId == id && pending.status != "denied" && pending.status != "expired" {
+                        queue_setup(mut s, .Enroll { url: pending.url.clone(), alias: pending.alias.clone(), name: pending.deviceName.clone(), fresh: false, resume: true })
+                        break
+                    }
+                }
+            }
+        }
+        .OpenAdmin { id } => {
+            if !s.busy && setup_available(s) && s.report.connections is .Some(data) {
+                for pending in data.pending {
+                    if pending.deviceId == id && pending.administrationUrl is .Some(link) {
+                        // Validation is repeated at execution, not entrusted to the button.
+                        queue_setup(mut s, .OpenAdmin { base: pending.url.clone(), url: link.clone() })
+                        break
+                    }
+                }
+            }
+        }
         .Select { id } => {
             s.selected = id
             s.pending = .None
@@ -53,6 +96,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Refresh => {
             if !s.busy && s.cfg.error.is_empty() {
                 s.pending = .None
+                s.form = SetupForm {}
                 s.request = .Some(.Refresh)
                 s.busy = true
             }
@@ -69,6 +113,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 pub fn accept(mut s: State, move report: Report) {
+    if report.setup is .Some(outcome) {
+        if outcome.close { s.form = SetupForm {} }
+        if outcome.vaults is .Some(data) {
+            s.form.vault = if data.vaults.is_empty() { "" } else { data.vaults[0].vaultId.clone() }
+            s.form.vaults = .Some(data.clone())
+        }
+        if outcome.picked is .Some(path) { s.form.root = path.clone() }
+    }
     s.report = report
     s.busy = false
     if selected_binding(s).is_none() { s.selected = "" }
@@ -94,7 +146,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.label("EXPERIMENTAL")
             if s.busy { v.label("Working... window remains responsive") }
             else if s.cfg.error.is_empty() { v.button("refresh", "Refresh", .Refresh) }
-            v.button("quit", "Quit", .Quit)
+            if !s.busy { v.button("quit", "Quit", .Quit) }
         }
         v.label("Your servers, vaults and local folders. Sync is not backup.")
         if !s.cfg.error.is_empty() { warning(mut v, "configuration", s.cfg.error) }
@@ -112,13 +164,25 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.label("${status.points.len()} sync points / $paused paused / $errors need attention")
         }
+        if s.form.panel != .None { draw_setup(s, mut v) }
+        else {
+        if !s.busy && s.cfg.error.is_empty() {
+            v.row("setup-actions", ui.Box { gap: 12.0 }) { mut v =>
+                if setup_available(s) { v.button("add", "Add server...", .Begin { panel: .Enroll, target: "" }) }
+                if s.report.status.is_none() {
+                    v.button("setup", "Quick Setup...", .Begin { panel: .Setup, target: "" })
+                    v.button("retry", "Retry connection", .Refresh)
+                    v.label("Opening this app never starts a daemon silently.")
+                }
+            }
+        }
         v.scroll("dashboard", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
             v.col("folders", ui.Box { gap: 10.0, style: card }) { mut v =>
                 heading(mut v, "heading", "Sync points")
                 if !s.report.bindings_error.is_empty() { warning(mut v, "bindings-error", s.report.bindings_error) }
                 if !s.report.status_error.is_empty() { warning(mut v, "status-error", s.report.status_error) }
                 if s.report.bindings is .Some(data) {
-                    if data.bindings.is_empty() { v.label("No folders linked. Use the CLI to connect an existing vault to a folder.") }
+                    if data.bindings.is_empty() { v.label("No folders linked. Choose Link folder on a registered server.") }
                     for binding in data.bindings {
                         v.col(binding.connectionId, ui.Box { gap: 6.0 }) { mut v =>
                             v.button("select", "${if s.selected == binding.connectionId { "> " } else { "" }}${binding.root}", .Select { id: binding.connectionId.clone() })
@@ -137,6 +201,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     if ready(s) && s.report.status is .Some(status) {
                         if point_status(status, binding.connectionId) is .Some(point) && absolute(binding.root) {
                             v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+                                v.button("disconnect", "Disconnect...", .Begin { panel: .Disconnect, target: binding.connectionId.clone() })
                                 if !point.running { v.button("sync", "Sync Now...", .Prepare { action: .Sync { root: binding.root.clone() } }) }
                                 if point.paused { v.button("resume", "Resume...", .Prepare { action: .Resume { root: binding.root.clone() } }) }
                                 else { v.button("pause", "Pause...", .Prepare { action: .Pause { root: binding.root.clone() } }) }
@@ -163,12 +228,18 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 heading(mut v, "heading", "Servers & enrollment")
                 if !s.report.connections_error.is_empty() { warning(mut v, "error", s.report.connections_error) }
                 if s.report.connections is .Some(data) {
-                    if data.connections.is_empty() && data.pending.is_empty() { v.label("No servers. Enroll and approve this device using the CLI, then Refresh.") }
+                    if data.connections.is_empty() && data.pending.is_empty() { v.label("No servers. Choose Add server, then approve this device outside the app.") }
                     for server in data.connections {
                         v.col(server.serverId, ui.Box { gap: 5.0 }) { mut v =>
                             v.label("${server.alias} / ${server.status}")
                             v.label(server.url)
                             v.label("Server ${server.serverId} / Device ${server.deviceId}")
+                            if !s.busy && setup_available(s) {
+                                v.row("setup", ui.Box { gap: 12.0 }) { mut v =>
+                                    v.button("link", "Link folder...", .Begin { panel: .Link, target: server.serverId.clone() })
+                                    v.button("remove", "Remove server...", .Begin { panel: .Remove, target: server.serverId.clone() })
+                                }
+                            }
                         }
                     }
                     for pending in data.pending {
@@ -177,17 +248,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             v.label("${pending.url} / ${pending.deviceName}")
                             v.label("Device ${pending.deviceId}")
                             if !pending.verificationCode.is_empty() { v.label("Compare with server owner: ${pending.verificationCode}") }
-                            v.label("Approve the exact device on the server, then resume enrollment using the CLI.")
+                            v.label("Approve the exact device outside this app, then Resume enrollment.")
+                            if !s.busy && setup_available(s) {
+                                if pending.status == "denied" || pending.status == "expired" {
+                                    v.button("fresh", "Start new enrollment...", .Begin { panel: .Enroll, target: pending.deviceId.clone() })
+                                } else { v.button("resume", "Resume enrollment", .CheckEnrollment { id: pending.deviceId.clone() }) }
+                                if pending.administrationUrl.is_some() { v.button("admin", "Open advertised /admin externally", .OpenAdmin { id: pending.deviceId.clone() }) }
+                            }
                         }
                     }
                 }
             }
             v.col("help", ui.Box { gap: 6.0, style: card }) { mut v =>
-                heading(mut v, "heading", "CLI-managed setup")
+                heading(mut v, "heading", "Daemon & recovery")
                 v.label("Run client daemon with the same executable and --client-dir (when configured).")
-                v.label("Use the CLI for enrollment, linking, recovery keys and disconnecting. No secrets are requested here.")
+                v.label("Setup requires an explicit absolute client directory. Secrets use hidden native dialogs, never dashboard fields.")
                 v.label("Refresh is manual. Closing this window does not stop a separately running daemon.")
             }
+        }
         }
     }
 }
@@ -198,7 +276,7 @@ priv fn shell(_s: State, mut sh: ui.app.Shell<u8, Msg>) {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost, nanosync_cli.Rpc, nanosync_http.Native, std.os.Libc } {
         let cfg = config(std.sys.Env.var("NANOSYNC_CLI_PATH"), std.sys.Env.var("NANOSYNC_CLIENT_DIRECTORY"))
         let s = State { cfg }
         if s.cfg.error.is_empty() {
@@ -211,11 +289,38 @@ pub fn main() -> u8 {
         }
         let runner = ui.app.Runner.open<u8, Msg>()
         defer runner.close()
+        let announced = false
+        let idle_notice = false
         while runner.next(mut s, shell, { _id, state, mut v => draw(state, mut v) }, update) {
+            if !announced {
+                std.sys.Stdio.write_out("NANOSYNC_DESKTOP_READY\n") catch { std.sys.IoError { .. } => return 2 }
+                announced = true
+            }
+            if idle_notice {
+                std.sys.Stdio.write_out("NANOSYNC_DESKTOP_IDLE\n") catch { std.sys.IoError { .. } => return 2 }
+                idle_notice = false
+            }
             if job is .Some(thread) && std.sys.Thread.is_finished(thread) {
                 if move std.mem.take(mut job) is .Some(done) {
                     accept(mut s, std.sys.Thread.join(move done))
+                    idle_notice = true
                     runner.invalidate_all()
+                }
+            }
+            if move std.mem.take(mut s.setup_request) is .Some(action) {
+                let task = SetupWork { cfg: s.cfg.clone(), action }
+                match move std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, { move task =>
+                    perform_setup(task.cfg, task.action)
+                }) {
+                    .Ok(thread) => {
+                        let previous = std.mem.replace(mut job, .Some(move thread))
+                        if move previous is .Some(old) { let _ = std.sys.Thread.join(move old) }
+                    }
+                    .Err(_error) => {
+                        s.busy = false
+                        s.report.notice = "Cannot start setup worker. No command was issued."
+                        runner.invalidate_all()
+                    }
                 }
             }
             if move std.mem.take(mut s.request) is .Some(action) {

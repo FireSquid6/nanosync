@@ -1,7 +1,11 @@
 {
   description = "Experimental native Blood nanosync desktop development (Linux x86_64)";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/c59305bab2065cfecc4944690d9eedbb56f3a9fa";
-  outputs = { nixpkgs, ... }:
+  inputs.quickjs-regexp = {
+    url = "github:quickjs-ng/quickjs/f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a";
+    flake = false;
+  };
+  outputs = { nixpkgs, quickjs-regexp, ... }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       wgpu = pkgs.fetchzip {
@@ -9,7 +13,24 @@
         hash = "sha256-/EJ6yy1PETqcny5d2ZM2ZJ5VgVTDvqGaSSmIvqamcwM=";
         stripRoot = false;
       };
-      libraries = with pkgs; [ wayland libxkbcommon libxcb freetype harfbuzz fontconfig dbus ];
+      regexp = pkgs.stdenv.mkDerivation {
+        pname = "nanosync-libregexp";
+        version = "f7a7f074";
+        src = quickjs-regexp;
+        dontConfigure = true;
+        buildPhase = ''
+          $CC -O2 -fPIC -c libregexp.c libunicode.c
+          $AR rcs libnanosync_regexp.a libregexp.o libunicode.o
+        '';
+        installPhase = ''
+          mkdir -p $out/lib $out/include $out/share/licenses/nanosync-libregexp
+          cp libnanosync_regexp.a $out/lib/
+          cp libregexp.h libunicode.h $out/include/
+          cp LICENSE $out/share/licenses/nanosync-libregexp/
+        '';
+      };
+      libraries = with pkgs; [ wayland libxkbcommon libxcb freetype harfbuzz fontconfig dbus
+        libunistring openssl sqlite curl llhttp regexp ];
       linkFlags = pkgs.lib.concatMapStringsSep " " (p: "-L${pkgs.lib.getLib p}/lib -Wl,-rpath,${pkgs.lib.getLib p}/lib") libraries;
       driver = pkgs.writeText "blood-desktop-cc" ''
         #!${pkgs.bash}/bin/bash
@@ -48,7 +69,7 @@
       '';
     in {
       devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = [ cc pkgs.pkg-config pkgs.python3 ];
+        packages = [ cc pkgs.pkg-config pkgs.python3 pkgs.zenity pkgs.xdg-utils pkgs.systemd ];
         shellHook = ''
           export BLOOD_CC=${cc}/bin/blood-desktop-cc
           export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

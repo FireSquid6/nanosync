@@ -1,7 +1,7 @@
 namespace nanosync_cli
 
 pub fn select_server(directory: str, input: Invocation) -> str
-    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let data = exchange(directory, "connections.list", "{}", input.machine)?
     let list = std.json.Cursor.new(data).field("connections")?
@@ -29,7 +29,7 @@ pub fn select_server(directory: str, input: Invocation) -> str
 }
 
 pub fn enroll(directory: str, input: Invocation) -> str
-    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    needs { Native, Rpc, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let raw_url = need(input, "--url", "Server URL (--url)")?
     let url = nanosync_http.canonical_base(raw_url) catch {
@@ -82,7 +82,7 @@ pub fn parse_wait(value: str) -> u64 fails { Failure } {
 priv fn invalid_wait() -> Failure { Failure { code: "INVALID_INPUT", message: "--wait-ms must be a nonnegative integer" } }
 
 pub fn connect(directory: str, input: Invocation) -> str
-    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let server = select_server(directory, input)?
     if !input.machine { diagnostic("Loading available vaults…", false)? }
@@ -126,7 +126,7 @@ pub fn connect(directory: str, input: Invocation) -> str
 }
 
 pub fn client_params(directory: str, rpc: str, input: Invocation) -> str
-    needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     if rpc == "connections.remove" {
         let server = select_server(directory, input)?

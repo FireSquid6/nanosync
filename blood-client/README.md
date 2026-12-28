@@ -25,7 +25,7 @@ Run the opt-in Blood commands directly. Server, administration, client, job and 
 nix develop path:./blood-client/desktop --command "$out/nanosync" desktop
 ```
 
-The native desktop shows servers, pending enrollment, and sync points; it can sync, pause, and resume an existing point. Setup and recovery remain CLI workflows. Opening or closing the window does not manage the daemon.
+The native desktop shows servers, pending enrollment, and sync points. Its opt-in setup flows support Quick Setup consent/foreground fallback, enrollment/resume/fresh requests, advertised external administration, recovery-key unlock, native folder selection/linking, and guarded local removal/disconnect. Existing Sync/Pause/Resume controls remain; dashboard/sync-specific parity is a separate task. Opening or closing the window never starts or stops the daemon. See [native setup behavior](desktop/README.md) and [real-daemon ADM evidence and limits](desktop-setup-evidence.md).
 
 Both clients default to `~/.nanosync`; use `--client-dir DIRECTORY` to select disposable or existing private state. `client daemon` creates a missing client directory privately. The launcher uses the installed `../lib/nanosync-desktop/nanosync-desktop` companion, with the existing sibling `nanosync-desktop` layout retained for Blood previews. It forwards `--client-dir` and replaces the companion's CLI/state environment variables. Human results, prompts, warnings and errors use stdout; `--json` keeps results on stdout and prompts/diagnostics/errors on stderr. Client command help/flags and JSON v1 envelopes follow [the baseline reference](../packages/cli/README.md).
 
@@ -46,7 +46,8 @@ Creation preserves the baseline encrypted-only receipt paths, delivery phases, a
 ## Checks
 
 ```sh
-(cd blood-client && nix develop path:. --command sh -ec 'blood test; blood check; blood lint')
+# Full workspace includes native UI tests and needs the desktop compiler/SDK shell:
+(cd blood-client && nix develop path:./desktop --command sh -ec 'blood test; blood check; blood lint')
 # Client parity against a disposable Blood server, including PTYs; pinned baseline Bun is the oracle only.
 bun blood-client/interop/cli-client.ts "$out/nanosync" "$out/nanosync-server-preview"
 bun blood-client/interop/cli-matrix.ts "$out/nanosync"

@@ -1,0 +1,67 @@
+namespace nanosync_desktop
+
+pub struct SetupWork { cfg: Config, action: SetupAction }
+
+pub fn setup_available(s: State) -> bool {
+    s.cfg.error.is_empty() && s.cfg.directory is .Some(directory) && absolute(directory)
+        && s.report.status.is_some() && s.report.connections.is_some() && s.report.connections_error.is_empty()
+}
+
+pub fn queue_setup(mut s: State, move action: SetupAction) {
+    s.pending = .None
+    s.setup_request = .Some(move action)
+    s.busy = true
+    s.report.notice = ""
+}
+
+pub fn begin_setup(mut s: State, panel: Panel, target: str) {
+    if s.busy || !s.cfg.error.is_empty() { return }
+    if panel == .Setup {
+        if s.cfg.directory.is_none() {
+            s.report.notice = "Quick Setup requires NANOSYNC_CLIENT_DIRECTORY to be set to an explicit absolute path."
+            return
+        }
+        s.form = SetupForm { panel }
+        return
+    }
+    if !setup_available(s) { return }
+    let form = SetupForm { panel }
+    if panel == .Enroll && target.is_empty() {
+        s.form = move form
+        return
+    }
+    if panel == .Disconnect {
+        if s.report.bindings is .Some(data) {
+            for binding in data.bindings {
+                if binding.connectionId == target {
+                    form.root = binding.root.clone()
+                    s.form = move form
+                    return
+                }
+            }
+        }
+    }
+    if s.report.connections is .Some(data) {
+        if panel == .Enroll {
+            for pending in data.pending {
+                if pending.deviceId == target && (pending.status == "denied" || pending.status == "expired") {
+                    form.url = pending.url.clone()
+                    form.alias = pending.alias.clone()
+                    form.name = pending.deviceName.clone()
+                    form.fresh = true
+                    s.form = move form
+                    return
+                }
+            }
+        }
+        for server in data.connections {
+            if server.serverId == target && (panel == .Link || panel == .Remove) {
+                form.server = server.serverId.clone()
+                form.alias = server.alias.clone()
+                s.form = move form
+                if panel == .Link { queue_setup(mut s, .Vaults { server: server.serverId.clone() }) }
+                return
+            }
+        }
+    }
+}

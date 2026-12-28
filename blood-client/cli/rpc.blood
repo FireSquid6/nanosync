@@ -14,12 +14,16 @@ pub extern service Native {
     pub fn hostname(mut output: [u8]) -> i32 = "nanosync_cli_hostname"
     pub fn interactive(output: i32) -> i32 = "nanosync_cli_interactive"
     pub fn executable(path: std.ffi.CStr) -> i32 = "nanosync_cli_executable"
-    priv fn open(path: std.ffi.CStr, body: [u8], timeout: u64) -> i64 = "nanosync_cli_rpc_open"
-    priv fn line(handle: i64, mut output: [u8]) -> i32 = "nanosync_cli_rpc_line"
-    priv fn close(handle: i64) = "nanosync_cli_rpc_close"
     pub fn prompt(output: i32, secret: i32, title: [u8], mut buffer: [u8]) -> i32 = "nanosync_cli_prompt"
     pub fn secret(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret"
     pub fn secret_sync(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret_sync"
+}
+
+// Each handle owns its parser, socket and buffers; no signal installation in workers.
+pub shareable extern service Rpc {
+    priv fn open(path: std.ffi.CStr, body: [u8], timeout: u64) -> i64 = "nanosync_cli_rpc_open"
+    priv fn line(handle: i64, mut output: [u8]) -> i32 = "nanosync_cli_rpc_line"
+    priv fn close(handle: i64) = "nanosync_cli_rpc_close"
 }
 
 priv fn safe_node(path: str, expected: u16) needs { std.os.Libc, std.sys.Fs } fails { Failure, std.os.Errno, std.sys.IoError } {
@@ -54,24 +58,27 @@ pub fn socket_path(directory: str) -> str needs { std.sys.Fs, std.os.Libc } fail
     }
 }
 
-pub fn exchange(directory: str, method: str, params: str, machine: bool, timeout: u64 = 30_000) -> str
-    needs { Native, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+@derive(Copy, Eq)
+pub enum RpcEvents { Terminal, Silent }
+
+pub fn exchange(directory: str, method: str, params: str, machine: bool, timeout: u64 = 30_000, events: RpcEvents = .Terminal) -> str
+    needs { Rpc, std.sys.Fs, std.sys.Stdio, std.os.Libc }
     fails { Failure, std.json.Bad, std.Malformed, std.sys.IoError } {
     let socket = socket_path(directory)?
     let body = "{\"version\":1,\"method\":${std.json.encode(method)},\"params\":$params}"
     let handle = provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str(socket) catch { _ => fail invalid_reply() }
-        Native.open(path, body, timeout)
+        Rpc.open(path, body, timeout)
     }
     if handle < 0 {
         if handle == -std.os.ECONNREFUSED.to_i64() || handle == -std.os.ENOENT.to_i64() { fail unavailable(directory) }
         fail transport_error(handle)
     }
-    defer Native.close(handle)
+    defer Rpc.close(handle)
     let bytes: Vec<u8> = Vec.filled(1_000_000, 0)
     let result: Option<str> = .None
     while true {
-        let length = Native.line(handle, mut bytes.items.slice_mut(0, 1_000_000))
+        let length = Rpc.line(handle, mut bytes.items.slice_mut(0, 1_000_000))
         if length < 0 { fail transport_error(length.to_i64()) }
         if length == 0 { break }
         if result.is_some() { fail invalid_reply() }
@@ -84,6 +91,7 @@ pub fn exchange(directory: str, method: str, params: str, machine: bool, timeout
             let event = value.as_str()?
             let message = record.field("message")?.as_str()?
             if event != "info" && event != "progress" && event != "warning" { fail invalid_reply() }
+            if events == .Silent { continue }
             if machine && event == "progress" && method == "sync" {
                 diagnostic("{\"event\":\"sync-progress\",\"message\":${std.json.encode(message)}}", true)?
             } else if !machine || event != "progress" { diagnostic(message, machine)? }

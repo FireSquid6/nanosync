@@ -1,163 +1,137 @@
 # Experimental native Blood desktop
 
-A separate native `pkg/ui` dashboard, **not a replacement** for `apps/desktop`.
-Requires Blood **0.0.23**; `package.lock` pins the upstream v0.0.23 UI packages.
-Nothing here implements synchronization, encryption, daemon IPC, or CLI state storage.
+Opt-in Linux native `pkg/ui` client, not a production/default replacement for
+`apps/desktop`. Setup uses the real Blood CLI and its existing daemon contracts;
+there is no Bun/Electrobun/legacy client runtime. Synchronization and state storage
+remain daemon-owned. Dashboard/sync-specific parity is a separate task.
 
-## Build and run (Linux x86-64)
+## Build and run
 
-Install Blood 0.0.23 with its matching std-store first. The local Nix shell supplies
-Clang 21, native UI headers/libraries, wgpu-native **29.0.1.1**, and Python for the
-optional test fixture. It does not install tools globally or modify the parent flake.
+Requires Blood **0.0.23** and its matching std-store. This is now a member of
+`blood-client/workspace.blood`; the **parent** `package.lock` pins the upstream UI
+and client dependencies. The local Nix shell supplies native headers/libraries,
+wgpu-native **29.0.1.1**, Zenity, xdg-utils and systemctl. It changes no global
+packages, production services or release defaults.
 
 ```sh
+export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
 cd blood-client/desktop
 nix develop "path:$PWD"
-blood --version
-blood test
-blood check
-blood lint
-blood build -o .blood/nanosync-desktop
+blood test nanosync_desktop
+blood check nanosync_desktop
+blood lint nanosync_desktop
+blood build nanosync_desktop.main -o .blood/nanosync-desktop
+blood build nanosync_cli.main -o .blood/nanosync
 
-export NANOSYNC_CLI_PATH=/absolute/path/to/nanosync
-# Optional; unset means the CLI's default, not a GUI-selected directory:
-export NANOSYNC_CLIENT_DIRECTORY=/absolute/path/to/client-state
+export NANOSYNC_CLI_PATH="$PWD/.blood/nanosync"
+export NANOSYNC_CLIENT_DIRECTORY=/absolute/private/client-state
 .blood/nanosync-desktop
 ```
 
-`NANOSYNC_CLI_PATH` is mandatory and must be an absolute executable path. There is
-no PATH search, bundled CLI assumption, legacy/new CLI detection, or fallback to
-another executable. Missing/relative/NUL-containing configuration displays an error
-without launching any CLI. Missing executable/permissions display execution errors.
-The executable may be either implementation, provided it implements the contract below.
-Trust this executable: it runs as your user with your inherited environment.
+The CLI path is mandatory, absolute, and never resolved through PATH. When set,
+the client directory must also be absolute. The launcher already supplies an
+explicit resolved directory. An unset directory retains read/control CLI-default
+behavior, but **setup is unavailable** until an explicit directory is selected.
+Invalid configuration displays an error without launching commands.
 
-`NANOSYNC_CLIENT_DIRECTORY` is optional. When present it must be nonempty and is
-passed unchanged as one argument. Prefer absolute paths; relative paths resolve
-against the GUI launch directory. No tilde or environment expansion is performed.
-The app never reads client-state files itself.
+Trust the configured CLI and native runtime helpers: they run as your user.
+Opening/closing the app never starts/stops a daemon. Start the same CLI's
+`client daemon --client-dir DIRECTORY` separately, or explicitly consent to Quick
+Setup. Native helper programs (`zenity`, `systemctl`, `xdg-open`) use the runtime
+PATH supplied by the desktop environment/development shell.
 
-Start `client daemon` separately using that same executable and directory. Opening
-or closing the GUI does not start, stop, install, or configure a daemon/service.
+### Native graphics
 
-### Native runtime
-
-A Wayland or X11 session, usable Vulkan loader/ICD, fonts/Fontconfig, and the native
-UI shared libraries are required. Keep the Nix development environment active when
-launching the binary. This is not a standalone release artifact. On non-NixOS hosts,
-the host GPU driver must be compatible with the loader; for a reproducible software
-renderer (also used for ADM verification):
+A Wayland/X11 session, compatible Vulkan driver/loader and fonts are required.
+Keep the Nix shell active. For software rendering, including isolated ADM:
 
 ```sh
 VK_DRIVER_FILES="$NANOSYNC_DESKTOP_SOFTWARE_ICD" .blood/nanosync-desktop
 ```
 
-The shell exports the pinned Mesa software ICD path without forcing software
-rendering for ordinary launches. Missing/incompatible Vulkan can **abort inside
-upstream wgpu**, not merely return a window-open error.
+This is not a standalone release artifact. An incompatible Vulkan stack can abort
+inside upstream wgpu. Blood 0.0.23's confinement needs compiler-local SDK headers;
+the shell copies the pinned SDK into its compiler tree. Its wrapper permits GNU
+assembly only for the UI's allowlisted native translation units. Do not reuse it
+as an untrusted-package compiler. No upstream/compiler sources are modified.
 
-Blood 0.0.23's FFI confinement recognizes a compiler's own include tree, but not
-arbitrary Nix-store SDK paths. `flake.nix` copies the pinned SDK headers into that
-compiler tree (no escaped symlinks). Its wrapper enables GNU assembly only for the
-UI's five native translation units that emit allowlisted `.deplibs` declarations;
-normal package confinement remains enabled. Do not reuse this wrapper as a general
-untrusted-package compiler. No upstream package or compiler files are modified.
+## Setup workflows
 
-## Dashboard
+- **Quick Setup:** explicit install/enable/start consent; Cancel issues nothing.
+  Reuses `client daemon --make-systemd`, which refuses customized units. Then
+  runs `systemctl --user daemon-reload` and `enable --now nanosync.service`.
+  Readiness requires a decoded daemon status, retried with bounded probes—not a
+  successful systemctl exit. Failure shows the exact quoted foreground command.
+  A partial install/start is not rolled back or silently stopped. No lingering,
+  system-wide service or privileged setup is requested.
+- **Enrollment:** URL, alias and device name; confirmation opens a hidden native
+  owner-password dialog. Cancel there sends no enrollment request. Pending cards
+  show the exact device and verification code. Resume uses the saved identity
+  without asking for a password. Denied/expired requests offer deliberate fresh
+  enrollment, with URL/alias pinned and identity-replacement warning.
+- **External administration:** discovers only public `/v1/capabilities` metadata;
+  never forwards enrollment credentials. A button appears only for an enabled,
+  advertised, canonical HTTP(S) `/admin` URL without credentials/query/fragment.
+  The worker revalidates before requesting the system browser. No server page is
+  loaded inside the application. Opener exit zero means launch **requested**,
+  not proof a browser rendered the page.
+- **Vault linking:** lists actual remote vault names/IDs and local unlocked state.
+  Choose an existing absolute folder directly or through the native directory
+  picker. Picker Cancel preserves the previous path. A locked vault requests its
+  recovery key, **not** the owner password, in a hidden dialog. Cancel/wrong key
+  does not link a folder. A nonempty folder needs its separate explicit opt-in;
+  both desktop preflight and the daemon retain the confirmation boundary.
+  Successful links enable automatic synchronization. Multiple nonoverlapping
+  replicas are supported; overlap rejection remains daemon-owned.
+- **Disconnect/remove:** separate confirmation, force unchecked each time. Ordinary
+  refusal is visible. Force explicitly acknowledges discarded pending sync state;
+  it never grants file deletion or remote revocation. Local files/remote data
+  remain, including unsynced plaintext. Removing a local registration does not
+  revoke the server's device credential.
 
-- Manual refresh on startup and via **Refresh**, independent errors for each section.
-- Server aliases, URLs, server/device identifiers and enrollment status/code.
-- Local vault bindings, paths, vault/server identifiers, and daemon state joined by
-  `connectionId` (not by list order).
-- Counts of sync points, paused points and points needing attention.
-- Watching/paused/syncing/error states and last-success epoch milliseconds.
-- Select a folder, then **Sync Now**, **Pause** or **Resume**, each with explicit
-  confirmation. Sync/resume warnings mention local/remote changes and deletions.
-- Background worker keeps the native window responsive; one operation at a time.
-  Actions disappear while busy or if binding/status data is missing or invalid.
-  Confirmation is invalidated by selection changes and refresh.
-- Refreshes all views after mutations, including failed/uncertain mutations. Failed
-  refresh sections do not preserve old actionable data. No optimistic success state.
-- Sanitized, code-based errors: arbitrary CLI stderr and sync error details are never
-  displayed. No secret forms, persistent dashboard snapshots, or real-CLI logs.
+One worker/action at a time; the window stays responsive. Form Cancel is available
+before submission and native dialogs have their own Cancel. After submitting a
+daemon mutation there is no pretend rollback or in-flight cancellation. Refresh
+invalidates forms/confirmation, rereads all sections after operations (including
+failure), and removes stale actionable data on failure. Retry connection recovers
+from daemon downtime without resetting state.
 
-## CLI integration contract
+## Secrets and integration boundary
 
-Every invocation is an argument vector, **never shell text**. Every command appends
-`--json --non-interactive`, then `--client-dir VALUE` only when configured. No
-`--yes`, `--force`, daemon startup, or setup commands are issued.
+Secrets never enter dashboard fields/state, argv, environment variables, temporary
+secret files, screenshots or application logs. Native dialog stdout goes directly
+to the worker's existing daemon RPC. Dialog separators are removed without
+trimming meaningful secret/path whitespace. Errors use known codes and operation
+context, never arbitrary daemon stderr/messages. RPC progress events are consumed
+but suppressed through the CLI's shareable, per-handle `Rpc` service. Ordinary CLI
+event/exit/stream behavior is unchanged.
 
-| Operation | Command before common flags |
-| --- | --- |
-| Status | `client status` |
-| Servers/enrollments | `client connections view` |
-| Local bindings | `client vaults view` |
-| Manual sync | `client sync --path EXACT_ROOT` |
-| Pause/resume | `client vaults pause|resume --path EXACT_ROOT` |
+Secret strings/process-capture buffers are transient allocations: this does **not**
+promise complete heap/swap/core-dump zeroization. The daemon intentionally persists
+its existing enrollment credentials and successfully unlocked vault keys. An
+unlock can succeed before a later link fails; its cached key is not rolled back.
 
-Success requires exit 0 and exactly one valid JSON document on stdout:
-`{"ok":true,"code":"OK","data":...}`. Nonzero exits use the v1 JSON error on
-stderr: `{"ok":false,"code":"DAEMON_UNAVAILABLE",...}`. Extra diagnostic text
-falls back to a safe malformed-response error. Mutations accept any JSON `data`;
-the subsequent reads supply displayed state. Reads expect these existing v1 shapes
-(extra object fields are ignored):
+Existing dashboard reads/Sync/Pause/Resume still use argument vectors with
+`--json --non-interactive` and explicit directory. New setup RPCs reuse
+`connections.enroll/remove`, `vaults.list/unlock`, `points.connect/disconnect` and
+`status`, with the existing parameter names. No shell interpolation, new RPC
+methods, direct client-state edits, schema changes or automatic force/yes flags
+are introduced. GUI stdout emits only `NANOSYNC_DESKTOP_READY` and
+`NANOSYNC_DESKTOP_IDLE` lifecycle markers, never request/response data.
 
-```text
-status.data = { points: [
-  { connectionId: string, paused: boolean, running: boolean,
-    error: string|null, lastSuccess: integer|null }
-] }
-connections.data = {
-  connections: [{ serverId, alias, url, deviceId, status }],
-  pending: [{ alias, url, deviceId, deviceName, status,
-              verificationCode?: string, administrationUrl?: string|null }]
-}
-vaults.data = { bindings: [
-  { connectionId: string, serverId: string, vaultId: string,
-    root: absolute-path-string, serverAlias?: string|null }
-] }
-```
+## Verification and limits
 
-The fields without annotations in connection/enrollment summaries are strings.
-Null/missing optional error and timestamp fields mean no error/no successful sync.
-Read/control commands have 5-second process deadlines; sync has 45 seconds. A timeout
-is an **uncertain outcome**, not proof the daemon stopped its work. Refresh before
-retrying. The three sequential reads are not an atomic daemon snapshot. The CLI
-remains responsible for authorization, locks, path safety and concurrent state changes.
+See [desktop setup evidence](../desktop-setup-evidence.md) for commands, inspected
+screenshots, real-service behavior and cleanup. The unit tests cover consent,
+cancellation, one-shot submission, pending/fresh identity selection, force/nonempty
+opt-ins, stale state, secret-safe errors and administration-link eligibility.
 
-## Checks and runtime evidence
-
-Run the Blood commands above from this directory. `blood test --engine vm` is also
-available for the pure contract/state tests without native GUI dependencies.
-Tests cover configuration and shell-safe argument boundaries, nullable legacy JSON,
-malformed envelopes/nonzero exits/timeouts, stale or absent status, running-sync
-exclusion, confirmation, one-shot submission and refresh invalidation.
-
-`fixture-cli.py` is an **opt-in local test double**, not a real client. It requires
-`NANOSYNC_DESKTOP_FIXTURE_DIRECTORY` pointing to an existing test directory containing
-`state.json` (initially `{}`). It writes `calls.jsonl` and its fake state only there.
-Use that same directory for `NANOSYNC_CLIENT_DIRECTORY`, and set `NANOSYNC_CLI_PATH`
-to the fixture's absolute executable path. Modes in `state.json`: `offline`,
-`malformed`, `empty`, or omitted for populated data. No real vaults are accessed.
-
-Verified in isolated ADM/Sway with software Vulkan: populated dashboard/enrollment,
-folder selection, no mutation before confirmation, pause, manual sync preserving
-pause, resume, command vectors and post-action refresh, offline/malformed/empty
-states, and missing CLI configuration. Screenshots are in `.blood/evidence/`
-(ignored local artifacts). The ADM workspace is destroyed after testing.
-
-## Deliberate limits
-
-- No enrollment mutations, linking/unlocking, recovery-key entry, disconnect/remove,
-  service management, file/browser opening, tray, notifications or auto-refresh.
-  Use the CLI for setup and destructive operations.
-- No in-flight cancellation; closing the window joins the bounded worker and can
-  leave the process alive for up to roughly 60 seconds. It does not kill the daemon.
-- A 2 MiB per-document limit is checked **after** process capture. This is not an
-  output-memory sandbox for a malicious executable.
-- Basic scrollable desktop layout; very long single-line paths/URLs can clip.
-  No localized dates. Linux accessibility/screen-reader behavior is not validated
-  (ADM returned an empty accessibility tree).
-- Real CLI/daemon interoperability and real file synchronization were **not tested**;
-  the independent Blood CLI must honor the documented v1 shapes and flags.
-  macOS, Windows, physical GPU drivers and release packaging are unverified.
+Linux x86-64/ADM software Vulkan is the tested target. No successful live systemd
+activation/login persistence, browser rendering, physical GPU, screen-reader,
+macOS/Windows/mobile or installed-release certification is claimed. Polling,
+Open Folder, tray/notifications, single-instance activation, dashboard grouping
+and further sync-specific parity remain separate work. Very long single lines can
+clip. Native dialogs have no artificial user-input deadline; closing the main
+window while a dialog is open can leave the process waiting for that dialog.
+The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
+setup runtime or evidence for real-daemon interoperability.

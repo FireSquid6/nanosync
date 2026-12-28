@@ -10,10 +10,10 @@ pub fn config(cli: Option<str>, directory: Option<str>) -> Config {
     let path = cli ?? ""
     let error = if !absolute(path) {
         "Set NANOSYNC_CLI_PATH to an explicit absolute executable path, then restart. PATH lookup is never used."
-    } else if directory is .Some(dir) && (dir.is_empty() || dir.contains("\0")) {
-        "NANOSYNC_CLIENT_DIRECTORY must be nonempty when set and contain no NUL bytes."
+    } else if directory is .Some(dir) && !absolute(dir) {
+        "NANOSYNC_CLIENT_DIRECTORY must be an absolute path without NUL bytes."
     } else { "" }
-    Config { cli: path.clone(), directory: directory.clone(), error }
+    Config { cli: path.clone(), directory: if directory is .Some(dir) { .Some(std.path.normalize(dir)) } else { .None }, error }
 }
 
 pub fn absolute(path: str) -> bool {
@@ -93,7 +93,13 @@ pub struct ClientError { message: str }
 pub fn error_message(code: str) -> str {
     match code {
         "DAEMON_UNAVAILABLE" | "DAEMON_DOWN" => "Daemon unavailable. Start client daemon with the same CLI and client directory, then Refresh."
-        "INVALID_INPUT" | "INPUT_REQUIRED" => "CLI rejected the input. Check the executable, directory and CLI contract."
+        "INVALID_INPUT" => "Check the supplied values and try again."
+        "INPUT_REQUIRED" => "Unlock the vault with its recovery key before linking."
+        "NONEMPTY" => "Folder contains files. Explicitly confirm existing files may participate in synchronization."
+        "CONNECTION_IN_USE" => "Server has linked folders. Disconnect them first or explicitly confirm forced removal."
+        "UNSYNCED_WORK" => "Pending work remains. Sync first or explicitly confirm discarding pending sync state."
+        "ENROLLMENT_DENIED" | "ENROLLMENT_EXPIRED" => "Enrollment denied or expired. Start a new enrollment deliberately."
+        "RECOVERY_FAILED" => "Recovery key rejected. Check the key for this vault and try again."
         "NOT_FOUND" | "CONFLICT" => "Saved state changed. Refresh before retrying."
         "UNAUTHORIZED" | "FORBIDDEN" => "Access denied. Check device approval with the server owner."
         "VAULT_DELETED" => "Vault deleted remotely. Files and cached keys are preserved; resolve deliberately with the CLI."
@@ -142,6 +148,7 @@ priv fn fetch<T: std.Json>(cmd: std.sys.Command) -> T needs { std.sys.Process } 
 
 pub struct Work { cfg: Config, action: Action }
 pub struct Report {
+    setup: Option<SetupOutcome> = .None
     connections: Option<Connections> = .None
     bindings: Option<Bindings> = .None
     status: Option<Status> = .None
@@ -151,7 +158,7 @@ pub struct Report {
     notice: str = ""
 }
 
-pub fn perform(work: Work) -> Report needs { std.sys.Process } {
+pub fn perform(work: Work) -> Report needs { std.sys.Process, nanosync_http.Native } {
     let report = Report {}
     if !(work.action is .Refresh) {
         try {
@@ -164,7 +171,11 @@ pub fn perform(work: Work) -> Report needs { std.sys.Process } {
             }
         } catch { ClientError { message } => report.notice = message }
     }
-    try { report.connections = .Some(fetch<Connections>(view_command(work.cfg, "connections"))?) }
+    try {
+        let data = fetch<Connections>(view_command(work.cfg, "connections"))?
+        for pending in mut data.pending { pending.administrationUrl = discover_admin(pending.url) }
+        report.connections = .Some(move data)
+    }
     catch { ClientError { message } => report.connections_error = message }
     try { report.bindings = .Some(fetch<Bindings>(view_command(work.cfg, "vaults"))?) }
     catch { ClientError { message } => report.bindings_error = message }
