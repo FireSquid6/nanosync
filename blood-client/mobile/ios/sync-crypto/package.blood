@@ -1,0 +1,6 @@
+Package {
+    name: "nanosync_sync_ios"
+    caps: [.Random]
+    deps: [Dep { name: "nanosync_sync", source: .Path { path: "../../../sync" }, caps: [.Random] }]
+    ffi: Ffi { symbols: ["nanosync_ios_sync_crypto_*"] }
+}
