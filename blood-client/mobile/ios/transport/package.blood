@@ -1,0 +1,6 @@
+Package {
+    name: "nanosync_http_ios"
+    caps: []
+    deps: [Dep { name: "nanosync_http", source: .Path { path: "../../../http" }, caps: [] }]
+    ffi: Ffi { symbols: ["nanosync_ios_http_*"] }
+}

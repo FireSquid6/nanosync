@@ -1,0 +1,141 @@
+namespace nanosync_http_ios_proof
+
+priv const TOKEN: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+priv const VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const OBJECT_ID: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const CHECKSUM: str = "fe329e99761e703bab83087d5ea44e80a1806ce96c8ed7bc1675c43a0464d095"
+
+@export("nanosync_ios_http_proof")
+pub fn probe(address: [u8], scenario: u32, fd: i32) -> i32 {
+    let base = std.text.from_utf8_slice(address) ?? return 0
+    let remote = nanosync_http.Remote { base_url: move base, token: TOKEN, vault_id: VAULT }
+    provide { nanosync_http_ios.IOS } {
+        let verified: Option<bool> = try exercise(remote, scenario, fd)
+        if verified == .Some(true) { 1 } else { 0 }
+    }
+}
+
+priv fn exercise(remote: nanosync_http.Remote, scenario: u32, fd: i32) -> bool
+    needs { nanosync_http.Native }
+    fails { nanosync_http.HttpError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError } {
+    if scenario == 0 {
+        let canonical = nanosync_http.canonical_base(remote.base_url) ?? return false
+        let tls = nanosync_http.canonical_base("EXAMPLE.test:443/base/") ?? return false
+        return canonical == remote.base_url && tls == "https://example.test/base" &&
+            nanosync_http.valid_registered_endpoint(canonical, TOKEN)
+    }
+    if scenario == 1 {
+        let head: Option<nanosync_protocol.Head> = try nanosync_http.get_head(remote)
+        let .Some(head) = head else { return false }
+        return head.sequence == 17 && head.revision_id == .Some(VAULT)
+    }
+    if scenario == 2 {
+        return try { let _ = nanosync_http.get_head(remote)?; false } catch {
+            nanosync_http.HttpError.Remote { status, body } => status == 401 && body.code == "UNAUTHORIZED" &&
+                body.message == "Synthetic denial" && body.retry_after_seconds == .Some(2),
+            _ => ?,
+        }
+    }
+    if scenario == 15 {
+        return try { let _ = nanosync_http.get_head(remote)?; false } catch {
+            nanosync_http.HttpError.Transport { code } => code == -7,
+            _ => ?,
+        }
+    }
+    if scenario == 3 {
+        return try { let _ = nanosync_http.get_head(remote)?; false } catch {
+            nanosync_http.HttpError.UnexpectedResponse => true,
+            _ => ?,
+        }
+    }
+    if scenario == 4 {
+        return try { let _ = nanosync_http.get_head(remote)?; false } catch {
+            nanosync_http.HttpError.Limit => true,
+            _ => ?,
+        }
+    }
+    if scenario == 5 {
+        let reply: Option<nanosync_http.Response> = try nanosync_http.post_json(
+            "${remote.base_url}/v1/probe", remote.token, "{\"probe\":true}", 10_000, remote.vault_id)
+        let .Some(response) = reply else { return false }
+        return response.status == 200 && response.json && response.bytes.len() == 2 && response.bytes[0] == '{' && response.bytes[1] == '}'
+    }
+    if scenario >= 6 && scenario <= 9 { return object_probe(remote, scenario)? }
+    if scenario == 10 {
+        return try { let _ = nanosync_http.get_head(remote)?; false } catch {
+            nanosync_http.HttpError.Input => true,
+            _ => ?,
+        }
+    }
+    if scenario == 11 {
+        let canonical: Option<str> = try nanosync_http.canonical_base(remote.base_url)
+        return !nanosync_http.valid_registered_endpoint(remote.base_url, TOKEN) && canonical.is_none()
+    }
+    if scenario == 12 {
+        nanosync_http.Native.cancel_fd(fd)
+        defer nanosync_http.Native.cancel_fd(-1)
+        return stopped(remote)?
+    }
+    if scenario == 13 {
+        nanosync_http.Native.peer_fd(fd)
+        defer nanosync_http.Native.peer_fd(-1)
+        return stopped(remote)?
+    }
+    if scenario == 16 {
+        return try { let _ = nanosync_http.get("${remote.base_url}/v1/head", TOKEN, VAULT, 2048, fd.to_u32())?; false }
+            catch { nanosync_http.HttpError.Input => true, _ => ? }
+    }
+    scenario == 14 && stopped(remote)?
+}
+
+priv fn stopped(remote: nanosync_http.Remote) -> bool needs { nanosync_http.Native }
+    fails { nanosync_http.HttpError, std.Malformed, nanosync_protocol.RevisionError } {
+    try { let _ = nanosync_http.get_head(remote)?; false } catch {
+        nanosync_http.HttpError.Transport { code } => code == -5,
+        _ => ?,
+    }
+}
+
+priv fn object_probe(remote: nanosync_http.Remote, scenario: u32) -> bool needs { nanosync_http.Native }
+    fails { nanosync_http.HttpError, std.Malformed, nanosync_protocol.FrameError } {
+    let frame = fixture_frame()
+    let reference = nanosync_protocol.ObjectReference {
+        kind: .Chunk, object_id: OBJECT_ID, ciphertext_length: frame.len(),
+        checksum: if scenario == 9 { OBJECT_ID } else { CHECKSUM },
+    }
+    if scenario == 6 {
+        let downloaded: Option<Vec<u8>> = try nanosync_http.download_frame(remote, reference)
+        let .Some(bytes) = downloaded else { return false }
+        return bytes.view_of() == frame.view_of()
+    }
+    if scenario == 7 {
+        return try { let _ = nanosync_http.download_frame(remote, reference)?; false } catch {
+            nanosync_http.HttpError.UnexpectedResponse => true,
+            _ => ?,
+        }
+    }
+    if scenario == 8 {
+        let reply: Option<nanosync_http.UploadResult> = try nanosync_http.upload_frame(remote, reference, frame, "sample-key")
+        return reply == .Some(nanosync_http.UploadResult.Stored)
+    }
+    try { let _ = nanosync_http.upload_frame(remote, reference, frame, "sample-key")?; false } catch {
+        nanosync_http.HttpError.Input => true,
+        _ => ?,
+    }
+}
+
+priv fn fixture_frame() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("NSOBJ001")
+    bytes.push_u16_be(1)
+    bytes.push_u16_be(1)
+    bytes.push_byte(1)
+    bytes.push_byte(0)
+    bytes.push_u16_be(0)
+    bytes.push_bytes(std.enc.hex_decode_vec("123e4567e89b42d3a456426614174000") ?? [])
+    for _ in 0..32 { bytes.push_byte(0x11) }
+    bytes.push_u64_be(1)
+    bytes.push_u64_be(1)
+    for index in 0..17 { bytes.push_byte(index.to_u8()) }
+    bytes
+}

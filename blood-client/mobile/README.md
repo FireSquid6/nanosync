@@ -58,7 +58,9 @@ Blood server. Separate [iOS](ios-recovery-evidence.md) and
 fixture with the shared Blood core and platform cryptography. The
 [standalone iOS](ios-live-vault-evidence.md) and
 [Android](android-live-vault-evidence.md) checks also unlocked live disposable
-vaults and reloaded their protected keys offline after restart.
+vaults and reloaded their protected keys offline after restart. The optional
+[iOS transport](ios-transport-evidence.md) exercised shared HTTP requests and
+object transfers against a synthetic fixture; it is not wired into the preview.
 
 ## Deterministic host checks
 
