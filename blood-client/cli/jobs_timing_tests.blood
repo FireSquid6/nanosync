@@ -1,0 +1,88 @@
+namespace nanosync_cli
+
+test "job timers wake on fractional one shots independently of the poll cadence" {
+    provide { std.sys.Clock.Fixed } {
+        let at: i64 = 1_123_000_000
+        let timer = job_cron_timer(0, parse_job_cron("1970-01-01T00:00:01.123Z")?, 1_000_000_000)?
+        assert(timer.next == .Some(at))
+        assert(job_wait([timer.clone()], at - 123_456, 100, 1100)?.ns == 123_456)
+        assert(!take_job_cron(mut timer, at - 1)?)
+        assert(take_job_cron(mut timer, at)?)
+        assert(timer.next.is_none())
+        assert(!take_job_cron(mut timer, at + 1)?)
+        assert(job_wait([timer], at, 100, 1100)?.ns == 25_000_000)
+    }
+}
+
+test "job timers retain one pending callback across blocked work without replay" {
+    provide { std.sys.Clock.Fixed } {
+        let timer = job_cron_timer(0, parse_job_cron("* * * * * *")?, 100_000_000)?
+        assert(timer.next == .Some(1_000_000_000))
+        assert(!take_job_cron(mut timer, 999_999_999)?)
+        assert(take_job_cron(mut timer, 5_700_000_000)?)
+        assert(timer.next == .Some(6_000_000_000))
+        assert(!take_job_cron(mut timer, 5_700_000_000)?)
+        assert(!take_job_cron(mut timer, 5_999_999_999)?)
+        assert(take_job_cron(mut timer, 6_000_000_000)?)
+        let once = job_cron_timer(1, parse_job_cron("1970-01-01T00:00:01.123Z")?, 0)?
+        assert(take_job_cron(mut once, 60_000_000_000)?)
+        assert(!take_job_cron(mut once, 60_000_000_000)?)
+    }
+}
+
+test "job timers suppress startup cron and consume one shot startup grace only once" {
+    provide { std.sys.Clock.Fixed } {
+        let timer = job_cron_timer(0, parse_job_cron("* * * * * *")?, 1_000_000_000)?
+        assert(timer.next == .Some(2_000_000_000))
+        let observations: Vec<i64> = [1_123_000_000, 1_123_000_001, 2_123_999_999]
+        for now in observations {
+            let once = job_cron_timer(0, parse_job_cron("1970-01-01T00:00:01.123Z")?, now)?
+            assert(take_job_cron(mut once, now)?)
+            assert(once.next.is_none())
+            assert(!take_job_cron(mut once, now)?)
+        }
+        let old = job_cron_timer(0, parse_job_cron("1970-01-01T00:00:01.123Z")?, 2_124_000_000)?
+        assert(old.next.is_none())
+        assert(job_cron_timer(0, parse_job_cron("0 0 30 FEB *")?, 0)?.next.is_none())
+    }
+}
+
+test "job timer waits select the earliest target poll or service cap without overflow" {
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("* * * * * *")?
+        let early = JobCronTimer { index: 0, cron: cron.clone(), next: .Some(1_000_000) }
+        let late = JobCronTimer { index: 1, cron: cron.clone(), next: .Some(std.i64.MAX) }
+        assert(job_wait([late.clone(), early.clone()], 0, 0, 1000)?.ns == 1_000_000)
+        assert(job_wait([late.clone()], 0, 0, std.u64.MAX)?.ns == 25_000_000)
+        assert(job_wait([early.clone()], 0, 10, 10)?.ns == 0)
+        assert(job_wait([early.clone()], 1_000_000, 0, 1000)?.ns == 0)
+        assert(job_wait([], 0, 999, 1000)?.ns == 1_000_000)
+        assert(job_wait([late], std.i64.MAX - 1, 0, 1000)?.ns == 1)
+        assert((try job_wait([], -1, 0, 1000)).is_err())
+        assert((try job_cron_timer(0, cron, -1)).is_err())
+        assert((try take_job_cron(mut early, -1)).is_err())
+    }
+}
+
+test "job pending timers do not repeat after a backward wall jump and retain DST rules" {
+    let transition = cron_ns("2026-11-01T06:00:00Z")?
+    provide { JobClock(transition, -14400, -18000) } {
+        let first = cron_ns("2026-11-01T05:30:00Z")?
+        let second = cron_ns("2026-11-01T06:30:00Z")?
+        let fixed = job_cron_timer(0, parse_job_cron("30 1 * * *")?, first - 1)?
+        let interval = job_cron_timer(1, parse_job_cron("30 1,2 * * *")?, first - 1)?
+        assert(take_job_cron(mut fixed, first)?)
+        assert(take_job_cron(mut interval, first)?)
+        assert(!take_job_cron(mut interval, first - 1)?)
+        assert(!take_job_cron(mut fixed, second)?)
+        assert(take_job_cron(mut interval, second)?)
+    }
+}
+
+test "job timers propagate timezone lookup failures rather than retaining partial schedules" {
+    provide { JobClockUnavailable } {
+        assert((try job_cron_timer(0, parse_job_cron("* * * * * *")?, 0)).is_err())
+        let timer = JobCronTimer { index: 0, cron: parse_job_cron("* * * * * *")?, next: .Some(1) }
+        assert((try take_job_cron(mut timer, 1)).is_err())
+    }
+}

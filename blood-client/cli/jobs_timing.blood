@@ -1,0 +1,41 @@
+namespace nanosync_cli
+
+pub struct JobCronTimer {
+    pub index: u64
+    pub cron: JobCron
+    pub next: Option<i64>
+}
+
+pub fn job_cron_timer(index: u64, cron: JobCron, wall_ns: i64) -> JobCronTimer
+    needs { std.sys.Clock } fails { Failure } {
+    if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
+    // Croner admits a one-shot up to one second old when first arming, but never replays cron.
+    let after_ns = if cron.once.is_some() || cron.local_once.is_some() {
+        (wall_ns / 1_000_000) * 1_000_000 - 1_000_000_001
+    } else { wall_ns }
+    JobCronTimer { index, cron: cron.clone(), next: next_job_cron(cron, after_ns)? }
+}
+
+pub fn take_job_cron(mut timer: JobCronTimer, wall_ns: i64) -> bool
+    needs { std.sys.Clock } fails { Failure } {
+    if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
+    let .Some(at) = timer.next else { return false }
+    if wall_ns < at { return false }
+    // One pending timer survives a blocked loop; all intervening occurrences are skipped.
+    timer.next = next_job_cron(timer.cron, wall_ns)?
+    true
+}
+
+pub fn job_wait(timers: Vec<JobCronTimer>, wall_ns: i64, now_ms: u64, next_poll: u64) -> std.time.Duration fails { Failure } {
+    if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
+    if now_ms >= next_poll { return std.time.Duration { ns: 0 } }
+    // Retain the runner's signal/reap service cap without rounding a nearer cron target.
+    let wait_ns = (std.num.min(next_poll - now_ms, 25) * 1_000_000).to_i64()
+    for timer in timers {
+        if timer.next is .Some(at) {
+            if at <= wall_ns { return std.time.Duration { ns: 0 } }
+            wait_ns = std.num.min(wait_ns, at - wall_ns)
+        }
+    }
+    std.time.Duration { ns: wait_ns }
+}

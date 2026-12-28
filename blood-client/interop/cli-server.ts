@@ -226,6 +226,38 @@ try {
     writeFileSync(join(files, 'nanosync-jobs.yaml'), `${config}\n`);
     await failure(jobArgs(['run', '--group', 'dev']));
 
+    const cronConfig = JSON.stringify({ jobs: {
+      dev: [{ name: 'clock', command: [job, 'cron-result'], cron: '* * * * * *' }],
+      other: [{ name: 'wrong', command: [job, 'wrong'], cron: '* * * * * *' }],
+    } });
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), cronConfig);
+    await success(jobArgs(['approve', '--yes']));
+    const scheduled = Bun.spawn([cli, ...args], {
+      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(scheduled);
+    const cronExited = Promise.withResolvers<void>();
+    const cronErrors = (async () => {
+      let text = '';
+      for await (const bytes of scheduled.stderr) {
+        text += new TextDecoder().decode(bytes);
+        if (text.includes('Job clock exited with code 0\n')) cronExited.resolve();
+      }
+      return text;
+    })();
+    const cronOutput = new Response(scheduled.stdout).text();
+    await Promise.race([
+      cronExited.promise,
+      scheduled.exited.then(async code => {
+        throw new Error(`scheduled runner exited ${code}: ${await cronErrors}`);
+      }),
+    ]);
+    assert.equal(readFileSync(join(files, 'cron-result'), 'utf8'), 'clock:cron:');
+    assert(!existsSync(join(files, 'wrong')));
+    scheduled.kill('SIGTERM');
+    assert.equal(await scheduled.exited, 0, await cronErrors);
+    assert.deepEqual(JSON.parse(await cronOutput).data, { stopped: true });
+
     const holdConfig = JSON.stringify({ jobs: {
       dev: [{ name: 'hold', command: [job, '--hold-group'] }],
     } });

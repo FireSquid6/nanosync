@@ -1,14 +1,15 @@
-# Job configuration parity — schedule/scalar-key continuation after `75ca03d`
+# Job configuration parity — next-due timer continuation after `d0563c8`
 
 **Bounded compatibility, not a production cutover.** This continuation changes only job
-schedule parsing/timing, safe YAML scalar group keys, tests and documentation under
-`blood-client`. The regexp engine/budgets from `75ca03d` are unchanged. The oracle remains
-the unchanged `packages/cli/src/jobs.ts` and `docs/jobs.md`, with Bun **1.4.2** and locally
+timing, narrow minute-only ISO acceptance, tests and documentation under `blood-client`.
+The parser/search, YAML and regexp engines/budgets from `d0563c8` are otherwise unchanged.
+The oracle remains the unchanged `packages/cli/src/jobs.ts` and `docs/jobs.md`, with Bun **1.4.2** and locally
 locked Croner **11.0.1**; the fixture asserts both versions. No dependency/pin change,
-JavaScript application runtime/fallback, shell helper, runner execution/deadline change,
+JavaScript application runtime/fallback, shell helper, process execution/deadline change,
 lease/coordinator, approval workflow, desktop/mobile or production-default change is
-included. The runner diff only changes its cron eligibility bucket from minute to second;
-its polling cadence, startup suppression and process/approval/coordination code are unchanged.
+included. Cron now has cached next-due timers, independent of the manual/file polling
+cadence. Dispatch still uses the unchanged `start_job`: binding/approved bytes, interruption,
+lease heartbeat, binding/approved bytes again, interruption, then the exact approved argv.
 
 ## Implemented
 
@@ -33,15 +34,25 @@ its polling cadence, startup suppression and process/approval/coordination code 
   fold occurrence only; interval forms skip gaps and run on both fold occurrences. Fixed
   gaps crossing a calendar date (including Apia 2011) now retry with the library's `.Skip`
   policy instead of refusing the entire schedule. No hand-written transition search was added.
-- ISO one-shots with seconds work with explicit offsets or the local system timezone,
-  including milliseconds (extra fractional digits truncate as `Date.parse` does). Local
+- ISO one-shots with seconds or ordinary minute-only `YYYY-MM-DDTHH:mm` work with
+  explicit offsets or the local system timezone. Minute-only local, `Z` and `±HH:mm`
+  forms insert `:00` and pass through the same strict parser, not a new date normalizer.
+  One-shots retain milliseconds (extra fractional digits truncate as `Date.parse` does). Local
   folds use the earlier occurrence; local one-shot gaps preserve the requested position
   within the gap, rather than cron's first-valid rule. Resolve through the same pinned
   scheduler, then apply the pre-transition offset for a nonexistent one-shot civil time.
-- Only the currently observed **second** is eligible; missed seconds are never replayed.
-  Polling remains one second **after completion of the existing poll work**, not an
-  independent Croner timer. Search/offset failures stop safely; a schedule with no next
-  occurrence simply stays inactive. No process start/stop/deadline code changed.
+- `jobs_timing.blood` caches one next-due instant per scheduled job (at most 100 in the
+  selected group), reusing `next_job_cron` and its existing search/offset bounds. Idle
+  waits select the earliest cron target, next manual/file poll or existing 25 ms signal/reap
+  service cap, without rounding fractional targets to seconds or the service cap. Manual/file
+  polling is still one second after poll work; it no longer gates cron dispatch or searching.
+- Like Croner 11.0.1, one **pending callback** survives blocked work and fires once on
+  resumption, even when late. Re-arm strictly after the newly observed wall time, not after
+  the old target: no missed-occurrence replay, catch-up loop or repeated one-shot. Cron at
+  startup is strictly future; one-shots retain Croner's inclusive one-second startup grace
+  (at JavaScript millisecond precision). Search/offset failures stop safely, empty schedules
+  stay inactive, and no process start/stop/deadline code changed. The stateless
+  `job_cron_due` current-second helper remains only for configuration/probe tests.
 - Replace scalar regexp source normalization with standalone upstream QuickJS-NG
   `libregexp`, compiled without the JavaScript interpreter/runtime. Compile with flags
   **zero**, matching `new RegExp(pattern)` in the baseline. Convert Blood scalar strings
@@ -112,8 +123,9 @@ payloads, sleeps or runtime-speed assertions are used.
 
 | Area | Tested limitation |
 | --- | --- |
-| ISO grammar | Bun accepts `2026-06-01T09:00` and normalizes `2026-02-30T09:00:00Z`; Blood deliberately refuses both. This is a strict ISO-with-seconds adapter, not general JavaScript `Date.parse`. Using libc `mktime` would not establish ECMAScript date grammar/normalization and was not substituted. |
-| Timing/range | Still polling, not Croner's independent timers. Slow network/snapshot work can miss seconds; fractional one-shots can be missed if the observed second precedes their millisecond target. No missed-occurrence replay. Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner matching requires nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
+| ISO grammar | Ordinary minute-only local/`Z`/`±HH:mm` forms now agree. Bun normalizes `2026-02-30T09:00:00Z`; Blood still deliberately refuses it. This is not general JavaScript `Date.parse`, support for `24:00`, compact offsets or arbitrary legacy date strings. No libc `mktime` substitution or silent date normalization. |
+| Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. OS wall-clock adjustments are not Croner's monotonic timeout/30-second recheck algorithm: Blood compares cached wall targets at its service points. Forward/backward system-clock-jump equivalence is not claimed. |
+| Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
 | RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. Even the benign search `z` in 12,000 `a` characters exceeds the deterministic execution allowance. It reports an error, not false, and the runner stops/releases through existing cleanup. |
@@ -133,7 +145,7 @@ and a nonexistent legacy CLI. Separate oracle processes run with explicit `TZ`, 
 No sleeps, real-time deadlines or speed assertions establish correctness; the subprocess
 60-second timeout is only a hang safety cap.
 
-The differential suite contains **305 cases**: **295 equality cases**, nine explicit
+The differential suite contains **356 cases**: **347 equality cases**, eight explicit
 baseline-valid refusals (including the two unchanged regexp budget refusals), and one
 explicit signed-nanosecond range difference. These limitations fail the test if they stop
 being the documented difference; they are **not** counted as parity successes. All
@@ -141,14 +153,20 @@ being the documented difference; they are **not** counted as parity successes. A
 
 Cron coverage includes a 50-case DOM/weekday-modifier product, valid/invalid range and
 step grammar, seconds, year restrictions, impossible dates, explicit/local ISO one-shots,
-four upcoming instants (or exhaustion) and the same `job_cron_due` function used by the
-runner. Zones: UTC, America/New_York, Europe/Berlin, Australia/Lord_Howe (30-minute
-transitions), Asia/Kathmandu (fractional offset), and Pacific/Apia (skipped date).
+four upcoming instants (or exhaustion), the stateless `job_cron_due` helper, and the same
+stateful timer/wait functions used by the runner. Zones: UTC, America/New_York,
+Europe/Berlin, Australia/Lord_Howe (30-minute transitions), Asia/Kathmandu (fractional offset), and Pacific/Apia (skipped date).
 YAML coverage includes scalar spelling/coercion, collisions, numeric ordering via a
 separate order vector, duplicate replacement and bounds. Requests are batched under the
-probe's existing input limits. Blood tests additionally cover current-second-only
-eligibility, one-shot non-repetition/not-before behavior, missing clocks, probe exhaustion,
-extreme offset refusal, YAML safe-key/order bounds and the unchanged regexp safeguards.
+probe's existing input limits. Timer oracle cases replace only Date/setTimeout/clearTimeout
+inside the isolated Croner oracle process, synchronously advancing injected observations.
+They compare callback decisions, pending targets and exact bounded waits, including blocked
+loops, fractional one-shots, startup grace and DST gap/fold cases. No configured argv runs
+in the probe. Blood tests additionally cover sub-millisecond waits, earliest-target/poll
+selection, timestamp/offset bounds, one-shot non-repetition/not-before behavior, negative
+clocks, timezone failure and the unchanged YAML/regexp safeguards. The live disposable
+CLI/server fixture also awaits a benign scheduled argv exit and signal-driven shutdown;
+its result is event-synchronized, not a claim about real-world execution latency.
 
 For example, New York's fixed `30 2 * * *` fires at `2026-03-08T07:00:00Z`, while the
 interval `30 2,14 * * *` skips the gap and next fires at `18:30Z`. Fixed `30 1 * * *`
@@ -160,30 +178,36 @@ Reproduce from `blood-client` with the documented PATH:
 nix develop path:. --command blood test
 nix develop path:. --command blood check
 nix develop path:. --command blood lint
-nix develop path:. --command blood build nanosync_cli.main -o /tmp/ns-schedule-cli
-nix develop path:. --command blood build nanosync_job_configuration_fixture.main -o /tmp/ns-schedule-probe
-/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun interop/job-configuration.ts /tmp/ns-schedule-probe
-nix develop path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o /tmp/ns-schedule-job-fixture
-/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun interop/cli-server.ts /tmp/ns-schedule-cli /tmp/ns-schedule-job-fixture
-/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts
+nix develop path:. --command blood build nanosync_cli.main -o /tmp/ns-timing-cli
+nix develop path:. --command blood build nanosync_job_configuration_fixture.main -o /tmp/ns-timing-probe
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun interop/job-configuration.ts /tmp/ns-timing-probe
+nix develop path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o /tmp/ns-timing-job-fixture
+nix develop path:. --command clang -Wall -Wextra -Werror -O2 -pthread -DNANOSYNC_TESTS interop/job-process-test.c cli/jobs.c -o /tmp/ns-timing-job-process-test
+/tmp/ns-timing-job-process-test /tmp/ns-timing-job-fixture
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun interop/cli-server.ts /tmp/ns-timing-cli /tmp/ns-timing-job-fixture
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts interop/cli-server.ts
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun test ../packages/cli/tests/jobs.test.ts ../packages/server-core/tests/jobs.test.ts
 ```
 
 ## Final gates and affected fixtures
 
 | Check | Result / log |
 | --- | --- |
-| Full Blood tests | **227 passed**, 0 failed/skipped/refused; `/tmp/ns-schedule-tests.log` |
-| Full Blood check / lint | Passed; **0 lint findings**; `/tmp/ns-schedule-{check,lint}.log` |
-| CLI and test-probe builds | Both passed; `/tmp/ns-schedule-build-{cli,probe}.log` |
-| Configuration differential | **305 cases passed**: 295 equality, nine explicit refusals, one explicit timestamp-range difference; `/tmp/ns-schedule-differential.log` |
-| Disposable CLI/server/job fixture | Passed with newly built CLI/benign native argv fixture, approval-change shutdown and absent legacy helper; `/tmp/ns-schedule-cli-server.log` |
-| TypeScript fixture | Strict/noUncheckedIndexedAccess typecheck passed; `/tmp/ns-schedule-tscheck.log` (empty) |
-| Codehygiene | Executed twice on the touched TypeScript matrix. Wrapped four new dense lines; only six **unchanged** compact-layout warnings in the regexp fixture list remain. No whole-file clean claim. `/tmp/ns-schedule-codehygiene{,-final}.log`. Blood is unsupported. Installed 0.5.0 advertises 0.8.0; no update performed. |
-| Scope/hygiene | `git diff --check` passed; no staging/commits/pushes/delegation or goal updates. Process execution/deadlines/lease/approval/argv safeguards, dependency pins, desktop/mobile and production defaults untouched. The runner diff is only minute-to-second timing eligibility. |
+| Full Blood tests | **234 passed**, 0 failed/skipped/refused; `/tmp/ns-timing-tests.log` |
+| Full Blood check / lint | Passed; **0 lint findings**; `/tmp/ns-timing-{check,lint}.log` |
+| CLI and test-probe builds | Both passed; `/tmp/ns-timing-build-{cli,probe}.log` |
+| Configuration/timer differential | **356 cases passed**: 347 equality, eight explicit refusals, one explicit timestamp-range difference; `/tmp/ns-timing-differential.log` |
+| Disposable CLI/server/job fixture | Passed with newly built CLI/benign native argv fixture, scheduled cron execution, group isolation, signal stop, approval-change shutdown and absent legacy helper; `/tmp/ns-timing-cli-server.log` |
+| Native process/deadline fixture | Built with strict Clang warnings and passed injected expiry/group cleanup, without sleep/deadline assertions; `/tmp/ns-timing-{build-process-test,process-test}.log` |
+| Baseline affected job tests | **18 passed**, 0 failed (CLI and server-core); `/tmp/ns-timing-baseline-jobs.log` |
+| TypeScript fixtures | Both strict/noUncheckedIndexedAccess typechecks passed; `/tmp/ns-timing-tscheck.log` (empty) |
+| Codehygiene | Executed on both touched TS files, reviewing only changed lines. One new `duplicate_block` warning at fake-timer dequeue is a false positive: removing the selected callback and invoking it are required separate operations; no abstraction/refactor added for it. Other warnings are unchanged fixture code. No whole-file clean claim. `/tmp/ns-timing-codehygiene.log`. Blood is unsupported. Installed 0.5.0 advertises 0.8.0; no update performed. |
+| Scope/hygiene | `git diff --check` passed; no staging/commits/pushes/delegation or goal updates. Process execution/deadlines/lease/approval/argv safeguards, dependency pins, desktop/mobile and production defaults untouched. |
 
-Final binaries are `/tmp/ns-schedule-cli`, `/tmp/ns-schedule-probe` and
-`/tmp/ns-schedule-job-fixture`. No application artifact was installed. Standalone native
-regexp/process boundary fixtures were not rerun (their code/dependencies are unchanged;
-previous `/tmp/ns-regexp-*` evidence belongs to `75ca03d`). The unrelated full command/help
-matrix, all client/daemon/server fixture families, exhaustive Date.parse/ECMAScript/IANA
-certification, non-Linux targets and hard wall-clock bounds were not checked.
+Final binaries are `/tmp/ns-timing-cli`, `/tmp/ns-timing-probe`,
+`/tmp/ns-timing-job-fixture` and `/tmp/ns-timing-job-process-test`. No application artifact
+was installed. Standalone native regexp boundaries were not rerun (code/dependencies
+unchanged; previous `/tmp/ns-regexp-*` evidence belongs to `75ca03d`). The unrelated full
+command/help matrix, all client/daemon/server fixture families, exhaustive
+Date.parse/ECMAScript/IANA certification, non-Linux targets, exact OS-clock-jump equivalence
+and hard wall-clock bounds were not checked.

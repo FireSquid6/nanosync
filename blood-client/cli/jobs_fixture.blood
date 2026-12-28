@@ -31,6 +31,8 @@ priv struct JobFixtureResult {
     times: Vec<i64> = []
     matches: Vec<bool> = []
     due: Vec<bool> = []
+    pending: Vec<Option<i64>> = []
+    waits: Vec<i64> = []
 }
 
 priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResult
@@ -56,6 +58,18 @@ priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResu
             result.times.push(next / 1_000_000)
             result.due.push(nanosync_cli.job_cron_due(cron, next)?)
             after = next
+        }
+    } else if request.mode == "timer" {
+        let cron = nanosync_cli.parse_job_cron(request.expression)?
+        let timer = nanosync_cli.job_cron_timer(0, cron, std.time.parse_rfc3339(request.after)?.ns)?
+        result.pending.push(timer.next.map { move at => at / 1_000_000 })
+        for observation in request.paths {
+            let wall = std.time.parse_rfc3339(observation)?.ns
+            let fired = nanosync_cli.take_job_cron(mut timer, wall)?
+            result.due.push(fired)
+            if fired { result.times.push(wall / 1_000_000) }
+            result.pending.push(timer.next.map { move at => at / 1_000_000 })
+            result.waits.push(nanosync_cli.job_wait([timer.clone()], wall, 0, 1000)?.ns)
         }
     } else if request.mode == "regex" {
         let source = "{\"jobs\":{\"dev\":[{\"name\":\"benign\",\"command\":[\"never-executed\"],\"file\":{\"pattern\":${std.json.encode(request.expression)},\"events\":[\"create\"]}}]}}"

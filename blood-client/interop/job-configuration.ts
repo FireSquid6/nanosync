@@ -4,7 +4,7 @@ import { Cron } from '../../packages/cli/node_modules/croner/dist/croner.js';
 import { parseJobs } from '../../packages/cli/src/jobs.ts';
 
 interface Request {
-  mode: 'config' | 'cron' | 'regex';
+  mode: 'config' | 'cron' | 'regex' | 'timer';
   source?: string;
   expression?: string;
   paths?: string[];
@@ -24,12 +24,57 @@ interface Result {
   times: number[];
   matches: boolean[];
   due: boolean[];
+  pending: (number | null)[];
+  waits: number[];
 }
 interface Case { label: string; request: Request; gap?: 'refused' | 'range' }
+
+function timerOracle(request: Request, result: Result): void {
+  let wall = +new Date(request.after!);
+  const originalDate = Object.getOwnPropertyDescriptor(globalThis, 'Date')!;
+  const originalSet = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout')!;
+  const originalClear = Object.getOwnPropertyDescriptor(globalThis, 'clearTimeout')!;
+  class InjectedDate extends Date {
+    constructor(value?: string | number | Date) { super(value === undefined ? wall : value.valueOf()); }
+    static now() { return wall; }
+  }
+  const callbacks = new Map<number, { at: number; callback: () => void }>();
+  let sequence = 0;
+  Object.defineProperty(globalThis, 'Date', { value: InjectedDate });
+  Object.defineProperty(globalThis, 'setTimeout', { value: (callback: () => void, delay: number) => {
+    callbacks.set(++sequence, { at: wall + delay, callback });
+    return sequence;
+  } });
+  Object.defineProperty(globalThis, 'clearTimeout', { value: (id: number) => callbacks.delete(id) });
+  let cron: Cron | undefined;
+  try {
+    cron = new Cron(request.expression!, () => { result.times.push(wall); });
+    result.pending.push(cron.nextRun()?.getTime() ?? null);
+    for (const observation of request.paths!) {
+      wall = +new Date(observation);
+      const firedBefore = result.times.length;
+      const pending = [...callbacks.entries()].find(([, timer]) => timer.at <= wall);
+      if (pending) {
+        callbacks.delete(pending[0]);
+        pending[1].callback();
+      }
+      result.due.push(result.times.length !== firedBefore);
+      const next = cron.nextRun()?.getTime() ?? null;
+      result.pending.push(next);
+      result.waits.push(Math.min(25, next === null ? 25 : Math.max(0, next - wall)) * 1_000_000);
+    }
+  } finally {
+    cron?.stop();
+    Object.defineProperty(globalThis, 'Date', originalDate);
+    Object.defineProperty(globalThis, 'setTimeout', originalSet);
+    Object.defineProperty(globalThis, 'clearTimeout', originalClear);
+  }
+}
 
 function oracle(request: Request): Result {
   const result: Result = {
     accepted: true, message: '', groups: {}, group_order: [], times: [], matches: [], due: [],
+    pending: [], waits: [],
   };
   try {
     if (request.mode === 'config') {
@@ -39,6 +84,8 @@ function oracle(request: Request): Result {
         jobs.map(job => ({ name: job.name, command: job.command,
           timeout_ms: job.timeoutMs ?? null, events: job.file?.events ?? [] })),
       ]));
+    } else if (request.mode === 'timer') {
+      timerOracle(request, result);
     } else if (request.mode === 'regex') {
       const source = JSON.stringify({ jobs: { dev: [{ name: 'benign', command: ['never-executed'],
         file: { pattern: request.expression, events: ['create'] } }] } });
@@ -149,8 +196,32 @@ if (process.argv[2] === '--oracle') {
       cron(`0 9 ${day} * ${weekday}`, '2026-01-30T00:00:00Z');
     }
   }
-  for (const expression of ['2026-06-01T09:00', '2026-02-30T09:00:00Z']) {
-    cron(expression, undefined, 'refused');
+  for (const expression of [
+    '2026-06-01T09:00', '2026-06-01T09:00Z',
+    '2026-06-01T09:00+05:45', '2026-06-01T09:00-04:00',
+  ]) cron(expression);
+  cron('2026-02-30T09:00:00Z', undefined, 'refused');
+
+  const timer = (expression: string, after: string, observations: string[]) => {
+    cases.push({ label: `timer ${expression} from ${after}`,
+      request: { mode: 'timer', expression, after, paths: observations } });
+  };
+  timer('* * * * * *', '2026-02-01T00:00:00.100Z', [
+    '2026-02-01T00:00:00.999Z', '2026-02-01T00:00:01Z',
+    '2026-02-01T00:00:01Z', '2026-02-01T00:00:05.700Z',
+    '2026-02-01T00:00:05.700Z', '2026-02-01T00:00:06Z',
+  ]);
+  timer('7,37 * * * * *', '2026-02-01T00:00:07Z', [
+    '2026-02-01T00:00:36.999Z', '2026-02-01T00:00:37Z', '2026-02-01T00:05:07Z',
+  ]);
+  timer('2026-02-01T00:00:01.123Z', '2026-02-01T00:00:00Z', [
+    '2026-02-01T00:00:01Z', '2026-02-01T00:00:01.122Z',
+    '2026-02-01T00:00:01.123Z', '2026-02-01T00:00:01.123Z', '2026-02-01T00:10:00Z',
+  ]);
+  timer('2026-02-01T00:00:01.123Z', '2026-02-01T00:00:00Z', ['2026-02-01T00:10:00Z']);
+  for (const start of ['01.123', '02.123', '02.124']) {
+    const after = `2026-02-01T00:00:${start}Z`;
+    timer('2026-02-01T00:00:01.123Z', after, [after, after]);
   }
 
   cron('0 0 9 * * * 2263', undefined, 'range');
@@ -275,15 +346,21 @@ if (process.argv[2] === '--oracle') {
     ['Australia/Lord_Howe', '2026-10-03T15:29:59Z', ['15 2 * * *', '15 2,14 * * *']],
     ['Australia/Lord_Howe', '2026-04-04T14:00:00Z', ['45 1 * * *', '45 1,2 * * *']],
     ['Asia/Kathmandu', '2026-02-01T00:00:00Z', ['0 9 * * *', '*/15 * * * *', '7,37 * * * * *']],
-    ['America/New_York', '2026-03-08T06:59:59Z', ['2026-03-08T02:30:15.125', '2026-03-08T03:30:15']],
-    ['America/New_York', '2026-11-01T04:59:59Z', ['2026-11-01T01:30:15.125']],
+    ['America/New_York', '2026-03-08T06:59:59Z',
+      ['2026-03-08T02:30:15.125', '2026-03-08T03:30:15', '2026-03-08T02:30']],
+    ['America/New_York', '2026-11-01T04:59:59Z', ['2026-11-01T01:30:15.125', '2026-11-01T01:30']],
     ['Australia/Lord_Howe', '2026-10-03T15:29:59Z',
-      ['15 15 2 * * *', '*/15 15 2 * * *', '2026-10-04T02:15:15']],
+      ['15 15 2 * * *', '*/15 15 2 * * *', '2026-10-04T02:15:15', '2026-10-04T02:15']],
     ['Australia/Lord_Howe', '2026-04-04T14:00:00Z',
-      ['15 45 1 * * *', '*/15 45 1 * * *', '2026-04-05T01:45:15']],
+      ['15 45 1 * * *', '*/15 45 1 * * *', '2026-04-05T01:45:15', '2026-04-05T01:45']],
   ] as const) {
-    const localCases: Case[] = expressions.map(expression => ({ label: expression,
-      request: { mode: 'cron', expression, after, count: 4 } }));
+    const tomorrow = new Date(+new Date(after) + 86_400_000).toISOString();
+    const dayAfter = new Date(+new Date(after) + 172_800_000).toISOString();
+    const localCases: Case[] = expressions.flatMap(expression => [
+      { label: expression, request: { mode: 'cron', expression, after, count: 4 } },
+      { label: `blocked timer ${expression}`, request: { mode: 'timer', expression, after,
+        paths: [after, tomorrow, tomorrow, dayAfter] } },
+    ]);
     total += localCases.length;
     const requests = localCases.map(item => item.request);
     compare(localCases, await probe([process.execPath, import.meta.path, '--oracle'], requests, zone),
@@ -292,6 +369,8 @@ if (process.argv[2] === '--oracle') {
   const skippedDay: Case[] = [{ label: 'date-line gap spanning a calendar day',
     request: { mode: 'cron', expression: '30 12 30 DEC *', after: '2011-12-30T09:59:59Z', count: 4 } },
     { label: 'local ISO date-line gap', request: { mode: 'cron', expression: '2011-12-30T12:30:15',
+      after: '2011-12-30T09:59:59Z', count: 4 } },
+    { label: 'local minute ISO date-line gap', request: { mode: 'cron', expression: '2011-12-30T12:30',
       after: '2011-12-30T09:59:59Z', count: 4 } }];
   const skippedRequests = skippedDay.map(item => item.request);
   const skippedOracle = await probe(

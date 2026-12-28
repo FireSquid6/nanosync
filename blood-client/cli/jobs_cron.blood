@@ -98,7 +98,10 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     let fields: Vec<str> = []
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
-        if text.len() < 19 || !text.is_char_boundary(10) { fail invalid_jobs("One-shot jobs require an ISO date/time with seconds") }
+        let minute_only = text.len() == 16 || (text.len() == 17 && (text.ends_with("Z") || text.ends_with("z")))
+            || (text.len() == 22 && (text.byte(16) == 43 || text.byte(16) == 45))
+        if minute_only && text.is_char_boundary(16) { text = "${text[0..16]}:00${text[16..text.len()]}" }
+        if text.len() < 19 || !text.is_char_boundary(10) { fail invalid_jobs("One-shot jobs require an ISO date/time") }
         let cron = parse_job_cron("* * * * *")?
         let explicit = text.ends_with("Z") || text.ends_with("z") || text[10..text.len()].contains("+") || text[10..text.len()].contains("-")
         let once = std.time.parse_rfc3339(if explicit { text.clone() } else { "${text}Z" }) catch { _ => fail invalid_jobs("One-shot jobs require an ISO date/time") }
