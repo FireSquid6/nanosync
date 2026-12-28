@@ -2,6 +2,7 @@ namespace nanosync_interop
 
 priv extern service CrashCheckpoint {
     fn arm() -> i32 = "nanosync_interop_arm_crash"
+    fn arm_drain(path: std.ffi.CStr) -> i32 = "nanosync_interop_arm_drain"
 }
 
 @derive(std.Json)
@@ -662,7 +663,7 @@ priv fn ownership_probe(root: str)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
         try {
@@ -673,6 +674,14 @@ pub fn main() -> u8 {
             } else if args.len() == 1 && args[0] == "resume-crash" {
                 resume_and_crash(std.json.decode<ResumeFixture>(input)?)?
                 return 2
+            } else if args.len() == 2 && args[0] == "scheduler-drain-host" {
+                let armed = provide { std.mem.Arena } { CrashCheckpoint.arm_drain(std.ffi.CStr.from_str(args[1])?) }
+                if armed != 0 { return 3 }
+                nanosync_daemon.foreground(std.json.decode<str>(input)?, true)?
+                return 0
+            } else if args.len() == 1 && args[0] == "scheduler-host" {
+                nanosync_daemon.foreground(std.json.decode<str>(input)?, true)?
+                return 0
             } else if args.len() == 1 && args[0] == "owner-probe" {
                 ownership_probe(std.json.decode<str>(input)?) catch { nanosync_daemon.OwnershipError.Busy => return 3, _ => ? }
                 return 0

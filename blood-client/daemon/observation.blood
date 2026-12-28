@@ -1,0 +1,46 @@
+namespace nanosync_daemon
+
+@derive(Eq)
+priv struct ObservedRoot {
+    priv connection_id: str
+    priv path: str
+    priv watch_id: Option<u32> = .None
+}
+
+priv fn observation_config() -> watch.Config {
+    // Sync ignore rules remain scanner-owned; their edits must also wake the scheduler.
+    watch.Config { ignore: [], coalesce_ms: 0, gitignore: false }
+}
+
+priv fn refresh_observation(mut observer: watch.Watch, mut roots: Vec<ObservedRoot>, client: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, ScheduleFileError, std.os.Errno, std.Malformed, std.json.Bad, Error } {
+    let bindings = read_bindings(client)?
+    let changed = bindings.len() != roots.len()
+    for binding in bindings {
+        if !(roots.any { root => root.connection_id == binding.connection_id && root.path == binding.root }) { changed = true }
+    }
+    if changed {
+        let replacement = watch.Watch.open(observation_config())?
+        watch.Watch.close(std.mem.replace(mut observer, move replacement))
+        roots.clear()
+        for binding in bindings {
+            roots.push(ObservedRoot { connection_id: binding.connection_id.clone(), path: binding.root.clone() })
+        }
+    }
+    for root in mut roots {
+        if root.watch_id.is_none() { root.watch_id = observer.attach(root.path) }
+    }
+}
+
+priv fn observe_changes(mut observer: watch.Watch, roots: Vec<ObservedRoot>, mut scheduler: Scheduler, now: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let _ = observer.next_batch(mut events, 0)?
+    let _ = observer.take_overflow(mut overflows)
+    for root in roots {
+        let overflow = overflows.any { event => root.watch_id == .Some(event.root_id) }
+        let changed = events.any { event => event.path == root.path || event.path.starts_with("${root.path}/") }
+        if overflow || changed { scheduler.changed(root.connection_id, now)? }
+    }
+}

@@ -1,10 +1,10 @@
 Package {
     name: "nanosync_daemon_preview"
     entry: "nanosync_daemon_preview.main"
-    caps: [.Fs, .Random, .Env, .Stdio]
+    caps: [.Fs, .Random, .Env, .Stdio, .Clock]
     ffi: Ffi {}
     deps: [
-        Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio] }
+        Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio, .Clock] }
         Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }
         Dep { name: "nanosync_http", source: .Path { path: "../http" }, allow_ffi: true, caps: [] }
         Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Fs, .Random] }

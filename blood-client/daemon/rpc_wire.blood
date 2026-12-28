@@ -1,7 +1,7 @@
 namespace nanosync_daemon
 
 @derive(Copy, Eq)
-pub enum RpcMethod { ConnectionsList, Enroll, Remove, VaultsList, Unlock, PointsList, Connect, Repair, Disconnect, Pause, Resume, Sync, Status }
+pub enum RpcMethod { ConnectionsList, Enroll, Remove, VaultsList, Unlock, PointsList, Connect, Repair, Disconnect, Pause, Resume, Sync, Status, SchedulerStep }
 
 pub struct RpcRequest {
     pub method: RpcMethod
@@ -42,6 +42,7 @@ priv fn decode_rpc_json(body: str) -> RpcRequest fails { Error, std.json.Bad, st
         "points.resume" => .Resume,
         "sync" => .Sync,
         "status" => .Status,
+        "test.scheduler.step" => .SchedulerStep,
         _ => fail Error.Invalid,
     }
     let params = std.text.from_utf8_slice(root.field("params")?.raw()?)?
@@ -57,6 +58,7 @@ priv fn rpc_field_name(raw: [u8]) -> str fails { std.json.Bad, std.Malformed } {
 priv fn required_rpc_fields(method: RpcMethod) -> Vec<str> {
     match method {
         .ConnectionsList | .PointsList | .Status => [],
+        .SchedulerStep => ["now"],
         .Enroll => ["url", "alias", "deviceName"],
         .Remove | .VaultsList => ["server"],
         .Unlock => ["server", "vault", "recoverySecret"],
@@ -74,7 +76,10 @@ priv fn validate_rpc_params(method: RpcMethod, params: str) fails { Error, std.j
     while (cursor.next_field()?) is .Some(field) {
         let name = rpc_field_name(field.key_raw)?
         if !seen.insert(name.clone()) { fail .Invalid }
-        if required.contains(name) || (method == .Enroll && name == "password") {
+        if method == .SchedulerStep && name == "now" {
+            let value = field.value.as_f64()?
+            if value < 0.0 || value > 9_007_199_254_740_991.0 || value.floor() != value { fail .Invalid }
+        } else if required.contains(name) || (method == .Enroll && name == "password") {
             let value = field.value.as_str()?
             if value.is_empty() || value.len() > 8192 || value.contains("\0") { fail .Invalid }
         } else if method == .Enroll && name == "waitMs" {

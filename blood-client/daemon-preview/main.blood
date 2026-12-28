@@ -4,7 +4,7 @@ pub fn main() -> u8 {
     provide { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc,
-        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
+        std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
         if args.len() != 2 || args[0] != "--client-dir" {
             std.sys.Stdio.eprintln("Usage: nanosync-daemon-preview --client-dir DIRECTORY")

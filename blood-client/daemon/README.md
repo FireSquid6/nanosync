@@ -62,14 +62,13 @@ also sanitized. `schedule_file.blood` reads and atomically replaces the legacy `
 
 `connections.enroll` uses the baseline `pending/<sha256(canonical URL)>.json` and `servers/<server UUID>.json` formats. It durably saves the password-session token, immutable device/server IDs, fingerprint, original display name, alias and 24-hour expiry **before** enrollment submission. Resume resubmits the same body, including after a lost reply or runtime handoff. Passwords are never persisted. Pending/denied/expired replies and connection listings omit credentials and fingerprints; listings retain the baseline verification code. Approval publishes the private registration before deleting the pending request. A matching registration left by an interrupted completion is retained byte-for-byte; identity conflicts fail closed. Denied/expired requests stay terminal until explicit `fresh`; fresh cannot replace pending/approved requests. Aliases remain local and unique.
 
-Bare loopback authorities default to HTTP; other bare addresses default to HTTPS. URL credentials, queries, fragments and non-loopback HTTP are refused. HTTPS uses certificate and hostname verification; authentication never follows redirects. Each exchange is bounded to ten seconds (or the remaining wait/expiry budget). `waitMs: 0` submits once; temporary transport/429/5xx failures retain a resumable pending request. Positive waits retry/poll within the budget. Capability negotiation refuses unsupported protocols without changing the saved identity. Protocol HTTP failures retain validated error codes and status-only messages, never server diagnostics. SIGTERM/SIGINT stop polling with the baseline interruption exit code 130 without deleting the request. The synchronous preview does not yet cancel an in-flight HTTP exchange immediately on peer disconnect or shutdown.
+Bare loopback authorities default to HTTP; other bare addresses default to HTTPS. URL credentials, queries, fragments and non-loopback HTTP are refused. HTTPS uses certificate and hostname verification; authentication never follows redirects. Each exchange is bounded to ten seconds (or the remaining wait/expiry budget). `waitMs: 0` submits once; temporary transport/429/5xx failures retain a resumable pending request. Positive waits retry/poll within the budget. Capability negotiation refuses unsupported protocols without changing the saved identity. Protocol HTTP failures retain validated error codes and status-only messages, never server diagnostics. SIGTERM/SIGINT stop polling with the baseline interruption exit code 130 without deleting the request. Shutdown cancels HTTP transfers through a thread-local libcurl cancellation descriptor. Peer disconnect does not cancel a shared sync pass or erase a resumable enrollment.
 
 Removal holds the registry lock and all attached replica locks in UUID order before changing any binding. Without `force`, attached vaults return `CONNECTION_IN_USE`. Force never bypasses ownership, copied/mismatched/unsafe marker checks, or private-state checks; it permits missing roots and explicitly discards attached journal/cache state. User files and saved vault keys remain. The credential is forgotten locally, not remotely revoked. Successful removal clears schedule entries before replying; uncertain publication stops the preview. Existing unrelated registrations are untouched.
 
 ## Explicit gaps / differences
 
-- The file-backed scheduler is tested across reloads. The real-server fixture exercises one full pass, one unchanged-head skip, and one explicit full pass. The optional foreground-host check verifies startup sync, status and pause over IPC, explicit publishing from a paused worktree, and graceful SIGTERM cleanup. Background service setup, worker cancellation, and filesystem watchers are outstanding. `Cancel` is a request, not proof
-  that work has stopped; the adapter must report both acknowledgment and completion.
+- The foreground preview still uses one synchronous worker. Control requests wait for an active pass; this does not implement concurrent workers or background service setup. `Cancel` is a request, not proof that work has stopped; the adapter reports both acknowledgment and completion before releasing ownership.
 - Only one removal batch may be outstanding (`Busy` otherwise); TypeScript permits
   concurrent removal of disjoint batches. Normal scheduling of other points remains
   independent. Same-batch atomic validation, draining, rollback, and deletion are covered.
@@ -88,7 +87,9 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 /tmp/nanosync-daemon-preview --client-dir /absolute/path/to/disposable-client-state
 ```
 
-The preview serves a subset of the legacy RPCs and runs one sync at a time. Explicit `sync` finds the nearest bound worktree and waits for a full pass, even when automatic sync is paused. Connect requires confirmation for nonempty worktrees and writes the saved binding before its marker. First sync imports populated worktrees without overwriting local-only or conflicting files. Explicit copy/move repair is available; a saved record without any marker still requires restoring that marker from backup. A pending RPC or full pass can delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
+The preview serves a subset of the legacy RPCs and runs one sync at a time. Explicit `sync` finds the nearest bound worktree and waits for a full pass, even when automatic sync is paused. Connect requires confirmation for nonempty worktrees and writes the saved binding before its marker. First sync imports populated worktrees without overwriting local-only or conflicting files. Explicit copy/move repair is available; a saved record without any marker still requires restoring that marker from backup. The upstream Blood `watch` library (GitHub revision locked in `package.lock`) recursively observes each bound root, including ignore-file edits, directory additions and overflow. Events are hints: each affected unpaused point gets one full request per batch; the existing 60-second recovery deadline covers missed or unavailable watches. Binding connect/repair/disconnect/removal refresh the subscriptions. A failed watcher pump stops the preview rather than pretending observation is healthy.
+
+SIGTERM/SIGINT wake shutdown and cancel only HTTP transfers, including head checks. Local filesystem/SQLite mutations are not interrupted by cancellation; signal handlers use `SA_RESTART`. An uncertain remote publication keeps its frozen proposal, and recovery replays its exact bytes/idempotency key. The synchronous pass must return (or finish its current local mutation) before locks, socket and ownership are released. Shared explicit sync is not cancelled on peer disconnect. Pending bounded socket I/O or a local mutation can still delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
 
 ## Binding mutation and local status
 
@@ -124,6 +125,14 @@ nix develop path:./blood-client --command "$bun" blood-client/interop/daemon-bin
 
 It exercises nonempty connect/first sync, guarded and forced disconnect, file preservation, missing/replaced/copied roots, independent copy and journal-preserving move repair, lock/private-marker guards, real merge counters, offline local conflict counts, resolution/restart, CLI move repair, and durable schedule cleanup.
 
+The scheduler fixture uses both a live, explicitly stepped interop host and the normal daemon preview against a disposable real server:
+
+```sh
+nix develop path:./blood-client --command "$bun" blood-client/interop/daemon-scheduler.ts /tmp/nanosync-interop /tmp/nanosync-daemon-preview
+```
+
+`nanosync_interop.main scheduler-host` alone enables `test.scheduler.step {now}` on the same private authenticated socket. The ordinary preview refuses that method. Stepping pumps the real recursive observer, runs the existing scheduler at the supplied timestamp and drains real passes. Counters increment at actual `sync_replica` entry (including failed passes), not on a queued `Run`. No sleeps or elapsed-time assertions are used. The fixture proves unchanged idle heads skip work even under replica-lock contention; local/remote changes, explicit paused sync, resume, retries, the exact recovery boundary and restart trigger work. It also exercises the normal preview observer and cancels a publication after real-server acceptance but before delivery of its reply, checking retained journal bytes, released ownership and byte-identical replay without a second advance. An interop-only TEMP trigger/FIFO barrier then sends SIGTERM after filesystem installation but inside the uncommitted verified apply: registry/replica locks remain held until the gate is released, the callback confirms the signal was handled, and the local apply transaction commits and cleans up before shutdown.
+
 The enrollment fixture exercises live pending/approved/denied enrollment, explicit wait/status, restart/resume, lost-reply byte-identical replay through the legacy daemon, legacy-to-Blood pending-state completion, both server runtimes, private file modes/hardlink refusal, TLS/redirect rejection, capability refusal/resume, synchronized shutdown interruption, alias/identity conflicts, deterministic saved expiry, and guarded local-only removal (including multi-replica contention and a missing root). Unit tests use explicit expiry boundaries and simulate a crash between registration publication and pending deletion without sleeping.
 
 ```sh
@@ -133,7 +142,7 @@ blood check
 blood lint
 ```
 
-The 24 scheduler and codec tests use explicit timestamps and explicit completion events;
+The scheduler and codec tests use explicit timestamps and explicit completion events;
 no real clock, network, filesystem, or sleep is involved. They cover skip/change/
 recovery decisions, retries, persisted restart behavior, pause/resume/manual and
 watcher coalescing, independent points, atomic removal/refusal, shutdown cancellation

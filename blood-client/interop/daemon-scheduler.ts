@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { daemonRequest, daemonSocketPath } from '../../packages/cli/src/daemon-rpc.ts';
+import { runServer } from '../../packages/cli/src/server.ts';
+import { acquireSyncLock } from '../../packages/cli/src/sync-lock.ts';
+import { privateDirectory } from '../../packages/cli/src/security.ts';
+import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
+import { HttpRemote, encryptChunk } from '../../packages/sync-core/src/index.ts';
+
+assert.equal(Bun.version, '1.4.2', 'use the pinned baseline Bun');
+assert(process.argv[2] && process.argv[3], 'usage: daemon-scheduler.ts INTEROP_BINARY DAEMON_BINARY');
+const interop = resolve(process.argv[2]);
+const preview = resolve(process.argv[3]);
+const scratch = mkdtempSync('/tmp/ns-scheduler-');
+const client = privateDirectory(join(scratch, 'client'));
+const root = join(scratch, 'root');
+const note = join(root, 'nested', 'note.txt');
+let server: Awaited<ReturnType<typeof runServer>> | undefined;
+let proxy: ReturnType<typeof Bun.serve> | undefined;
+let child: ReturnType<typeof launch> | undefined;
+let failHeads = 0;
+let advanced: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+let lastAdvance = '';
+let replayedAdvance = '';
+
+async function port() {
+  const listener = createServer();
+  await new Promise<void>(ready => listener.listen(0, '127.0.0.1', ready));
+  const address = listener.address();
+  await new Promise<void>((done, reject) => listener.close(error => error ? reject(error) : done()));
+  assert(address && typeof address !== 'string');
+  return address.port;
+}
+
+function launch(controlled: boolean, drainGate?: string) {
+  const args = drainGate ? [interop, 'scheduler-drain-host', drainGate]
+    : controlled ? [interop, 'scheduler-host'] : [preview, '--client-dir', client];
+  const process = Bun.spawn(args, {
+    stdin: controlled ? new Blob([JSON.stringify(client)]) : 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  const ready = Promise.withResolvers<void>();
+  const mutation = Promise.withResolvers<void>();
+  const output = (async () => {
+    let text = '';
+    for await (const bytes of process.stdout) {
+      text += new TextDecoder().decode(bytes);
+      if (text === 'ready\n') ready.resolve();
+      if (text.includes('mutation-ready\n')) mutation.resolve();
+    }
+    return text;
+  })();
+  const errors = new Response(process.stderr).text();
+  return {
+    process,
+    mutation: Promise.race([mutation.promise, process.exited.then(() => {
+      if (drainGate) throw new Error('daemon exited before apply checkpoint');
+    })]),
+    ready: Promise.race([ready.promise, process.exited.then(async status => {
+      throw new Error(`daemon exited before ready (${status}): ${await errors}`);
+    })]),
+    async stop(sendSignal = true) {
+      if (sendSignal) process.kill('SIGTERM');
+      assert.equal(await process.exited, 0, await errors);
+      assert.equal(await errors, '');
+      const expected = drainGate ? 'ready\nmutation-ready\nmutation-drained\n' : 'ready\n';
+      assert.equal(await output, expected);
+      assert(!existsSync(join(client, 'daemon', '.sync-owner')));
+      assert(!existsSync(daemonSocketPath(client)));
+    },
+  };
+}
+
+function step(now: number): Promise<{ fullPasses: number; headChecks: number }> {
+  const body = JSON.stringify({ version: 1, method: 'test.scheduler.step', params: { now } });
+  return new Promise((resolve, reject) => {
+    const outgoing = request({
+      socketPath: daemonSocketPath(client), method: 'POST', path: '/rpc',
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+    }, response => {
+      let text = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { text += chunk; });
+      response.on('error', reject);
+      response.on('end', () => {
+        try {
+          const reply = JSON.parse(text);
+          assert(reply.ok, text);
+          resolve(reply.result);
+        } catch (error) { reject(error); }
+      });
+    });
+    outgoing.on('error', reject);
+    outgoing.end(body);
+  });
+}
+
+async function counts(now: number, fullPasses: number, headChecks: number) {
+  assert.deepEqual(await step(now), { fullPasses, headChecks }, `step ${now}`);
+}
+
+try {
+  const deployment = privateDirectory(join(scratch, 'server'));
+  writeFileSync(join(deployment, 'pepper.hex'), 'a'.repeat(64), { mode: 0o600 });
+  server = await runServer({ directory: deployment, port: await port() });
+  await bootstrapWorkflow(
+    client, server.url, join(deployment, 'bootstrap.hex'), 'scheduler fixture password', async () => {},
+  );
+  const saved = credentials(client);
+  const remote = new HttpRemote({ ...saved, fetch });
+  const master = Buffer.from(saved.masterKey, 'hex');
+  const upstream = server.url;
+  proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(incoming) {
+    const path = new URL(incoming.url).pathname;
+    if (path === '/v1/head' && failHeads > 0) {
+      failHeads--;
+      return Response.json({ secret: 'never publish this diagnostic' }, { status: 503 });
+    }
+    const payload = incoming.method === 'GET' ? undefined : await incoming.arrayBuffer();
+    const response = await fetch(`${upstream}${path}`, {
+      method: incoming.method, headers: incoming.headers, body: payload,
+    });
+    const bytes = await response.arrayBuffer();
+    if (path === '/v1/head/advance') {
+      const wire = new TextDecoder().decode(payload);
+      if (lastAdvance && wire === lastAdvance) replayedAdvance = wire;
+      lastAdvance = wire;
+      advanced?.resolve();
+      if (held) await held.promise;
+    }
+    return new Response(bytes, { status: response.status, headers: response.headers });
+  } });
+  const serverId = randomUUID();
+  writeFileSync(join(privateDirectory(join(client, 'servers')), `${serverId}.json`), JSON.stringify({
+    version: 1, serverId, deviceId: saved.deviceId, name: 'scheduler',
+    baseUrl: proxy.url.origin, token: saved.token,
+  }), { mode: 0o600 });
+  const keyPath = join(privateDirectory(join(client, 'keys')), `${serverId}-${saved.vaultId}.json`);
+  writeFileSync(keyPath, JSON.stringify({
+    version: 1, serverId, vaultId: saved.vaultId, masterKey: saved.masterKey,
+  }), { mode: 0o600 });
+  mkdirSync(join(root, 'nested'), { recursive: true });
+  writeFileSync(note, 'initial\n');
+  child = launch(true);
+  await child.ready;
+  const binding = await daemonRequest(client, 'points.connect', {
+    server: serverId, vault: saved.vaultId, path: root, confirmNonempty: true,
+  });
+  const id = binding.connectionId;
+  const state = join(client, 'replicas', id);
+  const databasePath = join(state, 'local.sqlite');
+  const rows = (sql: string) => {
+    const database = new Database(databasePath, { readonly: true });
+    try { return database.query(sql).all(); } finally { database.close(); }
+  };
+  const status = async () => {
+    const { points } = await daemonRequest(client, 'status', {});
+    return points.find(point => point.connectionId === id)!;
+  };
+
+  await counts(0, 1, 0);
+  assert.equal((await status()).status, 'idle', JSON.stringify(await status()));
+  const schedule = readFileSync(join(client, 'sync-schedule.json'), 'utf8');
+  const release = acquireSyncLock(state);
+  try {
+    await counts(5000, 1, 1);
+    await counts(10000, 1, 2);
+  } finally { release(); }
+  assert.equal(readFileSync(join(client, 'sync-schedule.json'), 'utf8'), schedule);
+
+  await daemonRequest(client, 'points.pause', { connectionId: id });
+  writeFileSync(note, 'paused explicit\n');
+  await counts(10000, 1, 2);
+  await daemonRequest(client, 'sync', { path: root });
+  await counts(10000, 2, 2);
+  assert.equal((await status()).paused, true);
+
+  await daemonRequest(client, 'points.resume', { connectionId: id });
+  await counts(10000, 3, 2);
+
+  writeFileSync(note, 'local observer\n');
+  await counts(10001, 4, 2);
+
+  writeFileSync(note, 'retry observer\n');
+  failHeads = 1;
+  await counts(10002, 5, 2);
+  assert.equal((await status()).error, 'Synchronization failed; check the connection and retry.');
+  await counts(15001, 5, 2);
+  await counts(15002, 6, 2);
+  await counts(75002, 7, 2);
+
+  async function publishNote(value: string) {
+    const head = await remote.head();
+    assert(head.revisionId);
+    const base = await remote.manifest(head.revisionId, master);
+    const text = Buffer.from(value);
+    const chunk = await encryptChunk(text, master, saved.vaultId);
+    const manifest = structuredClone(base.manifest);
+    manifest.revisionId = randomUUID();
+    manifest.parents = [head.revisionId];
+    const entry = manifest.entries.find(entry => entry.name === 'note.txt');
+    assert(entry?.kind === 'file');
+    Object.assign(entry, { size: text.length, sha256: createHash('sha256').update(text).digest('hex'),
+      chunks: [{ objectId: chunk.reference.objectId, length: text.length }] });
+    const published = await remote.publish(
+      manifest, [], [chunk], master, head.revisionId, '2026-01-02T00:00:00.000Z',
+    );
+    assert.equal(published.status, 'accepted');
+    return remote.head();
+  }
+
+  await publishNote('remote observer\n');
+  await counts(80002, 8, 3);
+  assert.equal(readFileSync(note, 'utf8'), 'remote observer\n');
+  // The daemon's own apply notifications get one harmless full follow-up, not an idle polling scan.
+  await counts(80002, 9, 3);
+  await counts(85002, 9, 4);
+
+  failHeads = 1;
+  await counts(90002, 9, 5);
+  assert.equal((await status()).status, 'error');
+  await counts(95002, 9, 6);
+  assert.equal((await status()).status, 'idle');
+
+  await child.stop();
+  child = launch(true);
+  await child.ready;
+  await counts(0, 1, 0);
+  await child.stop();
+
+  // Exercise the real preview's clock and observer, using an advance exchange as the barrier.
+  child = launch(false);
+  await child.ready;
+  await assert.rejects(step(0));
+  await daemonRequest(client, 'sync', { path: root });
+  advanced = Promise.withResolvers<void>();
+  writeFileSync(note, 'automatic preview observer\n');
+  await Promise.race([
+    advanced.promise,
+    child.process.exited.then(() => { throw new Error('preview exited'); }),
+  ]);
+  await daemonRequest(client, 'status', {});
+  assert.equal(rows('SELECT count(*) AS count FROM proposals')[0]?.count, 0);
+
+  // Cancel after the real server accepted a publication but before its reply reached the daemon.
+  advanced = Promise.withResolvers<void>();
+  held = Promise.withResolvers<void>();
+  writeFileSync(note, 'accepted cancellation\n');
+  const pending = daemonRequest(client, 'sync', { path: root }).catch(() => undefined);
+  await Promise.race([
+    advanced.promise,
+    child.process.exited.then(() => { throw new Error('preview exited'); }),
+  ]);
+  const accepted = await remote.head();
+  const frozen = rows('SELECT request_json FROM proposals');
+  assert.equal(frozen.length, 1);
+  assert.equal(frozen[0]?.request_json, lastAdvance);
+  const retained = lastAdvance;
+
+  await child.stop();
+  await pending;
+  assert.deepEqual(rows('SELECT request_json FROM proposals'), frozen);
+  assert.equal(readFileSync(note, 'utf8'), 'accepted cancellation\n');
+  assert(!existsSync(join(state, '.sync-owner')));
+
+  held.resolve();
+  held = undefined;
+  child = launch(true);
+  await child.ready;
+  await counts(0, 1, 0);
+  assert.equal(replayedAdvance, retained, 'resume must replay exactly the journaled request');
+  assert.deepEqual(await remote.head(), accepted, 'replay must not advance twice');
+  assert.deepEqual(rows('SELECT request_json FROM proposals'), []);
+  assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+    { revision: accepted.revisionId, sequence: accepted.sequence },
+  ]);
+  assert.equal(statSync(daemonSocketPath(client)).mode & 0o777, 0o600);
+  await child.stop();
+
+  const target = await publishNote('mutation signal drain\n');
+  const gate = join(scratch, 'apply-gate');
+  child = launch(true, gate);
+  await child.ready;
+  const applying = step(0).catch(() => undefined);
+  await Promise.race([
+    child.mutation,
+    applying.then(() => { throw new Error('apply completed before the mutation checkpoint'); }),
+  ]);
+  assert.equal(readFileSync(note, 'utf8'), 'mutation signal drain\n');
+  assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+    { revision: accepted.revisionId, sequence: accepted.sequence },
+  ], 'installed file is still inside an uncommitted apply');
+  child.process.kill('SIGTERM');
+  assert(existsSync(join(state, '.sync-owner')));
+  assert(existsSync(join(client, 'registry-lock', '.sync-owner')));
+  writeFileSync(gate, 'continue');
+  await child.stop(false);
+  await applying;
+  assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+    { revision: target.revisionId, sequence: target.sequence },
+  ], 'shutdown must drain the verified apply commit');
+  assert.deepEqual(rows("SELECT id FROM operations WHERE kind='apply' AND state<>'done'"), []);
+  assert(!existsSync(join(state, '.sync-owner')));
+  child = undefined;
+  console.log('daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed;'
+    + ' idle/local/remote/retry/recovery/pause/manual/restart, real preview observer,'
+    + ' accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified');
+} finally {
+  held?.resolve();
+  if (child && child.process.exitCode === null) {
+    child.process.kill('SIGKILL');
+    await child.process.exited;
+  }
+  proxy?.stop(true);
+  await server?.stop();
+  rmSync(scratch, { recursive: true, force: true });
+}

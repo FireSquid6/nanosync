@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <curl/curl.h>
@@ -20,6 +21,21 @@ struct sink {
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static CURLcode init_status;
+static _Thread_local int cancel_fd = -1;
+
+void nanosync_http_cancel_fd(int32_t fd) { cancel_fd = fd; }
+
+static int cancelled(void *context, curl_off_t total_in, curl_off_t in,
+                     curl_off_t total_out, curl_off_t out) {
+    (void)context;
+    (void)total_in;
+    (void)in;
+    (void)total_out;
+    (void)out;
+    if (cancel_fd < 0) return 0;
+    struct pollfd event = { .fd = cancel_fd, .events = POLLIN };
+    return poll(&event, 1, 0) > 0 && event.revents != 0;
+}
 
 static void init_curl(void) { init_status = curl_global_init(CURL_GLOBAL_DEFAULT); }
 
@@ -158,6 +174,7 @@ int32_t nanosync_http_request(const char *url, const char *authorization, const 
                               const char *kind, const char *checksum, uint64_t expected_size,
                               const char *idempotency,
                               uint8_t *out, size_t capacity, struct response *response) {
+    if (cancelled(NULL, 0, 0, 0, 0)) return CURLE_ABORTED_BY_CALLBACK;
     if (*idempotency && !checksum_matches(body, length, checksum)) return -2;
     if (pthread_once(&once, init_curl) || init_status != CURLE_OK) return -1;
     CURLU *parsed = curl_url();
@@ -199,6 +216,8 @@ int32_t nanosync_http_request(const char *url, const char *authorization, const 
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout_ms) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, cancel_fd < 0 ? 1L : 0L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelled) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK &&

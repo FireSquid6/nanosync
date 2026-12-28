@@ -1,13 +1,14 @@
 Package {
     name: "nanosync_daemon"
-    caps: [.Fs, .Random, .Env, .Stdio]
+    caps: [.Fs, .Random, .Env, .Stdio, .Clock]
     ffi: Ffi {
         symbols: ["nanosync_control_private", "nanosync_control_peer", "nanosync_rpc_http_body", "nanosync_rpc_http_read", "nanosync_rpc_http_write",
-            "nanosync_foreground_signals", "nanosync_foreground_wait", "nanosync_foreground_stopping",
+            "nanosync_foreground_signals", "nanosync_foreground_finish", "nanosync_foreground_cancel_fd", "nanosync_foreground_wait", "nanosync_foreground_stopping",
             "nanosync_foreground_now", "nanosync_foreground_pause", "nanosync_foreground_timestamp"]
         common: Link { c_sources: ["control_socket.c", "rpc_http.c", "foreground.c"], libs: ["llhttp"] }
     }
     deps: [
+        Dep { name: "watch", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/watch" }, allow_ffi: true, caps: [.Clock, .Env, .Fs] }
         Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }
         Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Random, .Fs] }
         Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }

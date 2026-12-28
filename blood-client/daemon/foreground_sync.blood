@@ -1,6 +1,6 @@
 namespace nanosync_daemon
 
-priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: str, params: str)
+priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: str, params: str, mut state: ForegroundState)
     needs { NativeForeground, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
         nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.os.Libc, std.sys.Fs, std.sys.Random }
@@ -11,14 +11,14 @@ priv fn run_foreground_sync(peer: std.os.Fd, mut scheduler: Scheduler, client: s
         write_rpc_failure(peer, "OPERATION_FAILED", "No matching .nanosync connection found")?
         return
     }
-    let token = scheduler.sync_now(point.connection_id, NativeForeground.now()) catch {
+    let token = scheduler.sync_now(point.connection_id, foreground_now(state)) catch {
         Error.Unknown | Error.Removing => {
             write_rpc_failure(peer, "OPERATION_FAILED", "unknown sync point")?
             return
         },
         _ => ?,
     }
-    let .Some(result) = drive_foreground_actions(mut scheduler, client, .Some(token))? else {
+    let .Some(result) = drive_foreground_actions(mut scheduler, client, .Some(token), mut state)? else {
         if NativeForeground.stopping() != 0 {
             write_rpc_failure(peer, "DAEMON_STOPPING", "Client daemon is stopping")?
         } else { write_rpc_failure(peer, "OPERATION_FAILED", SYNC_ERROR)? }
