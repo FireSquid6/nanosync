@@ -1,14 +1,34 @@
 namespace nanosync_daemon_preview
 
+priv fn install_service(client: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { nanosync_daemon.ServiceError, std.os.Errno, std.sys.IoError } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !config.starts_with("/") {
+        let .Some(home) = std.sys.Env.var("HOME") else { fail nanosync_daemon.ServiceError.InvalidPath }
+        config = std.path.join(home, ".config")
+    }
+    let installed = nanosync_daemon.install_daemon_service(std.sys.Fs.resolve("/proc/self/exe")?,
+        std.sys.Fs.resolve(client)?, std.path.join(config, "systemd/user"))?
+    std.sys.Stdio.write_out("${installed.unit_path}\nRun explicitly: systemctl --user daemon-reload && systemctl --user enable --now nanosync.service\n")?
+}
+
 pub fn main() -> u8 {
     provide { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc,
         std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
         let args = std.os.args()
-        if args.len() != 2 || args[0] != "--client-dir" {
-            std.sys.Stdio.eprintln("Usage: nanosync-daemon-preview --client-dir DIRECTORY")
+        if (args.len() != 2 && args.len() != 3) || args[0] != "--client-dir" ||
+            (args.len() == 3 && args[2] != "--make-systemd") {
+            std.sys.Stdio.eprintln("Usage: nanosync-daemon-preview --client-dir DIRECTORY [--make-systemd]")
             return 2
+        }
+        if args.len() == 3 {
+            install_service(args[1]) catch {
+                _ => { std.sys.Stdio.eprintln("Service installation refused; existing units are never overwritten"); return 2 },
+            }
+            return 0
         }
         nanosync_daemon.foreground(args[1]) catch {
             nanosync_daemon.OwnershipError.Busy => { std.sys.Stdio.eprintln("Daemon ownership is already held"); return 3 },
