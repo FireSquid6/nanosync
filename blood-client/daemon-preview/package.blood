@@ -1,7 +1,7 @@
 Package {
     name: "nanosync_daemon_preview"
     entry: "nanosync_daemon_preview.main"
-    caps: [.Fs, .Random, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Random, .Env, .Stdio, .Clock, .Scheduler]
     ffi: Ffi {}
     deps: [
         Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio, .Clock] }

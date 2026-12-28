@@ -244,7 +244,8 @@ try {
     advanced.promise,
     child.process.exited.then(() => { throw new Error('preview exited'); }),
   ]);
-  await daemonRequest(client, 'status', {});
+  // Status is now live, not an implicit drain fence. Await an actual coalesced sync result.
+  await daemonRequest(client, 'sync', { path: root });
   assert.equal(rows('SELECT count(*) AS count FROM proposals')[0]?.count, 0);
 
   // Cancel after the real server accepted a publication but before its reply reached the daemon.
@@ -286,16 +287,25 @@ try {
   const gate = join(scratch, 'apply-gate');
   child = launch(true, gate);
   await child.ready;
-  const applying = step(0).catch(() => undefined);
+  const applying = daemonRequest(client, 'sync', { path: root }).catch(() => undefined);
   await Promise.race([
     child.mutation,
     applying.then(() => { throw new Error('apply completed before the mutation checkpoint'); }),
   ]);
   assert.equal(readFileSync(note, 'utf8'), 'mutation signal drain\n');
+  const liveMutation = await status();
+  assert.equal(liveMutation.running, true);
+  assert.equal((liveMutation as typeof liveMutation & { openConflicts: number | null }).openConflicts, null);
   assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
     { revision: accepted.revisionId, sequence: accepted.sequence },
   ], 'installed file is still inside an uncommitted apply');
+  const queuedAdmission = Promise.withResolvers<void>();
+  const queuedDrain = daemonRequest(client, 'sync', { path: root }, undefined, event => {
+    if (event.event === 'progress' && event.message === 'Sync queued.') queuedAdmission.resolve();
+  }).then(() => { throw new Error('queued sync succeeded before local drain'); }, () => undefined);
+  await queuedAdmission.promise;
   child.process.kill('SIGTERM');
+  await queuedDrain; // Public rejection acknowledges shutdown before releasing the local-apply FIFO.
   assert(existsSync(join(state, '.sync-owner')));
   assert(existsSync(join(client, 'registry-lock', '.sync-owner')));
   writeFileSync(gate, 'continue');

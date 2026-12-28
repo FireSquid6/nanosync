@@ -2,6 +2,8 @@ namespace nanosync_daemon
 
 pub extern service NativeForeground {
     fn signals() -> i32 = "nanosync_foreground_signals"
+    fn request_stop() = "nanosync_foreground_request_stop"
+    fn closed(fd: i32) -> i32 = "nanosync_foreground_closed"
     fn finish() = "nanosync_foreground_finish"
     fn cancel_fd() -> i32 = "nanosync_foreground_cancel_fd"
     fn wait(listener: i32) -> i32 = "nanosync_foreground_wait"
@@ -28,7 +30,7 @@ pub enum ReadyOutput { Stdout(str), Stderr(str) }
 
 // One synchronous worker: local mutations drain; only HTTP transfers are cancellable.
 // Controlled stepping is used only by the interop entry, never by the preview executable.
-pub fn foreground(client: str, controlled: bool = false, ready: ReadyOutput = .Stdout("ready"))
+priv fn foreground_inline(client: str, controlled: bool, ready: ReadyOutput)
     needs { NativeForeground, NativeControl, NativeRpcHttp, nanosync_sqlite.Native, nanosync_http.Native,
         nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
         std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock }

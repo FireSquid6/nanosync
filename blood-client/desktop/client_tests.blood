@@ -32,6 +32,17 @@ test "v1 envelope validates exit status and JSON" {
     assert (try payload(std.sys.Output { timed_out: true, ..output("{}") })).is_err()
 }
 
+test "sync progress frames cannot hide a final CLI error or expose diagnostics" {
+    let out = std.sys.Output { status: .Code { code: 2 }, stdout: "",
+        stderr: "{\"event\":\"sync-progress\",\"message\":\"private diagnostic\"}\n{\"ok\":false,\"code\":\"REQUEST_TIMEOUT\"}\n" }
+    let message = payload(out) catch { ClientError { message } => message }
+    assert message == error_message("REQUEST_TIMEOUT")
+    assert !message.contains("private diagnostic")
+    let garbage = std.sys.Output { stderr: "arbitrary diagnostic\n{\"ok\":false,\"code\":\"REQUEST_TIMEOUT\"}\n", ..out }
+    let rejected = payload(garbage) catch { ClientError { message } => message }
+    assert rejected.starts_with("Invalid CLI JSON")
+}
+
 test "legacy dashboard shapes decode nullable status and ignore extra binding fields" {
     let status = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":false,"error":null,"lastSuccess":null}]}"#)?
     assert point_status(status, "id").is_some()

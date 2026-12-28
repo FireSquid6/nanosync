@@ -39,6 +39,9 @@ test "human output preserves baseline labels empty states and redacts secrets" {
     let text = result_text("client status", "{\"points\":[{\"connectionId\":\"id\",\"lastSuccess\":null,\"paused\":true,\"token\":\"never print\"}]}", false)?
     assert(text.contains("Connection ID: id") && text.contains("Last success: None") && text.contains("Paused: true"))
     assert(!text.contains("never print"))
+    let unavailable = result_text("client status", "{\"points\":[{\"openConflicts\":null,\"queued\":true}]}", false)?
+    assert unavailable.contains("Open conflicts: Unavailable")
+    assert unavailable.contains("Queued: true")
     assert(result_text("client connections add", "{\"status\":\"pending\"}", true, "PENDING_APPROVAL")? == "{\"ok\":true,\"code\":\"PENDING_APPROVAL\",\"data\":{\"status\":\"pending\"}}\n")
     assert(readable("\u{1b}[31mred\u{1b}[0m\u{1b}]52;c;private\u{7} safe\u{202e}") == "red safe")
 }

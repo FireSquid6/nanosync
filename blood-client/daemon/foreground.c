@@ -12,11 +12,12 @@ static volatile sig_atomic_t stopping;
 static int stop_pipe[2] = { -1, -1 };
 static int active_peer = -1;
 void nanosync_foreground_peer(int32_t fd) { active_peer = fd; }
-static int peer_closed(void) {
-    if (active_peer < 0) return 0;
-    struct pollfd peer = { .fd = active_peer, .events = POLLRDHUP };
+int32_t nanosync_foreground_closed(int32_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd peer = { .fd = fd, .events = POLLRDHUP };
     return poll(&peer, 1, 0) > 0 && peer.revents != 0;
 }
+static int peer_closed(void) { return nanosync_foreground_closed(active_peer); }
 
 static void stop(int sig) {
     (void)sig;
@@ -25,6 +26,8 @@ static void stop(int sig) {
     if (stop_pipe[1] >= 0) { char byte = 1; (void)write(stop_pipe[1], &byte, 1); }
     errno = saved;
 }
+
+void nanosync_foreground_request_stop(void) { stop(SIGTERM); }
 
 int32_t nanosync_foreground_signals(void) {
     if (pipe2(stop_pipe, O_CLOEXEC | O_NONBLOCK) < 0) return errno;

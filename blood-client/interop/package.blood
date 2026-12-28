@@ -1,7 +1,7 @@
 Package {
     name: "nanosync_interop"
     entry: "nanosync_interop.main"
-    caps: [.Stdio, .Random, .Fs, .Env, .Process, .Clock]
+    caps: [.Stdio, .Random, .Fs, .Env, .Process, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: ["nanosync_interop_arm_crash", "nanosync_interop_arm_drain"]
         common: Link { c_sources: ["crash.c"], libs: ["sqlite3"] }

@@ -4,7 +4,6 @@ pub struct RemoteFailure { pub status: i32, pub code: str }
 pub struct BoundRunResult { pub entered: bool, pub remote_error: Option<RemoteFailure> }
 
 // Retain only protocol code/status for the explicit caller, never private server diagnostics.
-// shortcut: the registry stays locked during this synchronous pass until the host can hand off a replica lease.
 pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
     revision_id: str, created_at: str, now: () -> u64) -> BoundRunResult
     needs { ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
@@ -12,6 +11,26 @@ pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
     fails { Error } {
     let .Run { connection_id: id, token } = action else { fail .Invalid }
     check_dispatch_token(scheduler, id, token, true)?
+    let completed = run_bound_io(client, BoundRunInput { id: id.clone(), revision_id: revision_id.clone(), created_at: created_at.clone() })
+    complete_run_dispatch(mut scheduler, id, token, completed.reply, now())?
+    BoundRunResult { entered: completed.entered, remote_error: completed.remote_error.clone() }
+}
+
+priv struct BoundCompletion {
+    priv entered: bool
+    priv remote_error: Option<RemoteFailure>
+    priv reply: Option<nanosync_replica.SyncPassResult>
+}
+
+priv struct BoundRunInput { priv id: str, priv revision_id: str, priv created_at: str }
+
+// Both leases cover the complete pass, including draining local mutations on failure.
+priv fn run_bound_io(client: str, input: BoundRunInput) -> BoundCompletion
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let id = input.id
+    let revision_id = input.revision_id
+    let created_at = input.created_at
     let entered = false
     let remote_error: Option<RemoteFailure> = .None
     let reply: Option<nanosync_replica.SyncPassResult> = try {
@@ -50,8 +69,7 @@ pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
         let .Some(completed) = result else { fail Error.Invalid }
         completed
     }
-    complete_run_dispatch(mut scheduler, id, token, reply, now())?
-    BoundRunResult { entered, remote_error }
+    BoundCompletion { entered, remote_error, reply }
 }
 
 priv fn ensure_state_directory(parent: str, leaf: str) -> str

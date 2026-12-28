@@ -102,7 +102,9 @@ from daemon downtime without resetting state.
 
 - Folders are grouped by registered server, with an explicit missing-registration
   section rather than dropping orphaned bindings. Summary counts show paused,
-  failed and conflict-bearing points separately. Scheduler labels are Syncing,
+  failed and conflict-bearing points separately. Counts distinguish observed conflicts
+  from unavailable observations, and in-flight UI operations label older data as a
+  previous snapshot. Scheduler labels include Syncing, follow-up queued, Sync queued,
   Needs attention, Paused and Watching; last success is an explicit UTC timestamp
   (or Not synced yet), never advanced by a dashboard read.
 - Status refreshes every five seconds while idle, including recovery from daemon
@@ -113,10 +115,12 @@ from daemon downtime without resetting state.
 - **Sync Now / Queue Sync, Pause and Resume** require explicit confirmation.
   Cancel issues no command. Sync Now works while paused without enabling automatic
   sync; an already-running point can queue a full follow-up using the daemon's
-  existing coalescing contract. Pause cancels at safe boundaries, not by rolling
-  back already committed changes. The desktop does not stop the daemon.
+  coalescing contract through the live coordinator. Pause lets active work drain and
+  drops only an automatic queued follow-up, never manual work. The desktop does not stop the daemon.
 - **Conflicts** use the daemon's persistent `openConflicts` count, not just a
-  per-pass counter or arbitrary error text. A successful explicit pass can report
+  per-pass counter or arbitrary error text. Active observations use explicit null /
+  unavailable, not stale counts or fabricated zeros. Omitted counts from older
+  daemons still decode, also as unavailable. A successful explicit pass can report
   auto-merged files and newly created conflict copies. Review both versions in
   the folder, preserve the wanted contents, remove resolved copies and sync.
   There is no automatic winner selection or GUI conflict editor.
@@ -147,7 +151,9 @@ to the worker's existing daemon RPC. Dialog separators are removed without
 trimming meaningful secret/path whitespace. Errors use known codes and operation
 context, never arbitrary daemon stderr/messages. RPC progress events are consumed
 but suppressed through the CLI's shareable, per-handle `Rpc` service. Ordinary CLI
-event/exit/stream behavior is unchanged.
+event/exit/stream behavior is unchanged. The dashboard subprocess decoder validates
+sync-progress NDJSON frames before interpreting a final error envelope, without
+showing the progress diagnostics.
 
 Secret strings/process-capture buffers are transient allocations: this does **not**
 promise complete heap/swap/core-dump zeroization. The daemon intentionally persists
@@ -178,10 +184,11 @@ macOS/Windows/mobile or installed-release certification is claimed. Tray,
 notifications and existing-window activation remain unimplemented; duplicate
 windows are refused, not activated. The follow-up verified automatic post-close
 transfer in both directions with the independent `16a5bef` daemon fix, but does
-not certify full desktop parity. Queue-during-active has deterministic unit/scheduler
-coverage, not live GUI proof: the native foreground daemon serves status/control
-requests only between synchronous passes, so its active state cannot be observed
-by this GUI. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
+not certify full desktop parity. [Active-pass Queue Sync evidence](../desktop-queue-evidence.md)
+now includes a real native daemon/server barrier, live Queue Sync, Cancel/Confirm,
+exactly one coalesced follow-up and explicit unavailable conflict rendering. That
+run also records a reopened-window Quit limitation: compositor close was needed
+before final process exit; this does not certify native lifecycle parity. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
 window while a dialog is open can leave the process waiting for that dialog.
 The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
 setup runtime or evidence for real-daemon interoperability.

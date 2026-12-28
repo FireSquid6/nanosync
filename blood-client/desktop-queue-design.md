@@ -1,4 +1,8 @@
-# Active-pass Queue Sync: scoped blocker at `5a7c5c7`
+# Active-pass Queue Sync: historical investigation at `5a7c5c7`
+
+**Superseded by the coordinator/one-worker implementation described in
+[desktop-queue-evidence.md](desktop-queue-evidence.md).** The reproduction and
+proposal below remain historical evidence of the implementation before that change.
 
 **Not implemented or certified.** The real native daemon cannot currently expose
 an active pass to the desktop or coalesce control requests received during it.

@@ -134,17 +134,23 @@ priv fn write_rpc_failure(peer: std.os.Fd, code: str, message: str, exit_code: u
     write_control_reply(peer, "{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"exitCode\":$exit_code}\n")?
 }
 
-priv fn scheduler_status_json(scheduler: Scheduler, client: str) -> str
+priv fn scheduler_status_json(scheduler: Scheduler, client: str, busy: bool = false,
+    executing: Option<str> = .None, coordinated: bool = false) -> str
     needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_sqlite.Native }
     fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let counts = local_conflict_counts(client)?
+    let counts = if busy { Map.new<str, u64>() } else { local_conflict_counts(client)? }
     let points: Vec<str> = []
     for status in scheduler.list()? {
         let id = std.json.encode(status.connection_id)
-        let state = match status.state { .Running => "running", .Paused => "paused", .Error => "error", .Idle => "idle" }
+        let running = status.running && (!coordinated || executing == .Some(status.connection_id.clone()))
+        let queued = status.queued || (status.running && !running)
+        let state = if running { "running" } else if queued { "queued" } else {
+            match status.state { .Running => "idle", .Paused => "paused", .Error => "error", .Idle => "idle" }
+        }
+        let conflicts = if busy { "null" } else { "${counts.lookup(status.connection_id) ?? 0}" }
         let last = if status.last_success is .Some(at) { "$at" } else { "null" }
         let message = if status.error is .Some(text) { std.json.encode(text) } else { "null" }
-        points.push("{\"connectionId\":$id,\"paused\":${status.paused},\"running\":${status.running},\"status\":\"$state\",\"error\":$message,\"lastSuccess\":$last,\"openConflicts\":${counts.lookup(status.connection_id) ?? 0}}")
+        points.push("{\"connectionId\":$id,\"paused\":${status.paused},\"running\":$running,\"queued\":$queued,\"status\":\"$state\",\"error\":$message,\"lastSuccess\":$last,\"openConflicts\":$conflicts}")
     }
     "{\"points\":[${std.text.join(points, ",") }]}"
 }

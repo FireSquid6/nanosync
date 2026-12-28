@@ -6,7 +6,8 @@ pub enum SqlError { Native { code: i32 }, Open, Prepare, Type, Limit }
 pub linear struct Database { priv handle: std.ffi.Ptr<u8> }
 pub linear struct Statement { priv handle: std.ffi.Ptr<u8>, priv on_row: bool = false, priv done: bool = false }
 
-pub extern service Native {
+// The library must support threads; connections/statements stay confined to their owning task.
+pub shareable extern service Native {
     fn open(path: std.ffi.CStr, readonly: i32) -> Option<std.ffi.Ptr<u8>> = "nanosync_sqlite_open"
     fn close(handle: std.ffi.Ptr<u8>) -> i32 = "sqlite3_close_v2"
     fn exec(handle: std.ffi.Ptr<u8>, sql: std.ffi.CStr) -> i32 = "nanosync_sqlite_exec"

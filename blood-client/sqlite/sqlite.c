@@ -4,6 +4,7 @@
 #include <sqlite3.h>
 
 sqlite3 *nanosync_sqlite_open(const char *path, int32_t readonly) {
+    if (!sqlite3_threadsafe()) return NULL;
     sqlite3 *database = NULL;
     int flags = SQLITE_OPEN_NOFOLLOW | (readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE);
     if (strcmp(path, ":memory:") == 0 && !readonly) flags |= SQLITE_OPEN_CREATE;

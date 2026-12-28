@@ -1,6 +1,7 @@
 namespace nanosync_sync
 
-pub extern service UnicodeNames {
+// The C shim uses call-local buffers and locale-independent libunistring mappings (NULL language).
+pub shareable extern service UnicodeNames {
     fn name_key(name: [u8], mut output: [u8]) -> i32 = "nanosync_unicode_name_key"
 }
 

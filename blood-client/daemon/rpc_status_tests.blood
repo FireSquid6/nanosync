@@ -28,7 +28,7 @@ test "a control peer receives the legacy status NDJSON envelope" {
         with_control_listener(root, { listener =>
             let json = "{\"version\":1,\"method\":\"status\",\"params\":{}}"
             let response = provide { ScheduleStore.File(root) } { call_scheduler_rpc(listener, root, mut scheduler, json)? }
-            let expected = "{\"ok\":true,\"result\":{\"points\":[{\"connectionId\":\"point\",\"paused\":true,\"running\":false,\"status\":\"paused\",\"error\":null,\"lastSuccess\":null,\"openConflicts\":0}]}}\n"
+            let expected = "{\"ok\":true,\"result\":{\"points\":[{\"connectionId\":\"point\",\"paused\":true,\"running\":false,\"queued\":false,\"status\":\"paused\",\"error\":null,\"lastSuccess\":null,\"openConflicts\":0}]}}\n"
             assert(response == "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: ${expected.len()}\r\nConnection: close\r\n\r\n$expected")
         })?
     }

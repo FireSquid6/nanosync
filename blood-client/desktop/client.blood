@@ -82,9 +82,10 @@ pub struct Bindings { bindings: Vec<Binding> }
 @derive(std.Json)
 pub struct Point {
     connectionId: str, paused: bool, running: bool
+    queued: bool = false
     error: Option<str> = .None
     lastSuccess: Option<i64> = .None
-    openConflicts: u64 = 0
+    openConflicts: Option<u64> = .None
 }
 @derive(std.Json)
 pub struct Status { points: Vec<Point> }
@@ -109,6 +110,24 @@ pub fn error_message(code: str) -> str {
     }
 }
 
+priv fn result_document(text: str) -> str fails { std.json.Bad } {
+    let document: Option<str> = try std.json.format_pretty(text)
+    if document.is_some() { return text.clone() }
+    let result: Option<str> = .None
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        std.json.format_pretty(line)?
+        if result.is_some() { fail std.json.Bad { at: 0, expected: "final CLI result", found: .Other } }
+        let record = std.json.Cursor.new(line)
+        if (record.get_field("event")?) is .Some(event) {
+            if event.as_str()? != "sync-progress" { fail std.json.Bad { at: 0, expected: "sync progress", found: .Other } }
+            let _ = record.field("message")?.as_str()?
+        } else { result = .Some(line.clone()) }
+    }
+    let .Some(final) = result else { fail std.json.Bad { at: 0, expected: "CLI result", found: .Other } }
+    final
+}
+
 pub fn payload(output: std.sys.Output) -> str fails { ClientError } {
     if output.timed_out {
         fail ClientError { message: "CLI timed out. Outcome may be unknown; Refresh before retrying. The GUI does not roll back sync." }
@@ -117,9 +136,9 @@ pub fn payload(output: std.sys.Output) -> str fails { ClientError } {
     let text = if success { output.stdout } else { output.stderr }
     if text.len() > 2_097_152 { fail ClientError { message: "CLI response exceeds the 2 MiB dashboard limit." } }
     try {
-        // Validate the whole document, including trailing bytes, before using cursors.
-        std.json.format_pretty(text)?
-        let bytes = std.bytes.of_str(text)
+        // Validate progress frames as well as the final result; never display their diagnostics.
+        let document = result_document(text)?
+        let bytes = std.bytes.of_str(document)
         let doc = std.json.Cursor.new(bytes)
         let ok = doc.field("ok")?.as_bool()?
         let code = doc.field("code")?.as_str()?
@@ -191,7 +210,8 @@ pub fn point_status(status: Status, id: str) -> Option<Point> {
 }
 
 pub fn point_label(point: Point) -> str {
-    if point.running { "Syncing" } else if point.error.is_some() { "Needs attention" }
+    if point.running { if point.queued { "Syncing (follow-up queued)" } else { "Syncing" } }
+    else if point.queued { "Sync queued" } else if point.error.is_some() { "Needs attention" }
     else if point.paused { "Paused" } else { "Watching" }
 }
 

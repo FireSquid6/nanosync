@@ -76,7 +76,7 @@ try {
     }, /another live process owns/);
     assert.equal(readFileSync(owner, 'utf8'), record);
     assert.deepEqual(await daemonRequest(directory, 'status', {}), {
-      points: expectedStatus.points.map(point => ({ ...point, openConflicts: 0 })),
+      points: expectedStatus.points.map(point => ({ ...point, queued: false, openConflicts: 0 })),
     });
     assert.deepEqual(await daemonRequest(directory, 'points.list', {}), expectedBindings);
     assert.deepEqual(await daemonRequest(directory, 'connections.list', {}), expectedConnections);

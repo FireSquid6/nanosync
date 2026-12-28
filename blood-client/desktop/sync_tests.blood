@@ -63,10 +63,17 @@ test "sync while paused or running is explicit and submitted once" {
     assert s.request.is_none()
 }
 
+test "active conflict observations are unavailable and queued snapshots stay distinct" {
+    let status = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":true,"queued":true,"openConflicts":null}]}"#)?
+    assert point_label(status.points[0]) == "Syncing (follow-up queued)"
+    let waiting = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":false,"queued":true,"openConflicts":null}]}"#)?
+    assert point_label(waiting.points[0]) == "Sync queued"
+}
+
 test "conflict counts remain separate from scheduler failure and old snapshots decode" {
     let status = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":false,"openConflicts":2,"error":"password=secret","lastSuccess":1700000000000}]}"#)?
     let point = status.points[0]
-    assert point.openConflicts == 2
+    assert point.openConflicts == .Some(2)
     assert point_label(point) == "Needs attention"
     let paused = point.clone()
     paused.error = .None
@@ -74,7 +81,7 @@ test "conflict counts remain separate from scheduler failure and old snapshots d
     paused.paused = false
     assert point_label(paused) == "Watching"
     let old = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":false,"running":true}]}"#)?
-    assert old.points[0].openConflicts == 0
+    assert old.points[0].openConflicts.is_none()
     assert point_label(old.points[0]) == "Syncing"
     assert (try std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":false,"running":false,"openConflicts":-1}]}"#)).is_err()
     assert success_label(.None) == "Not synced yet"

@@ -68,7 +68,7 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 
 ## Explicit gaps / differences
 
-- The foreground preview still uses one synchronous worker. Control requests wait for an active pass; this does not implement concurrent workers or automatic service activation. `Cancel` is a request, not proof that work has stopped; the adapter reports both acknowledgment and completion before releasing ownership.
+- The ordinary foreground host uses one coordinator and one I/O worker, not parallel registry owners. Status/listing, pause/resume and manual-sync admission remain responsive during a pass. Registry mutations and other blocking control operations defer until drain; waiting controls temporarily close new sync/resume admission and suspend automatic hints/polls so they cannot starve. The host retains at most 64 pending peers (subscriptions plus deferred controls), then explicitly returns `DAEMON_BUSY`. There is no automatic service activation. `Cancel` is a request, not proof that work stopped: completion, cancellation acknowledgment and worker join precede ownership release.
 - Only one removal batch may be outstanding (`Busy` otherwise); TypeScript permits
   concurrent removal of disjoint batches. Normal scheduling of other points remains
   independent. Same-batch atomic validation, draining, rollback, and deletion are covered.
@@ -78,7 +78,9 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 - Persistence loading intentionally rejects duplicate/dangerous/empty IDs more
   strictly than the legacy loader. Safe schedules retain their exact legacy shape.
 - Commands expose typed errors/status/actions rather than promises or legacy JSON
-  status envelopes. The future adapter must map them and own clocks/subscriptions.
+  status envelopes. The coordinator maps them and exclusively owns clocks, persistence and bounded peer subscriptions.
+
+See [active-pass Queue Sync evidence](../desktop-queue-evidence.md) for the real-server event-barrier regression, native-service thread-safety audit, compatibility details and inspected ADM run. `sync` streams an actual admitted/queued progress event, then exactly one durable final result to each retained subscriber; disconnect only unsubscribes.
 
 ## Foreground preview
 
@@ -89,7 +91,7 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 
 The preview serves a subset of the legacy RPCs and runs one sync at a time. Explicit `sync` finds the nearest bound worktree and waits for a full pass, even when automatic sync is paused. Connect requires confirmation for nonempty worktrees and writes the saved binding before its marker. First sync imports populated worktrees without overwriting local-only or conflicting files. Explicit copy/move repair is available; a saved record without any marker still requires restoring that marker from backup. The upstream Blood `watch` library (GitHub revision locked in `package.lock`) recursively observes each bound root, including ignore-file edits, directory additions and overflow. Events are hints: each affected unpaused point gets one full request per batch; the existing 60-second recovery deadline covers missed or unavailable watches. Binding connect/repair/disconnect/removal refresh the subscriptions. A failed watcher pump stops the preview rather than pretending observation is healthy.
 
-SIGTERM/SIGINT wake shutdown and cancel only HTTP transfers, including head checks. Local filesystem/SQLite mutations are not interrupted by cancellation; signal handlers use `SA_RESTART`. An uncertain remote publication keeps its frozen proposal, and recovery replays its exact bytes/idempotency key. The synchronous pass must return (or finish its current local mutation) before locks, socket and ownership are released. Shared explicit sync is not cancelled on peer disconnect. Pending bounded socket I/O or a local mutation can still delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
+SIGTERM/SIGINT wake shutdown and cancel only HTTP transfers, including head checks. Local filesystem/SQLite mutations are not interrupted by cancellation; signal handlers use `SA_RESTART`. An uncertain remote publication keeps its frozen proposal, and recovery replays its exact bytes/idempotency key. The worker must return (including finishing its current local mutation) and join before the socket and daemon ownership are released. It retains both registry and replica leases throughout each full pass. Shared explicit sync is not cancelled on peer disconnect. Pending bounded socket I/O or a local mutation can still delay shutdown. Do not run it in place of the installed daemon. Pass the preview binary as the second binary argument to `interop/real-server.ts` to check it against the live fixture.
 
 ## Opt-in user-systemd installation
 
@@ -148,7 +150,7 @@ nanosync client vaults repair --path /moved/root --mode move --client-dir /priva
 nanosync client vaults repair --path /copied/root --mode copy --confirm-nonempty --client-dir /private/state
 ```
 
-Status retains every existing field and adds `openConflicts` per point. It counts open rows in the private local journal under registry/replica locks; it never scans the worktree or fetches a head, and works with missing roots and an offline server. Authenticated applied manifests reconcile conflict creation, tombstone resolution and historical restoration in the same transaction as inventory/Applied. An unchanged full pass also backfills earlier Blood journals. Per-pass `conflictCopies` and `autoMergedFiles` are emitted only when nonzero, count locally accepted merges (not downloaded existing conflicts), and are not repeated by later idle full passes. Schedule persistence remains the exact baseline pause/last-success shape.
+Status retains existing fields and adds `queued` plus nullable `openConflicts` per point. Only the actually executing worker reports `running`; admitted work waiting for the sole worker reports queued instead. During worker dispatch, all journal conflict counts are explicitly `null` (unavailable), never cached or invented as zero. When drained, counts use the existing registry/replica locks; they never scan the worktree or fetch a head and work with missing roots and an offline server. Strict older consumers requiring a numeric count must update for active-pass `null`; omission from older daemons remains accepted by the updated desktop as unavailable. Authenticated applied manifests reconcile conflict creation, tombstone resolution and historical restoration in the same transaction as inventory/Applied. An unchanged full pass also backfills earlier Blood journals. Per-pass `conflictCopies` and `autoMergedFiles` are emitted only when nonzero, count locally accepted merges (not downloaded existing conflicts), and are not repeated by later idle full passes. Schedule persistence remains the exact baseline pause/last-success shape.
 
 ## Checks
 

@@ -4,6 +4,10 @@
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 
+#ifndef OPENSSL_THREADS
+#error "nanosync NativeCrypto requires thread-enabled OpenSSL"
+#endif
+
 #define DIGEST_BYTES 32
 #define NONCE_BYTES 12
 #define TAG_BYTES 16

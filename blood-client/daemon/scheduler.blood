@@ -63,6 +63,7 @@ pub struct Status {
     pub paused: bool
     pub last_success: Option<u64>
     pub running: bool
+    pub queued: bool
     pub state: State
     pub error: Option<str>
 }
@@ -126,7 +127,7 @@ pub fn Scheduler.status(s: Scheduler, id: str) -> Status fails { Error } {
     let running = point.active.is_some()
     Status {
         connection_id: id.clone(), paused: point.saved.paused,
-        last_success: point.saved.last_success, running,
+        last_success: point.saved.last_success, running, queued: point.queued.is_some(),
         state: if running { .Running } else if point.saved.paused { .Paused } else if point.error { .Error } else { .Idle },
         error: if point.error { .Some(SYNC_ERROR) } else { .None },
     }

@@ -3,7 +3,8 @@ namespace nanosync_sync
 @derive(Copy)
 pub enum CryptoError { InvalidSize, Failed, Authentication }
 
-pub extern service NativeCrypto {
+// OpenSSL contexts are caller-owned, never shared concurrently; one-shot calls use local contexts.
+pub shareable extern service NativeCrypto {
     fn digest(input: [u8], mut out: [u8]) -> i32 = "nanosync_sha256"
     fn digest_begin() -> Option<std.ffi.Ptr<u8>> = "nanosync_sha256_begin"
     fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32 = "nanosync_sha256_update"

@@ -127,6 +127,8 @@ priv fn human_fields(cursor: std.json.Cursor, indent: str, command: str, depth: 
                 }
                 if kind == .Object || kind == .Array {
                     out.push("$title\n${human_fields(field.value, "$indent  ", "", depth + 1)?}")
+                } else if key == "openConflicts" && kind == .Null {
+                    out.push("$title Unavailable (active synchronization or older daemon)\n")
                 } else { out.push("$title ${scalar(field.value)?}\n") }
             }
         },

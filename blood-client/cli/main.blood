@@ -31,7 +31,7 @@ priv fn launch(directory: str) -> str needs { Native, std.sys.Fs, std.sys.Proces
 }
 
 priv fn lifecycle(directory: str, input: Invocation) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Clock,
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Threads, std.sys.Poll,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
     fails { Failure, std.sys.IoError } {
@@ -69,7 +69,7 @@ priv fn lifecycle(directory: str, input: Invocation) -> str
 }
 
 priv fn run(input: Invocation) -> u8
-    needs { Native, Rpc, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock,
+    needs { Native, Rpc, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Poll,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
@@ -141,7 +141,7 @@ priv fn run(input: Invocation) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
+    provide { std.sys.Threads.Live, Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames } {
         let args = std.os.args()

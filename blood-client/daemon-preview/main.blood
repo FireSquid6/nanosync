@@ -14,7 +14,7 @@ priv fn install_service(client: str)
 }
 
 pub fn main() -> u8 {
-    provide { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+    provide { std.sys.Threads.Live, std.sys.Poll.Live, nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc,
         std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {

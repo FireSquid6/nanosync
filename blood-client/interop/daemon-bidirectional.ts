@@ -56,7 +56,8 @@ async function command(args: string[], expected = 0) {
   ]);
   logs.push(out, err);
   assert.equal(exit, expected, `${phase}: ${err}`);
-  return JSON.parse(out || err).data;
+  const result = (out || err).trim().split('\n').at(-1)!;
+  return JSON.parse(result).data;
 }
 const owner = (args: string[]) => command(['server', ...args, '--server-dir', deployment, '--yes']);
 const invoke = (args: string[], expected = 0) =>

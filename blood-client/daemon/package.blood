@@ -3,7 +3,7 @@ Package {
     caps: [.Fs, .Random, .Env, .Stdio, .Clock]
     ffi: Ffi {
         symbols: ["nanosync_control_private", "nanosync_control_peer", "nanosync_rpc_http_body", "nanosync_rpc_http_read", "nanosync_rpc_http_write",
-            "nanosync_foreground_signals", "nanosync_foreground_finish", "nanosync_foreground_cancel_fd", "nanosync_foreground_wait", "nanosync_foreground_stopping",
+            "nanosync_foreground_signals", "nanosync_foreground_request_stop", "nanosync_foreground_closed", "nanosync_foreground_finish", "nanosync_foreground_cancel_fd", "nanosync_foreground_wait", "nanosync_foreground_stopping",
             "nanosync_foreground_now", "nanosync_foreground_pause", "nanosync_foreground_timestamp", "nanosync_foreground_peer"]
         common: Link { c_sources: ["control_socket.c", "rpc_http.c", "foreground.c"], libs: ["llhttp"] }
     }

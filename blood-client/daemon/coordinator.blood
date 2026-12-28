@@ -1,0 +1,343 @@
+namespace nanosync_daemon
+
+priv const MAX_PEERS: u64 = 64
+
+priv linear struct SubscribedPeer { priv peer: std.os.Fd, priv token: u64 }
+priv linear struct DeferredPeer { priv peer: std.os.Fd, priv request: RpcRequest }
+
+priv struct Coordinator {
+    priv pending: Vec<Action> = []
+    priv active: Option<Action> = .None
+    priv started: bool = false
+    priv remote_error: Option<RemoteFailure> = .None
+    priv error_token: Option<u64> = .None
+    priv stopped: bool = false
+    priv cancellation: Option<Action> = .None
+    priv control_waiting: bool = false
+}
+
+pub fn foreground(client: str, controlled: bool = false, ready: ReadyOutput = .Stdout("ready"))
+    needs { NativeForeground, NativeControl, NativeRpcHttp, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Poll }
+    fails { OwnershipError, ScheduleFileError, Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if controlled { foreground_inline(client, true, ready)?; return }
+    let signals = NativeForeground.signals()
+    if signals != 0 { fail std.os.Errno { code: signals } }
+    defer NativeForeground.finish()
+    nanosync_http.Native.cancel_fd(NativeForeground.cancel_fd())
+    defer nanosync_http.Native.cancel_fd(-1)
+    let root = ensure_state_directory(client, "daemon")?
+    provide { ScheduleStore.File(client) } {
+        with_owned_control_listener(root, { listener =>
+            let scheduler = load_bound_scheduler(client, 5000, NativeForeground.now())?
+            let observer = watch.Watch.open(observation_config())?
+            defer watch.Watch.close(move observer)
+            let roots: Vec<ObservedRoot> = []
+            refresh_observation(mut observer, mut roots, client)?
+            let done = std.sync.Channel.new<WorkCompletion>(2)
+            defer std.sync.Channel.release(move done)
+            let subscribers = Vec.new_linear<SubscribedPeer>()
+            defer subscribers.drain_with { move entry =>
+                let SubscribedPeer { peer, token: _ } = move entry
+                std.os.close_quiet(move peer)
+            }
+            let deferred = Vec.new_linear<DeferredPeer>()
+            defer deferred.drain_with { move entry =>
+                let DeferredPeer { peer, request: _ } = move entry
+                std.os.close_quiet(move peer)
+            }
+            let deferred_ready = Vec.new_linear<DeferredPeer>()
+            defer deferred_ready.drain_with { move entry =>
+                let DeferredPeer { peer, request: _ } = move entry
+                std.os.close_quiet(move peer)
+            }
+            let coordinator = Coordinator {}
+            let cancel = NativeForeground.cancel_fd()
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller) ?? ()
+            std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register(mut poller, cancel, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+            let wake = poller.waker(std.sys.Token { raw: 3 })?
+            defer std.sys.Waker.release(move wake)
+            let events: Vec<std.sys.PollEvent> = []
+            let work_channel = std.sync.Channel.new<WorkItem>(1)
+            let work = work_channel.sink()
+            defer std.sync.Sink.release(move work)
+            {
+                let input = WorkerInput { client: client.clone(), cancel, work: move work_channel, done: done.sink(), wake: wake.share() }
+                let worker = match std.sys.Thread.spawn(move input, std.sys.Thread.Options { name: .Some("nanosync-sync") },
+                    { move input => bound_worker(move input) }) {
+                    .Ok(thread) => thread,
+                    .Err(error) => {
+                        let std.sys.Thread.SpawnError { arg, error } = move error
+                        release_worker_input(move arg)
+                        fail error
+                    },
+                }
+                defer std.sys.Thread.join(move worker)
+                // Close channels and cancel HTTP before joining, also on control/persistence failure.
+                defer {
+                    NativeForeground.request_stop()
+                    std.sync.Sink.close(work)
+                    std.sync.Channel.close(done)
+                }
+                match ready {
+                    .Stderr(message) => std.sys.Stdio.eprintln(message),
+                    .Stdout(message) => std.sys.Stdio.write_out("$message\n")?,
+                }
+                loop {
+                    coordinator.control_waiting = !deferred.is_empty() || !deferred_ready.is_empty()
+                    if NativeForeground.stopping() != 0 && !coordinator.stopped {
+                        coordinator.stopped = true
+                        scheduler.stop()
+                        std.sys.Poll.deregister(mut poller, listener.borrow().raw_fd())?
+                        std.sys.Poll.deregister(mut poller, cancel)?
+                        reject_deferred(mut deferred)
+                        reject_deferred(mut deferred_ready)
+                    }
+                    collect_completions(mut scheduler, mut coordinator, done)?
+                    if !coordinator.stopped && !coordinator.control_waiting {
+                        observe_changes(mut observer, roots, mut scheduler, NativeForeground.now())?
+                        scheduler.tick(NativeForeground.now())?
+                    }
+                    coordinate_actions(mut scheduler, mut coordinator, work, mut subscribers)?
+                    if coordinator.stopped && coordinator.active.is_none() { break }
+                    if !coordinator.stopped && coordinator.active.is_none() && (!deferred.is_empty() || !deferred_ready.is_empty()) {
+                        if deferred_ready.is_empty() {
+                            std.mem.swap(mut deferred_ready, mut deferred)
+                            deferred_ready.reverse()
+                        }
+                        let entry = deferred_ready.pop_linear() catch { NotFound { .. } => fail Error.Invalid }
+                        let DeferredPeer { peer, request } = move entry
+                        defer std.os.close_quiet(move peer)
+                        dispatch_scheduler_request(peer, mut scheduler, NativeForeground.now(), client, request) catch {
+                            std.os.Errno { code } if code == std.os.EPIPE || code == std.os.ECONNRESET || code == std.os.ETIMEDOUT => {
+                                refresh_observation(mut observer, mut roots, client)?
+                                continue
+                            },
+                            _ => ?,
+                        }
+                        refresh_observation(mut observer, mut roots, client)?
+                        continue
+                    }
+                    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+                    if !coordinator.stopped && NativeForeground.stopping() == 0 && (events.any { event => event.token.raw == 1 }) {
+                        collect_completions(mut scheduler, mut coordinator, done)?
+                        coordinate_actions(mut scheduler, mut coordinator, work, mut subscribers)?
+                        accept_coordinator_peer(listener, mut scheduler, client, mut coordinator, mut subscribers, mut deferred, deferred_ready.len())?
+                        if coordinator.active.is_none() { refresh_observation(mut observer, mut roots, client)? }
+                    }
+                }
+                std.sync.Sink.close(work)
+            }
+        })?
+    }
+}
+
+priv fn collect_completions(mut scheduler: Scheduler, mut coordinator: Coordinator, done: std.sync.Channel<WorkCompletion>)
+    needs { ScheduleStore, NativeForeground } fails { Error } {
+    while done.try_recv() is .Ok(completed) {
+        match completed {
+            .Started(action) => {
+                if coordinator.active != .Some(action.clone()) || coordinator.started { fail .Stale }
+                coordinator.started = true
+            },
+            .Head { action: .Head { connection_id, token }, reply } => {
+                if coordinator.active != .Some(.Head { connection_id: connection_id.clone(), token }) { fail .Stale }
+                complete_head_dispatch(mut scheduler, connection_id, token, reply, NativeForeground.now())?
+                coordinator.active = .None
+                coordinator.started = false
+                acknowledge_drained_cancel(mut scheduler, mut coordinator)?
+            },
+            .Run { action: .Run { connection_id, token }, reply } => {
+                if coordinator.active != .Some(.Run { connection_id: connection_id.clone(), token }) { fail .Stale }
+                coordinator.error_token = .Some(token)
+                coordinator.remote_error = reply.remote_error.clone()
+                complete_run_dispatch(mut scheduler, connection_id, token, reply.reply, NativeForeground.now())?
+                coordinator.active = .None
+                coordinator.started = false
+                acknowledge_drained_cancel(mut scheduler, mut coordinator)?
+            },
+            _ => fail .Invalid,
+        }
+    }
+}
+
+// Cancellation is acknowledged only after the worker's typed completion confirms local drain.
+priv fn acknowledge_drained_cancel(mut scheduler: Scheduler, mut coordinator: Coordinator) fails { Error } {
+    if (std.mem.take(mut coordinator.cancellation)) is .Some(.Cancel { connection_id, token }) {
+        scheduler.cancel_done(connection_id, token, true)?
+    }
+}
+
+priv fn coordinate_actions(mut scheduler: Scheduler, mut coordinator: Coordinator, work: std.sync.Sink<WorkItem>,
+    mut subscribers: Vec<SubscribedPeer>)
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Random }
+    fails { Error, std.Malformed, std.os.Errno } {
+    if NativeForeground.stopping() != 0 && !coordinator.stopped { return }
+    for action in scheduler.take_actions() {
+        match action {
+            .Head { .. } | .Run { .. } => coordinator.pending.push(action.clone()),
+            .Resolve { token, result } => finish_subscribers(mut subscribers, token, .Some(result.clone()), .None),
+            .Reject { token, .. } => finish_subscribers(mut subscribers, token, .None,
+                if coordinator.error_token == .Some(token) { coordinator.remote_error.clone() } else { .None }),
+            .Cancel { connection_id, token } => {
+                let executing = coordinator.active is .Some(.Head { token: current, .. }) && current == token ||
+                    coordinator.active is .Some(.Run { token: current, .. }) && current == token
+                if executing { coordinator.cancellation = .Some(action.clone()) }
+                else { scheduler.cancel_done(connection_id, token, true)? }
+            },
+            _ => (),
+        }
+    }
+    if coordinator.stopped {
+        let pending = std.mem.take(mut coordinator.pending)
+        for action in pending {
+            match action {
+                .Head { connection_id, token } | .Run { connection_id, token } => scheduler.operation_failed(connection_id, token, NativeForeground.now())?,
+                _ => fail .Invalid,
+            }
+        }
+        // Pending operations can generate final rejections after Cancel was acknowledged.
+        for action in scheduler.take_actions() {
+            if action is .Reject { token, .. } { finish_subscribers(mut subscribers, token, .None, .None) }
+        }
+    } else if coordinator.active.is_none() && !coordinator.pending.is_empty() {
+        let action = coordinator.pending.remove(0) catch { NotFound { .. } => fail Error.Invalid }
+        match action {
+            .Head { connection_id, token } => check_dispatch_token(scheduler, connection_id, token, false)?,
+            .Run { connection_id, token } => check_dispatch_token(scheduler, connection_id, token, true)?,
+            _ => fail .Invalid,
+        }
+        if !work.try_send(prepare_work(action)?).is_ok() { fail .Busy }
+        coordinator.active = .Some(move action)
+        coordinator.started = false
+    }
+}
+
+priv fn accept_coordinator_peer(listener: std.os.Fd, mut scheduler: Scheduler, client: str, mut coordinator: Coordinator,
+    mut subscribers: Vec<SubscribedPeer>, mut deferred: Vec<DeferredPeer>, ready_peers: u64)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let peer = accept_control_peer(listener) catch {
+        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EACCES || code == std.os.ECONNABORTED => return,
+        _ => ?,
+    }
+    errdefer std.os.close_quiet(move peer)
+    prune_subscribers(mut subscribers)
+    let disposition = process_coordinator_peer(peer, mut scheduler, client, coordinator, subscribers.len() + deferred.len() + ready_peers) catch {
+        std.os.Errno { code } if code == std.os.EPIPE || code == std.os.ECONNRESET || code == std.os.ETIMEDOUT => PeerDisposition.Close,
+        _ => ?,
+    }
+    match disposition {
+        .Close => std.os.close_quiet(move peer),
+        .Subscribe(token) => subscribers.push_linear(SubscribedPeer { peer: move peer, token }),
+        .Defer(request) => {
+            deferred.push_linear(DeferredPeer { peer: move peer, request })
+            coordinator.control_waiting = true
+        },
+    }
+}
+
+priv enum PeerDisposition { Close, Subscribe(u64), Defer(RpcRequest) }
+
+priv fn process_coordinator_peer(peer: std.os.Fd, mut scheduler: Scheduler, client: str, coordinator: Coordinator, peers: u64) -> PeerDisposition
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(request) = receive_scheduler_request(peer)? else { return .Close }
+    if peers >= MAX_PEERS {
+        write_rpc_failure(peer, "DAEMON_BUSY", "Too many pending control requests")?
+        return .Close
+    }
+    if request.method == .Sync {
+        if coordinator.control_waiting {
+            write_rpc_failure(peer, "DAEMON_BUSY", "A control operation is waiting for synchronization to drain")?
+            return .Close
+        }
+        let path = std.json.Cursor.new(request.params).field("path")?.as_str()?
+        let binding: Option<Binding> = try binding_at_path(client, path)
+        let .Some(point) = binding else {
+            write_rpc_failure(peer, "OPERATION_FAILED", "No matching .nanosync connection found")?
+            return .Close
+        }
+        let queued = scheduler.status(point.connection_id)?.running
+        let token = scheduler.sync_now(point.connection_id, NativeForeground.now())?
+        let message = if queued { "Sync queued." } else { "Sync admitted." }
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+        let event = "{\"event\":\"progress\",\"message\":${std.json.encode(message)}}\n"
+        let error = NativeRpcHttp.write(peer.borrow().raw_fd(), 10_000, "$header$event")
+        if error != 0 { return .Close }
+        return .Subscribe(token)
+    } else if request.method == .Status {
+        let executing: Option<str> = if coordinator.started {
+            match coordinator.active { .Some(.Head { connection_id, .. }) | .Some(.Run { connection_id, .. }) => .Some(connection_id.clone()), _ => .None }
+        } else { .None }
+        let result = scheduler_status_json(scheduler, client, coordinator.active.is_some(), executing, true) catch {
+            _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not read local sync status")?; return .Close },
+        }
+        write_control_reply(peer, "{\"ok\":true,\"result\":$result}\n")?
+    } else if (coordinator.active.is_some() || coordinator.control_waiting) && request.method != .ConnectionsList && request.method != .PointsList &&
+        request.method != .Pause && (request.method != .Resume || coordinator.control_waiting) {
+        return .Defer(request)
+    } else {
+        dispatch_scheduler_request(peer, mut scheduler, NativeForeground.now(), client, request)?
+    }
+    .Close
+}
+
+priv fn prune_subscribers(mut subscribers: Vec<SubscribedPeer>) needs { NativeForeground, std.os.Libc } {
+    let retained = Vec.new_linear<SubscribedPeer>()
+    while !subscribers.is_empty() {
+        let entry = subscribers.pop_linear() catch { NotFound { .. } => break }
+        if NativeForeground.closed(entry.peer.borrow().raw_fd()) != 0 {
+            let SubscribedPeer { peer, token: _ } = move entry
+            std.os.close_quiet(move peer)
+        } else { retained.push_linear(move entry) }
+    }
+    let empty = std.mem.replace(mut subscribers, move retained)
+    empty.drain_with(close_subscriber)
+}
+
+priv fn close_subscriber(move entry: SubscribedPeer) needs { std.os.Libc } {
+    let SubscribedPeer { peer, token: _ } = move entry
+    std.os.close_quiet(move peer)
+}
+
+priv fn finish_subscribers(mut subscribers: Vec<SubscribedPeer>, token: u64, result: Option<SyncResult>, remote: Option<RemoteFailure>)
+    needs { NativeRpcHttp, std.os.Libc } {
+    let retained = Vec.new_linear<SubscribedPeer>()
+    while !subscribers.is_empty() {
+        let entry = subscribers.pop_linear() catch { NotFound { .. } => break }
+        if entry.token != token { retained.push_linear(move entry); continue }
+        let SubscribedPeer { peer, token: _ } = move entry
+        defer std.os.close_quiet(move peer)
+        let body = if result is .Some(synced) {
+            let merged = if synced.auto_merged_files is .Some(count) { ",\"autoMergedFiles\":$count" } else { "" }
+            let copies = if synced.conflict_copies is .Some(count) { ",\"conflictCopies\":$count" } else { "" }
+            "{\"ok\":true,\"result\":{\"revisionId\":${std.json.encode(synced.revision_id)},\"sequence\":${synced.sequence}$merged$copies}}\n"
+        } else {
+            let code = if remote is .Some(error) { error.code.clone() } else { "OPERATION_FAILED" }
+            let exit: u64 = if remote.is_some() { 5 } else { 2 }
+            "{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(SYNC_ERROR)},\"exitCode\":$exit}\n"
+        }
+        // A lost subscriber is not cancellation of shared synchronization.
+        let _ = NativeRpcHttp.write(peer.borrow().raw_fd(), 10_000, body)
+    }
+    let empty = std.mem.replace(mut subscribers, move retained)
+    empty.drain_with(close_subscriber)
+}
+
+priv fn reject_deferred(mut deferred: Vec<DeferredPeer>) needs { NativeRpcHttp, std.os.Libc } {
+    while !deferred.is_empty() {
+        let entry = deferred.pop_linear() catch { NotFound { .. } => break }
+        let DeferredPeer { peer, request: _ } = move entry
+        defer std.os.close_quiet(move peer)
+        let sent: Option<()> = try write_rpc_failure(peer, "DAEMON_STOPPING", "Client daemon is stopping")
+        let _ = sent
+    }
+}

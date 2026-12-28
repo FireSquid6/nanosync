@@ -2,7 +2,7 @@ Package {
     name: "nanosync_cli"
     version: "0.1.0"
     entry: "nanosync_cli.main"
-    caps: [.Fs, .Random, .Env, .Stdio, .Clock, .Process]
+    caps: [.Fs, .Random, .Env, .Stdio, .Clock, .Process, .Scheduler]
     ffi: Ffi {
         symbols: ["nanosync_cli_pattern_compile", "nanosync_cli_pattern_match", "nanosync_cli_interrupted", "nanosync_cli_job_start", "nanosync_cli_job_kill", "nanosync_cli_job_reap", "nanosync_cli_signals", "nanosync_cli_finish", "nanosync_cli_interactive", "nanosync_cli_executable", "nanosync_cli_rpc_open", "nanosync_cli_rpc_line", "nanosync_cli_rpc_close", "nanosync_cli_prompt", "nanosync_cli_secret", "nanosync_cli_secret_sync", "nanosync_cli_hostname"]
         common: Link { c_sources: ["native.c", "jobs.c", "jobs_pattern.c"], libs: ["llhttp", "pthread", "nanosync_regexp"] }
