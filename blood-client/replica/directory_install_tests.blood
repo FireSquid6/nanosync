@@ -33,3 +33,29 @@ test "directory install preserves an occupied destination and recognizes the sta
         assert(std.sys.stat_ino(std.os.lstat(original_saved)?) == std.sys.stat_ino(original))
     }
 }
+
+test "directory install rejects a stage containing a non-UTF-8 name on Linux" {
+    if !std.os.linux() { return }
+    provide { NativeInstall, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-directory-install-raw-name")?
+        defer scratch.close_quiet()
+        let staging = std.os.DirFd.open_dir_nofollow(scratch.path())?
+        defer staging.close_quiet()
+        let expected = stage_directory(staging, "stage")?
+        let child = staging.open_dir_at_nofollow("stage")?
+        defer child.close_quiet()
+        let raw: Vec<u8> = [0xff]
+        let file = child.open_at_bytes(raw, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+        defer child.unlink_at_bytes(raw, 0)?
+        std.sys.Fs.close(move file)?
+        let stamp = staging.fstatat("stage", std.os.AT_SYMLINK_NOFOLLOW)?
+        let rejected = { resume_directory_install(staging, "stage", staging, "docs", expected)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(rejected && same_stamp(stamp, staging.fstatat("stage", std.os.AT_SYMLINK_NOFOLLOW)?))
+        assert((stat_directory_at(staging, "docs")?).is_none())
+        let preserved = child.open_at_bytes(raw, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+        std.sys.Fs.close(move preserved)?
+    }
+}

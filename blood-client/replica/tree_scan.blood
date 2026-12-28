@@ -9,7 +9,7 @@ pub struct ScannedPath {
     pub stamp: std.sys.CStat
 }
 
-// Linux inventory pass. Open file content against these stamps in a separate pass.
+// Open file content against these inventory stamps in a separate pass.
 pub fn scan_tree(root: str, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ScannedPath>
     needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames }
     fails { TreeScanError, std.sys.IoError, std.os.Errno } {
@@ -77,25 +77,28 @@ priv fn safe_scan_directory(stat: std.sys.CStat) -> bool {
 
 priv fn walk_tree(directory: std.os.DirFd, prefix: str, expected: std.sys.CStat,
     ignore: nanosync_sync.IgnoreMatcher, mut paths: Vec<ScannedPath>, mut ancestors: Set<str>)
-    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames }
-    fails { TreeScanError, std.sys.IoError, std.os.Errno } {
+    needs { std.os.Libc, nanosync_sync.UnicodeNames }
+    fails { TreeScanError, std.os.Errno } {
     let current = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
     if !safe_scan_directory(current) || !same_stamp(current, expected) { fail .Changed }
     let identity = "${std.sys.stat_dev(current)}:${std.sys.stat_ino(current)}"
     if !ancestors.insert(identity.clone()) { fail .Cycle }
     push_scanned_path(mut paths, prefix, .Directory, current)?
 
-    // The lossless listing API takes a path; /proc anchors it to the open Linux descriptor.
-    let fd = directory.borrow_dir().raw_fd()
-    let listing = std.sys.Fs.list_lossless("/proc/self/fd/$fd")?
-    if !listing.invalid.is_empty() { fail .UnsafeEntry }
-    let entries = listing.entries
-    entries.sort_unstable_by { left, right =>
-        if left.name < right.name { .Less } else if left.name == right.name { .Equal } else { .Greater }
+    // Reject undecodable names before ignore rules can hide them.
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    while (cursor.next(directory, mut buffer, 4096)?) is .Some(entry) {
+        let bytes = buffer.view_of()
+        let name = std.text.from_utf8_slice(bytes[entry.name_off..entry.name_off + entry.name_len]) catch {
+            std.Malformed { .. } => fail TreeScanError.UnsafeEntry,
+        }
+        names.push(move name)
     }
+    names.sort()
     let folded: Vec<str> = []
-    for entry in entries {
-        let name = entry.name
+    for name in names {
         let path = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
         if ignore.ignores(path) { continue }
         if !nanosync_sync.valid_name(name) { fail .UnsafeEntry }

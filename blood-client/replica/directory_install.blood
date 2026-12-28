@@ -17,8 +17,8 @@ pub fn stage_directory(staging: std.os.DirFd, stage: str) -> InstallIdentity
 // Replay uses the staged inode, never adopts a user-created directory, and never replaces a name.
 pub fn resume_directory_install(staging: std.os.DirFd, stage: str, destination: std.os.DirFd, leaf: str,
     identity: InstallIdentity)
-    needs { NativeInstall, std.os.Libc, std.sys.Fs }
-    fails { InstallError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    needs { NativeInstall, std.os.Libc }
+    fails { InstallError, std.os.Errno, std.Malformed } {
     check_install_staging(staging, stage)?
     if !nanosync_sync.valid_name(leaf) || !safe_scan_directory(destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) {
         fail .UnsafeDestination
@@ -40,11 +40,11 @@ pub fn resume_directory_install(staging: std.os.DirFd, stage: str, destination: 
 }
 
 priv fn verify_empty_directory(directory: std.os.DirFd, stamp: std.sys.CStat)
-    needs { std.os.Libc, std.sys.Fs } fails { InstallError, std.os.Errno, std.sys.IoError } {
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
     if !same_stamp(stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
-    let fd = directory.borrow_dir().raw_fd()
-    let listing = std.sys.Fs.list_lossless("/proc/self/fd/$fd")?
-    if !listing.entries.is_empty() || !listing.invalid.is_empty() ||
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    if (cursor.next(directory, mut buffer, 4096)?).is_some() ||
         !same_stamp(stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
 }
 
