@@ -12,6 +12,7 @@ import { coreImport } from './core-import.ts';
 import { coreHistory } from './core-history.ts';
 import { coreLayout } from './core-layout.ts';
 import { coreHydration } from './core-hydration.ts';
+import { coreRecovery } from './core-recovery.ts';
 
 async function loopbackPort(): Promise<number> {
   const listener = createServer();
@@ -25,11 +26,43 @@ async function loopbackPort(): Promise<number> {
   return address.port;
 }
 
-async function runProbe(binary: string, input: object, ...args: string[]): Promise<unknown> {
-  const probe = Bun.spawn([resolve(binary), ...args], {
+function spawnProbe(binary: string, input: object, ...args: string[]) {
+  return Bun.spawn([resolve(binary), ...args], {
     stdin: new Blob([JSON.stringify(input)]), stdout: 'pipe', stderr: 'inherit',
     env: { ...process.env, NO_PROXY: '127.0.0.1' },
   });
+}
+
+async function killProbe(binary: string, input: object, mode: string, boundary?: Promise<void>) {
+  const probe = spawnProbe(binary, input, mode);
+  const ready = Promise.withResolvers<void>();
+  const output = (async () => {
+    let text = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of probe.stdout) {
+      text += decoder.decode(bytes, { stream: true });
+      if (text === 'crash-ready\n') ready.resolve();
+    }
+    return text + decoder.decode();
+  })();
+  try {
+    await Promise.race([
+      boundary ?? ready.promise,
+      probe.exited.then(status => { throw new Error(`${mode} exited before checkpoint: ${status}`); }),
+    ]);
+    probe.kill('SIGKILL');
+    await probe.exited;
+    assert.equal(probe.signalCode, 'SIGKILL', mode);
+    assert.equal(await output, boundary ? '' : 'crash-ready\n');
+  } finally {
+    if (probe.exitCode === null && probe.signalCode === null) probe.kill('SIGKILL');
+    await probe.exited;
+    await output;
+  }
+}
+
+async function runProbe(binary: string, input: object, ...args: string[]): Promise<unknown> {
+  const probe = spawnProbe(binary, input, ...args);
   const [status, result] = await Promise.all([probe.exited, new Response(probe.stdout).text()]);
   if (args[0] === 'resume-crash') {
     assert.equal(probe.signalCode, 'SIGKILL');
@@ -457,6 +490,9 @@ try {
   await coreHistory(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
   await coreLayout(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
   await coreHydration(legacy, saved, master, scratch, (input, mode) => runProbe(binary, input, mode));
+  await coreRecovery(legacy, saved, master, scratch,
+    (input, mode) => runProbe(binary, input, mode),
+    (input, mode, boundary) => killProbe(binary, input, mode, boundary));
   console.log('Blood replicas converged, including populated first sync and durable import recovery; unchanged heads skipped a full pass.');
 } finally {
   try { await server?.stop(); } finally { rmSync(scratch, { recursive: true, force: true }); }

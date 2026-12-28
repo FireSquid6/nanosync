@@ -1,5 +1,9 @@
 namespace nanosync_interop
 
+priv extern service CrashCheckpoint {
+    fn arm() -> i32 = "nanosync_interop_arm_crash"
+}
+
 @derive(std.Json)
 priv struct Fixture {
     base_url: str
@@ -659,7 +663,7 @@ priv fn ownership_probe(root: str)
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
         nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall,
-        nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp } {
+        nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
         try {
             let input = std.sys.Stdio.read_all_bytes(8192)?.to_str()?
             let args = std.os.args()
@@ -675,6 +679,9 @@ pub fn main() -> u8 {
                 std.json.encode(verify_replacement(std.json.decode<ResumeFixture>(input)?)?)
             } else if args.len() == 1 && (args[0].starts_with("hydration-") || args[0].starts_with("restore-")) {
                 std.json.encode(hydration_probe(std.json.decode<ResumeFixture>(input)?, args[0])?)
+            } else if args.len() == 1 && args[0].starts_with("recovery-") {
+                if CrashCheckpoint.arm() != 0 { return 3 }
+                std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback" || args[0].starts_with("history-") || args[0].starts_with("layout-")) {
                 std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
             } else if args.len() == 1 && (args[0] == "publish-edit" || args[0] == "pull-edit" || args[0] == "source-edit" || args[0] == "merge-edit" || args[0] == "schedule-edit") {

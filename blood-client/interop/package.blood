@@ -2,7 +2,10 @@ Package {
     name: "nanosync_interop"
     entry: "nanosync_interop.main"
     caps: [.Stdio, .Random, .Fs, .Env, .Process]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["nanosync_interop_arm_crash"]
+        common: Link { c_sources: ["crash.c"], libs: ["sqlite3"] }
+    }
     deps: [
         Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio] }
         Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Random, .Fs] }

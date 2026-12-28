@@ -26,7 +26,19 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
     let rules = "/Nested/wrong-digest.txt"
     let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
     let root = fixture.published_worktree
-    if mode.starts_with("layout-") {
+    // TEMP triggers disappear with the killed connection; neither schema nor ledger changes.
+    if mode == "recovery-extract" {
+        journal.exec("CREATE TEMP TRIGGER crash_extract BEFORE UPDATE OF detail ON operations WHEN json_extract(json_extract(NEW.detail,'$.plan'),'$.path')='Recovery/old/edited.txt' AND json_extract(json_extract(NEW.detail,'$.plan'),'$.quarantined')=1 BEGIN SELECT interop_crash(); END")?
+    } else if mode == "recovery-installed" {
+        journal.exec("CREATE TEMP TRIGGER crash_installed BEFORE UPDATE OF detail ON operations WHEN json_extract(json_extract(NEW.detail,'$.plan'),'$.format')='blood-stationary-apply-v1' AND json_extract(json_extract(NEW.detail,'$.plan'),'$.children') IS NOT NULL BEGIN SELECT interop_crash(); END")?
+    } else if mode == "recovery-commit" {
+        journal.exec("CREATE TEMP TRIGGER crash_commit BEFORE UPDATE ON heads WHEN NEW.kind='applied' BEGIN SELECT interop_crash(); END")?
+    } else if mode == "recovery-cleanup" {
+        journal.exec("CREATE TEMP TRIGGER crash_cleanup BEFORE UPDATE ON heads WHEN NEW.kind='applied' BEGIN SELECT interop_arm_commit(); END")?
+    } else if mode == "recovery-stale" {
+        journal.exec("CREATE TEMP TRIGGER crash_stale BEFORE INSERT ON operations WHEN NEW.kind='merge' BEGIN SELECT interop_crash(); END")?
+    }
+    if mode.starts_with("layout-") || mode == "recovery-extract" || mode == "recovery-installed" || mode == "recovery-commit" || mode == "recovery-cleanup" || mode == "recovery-apply-blocked" {
         let accepted = nanosync_replica.read_head(journal, .Accepted)?
         let applied = nanosync_replica.read_head(journal, .Applied)?
         let _ = nanosync_replica.pull_remote_revision(journal, cache, remote, master, root, staging, rules) catch {
@@ -38,7 +50,13 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
                 return mode == "layout-interrupted" && nanosync_replica.read_head(journal, .Accepted)? != applied &&
                     nanosync_replica.read_head(journal, .Applied)? == applied && !nanosync_replica.pending_applies(journal)?.is_empty()
             },
+            nanosync_replica.InstallError.Changed if mode == "recovery-apply-blocked" => {
+                return nanosync_replica.read_head(journal, .Accepted)? == accepted && nanosync_replica.read_head(journal, .Applied)? == applied
+            },
             nanosync_replica.InstallError.Occupied => {
+                if mode == "recovery-apply-blocked" {
+                    return nanosync_replica.read_head(journal, .Accepted)? == accepted && nanosync_replica.read_head(journal, .Applied)? == applied
+                }
                 return mode == "layout-occupied" && nanosync_replica.read_head(journal, .Accepted)? == accepted &&
                     nanosync_replica.read_head(journal, .Applied)? == applied && !nanosync_replica.pending_applies(journal)?.is_empty()
             },
@@ -91,11 +109,15 @@ priv fn sync_import(fixture: ResumeFixture, mode: str) -> bool
             ((nanosync_replica.read_reconciliation(journal)?).is_some() || (nanosync_replica.read_proposal(journal)?).is_some()) &&
             (nanosync_replica.pending_applies(journal)?).is_empty()
     }
+    let before = nanosync_replica.read_head(journal, .Applied)?
     let result = {
         nanosync_replica.sync_replica(journal, cache, remote, master, root, staging, rules,
             fixture.merge_id, "2026-01-04T00:00:00.000Z")?
     } catch {
         nanosync_replica.PreflightError.UnexpectedPath { .. } | nanosync_replica.PreflightError.Content { .. } => {
+            if mode == "recovery-proposal-blocked" {
+                return nanosync_replica.read_head(journal, .Applied)? == before && (nanosync_replica.read_proposal(journal)?).is_some()
+            }
             if mode == "history-blocked" {
                 return (nanosync_replica.read_reconciliation(journal)?).is_some() && (nanosync_replica.pending_applies(journal)?).is_empty()
             }
