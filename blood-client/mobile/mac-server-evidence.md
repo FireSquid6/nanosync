@@ -1,6 +1,9 @@
-# macOS Blood server fixture — blocked before init
+# Blood server fixture for macOS mobile tests
 
-**No live fixture.** On Apple Silicon (`Darwin arm64`, macOS 27.2.1 / 26B131), the pinned shell and dependency fetch worked at checkout `954982c`, but the unchanged Blood server preview did not produce an executable. No server process, state directory, listener announcement, or HTTP probe was reached. This is host evidence only, not mobile networking or sync evidence.
+**The macOS-native preview did not build.** The Linux fixture described below
+passed independently; native mobile reachability has not been tested.
+
+On Apple Silicon (`Darwin arm64`, macOS 27.2.1 / 26B131), the pinned shell and dependency fetch worked at checkout `954982c`, but the unchanged Blood server preview did not produce an executable. No server process, state directory, listener announcement, or HTTP probe was reached. This is host evidence only, not mobile networking or sync evidence.
 
 Read [macOS handoff](../MACOS-HANDOFF.md) and [server preview](../server-preview/README.md). `nix --version` returned `2.36.0`; `blood --version` returned `0.0.23` (`d1b78d0b`, store `ce5d0f30`). `nix flake metadata path:. --no-write-lock-file --json` from `blood-client` exited 0: nixpkgs `c59305bab2065cfecc4944690d9eedbb56f3a9fa`, QuickJS `f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a`.
 
@@ -59,4 +62,31 @@ In server transport, expose the Darwin socket flags and preserve close-on-exec w
 - Launch `"$scratch/nanosync-server-preview" --disposable-existing "$scratch/state" --port 0 </dev/null` without `--web-ui`. With an owned child and a bounded stdout read, wait for its actual first line `http://127.0.0.1:<nonzero-port>`; timeout, EOF, non-loopback, or child exit is failure. No sleep-based readiness or known port assumptions.
 - Against that exact URL, `curl -q --noproxy '*' -fsS --max-time 5 "$url/v1/health"` must return HTTP 200 and `{"protocolVersion":1,"status":"ok"}`; apply the same probe to `/v1/capabilities` and check protocol v1 and disabled web administration. Check that a second instance refuses the live lease (exit 3). SIGTERM and reap only the owned child; require clean exit and release of `.sync-owner` before restart/cleanup. Test stale and malformed ownership and storage validation separately before relying on the adapter.
 
-A passing host fixture would be useful for **test-only** loopback HTTP protocol checks; it is not a LAN or TLS endpoint. Verify simulator reachability and native network policy separately. Android emulator/device loopback is not Mac loopback; a future approved test-only loopback forward (such as `adb reverse`) would be needed for that approach, and the [current preview manifest](android/AndroidManifest.xml) disables cleartext. Do not widen listeners or production ATS/Android cleartext policy to make tests pass. Native request scoping, redirects/TLS, authenticated enrollment/approval and vault access, chunk framing and sync/conflict/recovery are still untested; fresh init and health alone could not prove them.
+## Linux fallback for the test fixture only
+
+The `blood-rewrite` agent on `minibox-one` and an independent rerun each built
+`nanosync_server_preview.main` from clean disposable checkouts at `fe0bd08`,
+under the pinned Linux shell with Blood 0.0.23 (`304e45c1`, store `ce5d0f30`).
+The original worktree, private state, and production routing stayed unchanged.
+
+```sh
+# From blood-client, with SCRATCH an absolute fresh mode-0700 directory:
+nix develop path:. --no-write-lock-file --command \
+  blood build nanosync_server_preview.main -o "$SCRATCH/server"
+"$SCRATCH/server" --disposable-init "$SCRATCH/state" </dev/null
+"$SCRATCH/server" --disposable-existing "$SCRATCH/state" --port 0 </dev/null
+```
+
+Native initialization returned protocol v1 `ready`. The server bound an
+OS-selected `127.0.0.1` port. Local health returned HTTP 200 with protocol v1
+and `status: ok`, capabilities advertised protocol v1 and disabled browser
+administration, and `/admin` returned 404. The object limit was 8 MiB and the
+chunk size 4 MiB. Both checks sent SIGTERM to the owned child, confirmed exit 0
+and lease release, and deleted the disposable fixture.
+
+No network forwarding, native transport, authentication, or sync was tested.
+The installed `hc` has no `forward` command; the existing private SSH peer has
+a pinned host key. A separately authorized loopback-only SSH local forward
+could route Mac traffic to the Linux fixture; Android would also need a mapping
+on the specific owned emulator. This is test infrastructure, not a production
+fallback. Do not widen listeners or production ATS/Android cleartext policy.
