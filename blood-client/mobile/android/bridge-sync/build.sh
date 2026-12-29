@@ -42,7 +42,7 @@ cp "$fixture/BridgeDriver.kt" "$checks/"
 patch --batch --forward --fuzz=0 -d "$checks" -p0 < "$fixture/OnboardingCheck.patch"
 sed "s/org.nanosync.blood.preview.android/org.nanosync.blood.bridgesync.android/; s/dev.blood.mobile.PreviewCheck/$runner/" \
     "$android/build.gradle" > "$project/build.gradle"
-# Keep the Activity non-exported; the instrumentation in the target UID launches it.
+# The fixture Activity stays private; the public launcher can only show local status.
 sed -e 's/Nanosync Blood Preview/Nanosync Android Sync Proof/' \
     -e 's/PreviewActivity/BridgeActivity/' -e 's/android:exported="true"/android:exported="false"/' \
     -e '/<intent-filter>/,/<\/intent-filter>/d' \
@@ -50,13 +50,21 @@ sed -e 's/Nanosync Blood Preview/Nanosync Android Sync Proof/' \
     <uses-permission android:name="android.permission.INTERNET" />\
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 ' -e 's/android:usesCleartextTraffic="false"/android:networkSecurityConfig="@xml\/transport_network"/' \
-    "$android/AndroidManifest.xml" > "$main/AndroidManifest.xml"
+    -e '/<\/application>/i\
+        <activity android:name="dev.blood.mobile.StatusActivity" android:exported="true">\
+            <intent-filter>\
+                <action android:name="android.intent.action.MAIN" />\
+                <category android:name="android.intent.category.LAUNCHER" />\
+            </intent-filter>\
+        </activity>\
+' "$android/AndroidManifest.xml" > "$main/AndroidManifest.xml"
 
 verify_bridge_manifest() {
     local manifest=$1
-    [[ $(grep -c 'E: activity ' "$manifest") == 1 ]]
-    grep -F '"dev.blood.mobile.BridgeActivity"' "$manifest" >/dev/null
-    grep -F 'android:exported' "$manifest" | grep -F '0x0' >/dev/null
+    [[ $(grep -c 'E: activity ' "$manifest") == 2 ]]
+    grep -A1 -F '"dev.blood.mobile.BridgeActivity"' "$manifest" | grep -F 'android:exported' | grep -F '0x0' >/dev/null
+    grep -A1 -F '"dev.blood.mobile.StatusActivity"' "$manifest" | grep -F 'android:exported' | grep -F '0xffffffff' >/dev/null
+    [[ $(grep -cF '"android.intent.category.LAUNCHER"' "$manifest") == 1 ]]
     [[ $(grep -c 'E: uses-permission' "$manifest") == 2 ]]
     grep -F '"android.permission.INTERNET"' "$manifest" >/dev/null
     grep -F '"android.permission.ACCESS_NETWORK_STATE"' "$manifest" >/dev/null

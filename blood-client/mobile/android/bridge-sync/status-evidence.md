@@ -1,10 +1,15 @@
 # Read-only local status in the opt-in Android sync host
 
-Baseline: `ef9e6ed`. The non-exported `org.nanosync.blood.bridgesync.android`
-Activity has a status-only entry for its instrumentation. This starts no fixture
-worker and shows only **Sync status** and its **Back** action. The normal bridge
-launch still shows the original fixture flow. The standalone preview remains
-unbound and reports no local sync result.
+The opt-in `org.nanosync.blood.bridgesync.android` app exposes a normal Android
+launcher entry that opens its read-only overview. Tap **Sync status** there, or
+on the existing bridge's successful publication screen. **Back** returns to
+whichever overview opened it. The launcher starts no fixture worker; the
+separate Activity that runs the fixture remains non-exported. The standalone
+preview remains unbound and reports no local sync result.
+
+The original journal-read proof below started at `ef9e6ed`. It tested status
+through an instrumentation-only entry; the launcher follow-up verifies the
+user-facing route using the same journal and reader.
 
 On tap, the Activity calls the native reader off the UI thread. The reader
 holds the existing app-home ownership lease, reads the one `onboarding`
@@ -119,3 +124,27 @@ Mac/Linux ports `55683/46827` and removed the reverse before the populated
 launch. Both apps, the emulator, and the disposable Linux fixture were removed.
 Artifacts: `.cache/mobile-platform/android-status-review{,-build}.log` and
 `android-status-review.png` (publication frame).
+
+## Normal launcher and publication navigation
+
+The same build and `--bridge-status` command were rerun with source based on
+`41b0b06`, using Linux tools from that commit and a fresh AArch64 build. APK
+manifest checks verified one exported `MAIN`/`LAUNCHER` status Activity and a
+separate non-exported fixture Activity. The driver resolves the app's normal
+launch intent and starts that component; it does not arm or initialize the
+status screen through test-only code. Android ran `StatusActivity.onCreate`
+to show the overview, just as it does when opening the installed app.
+
+On owned `NanosyncUnicode_yau5ZNlo` (`emulator-5562`, private adb `15069`),
+PID 2663 opened from that launcher and tapped into the empty status and Back.
+The ordinary bridge publication screen (PID 4158) visibly offered **Sync
+status** after the existing exact 4,206,649-byte publication. After shutdown
+of the fixture and reverse, PID 4300 used the same launcher to tap into
+**Locally applied revision: 2**, checked **Not recorded**, and tapped Back.
+Both reads had zero UID network traffic delta and the offline populated read
+left the replica namespace, SQLite journal and sidecars unchanged. The driver
+removed both packages, the guest, private snapshots and server fixture; ports
+`56731/45403` and the guest control ports closed. Logs and the publication
+frame showing the new button are in
+`.cache/mobile-platform/android-status-launcher{,-build}.log` and
+`.cache/mobile-platform/android-status-launcher.png`.

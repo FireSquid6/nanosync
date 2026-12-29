@@ -28,8 +28,9 @@ internal class BridgeDriver(private val test: Instrumentation, private val mark:
         val rx = TrafficStats.getUidRxBytes(uid)
         val tx = TrafficStats.getUidTxBytes(uid)
         check(rx >= 0 && tx >= 0)
-        val activity = launch()
-        test.runOnMainSync { activity.openStatusOnly() }
+        val launcher = checkNotNull(context.packageManager.getLaunchIntentForPackage(context.packageName))
+        check(launcher.component?.className == "dev.blood.mobile.StatusActivity")
+        test.startActivitySync(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         mark("status-tap")
         check(view("Run native fixture") == null)
         tap("Sync status")
@@ -87,7 +88,10 @@ internal class BridgeDriver(private val test: Instrumentation, private val mark:
             check(!invoked.get())
             return "REFUSED native-empty pid=${android.os.Process.myPid()}"
         }
-        if (expected == FixtureResult.PUBLISHED) capture()
+        if (expected == FixtureResult.PUBLISHED) {
+            awaitView("Sync status")
+            capture()
+        }
         return checkNotNull(report.getNow(null))
     }
 

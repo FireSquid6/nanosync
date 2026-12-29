@@ -25,6 +25,8 @@ private const val TITLE = "Nanosync · Android sync proof"
 private const val MAX_PACKET = 8 * 1024 * 1024
 private const val OFFLINE = "offline"
 private const val OFFLINE_STATUS = "offline-status"
+private const val PUBLISHED_READY = "published-status-ready"
+private const val PUBLISHED_STATUS = "published-status"
 private const val STATUS_LABEL = "Read the status of this app’s private replica."
 private val fixtureEffect = Effect("fixture", "nanosync.android.fixture", emptyMap())
 
@@ -50,7 +52,11 @@ private data class LocalStatus(val applied: Long, val accepted: Long, val confli
     }
 }
 
-class BridgeActivity : ComponentActivity() {
+class StatusActivity : BridgeActivity() {
+    override val statusOnly = true
+}
+
+open class BridgeActivity : ComponentActivity() {
     private var root by mutableStateOf<Node?>(null)
     private var failed by mutableStateOf(false)
     private var state = byteArrayOf()
@@ -60,25 +66,18 @@ class BridgeActivity : ComponentActivity() {
     private var entry: SecureEntry? = null
     private var secureJob: Job? = null
     private var statusJob: Job? = null
-    private var statusOnly = false
+    protected open val statusOnly = false
     private var active = false
 
     private external fun readStatus(): ByteArray?
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (statusOnly) dispatch("status-only", OFFLINE, STATUS_LABEL)
         setContent {
             MaterialTheme {
                 MobileScreen(root, failed) { action, value ->
-                    if (value.isEmpty()) {
-                        when {
-                            !statusOnly && action == RUN -> startFixture()
-                            statusOnly && action == "sync-status" && root?.key == "bridge-sync" -> showStatus()
-                            statusOnly && action == "back" && root?.key == "sync-status" ->
-                                dispatch("back", OFFLINE, STATUS_LABEL)
-                            else -> Unit
-                        }
-                    }
+                    if (value.isEmpty()) navigate(action)
                 }
             }
         }
@@ -103,13 +102,18 @@ class BridgeActivity : ComponentActivity() {
         check(dispatch("", "ready", "Ready to run the private emulator fixture."))
     }
 
-    internal fun openStatusOnly() {
-        check(state.isEmpty() && worker == null && !statusOnly)
-        statusOnly = true
-        check(dispatch("status-only", OFFLINE, STATUS_LABEL))
+    private fun navigate(action: String) {
+        val route = state.decodeToString()
+        when {
+            !statusOnly && action == RUN && route == "ready" -> startFixture()
+            action == "sync-status" && route == OFFLINE -> showStatus(OFFLINE_STATUS)
+            action == "sync-status" && route == PUBLISHED_READY -> showStatus(PUBLISHED_STATUS)
+            action == "back" && route == OFFLINE_STATUS -> dispatch("back", OFFLINE, STATUS_LABEL)
+            action == "back" && route == PUBLISHED_STATUS -> dispatch("back", PUBLISHED_READY, FixtureResult.PUBLISHED.label)
+        }
     }
 
-    private fun showStatus() {
+    private fun showStatus(destination: String) {
         if (statusJob?.isActive == true) return
         statusJob = lifecycleScope.launch {
             val local = withContext(Dispatchers.IO) {
@@ -120,7 +124,7 @@ class BridgeActivity : ComponentActivity() {
                     null
                 }
             }
-            dispatch("status:result", OFFLINE_STATUS, "", local)
+            dispatch("status:result", destination, "", local)
         }
     }
 
@@ -172,7 +176,11 @@ class BridgeActivity : ComponentActivity() {
         }
 
     private fun complete(result: FixtureResult) {
-        dispatch("fixture:${result.snapshot}", result.snapshot, result.label)
+        if (result == FixtureResult.PUBLISHED) {
+            dispatch("fixture:published-status", PUBLISHED_READY, result.label)
+        } else {
+            dispatch("fixture:${result.snapshot}", result.snapshot, result.label)
+        }
     }
 
     private fun dispatch(action: String, expected: String, label: String, local: LocalStatus? = null): Boolean = try {
@@ -208,7 +216,7 @@ class BridgeActivity : ComponentActivity() {
     }
 
     private fun validateRoot(node: Node, route: String, label: String) {
-        val inStatus = route == OFFLINE_STATUS
+        val inStatus = route == OFFLINE_STATUS || route == PUBLISHED_STATUS
         require(node.kind == "column" && node.key == (if (inStatus) "sync-status" else "bridge-sync") &&
             node.label.isEmpty())
         require((node.children + node).all {
@@ -228,7 +236,7 @@ class BridgeActivity : ComponentActivity() {
             add(Triple("text", "title", TITLE))
             add(Triple("text", "status", label))
             if (route == "ready") add(Triple("button", RUN, BUTTON))
-            if (route == OFFLINE) add(Triple("button", "sync-status", "Sync status"))
+            if (route == OFFLINE || route == PUBLISHED_READY) add(Triple("button", "sync-status", "Sync status"))
         }
         require(node.children.map { Triple(it.kind, it.key, it.label) } == views)
     }
