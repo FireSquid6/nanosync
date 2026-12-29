@@ -23,6 +23,10 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .env.production.local
 .env.local
 
+# Pi local goal state
+/.pi/goals/
+/.pi/.goals-pool-snapshot.json
+
 # caches
 .eslintcache
 .cache
