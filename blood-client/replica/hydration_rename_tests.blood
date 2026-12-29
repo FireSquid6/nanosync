@@ -1,0 +1,86 @@
+namespace nanosync_replica
+
+test "rename hydration reopens both sides of the rename without accepting occupied or replaced same bytes" {
+    provide { nanosync_sqlite.Native, NativeInstall, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-hydrate-rename")?
+        defer scratch.close_quiet()
+        let state = scratch.join("journal")?
+        let target = scratch.join("target")?
+        std.sys.Fs.create_dir_mode(target, 0o700)?
+        let anchor = std.os.DirFd.open_dir_nofollow(scratch.path())?
+        defer anchor.close() ?? ()
+        let parent = std.os.DirFd.open_dir_nofollow(target)?
+        defer parent.close() ?? ()
+        let root = anchor.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        let intent = HydrationIntent { id: SECOND, entry_id: FIRST, revision: DEVICE, sequence: 1,
+            direction: "download", root_device: "${std.sys.stat_dev(root)}", root_inode: "${std.sys.stat_ino(root)}",
+            rename_download: true }
+        let stage = ".nanosync-hydrate-${intent.id}"
+        let data = nanosync_sync.EntryData.File { size: 3, executable: false, chunks: [],
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+        let original = write_hydration_test_file(anchor, stage)?
+        {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            record_head(db, .Accepted, head(DEVICE, 1))?
+            record_head(db, .Applied, head(DEVICE, 1))?
+            record_scan(db, [InventoryEntry { id: FIRST, path: "target/file", kind: .File,
+                fingerprint: .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+                executable: .Some(false), revision: .Some(DEVICE), evicted: true }], [])?
+            begin_hydration(db, intent)?
+            db.exec("CREATE TRIGGER reject_identity BEFORE UPDATE OF detail ON operations BEGIN SELECT raise(ABORT,'injected'); END")?
+            let refused: Option<()> = try journal_hydration_rename_stage(db, intent, anchor, stage, original, data)
+            assert(refused.is_none() && (read_hydration_stage(db, intent)?).is_none())
+            assert(same_stamp(original, anchor.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?))
+            db.exec("DROP TRIGGER reject_identity")?
+            journal_hydration_rename_stage(db, intent, anchor, stage, original, data)?
+        }
+        {
+            let db = open_replica(state, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            assert(pending_hydration(db)? == .Some(intent.clone()))
+            let .Some(identity) = read_hydration_stage(db, intent)? else { assert(false); return }
+            let occupant = write_hydration_test_file(parent, "file")?
+            let occupied = { let _ = install_hydration_rename(anchor, stage, parent, "file", identity, data)?; false } catch {
+                InstallError.Occupied => true,
+                _ => ?,
+            }
+            assert(occupied && same_stamp(occupant, parent.fstatat("file", std.os.AT_SYMLINK_NOFOLLOW)?))
+            assert(same_stamp(original, anchor.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?))
+            assert(read_inventory(db)?.entries[0].evicted && pending_hydration(db)? == .Some(intent.clone()))
+            parent.unlink_at("file", 0)?
+            let installed = install_hydration_rename(anchor, stage, parent, "file", identity, data)?
+            assert(same_rename_stamp(original, installed) && (stat_directory_at(anchor, stage)?).is_none())
+        }
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        assert(pending_hydration(db)? == .Some(intent.clone()))
+        let .Some(identity) = read_hydration_stage(db, intent)? else { assert(false); return }
+        // Keep the original inode allocated while installing the identical replacement.
+        let installed = parent.fstatat("file", std.os.AT_SYMLINK_NOFOLLOW)?
+        install_new_file(parent, "file", installed, anchor, "original")?
+        let replacement = write_hydration_test_file(parent, "file")?
+        let changed = { let _ = install_hydration_rename(anchor, stage, parent, "file", identity, data)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(changed && same_stamp(replacement, parent.fstatat("file", std.os.AT_SYMLINK_NOFOLLOW)?))
+        assert(read_inventory(db)?.entries[0].evicted && pending_hydration(db)? == .Some(intent.clone()))
+        parent.unlink_at("file", 0)?
+        let saved = anchor.fstatat("original", std.os.AT_SYMLINK_NOFOLLOW)?
+        install_new_file(anchor, "original", saved, parent, "file")?
+        let resumed = install_hydration_rename(anchor, stage, parent, "file", identity, data)?
+        finish_hydration(db, intent, .Some(FileIdentity { entry_id: FIRST,
+            device: "${std.sys.stat_dev(resumed)}", inode: "${std.sys.stat_ino(resumed)}" }))?
+        assert((pending_hydration(db)?).is_none() && !read_inventory(db)?.entries[0].evicted)
+    }
+}
+
+priv fn write_hydration_test_file(directory: std.os.DirFd, leaf: str) -> std.sys.CStat
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let output = directory.open_at_bytes(leaf, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.sys.Fs.close(move output) ?? ()
+    std.sys.Fs.write_all(output, "abc")?
+    output.fstat()?
+}

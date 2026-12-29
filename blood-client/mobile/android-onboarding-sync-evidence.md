@@ -7,11 +7,11 @@ change, SDK download, or signing configuration change. It reuses the
 [recovery](android-live-vault-evidence.md), and
 [live-sync](android-live-sync-evidence.md) providers. The build substitutes
 Android layers and ABI names in a scratch copy of the
-[iOS hydration oracle](ios/onboarding-sync/hydrate.blood.in); no shared engine
-files were changed. The opt-in build excludes the two-replica driver and
-scenario/checkpoint ABI. The default acceptance is **enroll → recover → publish
-→ fresh unchanged reopen**, with no eviction. Cold hydration is blocked on the
-pinned AVD and is exercised only by the separate disposable `--hydrate` diagnostic.
+[iOS hydration oracle](ios/onboarding-sync/hydrate.blood.in). The opt-in build
+excludes the two-replica driver and scenario/checkpoint ABI. The default
+acceptance is **enroll → recover → publish → fresh unchanged reopen**, with no
+eviction. The separate disposable `--hydrate` mode verifies Android's
+no-replace rename install; the original hard-link failure is retained below.
 
 ## Scope and checks
 
@@ -145,12 +145,75 @@ released its lease, and Linux port `37027` was closed; the runner removed
 for parent verification by request; the parent owns its removal. Sanitized logs:
 `.cache/mobile-platform/android-onboarding-{build,sync-run}.log`.
 
-## Cold hydration blocker (separate `--hydrate` diagnostic)
+## Android cold hydration via no-replace rename
 
-This opt-in mode inserts shared eviction and shared cold download before
-reopen. It is for disposable fixtures only: it is **not** a passing workflow
-on this SDK. To reproduce with the current build, add `--hydrate` to the
-Python invocation above. No fallback install or policy adjustment was made.
+Add `--hydrate` to the reproduction command. Eviction first proves the same
+native rename on disposable names in the actual owned source and destination
+directories, checks birth time and identity, and rechecks the original before
+unlinking it. A probe failure leaves the real file untouched. An interrupted
+probe may leave either `*-probe-source` or `*-probe-target`; replay refuses to
+remove those names or complete eviction until the artifacts are inspected.
+
+Android selects the existing descriptor-relative `RENAME_NOREPLACE` primitive
+at build target selection, never in response to a hard-link or permission
+error. The stage and destination are anchored in the private same-device
+worktree. The verified stage is synced before SQLite records its device, inode
+and birth time in the existing download operation `detail` (WAL, synchronous
+FULL). Recovery with a staged name requires an absent destination and the
+journaled stage identity; recovery without the stage requires the journaled
+identity at the destination. Both require authenticated length and SHA-256,
+exact mode, ownership and one link, followed by directory syncs. A separate
+file with identical bytes is not a successful installation. The stage and
+intent are not discarded on uncertainty. A fully verified pre-journal stage
+can be adopted only under the same private, tagged intent and with the
+destination absent; an incomplete or mismatching stage is left in place.
+
+There is no schema migration. Downloads marked `rename-v1:` in the hydration
+root-device field cannot be replayed by older readers as a hard-link intent.
+Android refuses unmarked downloads left by older builds, rather than assigning
+identity to a legacy destination or changing the legacy stage protocol.
+Linux and iOS continue to use the unmarked hard-link path, including its
+two-link recovery window. Do not downgrade an Android replica with an in-flight
+rename download; recover it with the rename-aware build first.
+
+The installed API 37 `arm64-v8a` run on owned `NanosyncUnicode_zBvPdIQ7`
+(`emulator-5564`, adb `15068`) passed all seven phases against the authorized
+loopback fixture on `minibox-one`. PIDs 3844, 4073, 4133 and 4233 published,
+evicted, hydrated and reopened unchanged, respectively. The 4,206,649 bytes
+matched the fixture SHA-256 above; the cache went from zero to two verified
+chunks, the operation identity matched the finished inventory, and live HEAD,
+the journal and server SQLite agreed on `2/17ba30c9-a7e4-4788-96a6-52c57155a865`.
+No new work appeared on reopen. Both APKs, app state, AVD, private adb and
+reverse mapping were removed. Mac port `55714`, Linux port `34589` and the
+isolated fixture were cleaned up. Sanitized logs:
+`.cache/mobile-platform/android-hydration-{build,run}.log`.
+
+The independent rebuild and run passed the same seven phases on
+`NanosyncUnicode_YvmXDkj4` (`emulator-5558`, private ADB `15057`, SDK 37
+arm64-v8a). PIDs 3713, 4032, 4089 and 4181 published, evicted, hydrated from
+zero to two cached chunks, and reopened unchanged. The reverse mapping,
+packages, app state, AVD, server fixture and scratch were removed. Mac port
+`56083` and Linux port `38081` were verified closed. The independent Linux
+workspace check, replica lint, and 114 native protocol/HTTP/sync/replica tests
+passed, including the rename recovery regression. Logs:
+`.cache/mobile-platform/android-hydration-{independent,linux-review}.log`.
+The original hard-link path also passed a fresh iOS 27.2 simulator run
+(`880BB72B-B75B-4AA3-AED7-E91853F473DC`): all seven onboarding, publish,
+eviction, hydration and reopen phases passed, and the simulator, server and
+ports 56585/45993 were cleaned up. Log:
+`.cache/mobile-platform/ios-hardlink-hydration-review.log`.
+
+Native host regressions reopened the journal before and after the rename,
+refused occupied and replaced destinations with identical bytes, and retained
+state on an aborted identity transaction. These are deterministic boundary
+simulations, not guest kills or power-loss tests. The guest phases used fresh
+processes, but neither rename boundary was interrupted on the AVD.
+
+## Historical blocker using the original hard-link path (`cfbff9c`)
+
+The original `--hydrate` diagnostic inserted shared eviction and cold download
+before reopen. On that build the hard link was refused. No fallback install or
+policy adjustment was made in these diagnostic runs.
 
 Earlier iterations cleaned up after an unexplained exit before the first
 marker and after a reused two-replica phase guard rejected the single-replica

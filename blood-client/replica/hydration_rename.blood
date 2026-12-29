@@ -1,0 +1,114 @@
+namespace nanosync_replica
+
+priv fn install_birth(directory: std.os.DirFd, leaf: str, expected: std.sys.CStat) -> i64
+    needs { NativeInstall, std.os.Libc, std.sys.Fs }
+    fails { InstallError, std.os.Errno } {
+    let input = directory.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close(move input) ?? ()
+    if !same_stamp(expected, input.fstat()?) { fail InstallError.Changed }
+    let birth = NativeInstall.birth_ns(input.borrow().raw_fd())
+    if birth < 0 { fail std.os.Errno { code: (-birth).to_i32() } }
+    if birth == 0 || !same_stamp(expected, input.fstat()?) ||
+        !same_stamp(expected, directory.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+    birth
+}
+
+priv fn check_hydration_rename_dirs(anchor: std.os.DirFd, stage: str, parent: std.os.DirFd)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    check_install_staging(anchor, stage)?
+    let destination = parent.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !private_install_directory(destination) ||
+        std.sys.stat_dev(destination) != std.sys.stat_dev(anchor.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) {
+        fail InstallError.UnsafeDestination
+    }
+}
+
+priv fn require_no_hydration_probe(anchor: std.os.DirFd, parent: std.os.DirFd, stage: str)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    if (stat_directory_at(anchor, "$stage-probe-source")?).is_some() ||
+        (stat_directory_at(parent, "$stage-probe-target")?).is_some() { fail InstallError.UnsafeStage }
+}
+
+// Use only disposable names: neither an unsupported filesystem nor a crash may evict the real file.
+priv fn probe_hydration_rename(anchor: std.os.DirFd, parent: std.os.DirFd, stage: str)
+    needs { NativeInstall, std.os.Libc, std.sys.Fs }
+    fails { InstallError, std.os.Errno, std.Malformed } {
+    let source = "$stage-probe-source"
+    let target = "$stage-probe-target"
+    check_hydration_rename_dirs(anchor, source, parent)?
+    let output = anchor.open_at_bytes(source, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.sys.Fs.close(move output) ?? ()
+    let before = output.fstat()?
+    let birth = install_birth(anchor, source, before)?
+    install_new_file(anchor, source, before, parent, target)?
+    let after = parent.fstatat(target, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_rename_stamp(before, after) || install_birth(parent, target, after)? != birth { fail InstallError.Changed }
+    parent.unlink_at(target, 0)?
+    parent.sync()?
+}
+
+priv fn journal_hydration_rename_stage(database: nanosync_sqlite.Database, intent: HydrationIntent,
+    anchor: std.os.DirFd, stage: str, stamp: std.sys.CStat, data: nanosync_sync.EntryData)
+    needs { nanosync_sqlite.Native, NativeInstall, std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { ApplyError, JournalError, OpenError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let device = std.sys.stat_dev(stamp)
+    let inode = std.sys.stat_ino(stamp)
+    verify_installed_file(anchor, stage, InstallIdentity { device, inode }, data)?
+    let birth_ns = install_birth(anchor, stage, stamp)?
+    anchor.sync()?
+    record_hydration_stage(database, intent, HydrationStageIdentity { device, inode, birth_ns })?
+}
+
+priv fn install_hydration_rename(anchor: std.os.DirFd, stage: str, parent: std.os.DirFd, leaf: str,
+    identity: HydrationStageIdentity, data: nanosync_sync.EntryData) -> std.sys.CStat
+    needs { NativeInstall, std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.Malformed, std.sys.IoError, nanosync_sync.CryptoError } {
+    check_hydration_rename_dirs(anchor, stage, parent)?
+    let expected = InstallIdentity { device: identity.device, inode: identity.inode }
+    if (stat_directory_at(anchor, stage)?) is .Some(staged) {
+        if (stat_directory_at(parent, leaf)?).is_some() { fail InstallError.Occupied }
+        verify_installed_file(anchor, stage, expected, data)?
+        if install_birth(anchor, stage, staged)? != identity.birth_ns { fail InstallError.Changed }
+        install_new_file(anchor, stage, staged, parent, leaf)?
+    }
+    let installed = parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    confirm_installed_file(anchor, stage, parent, leaf, expected, data)?
+    if install_birth(parent, leaf, installed)? != identity.birth_ns { fail InstallError.Changed }
+    installed
+}
+
+priv fn resume_hydration_rename(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    master: [u8], verified: nanosync_sync.RemoteManifest, index: u64, root: str, path: str, stamp: std.sys.CStat,
+    anchor: std.os.DirFd, stage: str, intent: HydrationIntent)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, OpenError, InstallError, CacheError, nanosync_sqlite.SqlError, std.Malformed,
+        std.os.Errno, std.sys.IoError, nanosync_http.HttpError, nanosync_protocol.FrameError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    let data = verified.manifest.entries[index].data
+    let leaf = verified.manifest.entries[index].name
+    let result: Option<std.sys.CStat> = .None
+    with_worktree_parent(root, path, { parent =>
+        check_hydration_rename_dirs(anchor, stage, parent)?
+        if (read_hydration_stage(database, intent)?).is_none() {
+            if (stat_directory_at(parent, leaf)?).is_some() { fail InstallError.Occupied }
+            let staged = if (stat_directory_at(anchor, stage)?) is .Some(existing) { existing } else {
+                let output = anchor.open_at_bytes(stage, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+                defer std.sys.Fs.close(move output) ?? ()
+                write_stage(database, cache, remote, verified, index, master, output)?
+                output.fstat()?
+            }
+            journal_hydration_rename_stage(database, intent, anchor, stage, staged, data)?
+        }
+        let .Some(identity) = read_hydration_stage(database, intent)? else { fail ApplyError.Conflict }
+        result = .Some(install_hydration_rename(anchor, stage, parent, leaf, identity, data)?)
+    }, .Some(stamp))?
+    let .Some(installed) = result else { fail InstallError.Changed }
+    with_worktree_parent(root, path, { parent =>
+        if !same_stamp(installed, parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) ||
+            (stat_directory_at(anchor, stage)?).is_some() { fail InstallError.Changed }
+    }, .Some(stamp))?
+    finish_hydration(database, intent, .Some(FileIdentity { entry_id: intent.entry_id.clone(),
+        device: "${std.sys.stat_dev(installed)}", inode: "${std.sys.stat_ino(installed)}" }))?
+}

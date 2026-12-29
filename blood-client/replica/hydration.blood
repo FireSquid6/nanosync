@@ -20,8 +20,8 @@ pub fn hydrate_file(database: nanosync_sqlite.Database, cache: Cache, remote: na
 pub fn begin_file_hydration(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
     verified: nanosync_sync.RemoteManifest, root: str, ignore: nanosync_sync.IgnoreMatcher, path: str, direction: str, operation: str)
     -> HydrationIntent
-    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
-        std.os.Libc, std.sys.Fs }
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
     fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
         std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError, nanosync_protocol.RevisionError } {
     let head = read_head(database, .Applied)?
@@ -30,13 +30,23 @@ pub fn begin_file_hydration(database: nanosync_sqlite.Database, remote: nanosync
     let inventory = read_inventory(database)?
     let .Some(local) = inventory.entries.find { entry => entry.path == path } else { fail ApplyError.Invalid }
     let intent = HydrationIntent { id: operation.clone(), entry_id: local.id.clone(), revision: verified.manifest.revision_id.clone(),
-        sequence: head.sequence, direction: direction.clone(), root_device: "", root_inode: "" }
+        sequence: head.sequence, direction: direction.clone(), root_device: "", root_inode: "",
+        rename_download: direction == "download" && NativeInstall.hydration_uses_rename() != 0 }
     let index = hydration_file_index(verified, local, path, direction, ignore)?
     if direction == "evict" { verify_hydration_presence(remote, verified, index)? }
     let anchor = std.os.lstat(root)?
     if !safe_scan_directory(anchor) { fail InstallError.UnsafeDestination }
     intent.root_device = "${std.sys.stat_dev(anchor)}"
     intent.root_inode = "${std.sys.stat_ino(anchor)}"
+    if intent.rename_download {
+        validate_hydration(intent)?
+        let directory = std.os.DirFd.open_dir_nofollow(root)?
+        defer directory.close() ?? ()
+        if !same_install_directory(anchor, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+        let stage = ".nanosync-hydrate-${intent.id}"
+        check_install_staging(directory, stage)?
+        if (stat_directory_at(directory, stage)?).is_some() { fail InstallError.UnsafeStage }
+    }
     with_worktree_parent(root, path, { parent =>
         let leaf = verified.manifest.entries[index].name
         if direction == "evict" {
@@ -84,6 +94,8 @@ pub fn resume_file_hydration(database: nanosync_sqlite.Database, cache: Cache, r
     verify_replica_vault(database, remote.vault_id)?
     if pending_hydration(database)? != .Some(intent.clone()) || verified.sequence != .Some(intent.sequence) { fail ApplyError.Conflict }
     verify_hydration_state(database, intent)?
+    let use_rename = NativeInstall.hydration_uses_rename() != 0
+    if intent.direction == "download" && intent.rename_download != use_rename { fail ApplyError.Conflict }
     let inventory = read_inventory(database)?
     let .Some(local) = inventory.entries.find { entry => entry.id == intent.entry_id } else { fail ApplyError.Invalid }
     let index = hydration_file_index(verified, local, local.path, intent.direction, ignore)?
@@ -100,16 +112,25 @@ pub fn resume_file_hydration(database: nanosync_sqlite.Database, cache: Cache, r
     if intent.direction == "evict" {
         verify_hydration_presence(remote, verified, index)?
         with_worktree_parent(root, local.path, { parent =>
+            if use_rename { require_no_hydration_probe(anchor, parent, stage)? }
             if (stat_directory_at(parent, leaf)?).is_some() {
                 let current = verify_hydration_file(parent, leaf, data, 1)?
                 if intent.file_device != .Some("${std.sys.stat_dev(current)}") ||
                     intent.file_inode != .Some("${std.sys.stat_ino(current)}") { fail InstallError.Changed }
+                if use_rename {
+                    probe_hydration_rename(anchor, parent, stage)?
+                    if !same_stamp(current, parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+                }
                 parent.unlink_at(leaf, 0)?
             }
             parent.sync()?
         }, .Some(stamp))?
         if !same_install_directory(stamp, std.os.lstat(root)?) { fail InstallError.Changed }
         finish_hydration(database, intent)?
+        return
+    }
+    if use_rename {
+        resume_hydration_rename(database, cache, remote, master, verified, index, root, local.path, stamp, anchor, stage, intent)?
         return
     }
     with_worktree_parent(root, local.path, { parent =>

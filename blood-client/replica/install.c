@@ -3,11 +3,42 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__ANDROID__)
+#if defined(__linux__)
+#include <fcntl.h>
 #include <sys/syscall.h>
 #endif
+
+int32_t nanosync_hydration_uses_rename(void) {
+#if defined(__ANDROID__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int64_t nanosync_install_birth_ns(int32_t fd) {
+#if defined(__APPLE__)
+    struct stat info;
+    if (fstat(fd, &info) != 0) return -errno;
+    int64_t seconds = info.st_birthtimespec.tv_sec;
+    int64_t nanos = info.st_birthtimespec.tv_nsec;
+#elif defined(SYS_statx)
+    struct statx info;
+    if (syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BTIME, &info) != 0) return -errno;
+    if (!(info.stx_mask & STATX_BTIME)) return -ENOTSUP;
+    int64_t seconds = info.stx_btime.tv_sec;
+    int64_t nanos = info.stx_btime.tv_nsec;
+#else
+    return -ENOTSUP;
+#endif
+#if defined(__APPLE__) || defined(SYS_statx)
+    if (seconds <= 0 || seconds > (INT64_MAX - nanos) / 1000000000) return -EOVERFLOW;
+    return seconds * 1000000000 + nanos;
+#endif
+}
 
 int32_t nanosync_install_link(int32_t source_dir, const char *source,
                               int32_t destination_dir, const char *destination) {

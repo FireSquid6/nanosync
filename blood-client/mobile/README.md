@@ -78,9 +78,9 @@ journals. Both [iOS](ios-conflict-recovery-evidence.md) and
 and preserved both conflicting edits. The [iOS onboarding proof](ios-onboarding-sync-evidence.md)
 also enrolled natively and synced after relaunch using its Keychain session and
 vault key. [Android onboarding](android-onboarding-sync-evidence.md) likewise
-published and reopened using Keystore; same-head cold hydration was refused
-by Android `linkat` (`EACCES`). External folders and production app integration
-remain open.
+published and reopened using Keystore. Its same-head cold hydration now passes
+using a journaled atomic no-replace rename instead of the hard link refused
+by Android. External folders and production app integration remain open.
 
 ## Deterministic host checks
 

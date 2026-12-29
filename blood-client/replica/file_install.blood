@@ -2,6 +2,8 @@ namespace nanosync_replica
 
 // Stateless linkat/renameat2 wrappers; anchored directories remain caller-owned under the replica lease.
 pub shareable extern service NativeInstall {
+    fn hydration_uses_rename() -> i32 = "nanosync_hydration_uses_rename"
+    fn birth_ns(fd: i32) -> i64 = "nanosync_install_birth_ns"
     fn link(source_dir: i32, source: std.ffi.CStr, destination_dir: i32, destination: std.ffi.CStr) -> i32 = "nanosync_install_link"
     fn rename(source_dir: i32, source: std.ffi.CStr, destination_dir: i32, destination: std.ffi.CStr,
         exchange: i32) -> i32 = "nanosync_install_rename"

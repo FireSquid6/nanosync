@@ -111,6 +111,16 @@ def verify_snapshot(slot, phase, vault, device, expected, hydrate):
                                   "FROM chunks ORDER BY object_id").fetchall()
         work = [database.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
                 for table in ("operations", "transfers")]
+        if hydrate and phase >= 5:
+            sql = ("SELECT o.state,o.detail,i.device,i.inode FROM operations o "
+                   "JOIN file_identity i ON i.entry_id=o.entry_id WHERE o.kind='download'")
+            rows = database.execute(sql).fetchall()
+            require(len(rows) == 1, "expected one rename operation")
+            (state, detail, device_number, inode), = rows
+            require(state == "done", "rename operation did not finish")
+            stage = json.loads(detail)
+            require(str(stage["device"]) == device_number and str(stage["inode"]) == inode
+                    and stage["birth_ns"] > 0, "installed identity differs from the journaled rename stage")
     if phase == 4:
         require(not chunks, "eviction did not leave a cold chunk cache")
     if hydrate and phase >= 5:
@@ -221,7 +231,7 @@ def main():
     parser.add_argument("console")
     parser.add_argument("adb")
     parser.add_argument("--hydrate", action="store_true",
-                        help="disposable diagnostic only: API 37 rejects the required hard link")
+                        help="exercise cold hydration on the disposable AVD")
     args = parser.parse_args()
 
     tools_pattern = r"/tmp/nanosync-android-live-tools\.[A-Za-z0-9]{8}"
