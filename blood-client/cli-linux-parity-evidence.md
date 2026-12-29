@@ -889,7 +889,11 @@ not a full runner seam. No runtime helper was added merely to claim otherwise.
   coalescing/dropping these events needs an explicit policy and proof, not a casual
   worker queue. This slice proposes no such policy change.
 
-### Minimal staged runtime plan — not authorized or implemented
+### Minimal staged runtime plan — historical proposal
+
+At the sixth-slice boundary none of these stages was authorized or implemented.
+Only stage 1 is now authorized; see [the serial seam evidence below](#stage-1-serial-runner-test-seam-after-0b454cf).
+Stages 2–3 remain separate, unimplemented gates.
 
 1. **Test seam only, preserve serial execution.** Extract/inject the runner's
    begin/completion boundary for approval/binding, coordinator and snapshot reads,
@@ -958,3 +962,138 @@ global descriptors restored. No application state was created. Logs and the iner
 probe remain in OUT for parent collection; after review remove only that directory.
 `scope-cleanup.log` records no remaining node_modules, empty index, whitespace check,
 and unchanged runtime/packages/pins. Nothing staged/committed/pushed; no goals changed.
+
+## Stage 1: serial runner test seam after `0b454cf`
+
+### Scope and disposition for t41
+
+Started clean at `0b454cf0235d7b9390e5965ace20fc14f68ba492`, also the local
+`origin/blood-rewrite`, in isolated `parity-cli`. Implemented **stage 1 only** of the
+sixth-slice plan. Changes are limited to `cli/jobs_run.blood`, the new sibling
+`cli/jobs_run_tests.blood`, this evidence and the CLI checklist link. Parent t41 must
+independently review. **No parity checkbox is closed.**
+
+Read the CLI instructions, Blood/ponytail skills, relevant Blood effects/testing/FFI
+and standard-library documentation, existing service/layer tests and fake clocks,
+job configuration/admission/timing code, `docs/jobs.md`, and the sixth-slice plan.
+Codehygiene does not support `.blood`; Blood lint was used without suppressions.
+
+### Small synchronous seam, not overlap
+
+`run_jobs` keeps its signature and required services and unconditionally provides
+private `JobRunnerIo.Live`, then calls private `run_jobs_serial`. That is the **only
+production runner loop**, not a test copy. The seven-operation service delegates
+approval/binding validation, completed coordinator requests, snapshots, interruption,
+start, kill and reap to the exact existing functions. Clocks/waits use the existing
+`std.sys.Clock` seam. Blood does not permit a layer to override an extern service,
+so a small Blood service adapter is needed for the process sinks; no native code or
+native service declaration changed.
+
+All loop control flow, parsing/validation, startup snapshot/claim-before-arming,
+lease extraction and defer placement, double approval/interruption admission,
+C-string conversion and literal NUL-delimited argv assembly, child bookkeeping,
+reap/timeout diagnostics, serial poll/snapshot/file dispatch, one-second post-work
+poll scheduling and idle wait remain in their original bodies. The live adapter
+adds no policy, catches, retries, queues or parallelism. No CLI flag, config key,
+approval/lease/auth/default/security behavior or caller changed. A disposable
+source comparison against `0b454cf` confirmed that the complete loop and
+stop/reap/admission bodies are byte-identical after boundary-call-name
+normalization; snapshot/approval helpers are unchanged verbatim. This is a source
+preservation check plus golden trace tests, **not a separately executed old/new
+runner differential**.
+
+The injection points are synchronous call/return boundaries, not asynchronous
+begin/completion handles. There is no suspension, background worker or held actual
+I/O. A fake boundary can advance time before returning, but cannot service timers
+while that same serial call is pending. This deliberately preserves the remaining
+service-availability gap rather than claiming to fix it.
+
+### Deterministic production-loop proof
+
+Eight new tests exercise 20 scripted scenarios through `run_jobs_serial`, including
+its real `start_job`, `reap_jobs`, timer helpers, pattern matching and defers.
+`RunnerScript.Trace` is an ordered sink: every next boundary must match the expected
+label and the script must be fully consumed. Its per-test state follows the
+standard-library stateful layer pattern. Only test code owns that state.
+`std.sys.Clock.Test` advances explicitly; its sleep operation only advances the fake
+clock. There are no host sleeps or wall-clock performance assertions.
+
+- Startup: malformed YAML and unknown group cause no I/O; approval, startup snapshot
+  and claim failures stop at that boundary. Malformed claim lease data retains the
+  existing behavior: release is not registered before lease extraction succeeds.
+- Admission: assert exact approved YAML bytes (including comment/newline), all
+  supplied binding identity fields, selected group and claim name order, lease
+  fields, root, event/path, output mode and literal argv bytes including an empty
+  trailing argument. An `other`-group cron and manual trigger never start. Reads and
+  every start are fakes; the sentinel argv is never executed.
+- Serial scheduling: advancing a heartbeat by 2000 ms and snapshot by another
+  3500 ms gives manual admission, file admission, then reap and one late cron
+  admission on the next loop iteration—not cron service inside either read.
+  Cleanup kills all three accepted fake children, reaps all three, then releases.
+- Polling/no replay: heartbeat/poll work ends at 1250 ms. One late cron callback is
+  consumed there, a new callback at 2000 ms, and the next poll is exactly 2250 ms,
+  not a fixed-rate catch-up poll. Explicit observations check every 25 ms idle
+  wait; missed cron ticks do not replay. Failed native starts add no owned child.
+- Failures: each main approval/heartbeat/poll/snapshot boundary and each manual
+  pre-approval/heartbeat/post-approval boundary fails closed, with no later work,
+  retry or reclaim. Both interruption checks suppress start without skipping the
+  current iteration's subsequent snapshot. Reap failure stops/reaps accepted
+  children before release. Non-machine output failure after accepted start still
+  cleans that child. Release failure remains best effort and cannot replace the
+  original error.
+
+The fake adapter uses an inert non-endpoint and empty token/vault fields. Tests do
+not provide HTTP, filesystem or Libc services to the runner. The existing CLI
+Native provider is needed only for unchanged YAML/regex validation, not for process
+sinks; all start/kill/reap/interruption calls route to the script. No real auth
+input, HTTP request/listener, configured command, or newly built CLI was executed.
+
+### Exact checks and remaining gates
+
+Private OUT: `/tmp/ns-parity-cli-t41-serial.nILZMY`. Existing cached project Nix
+tools only, offline, no dependencies installed or pins/locks updated. From root:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+OUT=/tmp/ns-parity-cli-t41-serial.nILZMY
+nix develop --offline path:./blood-client --command python3 "$OUT/equivalence.py"
+cd blood-client
+BLOOD_NO_VERDICT_CACHE=1 nix develop --offline path:. --command blood --db "$OUT/store" test --engine native cli/jobs_tests.blood cli/jobs_pattern_tests.blood cli/jobs_cron_tests.blood cli/jobs_timing_tests.blood cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli/jobs_run.blood cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+cd ..
+git diff --check
+```
+
+| Check | Result / OUT log |
+| --- | --- |
+| Baseline and pinned compiler | `baseline-tools.log`; Blood 0.0.23 |
+| Body preservation comparison | Passed; `equivalence.py`, `equivalence.log` |
+| All five CLI job test files, native engine, verdict cache disabled | **45 executed, 45 passed**, zero cached/skipped/refused; `job-tests-final.log` (37 existing + 8 new) |
+| CLI check | Passed; `check-cli-final.log` |
+| Touched Blood lint | Passed, no diagnostics; `lint-runner-final.log` |
+| Real CLI entrypoint build, not execution | Passed; `build-cli-final.log` |
+| Whitespace/index/scope cleanup | Passed; `scope-cleanup.log` |
+
+Initial iterations are retained as `runner-tests-*.log`; final results above
+supersede them. An initial lint advice to mark the value-only script cursor Copy
+was fixed, not suppressed.
+
+Remaining: independent parent review; exhaustive failure/clock/timeout/exit-status
+permutations and actual live approval/network/filesystem boundary behavior; baseline
+full-runner differential; stages 2–3's explicit held-I/O barriers, ownership/drain,
+stale completions, cancellation/revocation and no-late-start proofs; native
+process-group/deadline/PID-reuse tests and supported-platform real-entry smoke.
+The existing timer tests were rerun, but the Bun/Croner interop matrices and native
+process fixtures were not. No supported-release, non-Linux, server, daemon or mobile
+runtime gate was exercised. This seam grants **no concurrency or latency guarantee**.
+
+### Cleanup
+
+The private Blood store and unexecuted CLI build were removed after verification;
+only logs and the source-comparison script remain in OUT for parent collection.
+No node_modules, checkout Blood store or application state was created. All test
+subprocesses completed; no worker, listener or configured job was launched. No
+other-agent contact, staging, commits, pushes or goal changes. After parent review:
+`rm -rf -- /tmp/ns-parity-cli-t41-serial.nILZMY`.

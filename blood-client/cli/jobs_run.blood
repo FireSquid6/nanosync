@@ -53,22 +53,49 @@ priv fn require_job_approval(directory: str, binding: nanosync_daemon.Binding, a
     if read_jobs(binding.root)? != approved { fail invalid_jobs("Job configuration changed; review it and run nanosync job approve again") }
 }
 
-priv fn stop_jobs(children: Vec<RunningJob>) needs { Native } {
-    for child in children { let _ = Native.job_kill(child.pid) }
-    for child in children { let _ = Native.job_reap(child.pid, 1) }
+// Synchronous I/O boundaries only; the owner loop and admission checks remain serial.
+priv service JobRunnerIo {
+    fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure }
+    fn snapshot(root: str) -> Map<str, str> fails { Failure }
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed }
+    fn interrupted() -> i32
+    fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32
+    fn kill(pid: i32) -> i32
+    fn reap(pid: i32, wait: i32) -> i32
+}
+
+priv layer JobRunnerIo.Live: JobRunnerIo needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs } {
+    fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure } {
+        require_job_approval(directory, binding, approved)?
+    }
+    fn snapshot(root: str) -> Map<str, str> fails { Failure } { file_snapshot(root)? }
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed } {
+        job_request(remote, group, action, fields)?
+    }
+    fn interrupted() -> i32 { Native.interrupted() }
+    fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 {
+        Native.job_start(root, name, event, path, arguments, machine, timeout_ms)
+    }
+    fn kill(pid: i32) -> i32 { Native.job_kill(pid) }
+    fn reap(pid: i32, wait: i32) -> i32 { Native.job_reap(pid, wait) }
+}
+
+priv fn stop_jobs(children: Vec<RunningJob>) needs { JobRunnerIo } {
+    for child in children { let _ = JobRunnerIo.kill(child.pid) }
+    for child in children { let _ = JobRunnerIo.reap(child.pid, 1) }
 }
 
 priv fn reap_jobs(mut children: Vec<RunningJob>, now_ms: u64, machine: bool)
-    needs { Native, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    needs { JobRunnerIo, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let index: u64 = 0
     while index < children.len() {
         let child = children[index].clone()
         if !child.timed_out && job_expired(now_ms, child.started_ms, child.timeout_ms) {
-            if Native.job_kill(child.pid) != 0 { fail invalid_jobs("Could not kill timed-out job process group") }
+            if JobRunnerIo.kill(child.pid) != 0 { fail invalid_jobs("Could not kill timed-out job process group") }
             diagnostic("Job ${child.name} timed out after ${child.timeout_ms ?? 0}ms", machine)?
             children[index].timed_out = true
         }
-        let status = Native.job_reap(child.pid, 0)
+        let status = JobRunnerIo.reap(child.pid, 0)
         if status < 0 { fail invalid_jobs("Could not reap local job process") }
         if status > 0 {
             let expired = status >= 512
@@ -84,13 +111,13 @@ priv fn reap_jobs(mut children: Vec<RunningJob>, now_ms: u64, machine: bool)
 
 priv fn start_job(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, lease: str,
     approved: str, job: Job, event: str, path: str, mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool)
-    needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    needs { JobRunnerIo, std.sys.Stdio, std.sys.Clock }
     fails { Failure, std.sys.IoError, std.Malformed } {
-    require_job_approval(directory, binding, approved)?
-    if Native.interrupted() != 0 { return }
-    let _ = job_request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
-    require_job_approval(directory, binding, approved)?
-    if Native.interrupted() != 0 { return }
+    JobRunnerIo.approval(directory, binding, approved)?
+    if JobRunnerIo.interrupted() != 0 { return }
+    let _ = JobRunnerIo.request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
+    JobRunnerIo.approval(directory, binding, approved)?
+    if JobRunnerIo.interrupted() != 0 { return }
     let argv = std.bytes.Bytes.new()
     for arg in job.argv { argv.push_str(arg); argv.push_byte(0) }
     let pid = provide { std.mem.Arena } {
@@ -98,7 +125,7 @@ priv fn start_job(directory: str, binding: nanosync_daemon.Binding, remote: nano
         let name = std.ffi.CStr.from_str(job.name)?
         let event_name = std.ffi.CStr.from_str(event)?
         let file_path = std.ffi.CStr.from_str(path)?
-        Native.job_start(root, name, event_name, file_path, argv, if machine { 1 } else { 0 }, job.timeout_ms ?? 0)
+        JobRunnerIo.start(root, name, event_name, file_path, argv, if machine { 1 } else { 0 }, job.timeout_ms ?? 0)
     }
     if pid < 0 { diagnostic("Job ${job.name} failed to start (errno ${-pid})", machine)?; return }
     children.push(RunningJob { pid, name: job.name.clone(), started_ms: timer.elapsed_ms(), timeout_ms: job.timeout_ms })
@@ -108,16 +135,22 @@ priv fn start_job(directory: str, binding: nanosync_daemon.Binding, remote: nano
 pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
     needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { JobRunnerIo.Live } { run_jobs_serial(directory, binding, remote, group, approved, machine)? }
+}
+
+priv fn run_jobs_serial(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
+    needs { Native, JobRunnerIo, std.sys.Stdio, std.sys.Clock }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let groups = parse_jobs(approved)?
     let .Some(jobs) = groups.lookup(group) else { fail invalid_jobs("Unknown job group: $group") }
-    require_job_approval(directory, binding, approved)?
-    let snapshot = file_snapshot(binding.root)?
+    JobRunnerIo.approval(directory, binding, approved)?
+    let snapshot = JobRunnerIo.snapshot(binding.root)?
     let names: Vec<str> = []
     for job in jobs { names.push(job.name.clone()) }
-    let claim = job_request(remote, group, "claim", ",\"jobs\":${std.json.encode(names)}")?
+    let claim = JobRunnerIo.request(remote, group, "claim", ",\"jobs\":${std.json.encode(names)}")?
     let lease = std.json.Cursor.new(claim).field("lease")?.as_str()?
     defer {
-        let _ = job_request(remote, group, "release", ",\"lease\":${std.json.encode(lease)}") catch {
+        let _ = JobRunnerIo.request(remote, group, "release", ",\"lease\":${std.json.encode(lease)}") catch {
             Failure { .. } | std.Malformed { .. } => {
                 diagnostic("Runner release failed (lease will expire)", machine) ?? ()
                 "{}"
@@ -132,7 +165,7 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
     for index in 0..jobs.len() {
         if jobs[index].cron is .Some(cron) { schedules.push(job_cron_timer(index, cron, std.time.wall_ns(), timer.elapsed_ns())?) }
     }
-    while Native.interrupted() == 0 {
+    while JobRunnerIo.interrupted() == 0 {
         reap_jobs(mut children, timer.elapsed_ms(), machine)?
         for pending in mut schedules {
             if take_job_cron(mut pending, std.time.wall_ns(), timer.elapsed_ns())? {
@@ -144,9 +177,9 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
             std.time.sleep(job_wait(schedules, std.time.wall_ns(), timer.elapsed_ns(), next_poll)?)
             continue
         }
-        require_job_approval(directory, binding, approved)?
-        let _ = job_request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
-        let poll = job_request(remote, group, "poll", ",\"lease\":${std.json.encode(lease)}")?
+        JobRunnerIo.approval(directory, binding, approved)?
+        let _ = JobRunnerIo.request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
+        let poll = JobRunnerIo.request(remote, group, "poll", ",\"lease\":${std.json.encode(lease)}")?
         let triggers = std.json.Cursor.new(poll).field("triggers")?
         while (triggers.next_elem()?) is .Some(trigger) {
             let name = trigger.field("name")?.as_str()?
@@ -154,7 +187,7 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
                 if job.name == name { start_job(directory, binding, remote, group, lease, approved, job, "manual", "", mut children, timer, machine)? }
             }
         }
-        let next = file_snapshot(binding.root)?
+        let next = JobRunnerIo.snapshot(binding.root)?
         for change in file_changes(snapshot, next) {
             for job in jobs {
                 if !job.events.contains(change.event) { continue }

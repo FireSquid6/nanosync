@@ -1,0 +1,255 @@
+namespace nanosync_cli
+
+priv const RUNNER_YAML: str = "# exact approved bytes\njobs:\n  dev:\n    - name: tick\n      command: [never-execute, 'literal; not a shell', '']\n      cron: '* * * * * *'\n    - name: file\n      command: [never-execute, 'literal; not a shell', '']\n      file: {pattern: '\\.ts$', events: [create]}\n  other:\n    - name: alien\n      command: [never-execute]\n      cron: '* * * * * *'\n"
+
+priv struct RunnerStep {
+    priv label: str
+    priv text: str = "{}"
+    priv status: i32 = 0
+    priv advance_ns: i64 = 0
+    priv failed: bool = false
+    priv at_ns: Option<u64> = .None
+    priv machine: i32 = 1
+}
+
+@derive(Copy)
+priv struct RunnerScriptState { priv index: u64 = 0 }
+priv service RunnerScript {
+    fn take(label: str) -> RunnerStep
+    fn done()
+}
+
+priv layer RunnerScript.Trace(steps: Vec<RunnerStep>): RunnerScript needs { std.sys.Clock.TestControl } {
+    let state: Shared<std.sync.Mutex<RunnerScriptState>> = Shared.new_mutex(RunnerScriptState {})
+    fn take(label: str) -> RunnerStep {
+        let step = Shared.with_mutex(state) { mut cursor =>
+            assert(cursor.index < steps.len())
+            let step = steps[cursor.index].clone()
+            assert(step.label == label)
+            cursor.index += 1
+            step
+        }
+        if step.at_ns is .Some(at) { assert(std.sys.Clock.Test.reading() == at) }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step.advance_ns })
+        step
+    }
+    fn done() {
+        Shared.with_mutex(state) { mut cursor => assert(cursor.index == steps.len()) }
+    }
+}
+
+priv fn runner_binding() -> nanosync_daemon.Binding {
+    nanosync_daemon.Binding { connection_id: "connection", root: "/fake-root", server_id: "server", vault_id: "vault", device_id: "device" }
+}
+priv fn runner_remote() -> nanosync_http.Remote {
+    nanosync_http.Remote { base_url: "not-a-network-endpoint", token: "", vault_id: "" }
+}
+
+priv fn runner_read(label: str) -> RunnerStep needs { RunnerScript } fails { Failure } {
+    let step = RunnerScript.take(label)
+    if step.failed { fail invalid_jobs("scripted $label") }
+    step
+}
+
+priv layer JobRunnerIo.Scripted: JobRunnerIo needs { RunnerScript } {
+    fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure } {
+        assert(directory == "/fake-client" && binding.root == "/fake-root" && binding.connection_id == "connection")
+        assert(binding.server_id == "server" && binding.vault_id == "vault" && binding.device_id == "device")
+        assert(approved == RUNNER_YAML)
+        let _ = runner_read("approval")?
+    }
+    fn snapshot(root: str) -> Map<str, str> fails { Failure } {
+        assert(root == "/fake-root")
+        let step = runner_read("snapshot")?
+        let files: Map<str, str> = Map.new()
+        if step.text == "changed" { files.insert("source.ts", "stamp") }
+        files
+    }
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure } {
+        assert(remote.base_url == "not-a-network-endpoint" && remote.token.is_empty() && remote.vault_id.is_empty())
+        assert(group == "dev")
+        if action == "claim" { assert(fields == ",\"jobs\":[\"tick\",\"file\"]") }
+        else { assert(fields == ",\"lease\":\"lease\"") }
+        runner_read(action)?.text
+    }
+    fn interrupted() -> i32 { RunnerScript.take("interrupted").status }
+    fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 {
+        assert((try root.to_str()) == .Ok("/fake-root"))
+        assert(arguments == std.bytes.of_str("never-execute\0literal; not a shell\0\0"))
+        assert(timeout_ms == 0)
+        let label = "start:${name.to_str() ?? "invalid"}:${event.to_str() ?? "invalid"}:${path.to_str() ?? "invalid"}"
+        let step = RunnerScript.take(label)
+        assert(machine == step.machine)
+        step.status
+    }
+    fn kill(pid: i32) -> i32 { RunnerScript.take("kill:$pid").status }
+    fn reap(pid: i32, wait: i32) -> i32 { RunnerScript.take("reap:$pid:$wait").status }
+}
+
+priv fn runner_script(steps: Vec<RunnerStep>, failure: str = "", group: str = "dev", source: str = RUNNER_YAML, machine: bool = true)
+    needs { Native, std.sys.Clock.TestControl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts } {
+    provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+        let result = try {
+            run_jobs_serial("/fake-client", runner_binding(), runner_remote(), group, source, machine)?
+            ""
+        } catch {
+            Failure { message, .. } => message.clone(),
+            std.json.Bad { .. } => "json",
+            std.sys.IoError { .. } => "io",
+            std.Malformed { .. } => "malformed",
+        }
+        std.r#test.assert_eq("runner failure", result, failure)
+        RunnerScript.done()
+    }
+}
+
+priv fn runner_start(event: str, pid: i32) -> Vec<RunnerStep> {
+    [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" },
+     RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "start:tick:$event:", status: pid }]
+}
+
+priv fn runner_startup() -> Vec<RunnerStep> {
+    [RunnerStep { label: "approval" }, RunnerStep { label: "snapshot" }, RunnerStep { label: "claim", text: "{\"lease\":\"lease\"}" }]
+}
+
+priv fn runner_append(mut steps: Vec<RunnerStep>, tail: Vec<RunnerStep>) {
+    for step in tail { steps.push(step.clone()) }
+}
+
+test "serial runner services cron after synchronous poll and snapshot then kills reaps releases" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat", advance_ns: 2_000_000_000 },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"alien\"},{\"name\":\"tick\"}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot", text: "changed", advance_ns: 3_500_000_000 },
+            RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "start:file:create:source.ts", status: 12 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }])
+        runner_append(mut steps, runner_start("cron", 13))
+        // Stop only at the next loop head: the current iteration still takes its capped idle wait.
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "kill:12" }, RunnerStep { label: "kill:13" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "reap:12:1" }, RunnerStep { label: "reap:13:1" },
+            RunnerStep { label: "release" }])
+        runner_script(steps)
+        assert(std.sys.Clock.Test.reading() == 5_525_000_000)
+    }
+}
+
+test "serial runner polling waits one second after work and consumes no missed cron replay" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat", advance_ns: 500_000_000 },
+            RunnerStep { label: "poll", text: "{\"triggers\":[]}", advance_ns: 750_000_000 },
+            RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", at_ns: .Some(1_250_000_000) }])
+        runner_append(mut steps, runner_start("cron", -1))
+        // Fixed observations, not a second scheduler: 39 capped waits, one new tick at 2000ms.
+        for index in 0..39 {
+            steps.push(RunnerStep { label: "interrupted", at_ns: .Some(1_275_000_000 + index * 25_000_000) })
+            if index == 29 { runner_append(mut steps, runner_start("cron", -1)) }
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(2_250_000_000) },
+            RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[]}" }, RunnerStep { label: "snapshot" },
+            RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        runner_script(steps)
+        assert(std.sys.Clock.Test.reading() == 2_250_000_000)
+    }
+}
+
+test "serial runner startup failures preserve claim and lease parse cleanup boundaries" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        runner_script([], "Unknown job group: absent", "absent")
+        runner_script([], "Missing job field: jobs", "dev", "{}")
+        for boundary in 0..3 {
+            let steps = runner_startup().slice(0, boundary + 1)
+            steps[boundary].failed = true
+            runner_script(steps, "scripted ${steps[boundary].label}")
+        }
+        runner_script([RunnerStep { label: "approval" }, RunnerStep { label: "snapshot" },
+            RunnerStep { label: "claim", text: "{}" }], "json")
+    }
+}
+
+test "serial runner fails closed at each manual admission boundary and releases once" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [0, 2, 3]
+        for boundary in boundaries {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11).slice(0, boundary + 1)
+            admission[boundary].failed = true
+            let failure = "scripted ${admission[boundary].label}"
+            runner_append(mut steps, admission)
+            steps.push(RunnerStep { label: "release" })
+            runner_script(steps, failure)
+        }
+    }
+}
+
+test "serial runner main read failures stop without retry and release failure stays best effort" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 1..5 {
+            let steps = runner_startup()
+            let boundaries: Vec<RunnerStep> = [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[]}" },
+                RunnerStep { label: "snapshot" }]
+            let work = boundaries.slice(0, boundary + 1)
+            work[boundary].failed = true
+            let failure = "scripted ${work[boundary].label}"
+            runner_append(mut steps, work)
+            steps.push(RunnerStep { label: "release", failed: true })
+            runner_script(steps, failure)
+        }
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release", failed: true }])
+        runner_script(steps)
+    }
+}
+
+test "serial runner reap failure cleans accepted children before release" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "reap:11:0", status: -1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "Could not reap local job process")
+    }
+}
+
+test "serial runner output failure after accepted start still owns and stops the child" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+        let admission = runner_start("manual", 11)
+        admission[5].machine = 0
+        runner_append(mut steps, admission)
+        runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "io", "dev", RUNNER_YAML, false)
+    }
+}
+
+test "serial runner interruption at either admission check suppresses start without skipping snapshot" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [1, 4]
+        for boundary in boundaries {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11).slice(0, boundary + 1)
+            admission[boundary].status = 1
+            runner_append(mut steps, admission)
+            runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+            runner_script(steps)
+        }
+    }
+}
