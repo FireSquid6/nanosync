@@ -58,6 +58,35 @@ the shell copies the pinned SDK into its compiler tree. Its wrapper permits GNU
 assembly only for the UI's allowlisted native translation units. Do not reuse it
 as an untrusted-package compiler. No upstream/compiler sources are modified.
 
+## Opt-in installed Linux preview
+
+Build both native binaries above, then, **inside this desktop Nix shell**:
+
+```sh
+bash package-test.sh .blood/nanosync .blood/nanosync-desktop
+bash package.sh .blood/nanosync .blood/nanosync-desktop /absolute/new-preview.tar.gz
+```
+
+Extract the archive into a private installation prefix (spaces are supported),
+put its `bin` directory on PATH, and launch
+`share/applications/nanosync-blood.desktop` using the desktop's launcher or
+`gio launch`. The entry runs `nanosync desktop`; the installed CLI resolves
+`../lib/nanosync-desktop/nanosync-desktop`, sets its own absolute CLI path and
+explicit resolved client directory, and never falls back to the legacy runtime.
+For another client directory, run `PREFIX/bin/nanosync desktop --client-dir DIRECTORY`.
+A CLI-only prefix reports `DESKTOP_NOT_INSTALLED` (JSON stderr, exit 2).
+
+The companion wrapper supplies the shell's Nix library/font/helper paths at
+runtime; opening the installed app does not require keeping the shell active.
+**This archive is Nix-backed, not portable or release-certified**: its referenced
+Nix store paths must remain present (the tarball itself is not a GC root). It does
+not bundle a file manager, install a service, register a global desktop entry, or
+change default builds/installers. Open Folder requires an `inode/directory` handler
+in the user's session. Existing-window activation remains blocked by the approved
+upstream pin, including through this desktop entry. See the
+[installed workflow evidence](../desktop-installed-evidence.md) for exact runtime
+checks and remaining limits; earlier evidence below remains valid for its scope.
+
 ## Setup workflows
 
 - **Quick Setup:** explicit install/enable/start consent; Cancel issues nothing.

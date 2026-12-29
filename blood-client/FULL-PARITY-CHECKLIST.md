@@ -23,7 +23,7 @@ Sources: [legacy inventory](mobile/inventory.md), [current native evidence](mobi
 - [ ] Re-run the installed-app workflow against the real Blood daemon: Quick Setup, enrollment, vault link/unlock, dashboard status, conflicts, Sync Now/Queue, pause/resume, Open Folder, disconnect, and close/reopen/Quit. Verify that closing the window leaves the daemon running. Preserve existing real-daemon evidence instead of treating these features as unimplemented.
 - [ ] Verify the normal desktop companion package and launcher from outside the checkout, including paths with spaces, missing-companion errors, and no legacy runtime fallback.
 
-Sources: [desktop preview](desktop/README.md), [queue evidence](desktop-queue-evidence.md), [lifecycle and activation](desktop-lifecycle-evidence.md).
+Sources: [desktop preview](desktop/README.md), [installed native preview](desktop-installed-evidence.md), [queue evidence](desktop-queue-evidence.md), [lifecycle and activation](desktop-lifecycle-evidence.md).
 
 ## CLI
 
