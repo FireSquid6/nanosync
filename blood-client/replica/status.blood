@@ -1,5 +1,34 @@
 namespace nanosync_replica
 
+@derive(Copy, Eq)
+pub struct StatusSummary {
+    pub applied_sequence: u64
+    pub accepted_sequence: u64
+    pub open_conflict_count: u64
+}
+
+@derive(Copy)
+pub enum StatusSummaryError { Unavailable }
+
+// The caller owns and has validated the journal. None means all three values are zero.
+pub fn read_status_summary(database: nanosync_sqlite.Database) -> Option<StatusSummary>
+    needs { nanosync_sqlite.Native } fails { StatusSummaryError } {
+    {
+        // Nest safely if the caller already owns a transaction; all three reads share its snapshot.
+        database.exec("SAVEPOINT nanosync_status_summary")?
+        errdefer database.exec("RELEASE nanosync_status_summary") ?? ()
+        let applied = read_head(database, .Applied)?
+        let accepted = read_head(database, .Accepted)?
+        if precedes(accepted, applied) { fail JournalError.HeadOrder }
+        let conflicts = open_conflict_count(database)?
+        database.exec("RELEASE nanosync_status_summary")?
+        if accepted.sequence == 0 && conflicts == 0 { .None } else {
+            .Some(StatusSummary { applied_sequence: applied.sequence,
+                accepted_sequence: accepted.sequence, open_conflict_count: conflicts })
+        }
+    } catch { _ => fail .Unavailable }
+}
+
 // Read-only dirty check under the replica lock; never publish or recover pending work here.
 pub fn has_unsynced_work(database: nanosync_sqlite.Database, root: str, ignore: nanosync_sync.IgnoreMatcher) -> bool
     needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
