@@ -141,6 +141,13 @@ payloads, sleeps or runtime-speed assertions are used.
 | RegExp certification scope | All 98 in-budget regexp syntax/semantics cases agree with Bun; no known accepted semantic difference remains in this matrix. This is not exhaustive ECMAScript/Test262 certification, nor a promise that every baseline-valid pattern fits the budgets. Blood strings are valid Unicode scalar UTF-8; literal unpaired-surrogate configuration values/paths and ill-formed filesystem bytes are not certified. ASCII regexp source escapes such as `\uD800` are supported; no flags option was added. |
 | YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Tagged group key `!!str 1` is also explicitly refused. Tags/merge/complex keys, unpaired surrogates and general YAML value coercion remain uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
 
+The [blocked-I/O slice after b0e9276](cli-linux-parity-evidence.md#sixth-slice-blocked-io-characterization-after-b0e9276)
+adds six deterministic actual-scheduler service traces: available service during an
+unresolved promise versus service withheld until completion. It does not inject the
+full runner, execute argv or prove concurrent admission/cancellation. The missing
+runner seam, overlap boundaries and staged runtime proof requirements are recorded
+there; no concurrency fix or gate closure is claimed.
+
 These are blockers to claiming complete `cli-server` job-language parity. No default
 runner or service should be switched on this evidence alone.
 

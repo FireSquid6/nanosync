@@ -775,3 +775,186 @@ changes. Parent must independently verify; inert logs and binaries remain in OUT
 After collection: `rm -rf -- /tmp/ns-parity-cli-t41-timers.7VHN0T`.
 Full workspace, native process fixtures, live configured-job/server fixtures, baseline
 job tests that execute argv and non-Linux testing were deliberately not run.
+
+## Sixth slice: blocked-I/O characterization after `b0e9276`
+
+### Scope and result
+
+Started clean at `b0e92769884198939874e4cee1ae014a2421dcad` in `parity-cli`.
+Only a standalone interop fixture and CLI/job/checklist evidence changed. No runtime,
+native process/network/auth, dependency/pin, default, server/daemon/mobile, goal,
+staging, commit, push or other-agent changes. No socket/listener or configured argv
+was used; only the existing non-dispatched Blood probe was executed. Parent t41 must
+independently review. **No parity checkbox is closed.**
+
+Read `docs/jobs.md`, the CLI checklist/client/server/Linux evidence, job configuration
+report, baseline `packages/cli/src/jobs.ts` and tests, Blood `jobs_run`, `jobs_timing`,
+probe and timing tests, native process/deadline/signal code, and pinned Croner 11.0.1
+scheduler implementation. Relevant skills: Blood, ponytail, codehygiene and Herdr
+(for the requested parent report only; no delegation).
+
+`interop/job-blocked-io.ts` exercises **real Croner** and **real Blood
+`job_cron_timer` / `take_job_cron` / `job_wait` through the unchanged probe**.
+Date and timeout registration use injected wall/monotonic milliseconds only. An
+explicit promise barrier remains unresolved until observation 5500. In the available
+service trace, registered timers are serviced while that promise is unresolved; in
+the withheld trace, neither scheduler is serviced before completion. At most one
+old timeout is serviced per observation. Duplicate observation 5500 checks no replay.
+There are no sleeps, host-clock changes or elapsed-time success assertions. The probe
+subprocess's 60-second timeout is a hang guard, not evidence of scheduling speed.
+
+| Expression | Service available during pending I/O | Service withheld until 5500 |
+| --- | --- | --- |
+| Every second | callbacks at 1000, 2000, 3000, 4000, 5000, 6000 | callbacks at 5500, 6000 |
+| One-shot at 2000 | callback at 2000 | one late callback at 5500 |
+| One-shot at 6000 | callback at 6000 | callback at 6000 |
+
+Both actual schedulers agree **under the same service observations**, six traces
+across three cases. Giving Blood the available-service observations also agrees;
+there is no residual timer-predicate counterexample here. Withholding service from
+Croner reproduces Blood's documented delayed-service behavior. This isolates the
+availability gap, not the duration of a real HTTP request or snapshot. A timer
+callback is **not a process start**: these traces do not execute or simulate the
+full admission checks. The fixture's I/O promise is synthetic, not `runJobs` I/O.
+
+### Why full-runner injection is not faithful yet
+
+Baseline `runJobs` only accepts injected **child deadline** setTimeout/clearTimeout;
+it does not pass those to Croner. It closes over imported filesystem functions,
+`jobRequest`/`api`, spawn, and polling delay; private `execute` is not exported.
+Approval reads, startup snapshot and claim must succeed before schedules exist.
+Replacing `globalThis` timers alone cannot safely isolate those operations.
+An exploratory standalone Bun module-mock attempt for `node:fs/promises` (also tried
+its unprefixed spelling) did **not** intercept the imported `lstat` with pinned Bun
+1.4.2. It failed on `/absent/mock-only/nanosync-jobs.yaml` before claim or dispatch.
+The initial attempt then waited on its unreached barrier until the shell tool's
+120-second safety cap ended it; no child remains. Diagnostic: `heartbeat.log`.
+The attempted fixture was replaced, not retained as a false full-runner test. This
+is evidence that this attempted shim failed, not proof that every possible Bun
+mocking approach is impossible. No copied/recompiled scheduler was substituted.
+
+Blood `run_jobs` is a single stack with private `require_job_approval`, `start_job`,
+`reap_jobs`, local children/snapshot/schedules/lease, and synchronous `job_request`
+returning a completed response string. `file_snapshot` recursively uses real DirFd
+operations; there is no begin/poll/completion handle for HTTP or snapshots and no
+runner-level injected operation queue. Effects expose Native/Clock/Fs/Libc but do
+not make this synchronous stack resumable. A blocking fake Native call still holds
+the only service stack; returning fabricated bytes immediately removes the very
+gap under study. A native signal/worker/network test would violate this slice's
+scope. The timer-only probe is therefore the faithful reusable seam available here,
+not a full runner seam. No runtime helper was added merely to claim otherwise.
+
+### Source characterization and overlap boundary
+
+- Baseline arms Croner after approval, startup snapshot and lease claim. The main
+  loop awaits approval, heartbeat, poll, snapshot and a one-second delay. Croner can
+  invoke its separate callback while those promises are pending. Each callback
+  starts `void execute(...).catch(...stop...)`; its approval and heartbeat may also
+  be pending independently. The callback does not return that admission promise to
+  Croner. `protect` is not enabled. Multiple callbacks can enter admission while
+  earlier admission is pending; this is source analysis, **not tested here**.
+- Blood arms timers after the same startup phases, then services reap and cron at
+  the top of its loop. `start_job`, loop heartbeat/poll and snapshot/search/file
+  dispatch complete synchronously before control returns there. Even a later timer
+  in the same schedule vector waits behind an earlier `start_job`. The 25 ms idle
+  signal/reap cap does not bound these calls. Poll is rescheduled one second after
+  its work completes; it must not become a one-second fixed-rate catch-up task.
+- HTTP wait and filesystem wait can potentially overlap timer **service and
+  unrelated computation**, without granting permission to start. Candidate results
+  must be immutable and returned to one owner. Keep a single poll in flight and
+  ordered snapshot publication; do not retry a lost poll (destructive dequeue,
+  at-most-once manual delivery) or diff/publish partial snapshots. Startup snapshot
+  and claim must still finish before arming schedules.
+- Parsing/cron search/regexp work is synchronous on both implementations. Moving
+  bounded pure calculations off-stack can overlap independent work, but is not a
+  demonstrated async-baseline requirement. Results need their captured clock/config
+  generation and deterministic owner commit; errors/budgets cannot become empty
+  matches or relaxed retries. Do not re-arm from a stale completion timestamp.
+- Admission remains an owner action: binding identity + exact approved YAML bytes,
+  interruption, successful heartbeat for the current lease/group, binding/bytes
+  again, interruption, then exact argv. Blood's second approval check is stronger
+  than baseline's single pre-heartbeat read and must not be removed. A prefetched
+  approval/heartbeat is not an admission permit. Failed lease/auth/approval or stop
+  must invalidate pending completions; no automatic reclaim or post-stop spawn.
+- Existing child processes and native deadline watchers already run independently
+  of coordinator I/O. Do not confuse delayed Blood reap/logging with a failed native
+  deadline: `jobs.c` uses monotonic watchers and joins before reaping/PID reuse.
+  Leave process-group kill/reap/deadline ownership and signal handlers unchanged.
+  Single-owner child mutation, stop/kill/reap, then release must remain ordered;
+  do not release while a worker can still admit/start a child.
+- Timer service must consume at most one already-pending callback and re-arm against
+  the observed current clocks; never replay missed ticks on resumption. If actual
+  callbacks are serviced during a wait, they are new observed callbacks, not a
+  license to manufacture catch-up events later. Bounding pending admissions without
+  coalescing/dropping these events needs an explicit policy and proof, not a casual
+  worker queue. This slice proposes no such policy change.
+
+### Minimal staged runtime plan — not authorized or implemented
+
+1. **Test seam only, preserve serial execution.** Extract/inject the runner's
+   begin/completion boundary for approval/binding, coordinator and snapshot reads,
+   explicit clocks/waits, interruption and start/reap sinks. Keep the same normal
+   entrypoint adapter and all checks. Prove serial old/new trace equality for
+   startup, each failure boundary, group isolation and exact approval/argv bytes.
+   No sockets or real processes are needed for this first proof. A test-only copied
+   loop is not adequate: tests must call the actual runtime state transition.
+2. **One bounded overlap slice, separately authorized.** Start with one in-flight
+   main-loop I/O operation, keeping a single owner for timers/admission/children.
+   First prove service stays available during a held heartbeat, held destructive
+   poll and held snapshot independently. Merely moving work to another thread is
+   insufficient: synchronous admission heartbeat can block that owner too. Define
+   admission completion ownership/drain before permitting callbacks to progress
+   through admission; do not enable multiple polls or fresh lease claims.
+3. **Required explicit-barrier proof before closure.** At each held boundary,
+   advance fake wall and monotonic clocks independently; service multiple timers,
+   one-shots and manual/file work. Verify the exact callback/admission/start trace,
+   no replay, no duplicate dequeue/diff, unchanged one-second post-work polling and
+   25 ms idle cap. Change YAML/binding or revoke/take over the lease before completion;
+   abort before/after every check and after accepted native start. Deliver successes,
+   failures and out-of-order stale completions after stop: zero late starts, no
+   reclaim/retry, all owned work drained/discarded and children stopped/reaped before
+   release. Verify queued callbacks do not escape failed admission/cleanup. Retain
+   native injected deadline/group/PID-reuse tests and supported-platform real-entry
+   smoke in a later authorized scope; timer traces alone cannot close those gates.
+
+### Exact commands, logs and cleanup
+
+Existing project-local pinned tools only; frozen offline dependencies, no install
+scripts or lock updates. Private OUT: `/tmp/ns-parity-cli-blocked.KA31vG`.
+From checkout root:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-blocked.KA31vG
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+(cd blood-client && nix develop --offline path:. --command blood test cli/jobs_timing_tests.blood)
+TZ=UTC "$BUN" blood-client/interop/job-blocked-io.ts "$OUT/job-probe"
+TZ=UTC "$BUN" blood-client/interop/job-clock.ts "$OUT/job-probe"
+"$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/job-blocked-io.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/job-blocked-io.ts --json
+```
+
+| Check | Result / OUT log |
+| --- | --- |
+| Frozen offline deps / unchanged probe build | Passed; `install.log`, `build-probe.log` |
+| New scheduler service characterization | Three cases / six traces passed; `blocked-io.log` |
+| Existing Blood timer test command | 11 passed, all 11 cached (zero newly executed); `timing-tests.log` |
+| Existing independent two-clock differential | 32 cases passed; `clock.log` |
+| New fixture strict/noUncheckedIndexedAccess check | Passed; `tscheck.log` (empty) |
+| Codehygiene | Ran twice; `codehygiene.json`, `codehygiene.stderr`. Long final summary split. Remaining warnings flag explicit boundary-value trace arrays and the separate release/await barrier operations; no abstraction added to hide them. Preview 0.5.0 advertises 0.8.0; no update. |
+
+No Blood runtime edits, so full Blood check/lint/CLI build and the 394-case config
+matrix were not rerun; the unchanged probe was built and exercised by the new
+fixture and 32-case differential. The timing-test command returned 11 cached passes,
+not newly executed Blood test bodies. No live baseline job tests, native process fixture, actual configured
+argv, server, daemon, supported-release or non-Linux tests. No new concurrency,
+latency, cancellation, ownership or admission guarantee is certified.
+
+Only the generated node_modules directories (absent initially) were removed using
+the fifth-slice cleanup list. Probe child exited/reaped; all fake timers stopped and
+global descriptors restored. No application state was created. Logs and the inert
+probe remain in OUT for parent collection; after review remove only that directory.
+`scope-cleanup.log` records no remaining node_modules, empty index, whitespace check,
+and unchanged runtime/packages/pins. Nothing staged/committed/pushed; no goals changed.
