@@ -33,9 +33,9 @@ boot, installs and launches the app, runs the simulator C ABI probe, captures
 logs and a screenshot, and deletes only that simulator UUID on exit. It does
 not open Simulator.app or select an existing device. Inspect `overview.png`
 under the printed evidence path: it should show “Nanosync mobile platform
-preview”, the read-only warning, and the two platform-gap buttons. The bridge log
+preview”, the read-only warning, the two platform-gap buttons, and **Sync status preview**. The bridge log
 must show an accepted frame and no rejected transitions. The probe checks the
-iOS and Back routes at the ABI, not by tapping SwiftUI buttons. If the script is
+the iOS, fixture-only sync status, and Back routes at the ABI, not by tapping SwiftUI buttons. If the script is
 forcibly killed before cleanup, recover its owned UUID from the evidence path's
 `udid` file and delete it with `xcrun simctl --set "$run/device-set" delete "$udid"`,
 where `run` is that exact evidence path.

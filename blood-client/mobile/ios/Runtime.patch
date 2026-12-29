@@ -20,7 +20,7 @@
 +        switch kind {
 +        case "column": return children.allSatisfy(\.isReadOnly)
 +        case "text": return children.isEmpty
-+        case "button": return children.isEmpty && ["ios", "android", "back"].contains(key)
++        case "button": return children.isEmpty && ["ios", "android", "sync-status", "back"].contains(key)
 +        default: return false
 +        }
      }
@@ -152,7 +152,7 @@
          let frame = try JSONDecoder().decode(Frame.self, from: Data(output[offset..<Int(size)]))
 -        state = Array(output[4..<offset])
 +        let route = output[4..<offset]
-+        guard ["", "ios", "android"].contains(where: { route.elementsEqual($0.utf8) }),
++        guard ["", "ios", "android", "sync-status"].contains(where: { route.elementsEqual($0.utf8) }),
 +              frame.state.isEmpty, !frame.persist, frame.effects.isEmpty,
 +              frame.root.isReadOnly else { throw HostError() }
 +        state = Array(route)

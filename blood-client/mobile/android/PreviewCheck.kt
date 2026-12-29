@@ -33,6 +33,10 @@ class PreviewCheck : Instrumentation() {
         check(preview.frame == android)
         check(preview.dispatch("back").route.isEmpty())
         check(preview.dispatch("ios").root.children.first().label == "iOS adapter not connected")
+        val status = preview.dispatch("sync-status")
+        check(status.route == "sync-status" && status.root.children.first().label == "Sync status")
+        check(status.root.children.any { it.label.contains("Needs attention") })
+        check(preview.dispatch("back").route.isEmpty())
         check(PreviewSession().dispatch("").route.isEmpty())
 
         val input = """{"app":"nanosync","action":"android","value":""}""".encodeToByteArray()

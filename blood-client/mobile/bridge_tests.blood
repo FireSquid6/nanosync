@@ -1,7 +1,7 @@
 namespace nanosync_mobile
 
 test "preview navigation contains only allowlisted routes and never persists or starts work" {
-    for route in ["", "android", "ios"] {
+    for route in ["", "android", "ios", "sync-status"] {
         let input = std.bytes.of_str(std.json.encode(mobile.Event { app: "nanosync", action: route.clone() }))
         let output: Vec<u8> = Vec.filled(4096, 0)
         let size = step(input.view_of(), mut output.items.slice_mut(0, output.len()))
@@ -16,8 +16,18 @@ test "preview navigation contains only allowlisted routes and never persists or 
     }
 }
 
+test "sync status shows distinct sample outcomes with no effects" {
+    let .Some(frame) = preview(mobile.Event { app: "nanosync", action: "sync-status" }) else { assert false; return }
+    assert frame.root.key == "sync-status"
+    let json = std.json.encode(frame.root)
+    assert json.contains("Sample data only")
+    assert json.contains("Up to date") && json.contains("Syncing: 2 of 5 files") && json.contains("Needs attention")
+    assert json.contains("Last synced")
+    assert !frame.persist && frame.effects.is_empty()
+}
+
 test "event values never enter frames including lifecycle and unknown credential callbacks" {
-    for action in ["", "android", "ios", "back", "lifecycle"] {
+    for action in ["", "android", "ios", "sync-status", "back", "lifecycle"] {
         let input = std.bytes.of_str(std.json.encode(mobile.Event {
             app: "nanosync", action: action.clone(), value: "synthetic-password-token-recovery"
         }))

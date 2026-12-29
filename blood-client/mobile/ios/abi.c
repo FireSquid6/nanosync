@@ -5,6 +5,7 @@
 #include <string.h>
 
 static const char ios_event[] = "{\"app\":\"nanosync\",\"action\":\"ios\",\"value\":\"synthetic-value\"}";
+static const char status_event[] = "{\"app\":\"nanosync\",\"action\":\"sync-status\"}";
 static const char back_event[] = "{\"app\":\"nanosync\",\"action\":\"back\"}";
 static const char demo_event[] = "{\"app\":\"sync\"}";
 
@@ -40,9 +41,17 @@ int main(void) {
     assert(short_buffer[0] == '*');
 
     memset(out, 0, sizeof out);
+    const char status_prefix[] = "\x0b\0\0\0sync-status";
+    size = dispatch(status_event, "", out, sizeof out - 1);
+    assert(size >= sizeof status_prefix && memcmp(out, status_prefix, sizeof status_prefix - 1) == 0);
+    const char *status = (const char *)out + sizeof status_prefix - 1;
+    assert(strstr(status, "Sample data only") && strstr(status, "Needs attention"));
+    assert(strstr(status, "\"effects\":[]") && strstr(status, "\"persist\":false"));
+
+    memset(out, 0, sizeof out);
     size = mobile_step((const uint8_t *)ios_event, strlen(ios_event), out, sizeof out - 1);
     assert(blood_last_trap_code() == 0 && size > 0 && size < sizeof out);
     assert(strstr((const char *)out, title) && strstr((const char *)out, "\"state\":\"ios\""));
     blood_thread_leave();
-    puts("PASS: Nanosync C ABI retry, iOS route, Back, demo rejection and mobile_step");
+    puts("PASS: Nanosync C ABI retry, iOS and sync status routes, Back, demo rejection and mobile_step");
 }

@@ -2,8 +2,8 @@
 
 This debug APK hosts the **Nanosync** `nanosync_mobile` Blood reducer in
 Jetpack Compose. It does not run the upstream `sync` demo or the legacy app.
-The only UI actions are the two informational routes and Back; the session
-is held only in memory. The preview has no services, effect executor, app
+The only UI actions are the two platform notes, a fixture-only sync status
+screen, and Back; the session is held only in memory. The preview has no services, effect executor, app
 permissions or persistence. It cannot enroll, migrate or sync. Keep using the
 existing Android app. See [verification evidence](../android-evidence.md).
 
@@ -48,12 +48,13 @@ private adb server port (`10000`–`65535`) as the second and third arguments.
 No existing AVD or physical device is a valid target. This is headless; do not
 open the emulator GUI.
 
-The instrumentation test uses real JNI calls to check both routes, Back,
+The instrumentation test uses real JNI calls to check the platform and sync status routes, Back,
 lifecycle, fresh-session reset, rejection without state changes, short-buffer
 retry, demo rejection and fail-closed handling of persistence/effects or an
 invalid packet length. It uses no clocks or sleeps. The acceptance script
 waits for emulator readiness separately, launches the actual Activity, checks
-its accessibility hierarchy, records `overview.png`, and captures the JNI and
-Activity logs without event or frame payloads. `cleanup.log` records uninstall,
+its accessibility hierarchy, records `overview.png`, taps **Sync status preview**,
+and checks the sample states before recording `status.png`. It captures JNI
+and Activity logs without event or frame payloads. `cleanup.log` records uninstall,
 process shutdown and deletion of the isolated AVD/adb home. The build and
 acceptance outputs remain under ignored `.cache/mobile-android/`.

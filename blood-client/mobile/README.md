@@ -32,8 +32,11 @@ pairs and disjoint caller-owned output. Zero is rejection; a short output remain
 untouched and returns the required size for a pure retry. Check the Blood trap
 record after foreign calls. Do not log incoming events or packets.
 
-Only app `nanosync`, routes `""`/`android`/`ios`, and actions
-`""`/`android`/`ios`/`back`/`lifecycle` are supported. Event values are discarded.
+Only app `nanosync` is supported, with routes `""`, `android`, `ios`, and
+`sync-status`. Actions select one of those routes or send `back`/`lifecycle`.
+Event values are discarded. The Sync status preview uses sample data for
+progress, last successful sync, and a folder that needs attention; it does
+not inspect local files or start sync.
 The snapshot contains only an allowlisted route; `persist=false`, `effects=[]`.
 Unknown apps/actions/states, malformed input, input over 16 KiB and separate state
 over 32 bytes fail closed. There are no secret-entry fields or credential-bearing
@@ -44,6 +47,13 @@ The unmodified upstream example hosts only load `demo`, not this bridge.
 Use the [iOS preview](ios/README.md) or [Android preview](android/README.md)
 to launch the actual bridge from an Apple Silicon Mac; see
 [iOS simulator evidence](ios-evidence.md) and [Android emulator evidence](android-evidence.md).
+For Sync status preview, both build/accept scripts passed. The overview showed
+the new entry point on iOS 27.2 and Android API 37 arm64. The status frame was
+checked through the iOS C ABI and Android JNI. A separate Android run tapped
+**Sync status preview**, checked all three states in the accessibility tree,
+and captured `.cache/mobile-android/accept.SEdrKfub/status.png`. No iOS tap
+was tested. Both guests were deleted. Ignored logs are in `.cache/mobile-platform/`
+with the `ios-status-preview-` and `android-status-preview-` prefixes.
 Running upstream `scripts/android run sync` or `scripts/ios run sync` is not a
 Nanosync preview check. Mobile sync and physical-device verification remain open.
 Separate [iOS simulator](ios-discovery-evidence.md) and

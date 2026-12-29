@@ -73,6 +73,7 @@ if [[ $discovery == yes ]]; then
         need /usr/bin/sandbox-exec
     fi
 else
+    need "$(command -v python3)"
     app_id=org.nanosync.blood.preview.android
     test_apk="$(dirname -- "$apk")/../androidTest/debug/BloodMobile-debug-androidTest.apk"
 fi
@@ -486,11 +487,33 @@ on_avd shell am start -W -n "$app_id/dev.blood.mobile.PreviewActivity" | tee "$r
 grep -Fx 'Status: ok' "$run/launch.log"
 on_avd shell uiautomator dump /data/local/tmp/nanosync-preview.xml > "$run/ui-dump.log"
 on_avd exec-out cat /data/local/tmp/nanosync-preview.xml > "$run/overview.xml"
-for label in 'Nanosync mobile platform preview' 'Android platform gaps' 'iOS platform gaps'; do
+for label in 'Nanosync mobile platform preview' 'Android platform gaps' 'iOS platform gaps' 'Sync status preview'; do
     grep -qF "text=\"$label\"" "$run/overview.xml"
 done
 on_avd exec-out screencap -p > "$run/overview.png"
 [[ $(file -b "$run/overview.png") == 'PNG image data,'* ]]
+read -r status_x status_y < <(python3 - "$run/overview.xml" "$app_id" <<'PY'
+import re
+import sys
+from xml.etree import ElementTree
+
+path, package = sys.argv[1:]
+button, = (node for node in ElementTree.parse(path).iter("node")
+           if node.get("package") == package and node.get("text") == "Sync status preview")
+match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", button.attrib["bounds"])
+left, top, right, bottom = map(int, match.groups())
+assert left < right and top < bottom
+print((left + right) // 2, (top + bottom) // 2)
+PY
+)
+on_avd shell input tap "$status_x" "$status_y"
+on_avd shell uiautomator dump /data/local/tmp/nanosync-preview.xml >> "$run/ui-dump.log"
+on_avd exec-out cat /data/local/tmp/nanosync-preview.xml > "$run/status.xml"
+for label in 'Sample data only' 'Up to date' 'Syncing: 2 of 5 files' 'Needs attention'; do
+    grep -qF "$label" "$run/status.xml"
+done
+on_avd exec-out screencap -p > "$run/status.png"
+[[ $(file -b "$run/status.png") == 'PNG image data,'* ]]
 on_avd logcat -d -s NanosyncPreviewJNI NanosyncPreview AndroidRuntime > "$run/native.log"
 grep -F 'Blood dispatch returned a packet' "$run/native.log"
 grep -F 'Nanosync read-only frame accepted' "$run/native.log"

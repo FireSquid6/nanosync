@@ -19,8 +19,8 @@ import java.nio.ByteOrder
 
 private const val TAG = "NanosyncPreview"
 private const val MAX_PACKET = 8 * 1024 * 1024
-private val routes = setOf("", "android", "ios")
-private val buttons = setOf("android", "ios", "back")
+private val routes = setOf("", "android", "ios", "sync-status")
+private val buttons = setOf("android", "ios", "sync-status", "back")
 
 internal data class PreviewFrame(val route: String, val root: Node)
 
