@@ -17,7 +17,7 @@
 +                return
 +            }
 -            check(args.keySet() == setOf("phase", "port", "vault"))
--            val phase = Phase.values()[number(args, "phase", 0..6)]
+-            val phase = Phase.values()[number(args, "phase", Phase.values().indices)]
 +            val mode = args.getString("input")
 +            val baseArgs = setOf("phase", "port", "vault")
 +            check(args.keySet() == if (mode == null) baseArgs else baseArgs + "input")

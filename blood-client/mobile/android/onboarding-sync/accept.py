@@ -27,6 +27,9 @@ UUID4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 PHASES = ("persisted-before-post/pending/401/no-key", "passwordless-approved/wrong-key/no-key",
           "live-wrap/recovered", "stored-session-and-master/published", "evicted",
           "cold-download/cache-0-to-2", "unchanged/live-head/journal-guards")
+RENAME_PHASES = {7: "before-rename", 8: "after-rename", 9: "resumed-durable-download"}
+DOWNLOAD = "b79273ca-9ae9-4b6d-9efc-1366d1d31274"
+STAGE = f".nanosync-hydrate-{DOWNLOAD}"
 SIZE = 4_206_649
 MAX_SNAPSHOT = 16 * 1024**2
 SERVER_QUERY = """import json, pathlib, sqlite3, sys
@@ -78,7 +81,7 @@ def read_binding(tar):
     return handle[:-1].decode()
 
 
-def read_snapshot(work, phase, previous):
+def read_snapshot(work, phase, previous, *, stage=False, cache=False):
     archive = work / f"{phase}.tar"
     require(archive.stat().st_size <= MAX_SNAPSHOT, "snapshot size limit")
     with tarfile.open(archive, "r:") as tar:
@@ -88,6 +91,10 @@ def read_snapshot(work, phase, previous):
         for directory in ("files", "journal"):
             (slot / directory).mkdir(parents=True)
         targets = {"journal/local.sqlite", "journal/local.sqlite-wal", f"files/{FILENAME}"}
+        if stage:
+            targets.add(f"files/{STAGE}")
+        if cache:
+            (slot / "journal/chunks").mkdir()
         seen = set()
         for entry in tar:
             require(entry.name not in seen, "duplicate snapshot entry")
@@ -95,10 +102,16 @@ def read_snapshot(work, phase, previous):
             if entry.name == "onboarding" or (entry.name == f"{handle}/files" and entry.isdir()):
                 continue
             relative = entry.name.removeprefix(handle + "/")
-            require(entry.name.startswith(handle + "/") and relative in targets and entry.isfile()
+            require(relative != entry.name, "foreign snapshot entry")
+            if cache and relative == "journal/chunks" and entry.isdir():
+                continue
+            chunk = cache and re.fullmatch(r"journal/chunks/[0-9a-f]{64}", relative)
+            require((relative in targets or chunk) and entry.isfile()
                     and not entry.mode & 0o111 and 0 < entry.size <= MAX_SNAPSHOT, "invalid snapshot entry")
             with tar.extractfile(entry) as source, (slot / relative).open("xb") as destination:
                 shutil.copyfileobj(source, destination)
+    if cache:
+        require(f"{handle}/journal/chunks" in seen, "cache directory missing from snapshot")
     archive.unlink()
     return handle, slot
 
@@ -136,6 +149,97 @@ def verify_snapshot(slot, phase, vault, device, expected, hydrate):
     return work, [item[:-1] for item in chunks]
 
 
+def rename_stat(work, name):
+    raw = (work / f"{name}.stat").read_text()
+    match = re.fullmatch(r"(\d+)\n(\d+) (\d+)\n(\d+) (\d+) (\d+) 1 600 4206649\n", raw)
+    require(match is not None, "not a private, single-link fixture stat")
+    uid, root_dev, root_ino, dev, ino, owner = map(int, match.groups())
+    require(uid == owner and uid > 0 and root_dev == dev and root_ino != ino,
+            "fixture owner or device differs from anchored worktree")
+    return root_dev, root_ino, ino
+
+
+def verify_rename_boundary(slot, vault, device, payload, leaf, identity, birth, genesis):
+    require(files(slot) == {leaf: payload}, "unexpected names or bytes at rename boundary")
+    root_dev, root_ino, inode = identity
+    with journal(slot) as db:
+        require(db.execute("SELECT vault,device FROM identity").fetchall() == [(vault, device)],
+                "interrupted journal identity changed")
+        heads = db.execute("SELECT kind,revision,sequence FROM heads ORDER BY kind").fetchall()
+        require(heads == [("accepted", REVISION, 2), ("applied", REVISION, 2), ("observed", genesis, 1)],
+                "local heads changed before hydration completion")
+        entries = db.execute("SELECT id,path,revision,hydration,fingerprint,executable "
+                             "FROM entries WHERE kind='file'").fetchall()
+        require(len(entries) == 1, "expected one fixture inventory row")
+        entry, *fields = entries[0]
+        require(fields == [FILENAME, REVISION, "evicted", DIGEST, 0],
+                "inventory changed before completion")
+        intent = (DOWNLOAD, entry, REVISION, 2, "download", f"rename-v1:{root_dev}",
+                  str(root_ino), None, None)
+        require(db.execute("SELECT * FROM hydration").fetchall() == [intent],
+                "durable hydration intent mismatch")
+        operations, transfers = [db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                                 for table in ("operations", "transfers")]
+        download = [row for row in operations if row[1] == "download"]
+        require(len(download) == 1 and download[0][:4] == (DOWNLOAD, "download", entry, "running"),
+                "expected exact pending download operation")
+        require(json.loads(download[0][4]) == {"device": root_dev, "inode": inode, "birth_ns": birth},
+                "durable stage does not match the guest stat and native birth time")
+        for table in ("proposals", "restores", "conflicts", "file_identity"):
+            require(not db.execute(f"SELECT 1 FROM {table}").fetchone(), f"unexpected {table} at boundary")
+        chunks = db.execute("SELECT object_id,'chunk',checksum,ciphertext_length,plaintext_length "
+                            "FROM chunks ORDER BY object_id").fetchall()
+    require(sorted(row[-1] for row in chunks) == [12_345, 4_194_304], "interrupted cache chunk lengths")
+    return operations, transfers, chunks
+
+
+def verify_cache(slot, payload, published):
+    large, tail = published.split(",")
+    directory = slot / "journal/chunks"
+    require({item.name: item.read_bytes() for item in directory.iterdir()} ==
+            {large: payload[:4_194_304], tail: payload[4_194_304:]}, "cached chunk names or bytes differ")
+
+
+def interrupted_download(guest, work, phase, handle, vault, device, payload, published,
+                         forbidden, root, server):
+    held = guest_marker(guest, rf"HELD rename phase={phase} pid=([1-9][0-9]*) birth_ns=([1-9][0-9]*)",
+                        "native rename hold", forbidden)
+    pid, birth = held[1], int(held[2])
+    print(held[0], flush=True)
+    leaf = STAGE if phase == 7 else FILENAME
+
+    def snapshot(name):
+        _, slot = read_snapshot(work, name, handle, stage=True, cache=True)
+        verify_cache(slot, payload, published)
+        identity = rename_stat(work, name)
+        state = verify_rename_boundary(slot, vault, device, payload, leaf, identity,
+                                       birth, server["revisions"][0][0])
+        require(server_rows(root, vault) == server, "server changed at rename boundary")
+        return identity, state
+    held_identity, held_state = snapshot(f"{phase}-held")
+    dev, root_ino, inode = held_identity
+    print(f"PASS held {RENAME_PHASES[phase]}: only {leaf}; root={dev}/{root_ino} "
+          f"file={dev}/{inode}/{birth}; exact pending intent and heads", flush=True)
+    wire = f"KILL {pid}\n".encode()
+    require(guest.stdin.write(wire) == len(wire), "short stop release")
+    stopped = guest_marker(guest, rf"STOPPED rename phase={phase} pid={pid} Activity Manager code=0",
+                           "forced stop", forbidden)
+    print(stopped[0], flush=True)
+    require(snapshot(f"{phase}-stopped") == (held_identity, held_state),
+            "stopped snapshot differs from hold")
+    print("PASS stopped names/bytes, native identity, journal and server match held snapshot", flush=True)
+    return pid, held_identity, held_state
+
+
+def verify_resumed(work, phase, slot, expected, published, recorded, cached, boundary):
+    identity, (operations, transfers, chunks) = boundary
+    verify_cache(slot, expected[FILENAME], published)
+    require(rename_stat(work, phase) == identity, "stage inode not preserved on recovery")
+    finished = [row[:3] + ("done", row[4]) if row[0] == DOWNLOAD else row for row in operations]
+    require(recorded == [finished, transfers] and cached == [row[:-1] for row in chunks],
+            "recovery did not finish only the original download")
+
+
 def safe_line(raw, forbidden):
     require(all(secret not in raw and base64.b64encode(secret) not in raw for secret in forbidden),
             "private input in guest output")
@@ -147,7 +251,8 @@ def phase_result(guest, phase, forbidden):
     if phase in (3, 6):
         pattern += r" chunks=([0-9a-f]{64},[0-9a-f]{64})"
     match = guest_marker(guest, pattern, f"phase {phase}", forbidden)
-    print(f"{match[0]} {PHASES[phase]}", flush=True)
+    label = PHASES[phase] if phase < len(PHASES) else RENAME_PHASES[phase]
+    print(f"{match[0]} {label}", flush=True)
     return match[1], match[2], match[3] if phase in (3, 6) else None
 
 
@@ -171,6 +276,8 @@ def run_guest(args, port, vault, snapshots, forbidden):
     command = ["bash", LIVE / "accept.sh", args.apks, str(port), args.console, args.adb, snapshots, vault]
     if args.hydrate:
         command.append("--hydrate")
+    if args.rename_stop:
+        command.append(f"--{args.rename_stop}-rename")
     if args.bridge_sync:
         command.append("--bridge-status" if args.bridge_status else "--bridge-sync")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
@@ -227,6 +334,10 @@ def transfer(args, work, root, vault, password, port, control, fixture):
     phases = range(len(PHASES)) if args.hydrate else (0, 1, 2, 3, 6)
     if args.bridge_sync:
         phases = range(4)
+    if args.rename_stop:
+        phases = (0, 1, 2, 3, 4, 7 if args.rename_stop == "before" else 8, 9, 6)
+    baseline = boundary = None
+    finish_phase = 9 if args.rename_stop else (5 if args.hydrate else 3)
     with run_guest(args, port, vault, work, forbidden) as guest:
         if args.bridge_status:
             status_result(guest, "empty", forbidden, pids)
@@ -241,6 +352,14 @@ def transfer(args, work, root, vault, password, port, control, fixture):
                 wire += forbidden[1] + b"\n"
             require(guest.stdin.write(wire) == len(wire), "short phase input")
             del wire
+            if phase in (7, 8):
+                pid, identity, state = interrupted_download(
+                    guest, work, phase, handle, vault, device, expected[FILENAME], published,
+                    forbidden, root, baseline)
+                boundary = identity, state
+                require(pid not in pids, "interrupted PID was not fresh")
+                pids.add(pid)
+                continue
             pid, current, chunk_ids = phase_result(guest, phase, forbidden)
             require(pid not in pids and device in (None, current), "fresh PID or native identity mismatch")
             pids.add(pid)
@@ -248,7 +367,8 @@ def transfer(args, work, root, vault, password, port, control, fixture):
             if phase == 0:
                 approve_exact(root, device)
             if phase >= 3:
-                handle, slot = read_snapshot(work, phase, handle)
+                capture_cache = args.rename_stop and phase in (4, 9, 6)
+                handle, slot = read_snapshot(work, phase, handle, cache=capture_cache)
                 recorded, cached = verify_snapshot(slot, phase, vault, device, expected, args.hydrate)
 
                 if args.bridge_sync:
@@ -257,7 +377,18 @@ def transfer(args, work, root, vault, password, port, control, fixture):
                     verify_clean(slot, head, (genesis, 1), expected)
                 if phase == 3:
                     published = chunk_ids
-                if phase == (5 if args.hydrate else 3):
+                if phase == 3 and args.rename_stop:
+                    verify_server(root, vault, device, published, None)
+                    baseline = server_rows(root, vault)
+                if phase == 4 and args.rename_stop:
+                    require(not any((slot / "journal/chunks").iterdir()),
+                            "eviction left cached chunk files")
+                if phase in (9, 6) and args.rename_stop:
+                    verify_resumed(work, phase, slot, expected, published, recorded, cached, boundary)
+                    require(server_rows(root, vault) == baseline, "recovery changed server state")
+                if phase == 9:
+                    verify_clean(slot, (REVISION, 2), (baseline["revisions"][0][0], 1), expected)
+                if phase == finish_phase:
                     history = recorded
                 if phase == 6:
                     require(recorded == history, "unchanged reopen duplicated work")
@@ -296,7 +427,11 @@ def main():
                       help="verify fresh status before and offline after the existing bridge publication")
     mode.add_argument("--secure-entry", type=Path, metavar="CAPTURE.png",
                       help="tap the opt-in native password field submit, then save only the published frame")
+    parser.add_argument("--rename-stop", choices=("before", "after"),
+                        help="stop at the native rename (requires --hydrate and --hydration-stop APKs)")
     args = parser.parse_args()
+    if args.rename_stop and not args.hydrate:
+        parser.error("--rename-stop requires --hydrate")
     args.bridge_sync = args.bridge_sync or args.secure_entry or args.bridge_status
 
     tools_pattern = r"/tmp/nanosync-android-live-tools\.[A-Za-z0-9]{8}"

@@ -1,0 +1,10 @@
+namespace nanosync_android_live_sync
+
+priv extern service HydrationHold {
+    fn set(phase: i32, root: i32, journal: i32) = "nanosync_android_set_hydration_hold"
+}
+
+@export("nanosync_android_hydration_hold")
+pub fn hydration_hold(phase: i32, root: i32, journal: i32) {
+    provide { HydrationHold } { HydrationHold.set(phase, root, journal) }
+}

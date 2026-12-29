@@ -18,8 +18,14 @@ adb_port=${4:?unused isolated adb server port}
 snapshots=${5:-}
 vault=${6:-}
 hydration=${7:-}
-post_accept=${8:-}
-[[ -z $post_accept || ( $post_accept == --post-accept && -n $snapshots && -z $vault && -z $hydration ) ]]
+post_accept=''
+hydration_hold=''
+case ${8:-} in
+    '') ;;
+    --post-accept) [[ -n $snapshots && -z $vault && -z $hydration ]]; post_accept=$8 ;;
+    --before-rename|--after-rename) [[ $hydration == --hydrate && -n $vault ]]; hydration_hold=$8 ;;
+    *) exit 2 ;;
+esac
 [[ -z $hydration || ( -n $vault && ( $hydration == --hydrate || $hydration == --bridge-sync ||
     $hydration == --bridge-status ) ) ]]
 bridge=no
@@ -286,7 +292,14 @@ PY
         fi
         if [[ $bridge == yes ]]; then return; fi
         if [[ $hydration == --hydrate ]]; then
-            for phase in 4 5; do onboarding_phase "$phase"; done
+            onboarding_phase 4
+            if [[ -n $hydration_hold ]]; then
+                [[ $(on_avd shell -T getenforce) == Enforcing ]]
+                onboarding_rename_stop "$run/rename.instrumentation"
+                onboarding_phase 9
+            else
+                onboarding_phase 5
+            fi
         fi
         onboarding_phase 6
         return

@@ -4,17 +4,85 @@
 secure_entry=no
 audit_needles=''
 
+# shellcheck disable=SC2016
+onboarding_slot='
+    slot=$(head -c 32 onboarding)
+    [ "${#slot}" -eq 32 ]
+    case "$slot" in *[!0-9a-f]*) exit 1 ;; esac
+'
+
 onboarding_snapshot() {
+    local cache=no
+    if [[ -n $hydration_hold && ( $1 == 4 || ${2:-} == with-cache ) ]]; then cache=yes; fi
     # shellcheck disable=SC2016
     local archive='
-        slot=$(head -c 32 onboarding)
-        [ "${#slot}" -eq 32 ]
-        case "$slot" in *[!0-9a-f]*) exit 1 ;; esac
+        cache=$1
         set -- onboarding "$slot/files" "$slot/journal/local.sqlite"
+        if [ "$cache" = yes ]; then set -- "$@" "$slot/journal/chunks"; fi
         if [ -f "$slot/journal/local.sqlite-wal" ]; then set -- "$@" "$slot/journal/local.sqlite-wal"; fi
         exec tar -cf - "$@"
     '
-    on_avd exec-out "run-as $app sh -ec '$archive'" > "$snapshots/$1.tar"
+    on_avd exec-out "run-as $app sh -ec '$onboarding_slot $archive' proof $cache" > "$snapshots/$1.tar"
+}
+
+rename_snapshot() {
+    local name=$1 leaf=$2
+    onboarding_snapshot "$name" with-cache
+    # Only nonsecret stat values; never use host extraction inodes as guest identity.
+    # shellcheck disable=SC2016
+    on_avd shell -T "run-as $app sh -ec '$onboarding_slot
+        id -u
+        stat -c \"%d %i\" \"\$slot/files\"
+        stat -c \"%d %i %u %h %a %s\" \"\$slot/files/\$1\"' proof '$leaf'" > "$snapshots/$name.stat"
+}
+
+held_rename() {
+    local pid=$1
+    owned
+    # shellcheck disable=SC2016
+    on_avd shell -T "run-as $app sh -ec '$onboarding_slot
+        read -r pid phase birth < \"\$slot/journal/.rename-held\"
+        [ \"\$pid\" = \"\$1\" ] && [ \"\$phase\" = \"\$2\" ]
+        [ \"\$(tr -d \"\\000\" < \"/proc/\$pid/cmdline\")\" = \"\$3\" ]' proof $pid $2 $app"
+}
+
+onboarding_rename_stop() {
+    local capture=$1 phase=7 marker pid release instrumentation leaf
+    leaf=.nanosync-hydrate-b79273ca-9ae9-4b6d-9efc-1366d1d31274
+    if [[ $hydration_hold == --after-rename ]]; then phase=8; leaf=Étage.bin; fi
+    owned
+    absent
+    IFS= read -r -t 120 release <&3
+    [[ $release == "NEXT $phase" ]]
+    adb_timeout=240 on_avd shell -T am instrument -w -r -e phase "$phase" -e port "$live_port" \
+        -e vault "$vault" "$runner" 3<&- 2>/dev/null |
+        grep -Ex 'INSTRUMENTATION_RESULT: shortMsg=Process crashed\.|INSTRUMENTATION_CODE: [0-9-]+|FAIL check=blood--?[0-9]+' > "$capture" &
+    instrumentation=$!
+    # shellcheck disable=SC2016
+    if ! marker=$(adb_timeout=60 on_avd shell -T "run-as $app sh -ec '$onboarding_slot
+        while ! read -r line 2>/dev/null < \"\$slot/journal/.rename-held\"; do sleep 0.2; done
+        printf \"%s\\n\" \"\$line\"'"); then
+        grep -Ex 'FAIL check=blood--?[0-9]+' "$capture" >&2 || :
+        echo "FAIL phase=$phase rename marker absent" >&2
+        return 1
+    fi
+    [[ $marker =~ ^([1-9][0-9]*)\ $phase\ ([1-9][0-9]{0,18})$ ]]
+    pid=${BASH_REMATCH[1]}
+    local birth=${BASH_REMATCH[2]}
+    held_rename "$pid" "$phase"
+    rename_snapshot "$phase-held" "$leaf"
+    held_rename "$pid" "$phase"
+    printf 'HELD rename phase=%s pid=%s birth_ns=%s\n' "$phase" "$pid" "$birth"
+    IFS= read -r -t 120 release <&3
+    [[ $release == "KILL $pid" ]]
+    held_rename "$pid" "$phase"
+    await_onboarding_stop "$pid"
+    wait "$instrumentation"
+    grep -Fxq 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.' "$capture"
+    grep -Fxq 'INSTRUMENTATION_CODE: 0' "$capture"
+    absent
+    rename_snapshot "$phase-stopped" "$leaf"
+    printf 'STOPPED rename phase=%s pid=%s Activity Manager code=0\n' "$phase" "$pid"
 }
 
 await_onboarding_stop() {
@@ -145,6 +213,8 @@ onboarding_phase() {
             echo "FAIL phase=$phase early replica binding" >&2
             return 1
         fi
+    elif [[ -n $hydration_hold && ( $phase == 9 || $phase == 6 ) ]]; then
+        rename_snapshot "$phase" Étage.bin || { echo "FAIL phase=$phase rename snapshot" >&2; return 1; }
     elif ! onboarding_snapshot "$phase"; then
         echo "FAIL phase=$phase private snapshot" >&2
         return 1

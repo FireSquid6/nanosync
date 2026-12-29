@@ -1,0 +1,48 @@
+--- hydrate.blood
++++ hydrate.blood
+@@ -3,7 +3,7 @@
+ @export("nanosync_android_onboarding_hydrate")
+ pub fn onboarding_hydrate(root_bytes: [u8], state_bytes: [u8], origin: [u8], bearer: [u8], vault: [u8],
+     device_bytes: [u8], master: [u8], download: u8) -> i32 {
+-    if master.len() != 32 || download > 1 { return 50 }
++    if master.len() != 32 || download > 2 { return 50 }
+     let root = std.text.from_utf8_slice(root_bytes) ?? return 50
+     let state = std.text.from_utf8_slice(state_bytes) ?? return 50
+     let device = std.text.from_utf8_slice(device_bytes) ?? return 50
+@@ -14,7 +14,11 @@
+     provide { std.sys.Host, std.os.Libc, nanosync_sqlite.Native, nanosync_replica.NativeInstall,
+         nanosync_http_android.Android, nanosync_sync_android.Android, nanosync_unicode_mobile.Unistring } {
+         let db = nanosync_replica.open_replica(state, remote.vault_id, device) ?? return 51
+-        let result = hydrate(db, state, root, remote, master, download == 1)
++        let result = if download == 2 {
++            resume_download(db, state, root, remote, master)
++        } else {
++            hydrate(db, state, root, remote, master, download == 1)
++        }
+         db.close() ?? return 52
+         result
+     }
+@@ -56,3 +60,23 @@
+     if !row.next()? { return -1 }
+     row.integer(0)?
+ }
++
++priv fn resume_download(db: nanosync_sqlite.Database, state: str, root: str, remote: nanosync_http.Remote,
++    master: [u8]) -> i32 needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
++        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random } {
++    let head = nanosync_http.get_head(remote) ?? return 62
++    if head.sequence != 2 || head.revision_id != .Some(REVISION) { return 62 }
++    let .Some(intent) = (nanosync_replica.pending_hydration(db) ?? return 63) else { return 63 }
++    if intent.direction != "download" || !intent.rename_download || intent.revision != REVISION ||
++        intent.sequence != 2 { return 63 }
++    if (cached_chunks(db) ?? return 64) != 2 { return 64 }
++    let cache = nanosync_replica.open_cache(db, state) ?? return 65
++    let ignore = nanosync_sync.IgnoreMatcher.parse("") ?? return 66
++    let recovered: Option<bool> = try {
++        nanosync_replica.recover_hydration(db, cache, remote, master, root, ignore)?
++        true
++    }
++    if recovered.is_none() || (nanosync_replica.pending_hydration(db) ?? return 67).is_some() { return 67 }
++    if (nanosync_http.get_head(remote) ?? return 68) != head || (cached_chunks(db) ?? return 68) != 2 { return 68 }
++    0
++}

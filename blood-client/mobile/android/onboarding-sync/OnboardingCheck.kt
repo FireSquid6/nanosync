@@ -18,7 +18,8 @@ import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 private enum class Phase(val pass: Int = -1) {
-    PENDING, WRONG_KEY, RECOVERED, PUBLISHED(0), EVICTED(4), DOWNLOADED(5), REOPENED(2)
+    PENDING, WRONG_KEY, RECOVERED, PUBLISHED(0), EVICTED(4), DOWNLOADED(5), REOPENED(2),
+    BEFORE_RENAME(7), AFTER_RENAME(8), RESUMED(9)
 }
 
 class OnboardingCheck : Instrumentation() {
@@ -42,7 +43,7 @@ class OnboardingCheck : Instrumentation() {
         val (status, report) = try {
             val args = checkNotNull(arguments)
             check(args.keySet() == setOf("phase", "port", "vault"))
-            val phase = Phase.values()[number(args, "phase", 0..6)]
+            val phase = Phase.values()[number(args, "phase", Phase.values().indices)]
             val port = number(args, "port", 1..65535)
             val vault = checkNotNull(args.getString("vault")).also { check(validVaultId(it)) }
             System.loadLibrary("live_jni")

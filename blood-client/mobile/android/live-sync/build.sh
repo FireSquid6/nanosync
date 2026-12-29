@@ -12,7 +12,12 @@ unicode_archive=${2:?pinned libunistring source archive}
 sqlite_archive=${3:?pinned SQLite source archive}
 cache=${4:?offline Gradle cache directory}
 mode=${5:-}
-[[ -z $mode || $mode == --onboarding || $mode == --bridge-sync ]]
+[[ -z $mode || $mode == --onboarding || $mode == --bridge-sync || $mode == --hydration-stop ]]
+hold=no
+if [[ $mode == --hydration-stop ]]; then
+    hold=yes
+    mode=--onboarding
+fi
 bridge=no
 if [[ $mode == --bridge-sync ]]; then
     bridge=yes
@@ -87,7 +92,14 @@ if [[ $bridge == yes ]]; then
         > "$package/read_status.blood"
     patch --batch --forward --fuzz=0 -d "$workspace/sqlite" -p0 < "$fixture/SQLite.patch"
 fi
-python3 - "$package/package.blood" "$mode" "$bridge" <<'PY'
+if [[ $hold == yes ]]; then
+    replica="$workspace/replica"
+    mv "$replica/install.c" "$replica/proof-install.c"
+    cp "$onboarding/rename-checkpoint.c" "$replica/install.c"
+    cp "$onboarding/rename-scope.blood.in" "$package/rename_scope.blood"
+    patch --batch --forward --fuzz=0 -d "$package" -p0 < "$onboarding/resume.patch"
+fi
+python3 - "$package/package.blood" "$mode" "$bridge" "$hold" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -102,6 +114,8 @@ if sys.argv[3] == "yes":
     symbols.append("nanosync_android_read_status")
 if sys.argv[2] == "--onboarding":
     symbols.append("nanosync_android_onboarding_hydrate")
+    if sys.argv[4] == "yes":
+        symbols += ["nanosync_android_hydration_hold", "nanosync_android_set_hydration_hold"]
 else:
     symbols += ["nanosync_android_live_scenario", "nanosync_android_live_checkpoint_scope",
                 "nanosync_android_live_set_checkpoint_stage", "nanosync_android_live_advance_checkpoint"]
@@ -118,6 +132,7 @@ printf '%s\n' 'Workspace { members: ["protocol", "http", "sync", "sync-native", 
 cc=("$compiler" -shared -fPIC -Wall -Wextra -Werror '-Wl,-z,max-page-size=16384' '-Wl,--no-undefined' -I"$out" -L"$libs")
 if [[ $mode == --onboarding ]]; then cc+=(-DNANOSYNC_ONBOARDING_SYNC); fi
 if [[ $bridge == yes ]]; then cc+=(-DNANOSYNC_BRIDGE_SYNC); fi
+if [[ $hold == yes ]]; then cc+=(-DNANOSYNC_HYDRATION_STOP); fi
 "${cc[@]}" "$src/worker.c" -llive -o "$libs/liblive_jni.so"
 "${cc[@]}" "$android/recovery/bootstrap.c" -lrecovery -o "$libs/librecovery_jni.so"
 cp "$android/transport/"*.kt "$kotlin/transport/"
@@ -179,6 +194,7 @@ done
 unzip -Z1 "$out/app.apk" | grep -E '^lib/.*\.so$' > "$out/apk-libs.log"
 expected_libs=(liblive.so liblive_jni.so librecovery.so librecovery_jni.so)
 symbols=(nanosync_android_live_pass "$extra_symbol")
+if [[ $hold == yes ]]; then symbols+=(nanosync_android_hydration_hold); fi
 if [[ $bridge == yes ]]; then
     expected_libs+=(libandroidx.graphics.path.so libbridge.so libmobile.so)
     symbols+=(Java_dev_blood_mobile_MobileBridge_step mobile_dispatch nanosync_android_bridge_blood_last_trap_code

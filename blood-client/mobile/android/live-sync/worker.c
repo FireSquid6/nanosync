@@ -15,6 +15,7 @@
 
 #include "proof_internal.h"
 
+
 #define DIRECTORY (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 #ifdef NANOSYNC_ONBOARDING_SYNC
 #ifdef NANOSYNC_BRIDGE_SYNC
@@ -397,8 +398,10 @@ static bool rejects_stale_or_link(int slot, int root, struct identity recorded) 
     return unlinkat(slot, link, 0) == 0 && fsync(slot) == 0 && refused;
 }
 
-static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int journal, uint8_t phase,
-                  const char *root, const char *state, const uint8_t *token, const uint8_t *master, uint8_t *report) {
+static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int root_fd, int journal,
+                  uint8_t phase, const char *root, const char *state, const uint8_t *token,
+                  const uint8_t *master, uint8_t *report) {
+    (void)root_fd;
     char origin[32];
     int length = snprintf(origin, sizeof origin, "http://127.0.0.1:%u", binding->port);
     if (length <= 0 || (size_t)length >= sizeof origin) return 110;
@@ -408,9 +411,27 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
         !nanosync_android_transport_blood_last_trap_code()) {
         if (phase >= 3) {
 #ifdef NANOSYNC_ONBOARDING_SYNC
-            result = nanosync_android_onboarding_hydrate((const uint8_t *)root, strlen(root),
-                (const uint8_t *)state, strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
-                binding->vault, UUID_SIZE, binding->device, UUID_SIZE, master, 32, phase == 5);
+            uint8_t download = phase == 5;
+#ifdef NANOSYNC_HYDRATION_STOP
+            bool hold = phase == 7 || phase == 8;
+            if (hold) {
+                download = 1;
+                nanosync_android_hydration_hold(phase, root_fd, journal);
+            }
+            if (phase == 9) download = 2;
+#endif
+            if (!nanosync_android_transport_blood_last_trap_code()) {
+                result = nanosync_android_onboarding_hydrate((const uint8_t *)root, strlen(root),
+                    (const uint8_t *)state, strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
+                    binding->vault, UUID_SIZE, binding->device, UUID_SIZE, master, 32, download);
+            }
+#ifdef NANOSYNC_HYDRATION_STOP
+            if (hold) {
+                if (nanosync_android_transport_blood_last_trap_code()) result = 112;
+                nanosync_android_hydration_hold(0, -1, -1);
+                if (result == 0) result = 114;
+            }
+#endif
 #else
             nanosync_android_live_checkpoint_scope(journal);
             if (!nanosync_android_transport_blood_last_trap_code()) {
@@ -463,7 +484,11 @@ JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
     int slot = -1, root = -1, journal = -1, result = 101;
     supplied.port = (uint16_t)port;
 #ifdef NANOSYNC_ONBOARDING_SYNC
-    if (!writer || (phase != 0 && phase != 2 && phase != 4 && phase != 5)) goto done;
+    bool interruption_phase = false;
+#ifdef NANOSYNC_HYDRATION_STOP
+    interruption_phase = phase >= 7 && phase <= 9;
+#endif
+    if (!writer || (!interruption_phase && phase != 0 && phase != 2 && phase != 4 && phase != 5)) goto done;
 #else
     if (phase < 0 || phase > 9 || ((phase == 0 || phase == 4 || phase == 6 || phase == 9) && !writer) ||
         ((phase == 1 || phase == 5) && writer)) goto done;
@@ -494,8 +519,8 @@ JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
     result = 104;
     if (phase == 0 && !fixture(root, true)) goto done;
 #ifdef NANOSYNC_ONBOARDING_SYNC
-    if (phase == 5 && !fixture_absent(root)) goto done;
-    result = invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
+    if ((phase == 5 || phase == 7 || phase == 8) && !fixture_absent(root)) goto done;
+    result = invoke(env, crypto, &binding, root, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
     bool check_bytes = phase != 4;
     if (result == 0 && phase == 4 && !fixture_absent(root)) result = 105;
 #else
@@ -503,7 +528,7 @@ JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
     bool interrupt = phase == 3 || phase == 8;
     if (interrupt && !edit_fixture(root, writer)) goto done;
     result = interrupt && !writer ? 0 :
-        invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
+        invoke(env, crypto, &binding, root, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
     bool check_bytes = phase < 3;
 #endif
     if (result != 0) goto done;
