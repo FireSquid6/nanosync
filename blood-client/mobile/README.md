@@ -73,8 +73,10 @@ proofs verified private opaque handles and descriptor-relative scans in installe
 app sandboxes. The [iOS](ios-live-sync-evidence.md) and
 [Android](android-live-sync-evidence.md) live replica proofs used that engine to
 transfer a two-chunk file through a disposable Blood server and reopen both
-journals. Mobile conflicts and interrupted-sync recovery, external folders,
-and production app integration remain open.
+journals. The [iOS conflict and recovery proof](ios-conflict-recovery-evidence.md)
+also replayed an interrupted publication and preserved both conflicting edits.
+Android conflict and recovery, external folders, and production app integration
+remain open.
 
 ## Deterministic host checks
 

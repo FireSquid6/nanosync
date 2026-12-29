@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import secrets
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import uuid
@@ -25,6 +27,9 @@ SSH = ["ssh", "-F", str(Path.home() / ".ssh/herdr-onboard/config"),
 BUNDLE = "org.nanosync.blood.livesync"
 REVISION = "17ba30c9-a7e4-4788-96a6-52c57155a865"
 DIGEST = "a8bf8f2229356e05220eee08a9b53a8b625bbad6083d700be0aac1a5fed1f567"
+WRITER_EDIT = "ddc9a878-bdeb-43b3-a971-d70def61769e"
+READER_EDIT = "b9c72cf4-36eb-43c0-b2e3-cf53f9eae941"
+FILENAME = "Étage.bin"
 
 
 def require(condition, message):
@@ -216,19 +221,42 @@ def launch(sim, udid, phase, port):
                      str(phase), str(port)]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     lines = result.stdout.decode(errors="replace").splitlines()
-    chunk_pair = r"([a-f0-9]{64},[a-f0-9]{64})"
-    pattern = rf"PASS phase={phase} pid=([1-9][0-9]*) chunks={chunk_pair} sha256={DIGEST}"
+    if phase < 3:
+        chunk_pair = r"([a-f0-9]{64},[a-f0-9]{64})"
+        pattern = rf"PASS phase={phase} pid=([1-9][0-9]*) chunks={chunk_pair} sha256={DIGEST}"
+    else:
+        pattern = rf"PASS scenario={phase} pid=([1-9][0-9]*)"
     matches = [match for line in lines if (match := re.fullmatch(pattern, line))]
+    advances = [match for line in lines if (match := re.fullmatch(
+        rf"ADVANCE phase={phase} pid=([1-9][0-9]*) sha256=([a-f0-9]{{64}})", line))]
     failure = r"FAIL (?:input|namespace|locked|bytes|recovery|transport|native|(?:io|anchor|blood)\([-0-9, ]+\))"
     for line in lines:
         if re.fullmatch(failure, line):
             print(f"phase={phase} {line}", flush=True)
-    require(result.returncode == 0 and len(matches) == 1, f"phase {phase} failed without expected marker")
+    if phase in (3, 4):
+        require(len(advances) == 1, f"phase {phase} did not reach the one advance checkpoint")
+        print(advances[0][0], flush=True)
+    else:
+        require(not advances, "unexpected advance checkpoint")
+    if phase == 3:
+        require(not matches, "interrupted pass returned")
+        pid = int(advances[0][1])
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            print(f"STOPPED pid={pid} before advance send; simctl status={result.returncode}", flush=True)
+        else:
+            raise RuntimeError("interrupted app process still exists")
+        return advances[0].groups()
+    require(result.returncode == 0 and len(matches) == 1, f"phase {phase} failed (simctl {result.returncode})")
     print(matches[0][0], flush=True)
-    return matches[0][1], matches[0][2]
+    if phase == 4:
+        require(advances[0][1] == matches[0][1], "replay process mismatch")
+        return advances[0].groups()
+    return matches[0].groups()
 
 
-def transfer(sim, udid, guest, root, vault, password, port, control):
+def transfer(sim, udid, guest, root, vault, password, port, control, conflict_recovery):
     writer = enroll(root, port, password, "iOS proof writer")
     reader = enroll(root, port, password, "iOS proof reader")
     reply = request(port, "/v1/recovery-wrap", token=reader["token"], vault=vault)
@@ -243,30 +271,154 @@ def transfer(sim, udid, guest, root, vault, password, port, control):
     wire = bytearray(json.dumps(payload).encode())
     del payload
     path = container / ".live-sync-bootstrap"
-    checks = []
+    pids = set()
+
+    def run_phase(phase):
+        descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as secret:
+            secret.write(wire)
+        try:
+            pid, *result = launch(sim, udid, phase, port)
+            require(not path.exists(), "one-shot bootstrap still present")
+            require(pid not in pids, "expected a fresh app process")
+            pids.add(pid)
+            return result
+        finally:
+            path.unlink(missing_ok=True)
+
+    def query(route):
+        return request(port, route, token=reader["token"], vault=vault)
+
     try:
-        for phase in range(3):
-            descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as secret:
-                secret.write(wire)
-            try:
-                checks.append(launch(sim, udid, phase, port))
-                require(not path.exists(), "one-shot bootstrap still present")
-            finally:
-                path.unlink(missing_ok=True)
+        checks = [run_phase(phase)[0] for phase in range(3)]
+        require(len(set(checks)) == 1, "reopen mismatch")
+        head = query("/v1/head")
+        require(head["sequence"] == 2 and head["revisionId"] == REVISION, "live head mismatch")
+        print(f"PASS head=2/{REVISION} bytes=4206649 chunk-lengths=4194304,12345; journal guards passed",
+              flush=True)
+        if conflict_recovery:
+            verify_scenario(container / "Library", writer["device"], head, run_phase, query)
     finally:
         wire[:] = bytearray(len(wire))
-    require(len({pid for pid, _ in checks}) == 3 and len({ids for _, ids in checks}) == 1, "reopen mismatch")
-    head = request(port, "/v1/head", token=reader["token"], vault=vault)
-    require(head["sequence"] == 2 and head["revisionId"] == REVISION, "live head mismatch")
-    print(f"PASS head=2/{REVISION} bytes=4206649 chunk-lengths=4194304,12345; journal guards passed",
-          flush=True)
+
+
+@contextmanager
+def journal(slot):
+    uri = (slot / "journal/local.sqlite").as_uri() + "?mode=ro"
+    database = sqlite3.connect(uri, uri=True)
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_frozen(slot, writer, sent_hash):
+    with journal(slot) as database:
+        rows = database.execute("SELECT revision, request_json, manifest, digest, state, accepted_sequence "
+                                "FROM proposals").fetchall()
+        heads = database.execute("SELECT revision, sequence FROM heads").fetchall()
+    require(heads == [(REVISION, 2)] * 3, "interruption advanced local heads")
+    require(len(rows) == 1, "missing or duplicate durable proposal")
+    revision, wire, frame, digest, state, accepted = rows[0]
+    wire = wire.encode()
+    request_data = json.loads(wire)
+    proposed = request_data["proposedRevision"]
+    require(revision == proposed["revisionId"] == WRITER_EDIT and proposed["creatingDeviceId"] == writer
+            and request_data["expectedRevisionId"] == REVISION and proposed["parents"] == [REVISION]
+            and state == "prepared" and accepted is None, "not the prepared writer edit")
+    manifest_hash = sha(frame)
+    refs = [ref for ref in proposed["references"] if ref["objectId"] == proposed["encryptedManifestObjectId"]]
+    require(len(refs) == 1 and refs[0]["ciphertextLength"] == len(frame)
+            and refs[0]["ciphertextChecksum"] == manifest_hash
+            and digest == sha(wire + b"\0" + manifest_hash.encode()) and sha(wire) == sent_hash,
+            "frozen proposal bytes differ from checkpoint or reference")
+    print(f"PASS durable prepared request={sent_hash} manifest={manifest_hash}", flush=True)
+    return proposed
+
+
+def files(slot):
+    entries = list((slot / "files").iterdir())
+    require(all(path.is_file() and not path.is_symlink() for path in entries), "unexpected visible entry type")
+    return {path.name: path.read_bytes() for path in entries}
+
+
+def verify_clean(slot, head, observed, expected):
+    require(files(slot) == expected, "visible files differ from exact variants")
+    with journal(slot) as database:
+        heads = dict((kind, (revision, sequence)) for kind, revision, sequence in
+                     database.execute("SELECT kind, revision, sequence FROM heads"))
+        require(heads == dict(applied=head, accepted=head, observed=observed), "journal heads not converged")
+        for table in ("proposals", "restores", "hydration"):
+            require(not database.execute(f"SELECT 1 FROM {table}").fetchone(), f"pending {table}")
+        for table in ("operations", "transfers"):
+            require(not database.execute(f"SELECT 1 FROM {table} WHERE state<>'done'").fetchone(),
+                    f"pending {table}")
+        inventory = database.execute("SELECT id, path, fingerprint, hydration, revision, executable FROM entries "
+                                     "WHERE kind='file' ORDER BY path").fetchall()
+        require([(path, fingerprint, hydration, revision, executable)
+                 for _, path, fingerprint, hydration, revision, executable in inventory] ==
+                [(path, sha(data), "downloaded", head[0], 0) for path, data in sorted(expected.items())],
+                "journal inventory differs from disk or accepted head")
+        conflicts = database.execute("SELECT entry_id, source_revision, state FROM conflicts").fetchall()
+        copies = [(entry, READER_EDIT, "open") for entry, path, *_ in inventory if path != FILENAME]
+        require(conflicts == copies, "expected exactly the original reader branch lineage")
+        return inventory, conflicts
+
+
+def verify_scenario(library, writer, base_head, run_phase, query):
+    slots = [library / str(uuid.UUID(json.loads((library / role).read_text())["handle"])).upper()
+             for role in ("writer", "reader")]
+    base = files(slots[0])[FILENAME]
+    require(sha(base) == DIGEST and files(slots[1]) == {FILENAME: base}, "edits lack a common base")
+    left = base[:128] + bytes.fromhex("00fe8001") + base[132:]
+    right = base[:128] + bytes.fromhex("00ff8102") + base[132:]
+    checkpoint, = run_phase(3)
+    require(query("/v1/head") == base_head, "server moved before intentional pre-send stop")
+    require([files(slot) for slot in slots] == [{FILENAME: left}, {FILENAME: right}], "overlap not staged")
+    proposed = verify_frozen(slots[0], writer, checkpoint)
+
+    replay, = run_phase(4)
+    require(replay == checkpoint, "advance replay changed the frozen request")
+    revision = query(f"/v1/revisions/{WRITER_EDIT}")
+    require(revision["sequence"] == 3 and revision["revision"] == proposed, "wrong replay published")
+    require(files(slots[1]) == {FILENAME: right}, "replay touched the unsynced reader")
+    verify_clean(slots[0], (WRITER_EDIT, 3), (REVISION, 2), {FILENAME: left})
+    print(f"PASS exact replay head=3/{WRITER_EDIT}", flush=True)
+
+    run_phase(5)
+    head = query("/v1/head")
+    require(head["sequence"] == 4, "conflict should publish exactly one additional head")
+    merge = query(f"/v1/revisions/{head['revisionId']}")
+    require(merge["sequence"] == 4 and set(merge["revision"]["parents"]) == {WRITER_EDIT, READER_EDIT},
+            "merge did not preserve the two overlapping branches")
+    visible = files(slots[1])
+    copies = visible.keys() - {FILENAME}
+    require(len(copies) == 1, "expected exactly one visible conflict copy")
+    copy, = copies
+    expected = {FILENAME: left, copy: right}
+    require(visible == expected, "merge lost or modified a variant")
+
+    run_phase(6)
+    final = (head["revisionId"], 4)
+    before_reopen = [files(slot) for slot in slots]
+    require(before_reopen == [expected, expected], "replicas differ before reopen")
+    run_phase(7)
+    require(query("/v1/head") == head, "unchanged reopen published another head")
+    require(verify_clean(slots[0], final, final, expected) == verify_clean(slots[1], final, final, expected),
+            "replica inventory or conflict journals differ")
+    print(f"PASS preserve-both head=4/{final[0]} path={copy!r} "
+          f"writer-sha256={sha(left)} reader-sha256={sha(right)}; clean converged journals", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
     parser.add_argument("tools", help="private minibox-one directory containing pinned server and CLI")
+    parser.add_argument("--conflict-recovery", action="store_true", help="extend the opt-in native proof")
     args = parser.parse_args()
     require(re.fullmatch(r"/tmp/nanosync-ios-live-tools\.[A-Za-z0-9]{8}", args.tools), "unexpected tools directory")
     os.umask(0o077)
@@ -276,7 +428,7 @@ def main():
         subprocess.run(build, check=True, timeout=600)
         with simulator(work) as (sim, udid, guest), server(args.tools) as (root, vault, password, remote_port):
             with forward(work, remote_port) as (port, control):
-                transfer(sim, udid, guest, root, vault, password, port, control)
+                transfer(sim, udid, guest, root, vault, password, port, control, args.conflict_recovery)
     print("CLEANUP removed local scratch, native app and journal state", flush=True)
 
 

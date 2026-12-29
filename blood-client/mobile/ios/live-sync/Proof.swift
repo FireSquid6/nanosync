@@ -68,7 +68,7 @@ private enum Proof {
     static func run() -> String {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
-            guard args.count == 2, let phase = UInt8(args[0]), phase < 3,
+            guard args.count == 2, let phase = UInt8(args[0]), phase <= 7,
                 let port = UInt16(args[1]), port > 0 else { throw Refusal.input }
             umask(0o077)
             let raw = NSHomeDirectory()
@@ -92,6 +92,15 @@ private enum Proof {
             if phase == 0 {
                 try create(library, "writer", fixture.writer, fixture, port, seed: true)
                 try create(library, "reader", fixture.reader, fixture, port, seed: false)
+            }
+            if phase >= 3 {
+                if phase == 3 || phase == 5 || phase == 7 {
+                    _ = try sync(library, libraryPath, fixture, master, port, phase, writer: false)
+                }
+                if phase != 5 {
+                    _ = try sync(library, libraryPath, fixture, master, port, phase, writer: true)
+                }
+                return "PASS scenario=\(phase) pid=\(getpid())"
             }
             let first = try sync(library, libraryPath, fixture, master, port, phase, writer: phase == 0)
             if phase == 2 {
@@ -179,6 +188,10 @@ private enum Proof {
                 else { throw Refusal.namespace }
         }
         try verify()
+        if phase == 3 {
+            try editFile(root, writer: writer)
+            if !writer { return "" }
+        }
         if phase == 1 {
             var entry = stat()
             guard fstatat(root, filename, &entry, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else {
@@ -201,7 +214,12 @@ private enum Proof {
         defer { nanosync_ios_live_blood_thread_leave() }
         let result = scope.run {
             masterKey.withUnsafeBytes { master in
-                nanosync_ios_live_pass(roots, roots.count, state, state.count, origin, origin.count,
+                if phase >= 3 {
+                    return nanosync_ios_live_scenario(roots, roots.count, state, state.count, origin, origin.count,
+                        token, token.count, vault, vault.count, device, device.count,
+                        master.bindMemory(to: UInt8.self).baseAddress, master.count, stage, phase)
+                }
+                return nanosync_ios_live_pass(roots, roots.count, state, state.count, origin, origin.count,
                     token, token.count, vault, vault.count, device, device.count, uploader, uploader.count,
                     master.bindMemory(to: UInt8.self).baseAddress, master.count, stage, phase, &ids, ids.count)
             }
@@ -209,8 +227,19 @@ private enum Proof {
         let trap = nanosync_ios_live_blood_last_trap_code()
         guard result == 0, trap == 0 else { throw Refusal.blood(result ?? -1, trap) }
         try verify()
+        if phase >= 3 { return "" }
         try verifyFile(root)
         return [ids[..<64], ids[64...]].map { String(decoding: $0, as: UTF8.self) }.joined(separator: ",")
+    }
+
+    private static func editFile(_ root: Int32, writer: Bool) throws {
+        try verifyFile(root)
+        let fd = try checked(openat(root, filename, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        try file.seek(toOffset: 128)
+        try file.write(contentsOf: Data(writer ? [0x00, 0xfe, 0x80, 0x01] : [0x00, 0xff, 0x81, 0x02]))
+        try file.synchronize()
     }
 
     private static func verifyFile(_ root: Int32) throws {
@@ -222,6 +251,18 @@ private enum Proof {
               info.st_nlink == 1, info.st_size == size, let bytes = try file.read(upToCount: size + 1),
               bytes.count == size, SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest
         else { throw Refusal.bytes }
+    }
+}
+
+@_cdecl("nanosync_ios_live_advance_checkpoint")
+func advanceCheckpoint(_ payload: UnsafePointer<UInt8>, _ length: Int, _ phase: UInt8) {
+    let digest = SHA256.hash(data: UnsafeRawBufferPointer(start: payload, count: length))
+    let hash = digest.map { String(format: "%02x", $0) }.joined()
+    print("ADVANCE phase=\(phase) pid=\(getpid()) sha256=\(hash)")
+    fflush(nil)
+    if phase == 3 {
+        kill(getpid(), SIGKILL)
+        _exit(99)
     }
 }
 

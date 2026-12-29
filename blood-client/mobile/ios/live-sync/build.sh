@@ -26,6 +26,18 @@ for pkg in ios/transport ios/sync-crypto unicode; do
     cp "$client/mobile/$pkg/"*.blood "$workspace/mobile/$pkg/"
 done
 cp "$src/"*.blood "$workspace/$member/"
+# Android consumes the original pass and manifest, not the iOS-only checkpoint ABI.
+python3 - "$workspace/$member/package.blood" <<'PY'
+from pathlib import Path
+import sys
+
+manifest = Path(sys.argv[1])
+text = manifest.read_text()
+original = 'symbols: ["nanosync_ios_live_pass"]'
+assert text.count(original) == 1
+manifest.write_text(text.replace(original, 'symbols: ["nanosync_ios_live_pass", '
+    '"nanosync_ios_live_scenario", "nanosync_ios_live_advance_checkpoint"]'))
+PY
 printf '%s\n' 'Workspace { members: ["protocol", "http", "sync", "sync-native", "sqlite", "replica", "mobile/ios/transport", "mobile/ios/sync-crypto", "mobile/unicode", "mobile/ios/live-sync"], toolchain: "0.0.23" }' > "$workspace/workspace.blood"
 (cd "$workspace" && blood --db "$out/db" check && blood --db "$out/db" lint "$member" &&
     blood --db "$out/db" build nanosync_ios_live_sync --target ios-sim-arm64 --emit staticlib \
@@ -54,5 +66,8 @@ cp "$src/Info.plist" "$app/Info.plist"
 file "$app/NanosyncLiveSync"
 xcrun vtool -show-build "$app/NanosyncLiveSync"
 xcrun otool -L "$app/NanosyncLiveSync"
-xcrun nm -gU "$app/NanosyncLiveSync" > "$out/symbols.txt"
-grep -E '_(nanosync_ios_live_pass|nanosync_ios_recovery_unlock|nanosync_install_(rename|link)|nanosync_ios_http_request)$' "$out/symbols.txt"
+xcrun nm -U "$app/NanosyncLiveSync" > "$out/symbols.txt"
+for symbol in nanosync_ios_live_pass nanosync_ios_live_scenario nanosync_ios_live_advance_checkpoint \
+    nanosync_ios_recovery_unlock nanosync_install_rename nanosync_install_link nanosync_ios_http_request; do
+    grep -E "_${symbol}$" "$out/symbols.txt"
+done
