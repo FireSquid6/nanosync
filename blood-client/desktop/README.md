@@ -82,8 +82,9 @@ runtime; opening the installed app does not require keeping the shell active.
 Nix store paths must remain present (the tarball itself is not a GC root). It does
 not bundle a file manager, install a service, register a global desktop entry, or
 change default builds/installers. Open Folder requires an `inode/directory` handler
-in the user's session. Existing-window activation remains blocked by the approved
-upstream pin, including through this desktop entry. See the
+in the user's session. Under the approved existing-window activation exception,
+a same-directory/display launch refuses the duplicate with a diagnostic; it does
+**not** focus the existing window. Switch to that window manually. See the
 [installed workflow evidence](../desktop-installed-evidence.md) for exact runtime
 checks and remaining limits; earlier evidence below remains valid for its scope.
 
@@ -170,10 +171,15 @@ from daemon downtime without resetting state.
   fails closed with exit 2. The owned 0600 sentinel stays in that runtime directory;
   it is never unlinked/replaced, and the kernel releases its lock on process exit.
   Different directories/displays are independent. No activation IPC is added.
-  **Existing-window activation is still unavailable** in the pinned native UI.
-  It exposes neither XDG token activation nor the native Wayland surface required
+  **Approved existing-window activation exception:** the user accepted manual
+  switching ("yeah that’s fine. Keep working" in response to "already open; switch
+  to it yourself"). The duplicate diagnostic directs you to use the existing
+  window; it does **not** focus it, including through the installed desktop entry.
+  Activation remains technically unavailable in the pinned native UI, which
+  exposes neither XDG token activation nor the native Wayland surface required
   by that protocol. GApplication uniqueness alone cannot focus that foreign window.
-  See [activation API investigation and options](../desktop-lifecycle-evidence.md).
+  The [activation API investigation and options](../desktop-lifecycle-evidence.md)
+  records that limitation, not an outstanding requirement to replace the frontend.
   The detached CLI's `launched:true` means spawned, not activated.
 
 ## Secrets and integration boundary
@@ -206,17 +212,20 @@ are introduced. GUI stdout emits only `NANOSYNC_DESKTOP_READY` and
 See [desktop setup evidence](../desktop-setup-evidence.md) for commands, inspected
 screenshots, real-service behavior and cleanup. See [desktop sync evidence](../desktop-sync-evidence.md)
 for the dashboard/control/lifecycle run and its follow-up on `16a5bef`: duplicate
-refusal, remaining activation/Queue Sync gaps, and successful automatic post-close
-transfer in both directions against the final native stack. The unit tests cover consent,
-cancellation, one-shot submission, pending/fresh identity selection, force/nonempty
+refusal, the then-open activation/Queue Sync gaps, and successful automatic post-close
+transfer in both directions against the final native stack. Later disposition and
+Queue Sync evidence below supersede those open-gap labels, not the observations.
+The unit tests cover consent, cancellation, one-shot submission,
+pending/fresh identity selection, force/nonempty
 opt-ins, stale state, secret-safe errors and administration-link eligibility.
 
 Linux x86-64/ADM software Vulkan is the tested target. No successful live systemd
 activation/login persistence, browser rendering, physical GPU, screen-reader,
-macOS/Windows/mobile or installed-release certification is claimed. Tray,
-notifications and existing-window activation remain unimplemented; duplicate
-windows are refused, not activated. The follow-up verified automatic post-close
-transfer in both directions with the independent `16a5bef` daemon fix, but does
+macOS/Windows/mobile or installed-release certification is claimed. Tray and
+notifications remain unimplemented. Existing-window activation is the approved
+exception above: duplicate windows are refused, not focused. The follow-up verified
+automatic post-close transfer in both directions with the independent `16a5bef`
+daemon fix, but does
 not certify full desktop parity. [Active-pass Queue Sync evidence](../desktop-queue-evidence.md)
 now includes a real native daemon/server barrier, live Queue Sync, Cancel/Confirm,
 exactly one coalesced follow-up and explicit unavailable conflict rendering. That
@@ -224,8 +233,34 @@ run also records a historical reopened-window Quit limitation. The
 [lifecycle follow-up on `53bde35`](../desktop-lifecycle-evidence.md) verifies normal
 close and two reopened Quit exits on rebuilt binaries, zero remaining windows and
 a still-reachable real daemon, plus an offscreen runner regression. The earlier
-blank live window was not reproduced; its cause is not claimed fixed. Activation
-remains blocked, not passed as singleton prevention. Very long single lines can clip. Native dialogs have no artificial user-input deadline; closing the main
-window while a dialog is open can leave the process waiting for that dialog.
+blank live window was not reproduced; its cause is not claimed fixed. The
+[installed walkthrough](../desktop-installed-evidence.md) separately verifies
+native installed-entry enrollment/approval/resume, link/unlock, real conflicts,
+Sync Now/pause/resume, Open Folder in a real file manager, file-preserving
+disconnect, and close/reopen/Quit with the real daemon still reachable. Active-pass
+Queue Sync retains its separate barrier proof; it was not rerun in that walkthrough.
+Duplicate refusal is verified and accepted, never counted as focus success.
+
+### Remaining release gates
+
+Successful **GUI-triggered Quick Setup** enable/start/readiness with a real user
+systemd manager remains unverified. The installed run verifies consent, Cancel,
+private unit creation and truthful no-manager failure guidance only. Keep this
+open alongside installed daemon service/login/reboot verification in the
+[full parity checklist](../FULL-PARITY-CHECKLIST.md#client-daemon); do not claim
+successful activation from unit creation or an already-running daemon.
+
+The Nix-backed extracted archive verifies the opt-in companion seam, paths with
+spaces, missing-companion failure and no legacy runtime fallback. It does **not**
+close the checklist's **Release and cutover** installed-artifact gate. Portable
+runtime/dependency closure and GC retention, normal installer/launcher integration,
+signing/distribution and licensing, supported display/GPU/accessibility coverage,
+and existing-state upgrade/rollback still require release evidence. No default
+packaging route or cutover approval changes. Earlier evidence reports' open-focus
+labels predate the approved exception; their runtime observations remain valid.
+
+Very long single lines can clip. Native dialogs have no artificial user-input
+deadline; closing the main window while a dialog is open can leave the process
+waiting for that dialog.
 The retained `fixture-cli.py` is only an opt-in old dashboard test double, never
 setup runtime or evidence for real-daemon interoperability.
