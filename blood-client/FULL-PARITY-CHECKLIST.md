@@ -34,7 +34,7 @@ Sources: [desktop preview](desktop/README.md), [installed native preview](deskto
 - [ ] Close job compatibility gaps or explicitly narrow the supported configuration: legacy date and YAML coercion, regex resource limits, and deadlines/timer behavior when I/O blocks or the wall clock changes. Test both accepted and rejected cases against the old runner.
 - [ ] Verify the full standalone install/update path for all documented CLI targets. A cross-build or a Linux preview command comparison is not installation or runtime evidence for the other targets.
 
-Sources: [CLI baseline](parity-baseline.md#cli), [CLI client evidence](cli-client-evidence.md), [CLI server evidence](cli-server-evidence.md), [job configuration gaps](job-configuration-parity.md#specific-remaining-gaps).
+Sources: [CLI baseline](parity-baseline.md#cli), [bounded Linux command/PTY and installed-prefix rerun](cli-linux-parity-evidence.md), [CLI client evidence](cli-client-evidence.md), [CLI server evidence](cli-server-evidence.md), [job configuration gaps](job-configuration-parity.md#specific-remaining-gaps).
 
 ## Server
 
