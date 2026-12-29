@@ -1,0 +1,218 @@
+"""Offline Linux installer smoke: pass two distinct, real Blood CLI builds."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+BASE_URL = "https://github.com/FireSquid6/nanosync/releases"
+ASSET = "nanosync-linux-x64"
+FIRST = "v0.0.1"
+SECOND = "v0.0.2"
+
+
+def retrieve(arguments):
+    # No network implementation or delegation exists in this curl substitute.
+    options = {}
+    while arguments:
+        option = arguments.pop(0)
+        if option in ["--fail", "--location", "--silent", "--show-error", "--tlsv1.2"]:
+            continue
+        if option.startswith("https:"):
+            options["url"] = option
+            continue
+        assert option in ["--output", "--write-out", "--proto", "--proto-redir"], option
+        options[option] = arguments.pop(0)
+    assert options["--proto"] == options["--proto-redir"] == "=https"
+    url = options["url"]
+    with open(os.environ["FIXTURE_LOG"], "a") as log:
+        log.write(url + "\n")
+    if url == BASE_URL + "/latest":
+        assert options["--output"] == "/dev/null"
+        assert options["--write-out"] == "%{url_effective}"
+        print(BASE_URL + "/tag/" + os.environ["FIXTURE_LATEST"], end="")
+        return
+    allowed = {f"{BASE_URL}/download/{tag}/{name}": Path(os.environ["FIXTURE_ASSETS"]) / tag / name
+               for tag in [FIRST, SECOND] for name in [ASSET, ASSET + ".sha256"]}
+    shutil.copyfile(allowed[url], options["--output"])
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run(command, environment, work):
+    result = subprocess.run(command, env=environment, cwd=work, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=60)
+    print(json.dumps({"argv": list(map(str, command)), "exit": result.returncode,
+                      "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}))
+    return result
+
+
+def smoke(cli, environment, work):
+    runtime = {**environment, "PATH": str(cli.parent)}
+    help_text = json.loads((REPOSITORY / "blood-client/interop/cli-help.json").read_text())
+    for key, arguments in [("", ["--help"]), ("client", ["client", "--help", "--json"])]:
+        actual = run([cli, *arguments], runtime, work)
+        assert (actual.returncode, actual.stdout, actual.stderr) == (0, help_text[key].encode(), b"")
+    for arguments, code, message in [
+        (["--t41-invalid"], "INVALID_INPUT", "error: unknown option '--t41-invalid'"),
+        (["client", "connections", "add"], "INPUT_REQUIRED",
+         "Server URL (--url) is required; supply its flag in scripts"),
+    ]:
+        for machine in [False, True]:
+            flags = ["--non-interactive"] + (["--json"] if machine else [])
+            actual = run([cli, *arguments, *flags], runtime, work)
+            expected = f"Error [{code}]: {message}\n".encode()
+            if code == "INVALID_INPUT":
+                expected += b"Run nanosync --help to see available commands and flags.\n"
+            if machine:
+                expected = (json.dumps({"ok": False, "code": code, "message": message,
+                                        "exitCode": 2}, separators=(",", ":")) + "\n").encode()
+            streams = (b"", expected) if machine else (expected, b"")
+            assert (actual.returncode, actual.stdout, actual.stderr) == (2, *streams)
+
+
+def exercise(first, second):
+    assert platform.system() == "Linux" and platform.machine() == "x86_64"
+    for binary in [first, second]:
+        header = binary.read_bytes()[:20]
+        assert header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00", binary
+    assert digest(first) != digest(second), "Two genuinely different builds are required"
+    print(json.dumps({"first": str(first), "first_sha256": digest(first),
+                      "second": str(second), "second_sha256": digest(second)}))
+    with tempfile.TemporaryDirectory(prefix="ns-cli-install with spaces-") as scratch:
+        root = Path(scratch).resolve()
+        work = root / "outside checkout"
+        tools = root / "tools"
+        home = root / "home"
+        for directory in [work, tools, home, root / "tmp"]:
+            directory.mkdir(mode=0o700)
+        required_tools = ["bash", "uname", "sha256sum", "mkdir", "mktemp", "chmod",
+                          "mv", "rm", "cmp", "readlink"]
+        for tool in required_tools:
+            source = shutil.which(tool)
+            assert source, f"Missing required tool: {tool}"
+            (tools / tool).symlink_to(source)
+        print(json.dumps({"real_tools": {tool: str((tools / tool).resolve())
+                                         for tool in required_tools}, "python": sys.executable}))
+        shell = str((tools / "bash").resolve())
+        curl = tools / "curl"
+        curl.write_text(f'#!{shell}\nexec "{sys.executable}" "{Path(__file__).resolve()}" --curl "$@"\n')
+        curl.chmod(0o700)
+        for tag, binary in [(FIRST, first), (SECOND, second)]:
+            assets = root / "assets" / tag
+            assets.mkdir(parents=True)
+            shutil.copyfile(binary, assets / ASSET)
+            (assets / (ASSET + ".sha256")).write_text(f"{digest(binary)}  {ASSET}\n")
+        environment = {
+            "HOME": str(home), "PATH": str(tools), "TERM": "dumb", "NO_COLOR": "1",
+            "TMPDIR": str(root / "tmp"), "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_STATE_HOME": str(home / "state"), "XDG_CACHE_HOME": str(home / "cache"),
+            "XDG_RUNTIME_DIR": str(home / "runtime"), "NANOSYNC_LEGACY_CLI": "/absent/legacy",
+            "FIXTURE_ASSETS": str(root / "assets"), "FIXTURE_LOG": str(root / "retrieval.log"),
+            "FIXTURE_LATEST": FIRST,
+        }
+        cli = home / ".local/bin/nanosync"
+        installer = [shell, str(REPOSITORY / "build/install.sh")]
+
+        def install(success=True, contains="", flags=(), overrides=None):
+            child_environment = environment.copy()
+            if overrides is not None:
+                child_environment.update(overrides)
+            result = run([*installer, *flags], child_environment, work)
+            assert (result.returncode == 0) == success, result
+            assert contains.encode() in result.stdout + result.stderr, result
+            assert not list(home.rglob(".nanosync-install*"))
+            assert not list(home.rglob(".stage.*"))
+
+        def receipt(tag, binary):
+            receipts = list((home / "state/nanosync-installer").glob("*.receipt"))
+            assert len(receipts) == 1
+            expected = f"{cli}\n{tag}\n{digest(binary)}\n".encode()
+            assert receipts[0].read_bytes() == expected
+            assert stat.S_IMODE(receipts[0].stat().st_mode) == 0o600
+            assert stat.S_IMODE(cli.stat().st_mode) == 0o755
+            assert cli.read_bytes() == binary.read_bytes()
+            return receipts[0]
+
+        install(contains=f"Installed nanosync {FIRST}")
+        owned = receipt(FIRST, first)
+        smoke(cli, environment, work)
+        install(overrides={"PATH": f"{cli.parent}:{tools}"})
+        receipt(FIRST, first)
+        smoke(cli, environment, work)
+        environment["FIXTURE_LATEST"] = SECOND
+        install(contains=f"Installed nanosync {SECOND}")
+        receipt(SECOND, second)
+        smoke(cli, environment, work)
+        before = cli.read_bytes(), owned.read_bytes()
+
+        def refused(contains, flags=(), overrides=None):
+            install(False, contains, flags, overrides)
+            assert (cli.read_bytes(), owned.read_bytes()) == before
+
+        refused("downgrade", overrides={"NANOSYNC_VERSION": FIRST})
+        checksum = root / "assets" / SECOND / (ASSET + ".sha256")
+        checksum.write_text(f"{'0' * 64}  {ASSET}\n")
+        refused("SHA-256 mismatch")
+        checksum.write_text(f"{digest(second)}  {ASSET}\n")
+        cli.write_bytes(before[0] + b"tampered\n")
+        install(False, "Modified destination", ["--adopt-existing", "--no-verify"])
+        assert cli.read_bytes() == before[0] + b"tampered\n" and owned.read_bytes() == before[1]
+        cli.write_bytes(before[0])
+        owned.write_bytes(before[1] + b"extra\n")
+        install(False, "Malformed ownership receipt", ["--adopt-existing", "--no-verify"])
+        assert cli.read_bytes() == before[0] and owned.read_bytes() == before[1] + b"extra\n"
+        owned.write_bytes(before[1])
+        cli.unlink()
+        install(False, "Receipt exists but destination is missing", ["--adopt-existing"])
+        assert not cli.exists() and owned.read_bytes() == before[1]
+        cli.write_bytes(before[0])
+        cli.chmod(0o755)
+
+        for directory, diagnostic in [(home / "unknown-bin", "Unknown nanosync provenance"),
+                                      (home / ".nix-profile/bin", "Nix-managed")]:
+            directory.mkdir(parents=True)
+            shutil.copy2(cli, directory / "nanosync")
+            refused(diagnostic, ["--adopt-existing"], {"PATH": f"{directory}:{tools}"})
+            assert (directory / "nanosync").read_bytes() == before[0]
+
+        cli.unlink()
+        cli.symlink_to(second)
+        install(False, "Refusing symlink", ["--adopt-existing"])
+        assert cli.is_symlink() and second.read_bytes() == before[0]
+
+        cli.unlink()
+        cli.write_bytes(before[0])
+        cli.chmod(0o755)
+        owned.unlink()
+        install(False, "Unknown destination ownership")
+        assert cli.read_bytes() == before[0]
+        install(contains="previous version is unknown", flags=["--adopt-existing"])
+        receipt(SECOND, second)
+        smoke(cli, environment, work)
+        requests = (root / "retrieval.log").read_text().splitlines()
+        assert requests.count(f"{BASE_URL}/download/{FIRST}/{ASSET}") == 2
+        assert requests.count(f"{BASE_URL}/download/{SECOND}/{ASSET}") == 3
+        print(json.dumps({"retrievals": requests}))
+        assert not (home / "config").exists() and not (home / ".nanosync").exists()
+        print("PASS: first install, owned rerun, distinct-build update, 24 installed help/error checks; "
+              "downgrade/checksum/tamper/receipt/PATH/Nix-path/symlink/manual-adoption guards")
+    assert not root.exists()
+    print(f"CLEANED: {root}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--curl"]:
+        retrieve(sys.argv[2:])
+    else:
+        assert len(sys.argv) == 3, "Usage: python3 cli-install.py FIRST_BLOOD_CLI SECOND_BLOOD_CLI"
+        exercise(*[Path(argument).resolve(strict=True) for argument in sys.argv[1:]])
