@@ -41,13 +41,17 @@ class Anchor {
   readonly stat: Stats;
   constructor(readonly path: string, expected?: HydrationIntent) {
     this.fd = openSync(path, dirFlags);
-    this.stat = fstatSync(this.fd);
-    if (!this.stat.isDirectory() || this.stat.uid !== process.getuid!() || this.stat.mode & 0o022 ||
-      expected && (String(this.stat.dev) !== expected.rootDevice || String(this.stat.ino) !== expected.rootInode)) {
+    try {
+      this.stat = fstatSync(this.fd);
+      if (!this.stat.isDirectory() || this.stat.uid !== process.getuid!() || this.stat.mode & 0o022 ||
+          expected && (String(this.stat.dev) !== expected.rootDevice ||
+            String(this.stat.ino) !== expected.rootInode))
+        throw new Error("unsafe hydration root");
+      this.check();
+    } catch (error) {
       closeSync(this.fd);
-      throw new Error("unsafe hydration root");
+      throw error;
     }
-    this.check();
   }
   check() {
     const st = lstatSync(this.path);
@@ -59,10 +63,14 @@ class Anchor {
     if (!relative || parts.some(part => !part || part === "." || part === "..")) throw new Error("unsafe hydration path");
     let parent = this.fd;
     const chain: { fd: number; name: string; dev: number; ino: number }[] = [];
+    const opened: number[] = [];
     try {
       for (const part of parts.slice(0, -1)) {
-        const fd = openSync(`/proc/self/fd/${parent}/${part}`, dirFlags), st = fstatSync(fd);
-        if (!st.isDirectory() || st.uid !== process.getuid!() || st.mode & 0o022) { closeSync(fd); throw new Error("unsafe hydration parent"); }
+        const fd = openSync(`/proc/self/fd/${parent}/${part}`, dirFlags);
+        opened.push(fd);
+        const st = fstatSync(fd);
+        if (!st.isDirectory() || st.uid !== process.getuid!() || st.mode & 0o022)
+          throw new Error("unsafe hydration parent");
         chain.push({ fd: parent, name: part, dev: st.dev, ino: st.ino });
         parent = fd;
       }
@@ -79,9 +87,7 @@ class Anchor {
       check();
       return result;
     } finally {
-      if (parent !== this.fd) closeSync(parent);
-      for (const item of chain.slice(0, -1))
-        if (item.fd !== this.fd) closeSync(item.fd);
+      for (const fd of opened) closeSync(fd);
     }
   }
   close() { closeSync(this.fd); }
