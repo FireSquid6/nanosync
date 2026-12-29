@@ -49,20 +49,67 @@ enum Onboarding {
     #endif
 
     static func runPhase(_ phase: Phase, port: UInt16, vault: UUID) async throws -> UUID {
+        try await runPhase(phase, port: port, vault: vault, input: .fixture)
+    }
+
+    #if NANOSYNC_BRIDGE_SYNC
+    static func runNativePhase(_ phase: Phase, port: UInt16, vault: UUID, submitted: String?) async throws -> UUID {
+        guard (submitted != nil) == (phase == .pending || phase == .recovered) else { throw Refusal.input }
+        return try await runPhase(phase, port: port, vault: vault, input: .native(submitted))
+    }
+    #endif
+
+    private enum Input {
+        case fixture
+        #if NANOSYNC_BRIDGE_SYNC
+        case native(String?)
+        #endif
+
+        @MainActor
+        func enroll(_ worker: EnrollmentWorker, home: Int32) async throws -> EnrollmentReceipt {
+            switch self {
+            case .fixture:
+                return try await worker.startProofEnrollment(home: home)
+            #if NANOSYNC_BRIDGE_SYNC
+            case .native(let password):
+                guard let password else { throw Refusal.input }
+                return try await worker.start(password: password, deviceName: "iOS onboarding proof")
+            #endif
+            }
+        }
+
+        @MainActor
+        func recover(_ worker: EnrollmentWorker, vault: String, home: Int32) async throws {
+            switch self {
+            case .fixture:
+                try await worker.recoverProofVault(vault, home: home)
+            #if NANOSYNC_BRIDGE_SYNC
+            case .native(let display):
+                guard let display, try !worker.hasRecoveredKey(vault) else { throw Refusal.recovery }
+                var bytes = Data(display.utf8)
+                defer { wipeBytes(&bytes) }
+                try await worker.recoverVault(vault, recovery: bytes)
+                guard try worker.hasRecoveredKey(vault) else { throw Refusal.recovery }
+            #endif
+            }
+        }
+    }
+
+    private static func runPhase(_ phase: Phase, port: UInt16, vault: UUID, input: Input) async throws -> UUID {
         umask(0o077)
         let anchor = try Anchor.open()
         defer { anchor.close() }
         let replica = OnboardingReplica(anchor: anchor, phase: phase, port: port, vault: vault.uuidString.lowercased())
         let worker = try EnrollmentWorker(origin: replica.origin, developmentLoopbackPort: port)
-        return try await step(worker, replica, anchor.home, vault, phase, port)
+        return try await step(worker, replica, anchor.home, vault, phase, port, input)
     }
 
     private static func step(_ worker: EnrollmentWorker, _ replica: OnboardingReplica, _ home: Int32,
-                             _ vault: UUID, _ phase: Phase, _ port: UInt16) async throws -> UUID {
+                             _ vault: UUID, _ phase: Phase, _ port: UInt16, _ input: Input) async throws -> UUID {
         let vaultID = vault.uuidString.lowercased()
         switch phase {
         case .pending:
-            let receipt = try await worker.startProofEnrollment(home: home)
+            let receipt = try await input.enroll(worker, home: home)
             guard receipt.status == .pending else { throw Refusal.input }
             try await worker.checkProofRecoveryRejection(vaultID, pending: true)
             return receipt.deviceID
@@ -72,7 +119,7 @@ enum Onboarding {
             if phase == .approved {
                 try await worker.checkProofRecoveryRejection(vaultID, pending: false)
             } else {
-                try await worker.recoverProofVault(vaultID, home: home)
+                try await input.recover(worker, vault: vaultID, home: home)
             }
             return receipt.deviceID
         case .published, .evicted, .downloaded, .reopened:

@@ -84,8 +84,9 @@ by Android. The [opt-in iOS bridge proof](ios-bridge-sync-evidence.md) drove
 native onboarding and publication through `mobile_dispatch` and rendered the
 completion without credentials. The [Android bridge proof](android/bridge-sync-evidence.md)
 reproduced those phases using instrumented touchscreen taps on the pinned
-Compose renderer. Native secret-entry forms, external folders, and production
-app integration remain open.
+Compose renderer. The [iOS secure-entry proof](ios/bridge-sync/secure-input-evidence.md)
+verified UIKit submission without sending secrets through the bridge. Android
+secure-entry forms, external folders, and production integration remain open.
 
 ## Deterministic host checks
 
