@@ -74,7 +74,7 @@ enum Proof {
     static func run() -> String {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
-            guard args.count == 2, let phase = UInt8(args[0]), phase <= 7,
+            guard args.count == 2, let phase = UInt8(args[0]), phase <= 9,
                 let port = UInt16(args[1]), port > 0 else { throw Refusal.input }
             umask(0o077)
             let raw = NSHomeDirectory()
@@ -100,7 +100,7 @@ enum Proof {
                 try create(library, "reader", fixture.reader.device, fixture.writer.device, fixture.vault, port, seed: false)
             }
             if phase >= 3 {
-                if phase == 3 || phase == 5 || phase == 7 {
+                if phase == 3 || phase == 5 || phase == 7 || phase == 8 {
                     _ = try sync(library, libraryPath, fixture, master, port, phase, writer: false)
                 }
                 if phase != 5 {
@@ -196,7 +196,7 @@ enum Proof {
                 else { throw Refusal.namespace }
         }
         try verify()
-        if phase == 3 {
+        if phase == 3 || phase == 8 {
             try editFile(root, writer: writer)
             if !writer { return "" }
         }
@@ -268,8 +268,12 @@ enum Proof {
 func advanceCheckpoint(_ payload: UnsafePointer<UInt8>, _ length: Int, _ phase: UInt8) {
     let digest = SHA256.hash(data: UnsafeRawBufferPointer(start: payload, count: length))
     let hash = digest.map { String(format: "%02x", $0) }.joined()
-    print("ADVANCE phase=\(phase) pid=\(getpid()) sha256=\(hash)")
+    let marker = phase == 8 ? "POST_ACCEPT" : "ADVANCE"
+    print("\(marker) phase=\(phase) pid=\(getpid()) sha256=\(hash)")
     fflush(nil)
+    if phase == 8 {
+        while true { _ = pause() }
+    }
     if phase == 3 {
         kill(getpid(), SIGKILL)
         _exit(99)

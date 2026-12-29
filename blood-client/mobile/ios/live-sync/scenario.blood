@@ -17,17 +17,27 @@ priv layer ObserveAdvance(phase: u8): nanosync_http.Native needs { nanosync_http
     }
     fn request(input: nanosync_http.Request, payload: [u8]) -> nanosync_http.Response
         fails { nanosync_http.HttpError, std.Malformed } {
-        if (phase == 3 || phase == 4) && input.url().ends_with("/v1/head/advance") {
+        let advance = input.url().ends_with("/v1/head/advance")
+        if advance && (phase == 3 || phase == 4 || phase == 9) {
             AdvanceCheckpoint.reached(payload, phase)
         }
-        nanosync_http.Native.request(input, payload)?
+        let reply = nanosync_http.Native.request(input, payload)?
+        if advance && phase == 8 && reply.status == 200 && reply.json {
+            let result = try nanosync_protocol.parse_advance_result(reply.bytes)
+            if result is .Ok(.Accepted { already_accepted: false, revision_id, sequence }) &&
+                revision_id == WRITER_EDIT && sequence == 3 {
+                // The native provider has the reply; the engine must not see it before the host kills the app.
+                AdvanceCheckpoint.reached(payload, phase)
+            }
+        }
+        reply
     }
 }
 
 @export("nanosync_ios_live_scenario")
 pub fn run_scenario(root_bytes: [u8], state_bytes: [u8], origin: [u8], bearer: [u8], vault: [u8],
     device_bytes: [u8], master: [u8], stage_fd: i32, phase: u8) -> i32 {
-    if master.len() != 32 || stage_fd < 0 || phase < 3 || phase > 7 { return 10 }
+    if master.len() != 32 || stage_fd < 0 || phase < 3 || phase > 9 { return 10 }
     let root = std.text.from_utf8_slice(root_bytes) ?? return 10
     let state = std.text.from_utf8_slice(state_bytes) ?? return 10
     let device = std.text.from_utf8_slice(device_bytes) ?? return 10
@@ -51,8 +61,10 @@ priv fn scenario_pass(db: nanosync_sqlite.Database, state: str, root: str, remot
     needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
         nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random } {
     let cache = nanosync_replica.open_cache(db, state) ?? return 16
-    // A fresh publication would have a different ID; the replay must ignore this candidate.
-    let revision = if phase == 3 { WRITER_EDIT } else if phase == 5 { READER_EDIT } else { "0adeb4c3-dd76-4189-99e2-8ea5129efc4b" }
+    let interrupt = phase == 3 || phase == 8
+    let recover = phase == 4 || phase == 9
+    // A fresh publication would have a different ID; recovery must ignore this candidate.
+    let revision = if interrupt { WRITER_EDIT } else if phase == 5 { READER_EDIT } else { "0adeb4c3-dd76-4189-99e2-8ea5129efc4b" }
     let attempt: Option<nanosync_replica.SyncPassResult> = try {
         nanosync_replica.sync_replica(db, cache, remote, master, root, stage, "", revision, "2026-09-28T12:45:56.000Z") catch {
             std.os.Errno { code } => return 1000 + code,
@@ -63,8 +75,8 @@ priv fn scenario_pass(db: nanosync_sqlite.Database, state: str, root: str, remot
         }
     }
     let .Some(result) = attempt else { return 39 }
-    if phase == 3 { return 40 }
-    let expected_sequence = if phase == 4 { 3 } else { 4 }
+    if interrupt { return 40 }
+    let expected_sequence = if recover { 3 } else { 4 }
     let head = match result {
         .Applied { head, counts } => {
             let conflicts = if phase == 5 { 1 } else { 0 }
@@ -72,12 +84,12 @@ priv fn scenario_pass(db: nanosync_sqlite.Database, state: str, root: str, remot
             head.clone()
         },
         .Unchanged { head, counts } => {
-            if (phase != 4 && phase != 7) || counts.auto_merged_files != 0 || counts.conflict_copies != 0 { return 42 }
+            if (!recover && phase != 7) || counts.auto_merged_files != 0 || counts.conflict_copies != 0 { return 42 }
             head.clone()
         },
         .Deferred { .. } => return 43,
     }
-    if head.sequence != expected_sequence || (phase == 4 && head.revision_id != .Some(WRITER_EDIT)) { return 44 }
+    if head.sequence != expected_sequence || (recover && head.revision_id != .Some(WRITER_EDIT)) { return 44 }
     for kind in [nanosync_replica.HeadKind.Accepted, .Applied] {
         if (nanosync_replica.read_head(db, kind) ?? return 45) != head { return 45 }
     }
@@ -85,7 +97,7 @@ priv fn scenario_pass(db: nanosync_sqlite.Database, state: str, root: str, remot
     if (nanosync_replica.read_proposal(db) ?? return 46).is_some() ||
         (nanosync_replica.read_reconciliation(db) ?? return 46).is_some() ||
         !(nanosync_replica.pending_applies(db) ?? return 46).is_empty() { return 46 }
-    let conflicts = if phase == 4 { 0 } else { 1 }
+    let conflicts = if recover { 0 } else { 1 }
     if (nanosync_replica.open_conflict_count(db) ?? return 47) != conflicts { return 47 }
     0
 }

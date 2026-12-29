@@ -94,3 +94,58 @@ Workspace check, ShellCheck and Python syntax also passed. The simulator,
 private inputs, Linux fixture and server terminal were removed, and ports
 49537 (Mac) and 33965 (Linux) were checked closed. Independent log:
 `.cache/mobile-platform/ios-conflict-recovery-independent.log`.
+
+## Post-accept interruption (baseline `d2a683f`)
+
+Run with the same authorized setup and the parent-provided pinned source archive
+and Linux tools built from `d2a683f`. Select one interruption mode per run;
+`--conflict-recovery` still selects the original pre-send stop.
+
+```sh
+python3 -B blood-client/mobile/ios/live-sync/accept.py --post-accept \
+  "$LIBUNISTRING_ARCHIVE" "$IOS_LIVE_TOOLS"
+```
+
+`ObserveAdvance` holds phase 8 only after the real iOS HTTP provider returns
+HTTP 200 and the existing parser confirms first acceptance of the writer edit
+at sequence 3. The worker stays in the checkpoint without returning the response
+through the shared HTTP layer. The host reads the live head and exact accepted
+revision envelope, checks it against the frozen proposal, and verifies the
+read-only journal still holds one `prepared` proposal with no accepted sequence
+and all three local heads at sequence 2. Only then does it verify the barrier
+PID's executable belongs to the owned simulator app and send `SIGKILL`. The
+frozen request is verified again before the next launch. The checkpoint emits
+only a phase, PID and request digest; it never emits the raw request or reply.
+This is **native reply received, not delivered to the replica engine**, not
+on-wire loss or power-loss evidence.
+
+Live run on owned iPhone 17 simulator `654359ED-01BC-4BC3-AD99-A60FAE4F51D4`,
+iOS 27.2 (Blood 0.0.23 `d1b78d0b`, Xcode 27.3 `27C47`):
+
+| Phase | PID | Result |
+|---|---:|---|
+| 0 / 1 / 2 | 98481 / 98531 / 98555 | Upload, download and unchanged reopen at the common sequence-2 base. |
+| 8 | 98579 | Live accepted head `3/ddc9a878-bdeb-43b3-a971-d70def61769e` matched the frozen revision. The app was still at the barrier with a prepared journal when the host killed it. |
+| 9 | 98604 | The fresh process replayed the exact frozen request (matching SHA-256 `73cea7709897f8d9718bfdabdb438132124b600952158289efbda3b8f0242252`). The accepted envelope and head stayed unchanged, the writer journal drained, and the reader kept its unsynced edit. The runner also allows recovery without an advance if the same checks pass. |
+| 5 / 6 / 7 | 98627 / 98663 / 98684 | One preserve-both conflict advanced to `4/8b45a194-3710-8615-8b53-d48c67f59aee`. Both replicas kept the two exact byte variants listed above. Fresh reopen was unchanged, with one conflict record, matching inventories and no pending work or extra publication. |
+
+Scratch Blood check, lint (zero findings) and iOS arm64 simulator build passed;
+Swift/C linked against SDK 27.3 with deployment target 18.0. The separate
+pre-send regression also passed on `55275738-55B2-423B-8A73-803F1BA8E7E1`,
+including its unchanged sequence-2 head at interruption and required exact
+replay to sequence 3. Both runs deleted their simulator and private scratch,
+closed the strict IPv4 SSH forwards, and stopped and removed the disposable
+Linux servers and state. Mac/Linux ports `64291/51359` (post-accept) and
+`64723/50105` (pre-send) were checked closed. Parent-owned inputs were left
+for the independent rerun. No physical device, onboarding or bridge runtime
+was exercised.
+
+Independent rebuilds reproduced both modes. Post-accept simulator
+`57AB7D39-0CF3-4E57-9467-98A7A056C661` held PID 4964 after the live acceptance;
+PID 5007 replayed the frozen digest `f6b7ac0b6dd1e52c254f7a2a1f29c2e13c3f11e9622da3811bdf5a3768c54ca4`
+and both replicas converged at `4/cc36ba6b-c1f9-83c3-a192-19d19c2ff149`.
+Pre-send simulator `78EE96DF-B5B1-436F-A687-F332CEA6743D` also passed frozen
+replay, conflict convergence and unchanged reopen. Both cleaned up simulators,
+Linux server fixtures and scratch and closed Mac/Linux ports `65137/40103`
+and `49195/57073`. Logs: `.cache/mobile-platform/ios-postaccept-independent.log`
+and `.cache/mobile-platform/ios-presend-independent.log`.

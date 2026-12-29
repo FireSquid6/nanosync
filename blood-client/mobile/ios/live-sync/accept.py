@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import signal
 import socket
 import sqlite3
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -216,9 +218,12 @@ def simulator(work):
         print(f"CLEANUP deleted {udid}; device set empty", flush=True)
 
 
-def launch(sim, udid, phase, port):
+def launch(sim, udid, phase, port, *, at_barrier=None):
     command = sim + ["launch", "--console-pty", "--terminate-running-process", udid, BUNDLE,
                      str(phase), str(port)]
+    if at_barrier is not None:
+        app = Path(output(sim + ["get_app_container", udid, BUNDLE, "app"]).decode().strip())
+        return stop_after_accept(command, app / "NanosyncLiveSync", at_barrier)
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     lines = result.stdout.decode(errors="replace").splitlines()
     if phase < 3:
@@ -236,6 +241,10 @@ def launch(sim, udid, phase, port):
     if phase in (3, 4):
         require(len(advances) == 1, f"phase {phase} did not reach the one advance checkpoint")
         print(advances[0][0], flush=True)
+    elif phase == 9:
+        require(len(advances) <= 1, "duplicate recovery advance")
+        if advances:
+            print(advances[0][0], flush=True)
     else:
         require(not advances, "unexpected advance checkpoint")
     if phase == 3:
@@ -250,13 +259,57 @@ def launch(sim, udid, phase, port):
         return advances[0].groups()
     require(result.returncode == 0 and len(matches) == 1, f"phase {phase} failed (simctl {result.returncode})")
     print(matches[0][0], flush=True)
-    if phase == 4:
+    if advances:
         require(advances[0][1] == matches[0][1], "replay process mismatch")
         return advances[0].groups()
     return matches[0].groups()
 
 
-def transfer(sim, udid, guest, root, vault, password, port, control, conflict_recovery):
+def accepted_marker(stream):
+    deadline = time.monotonic() + 120
+    pending = b""
+    pattern = rb"^POST_ACCEPT phase=8 pid=([1-9][0-9]*) sha256=([a-f0-9]{64})\r?$"
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
+        if not ready:
+            break
+        chunk = os.read(stream.fileno(), 4096)
+        require(chunk, "app console closed before the post-accept barrier")
+        pending += chunk
+        *lines, pending = pending.split(b"\n")
+        for line in lines:
+            if match := re.fullmatch(pattern, line):
+                return match[1].decode(), match[2].decode()
+        require(len(pending) <= 8192, "oversized app console line")
+    raise RuntimeError("timed out waiting for the post-accept barrier")
+
+
+def stop_after_accept(command, executable, at_barrier):
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as console:
+        try:
+            pid, digest = accepted_marker(console.stdout)
+            print(f"POST_ACCEPT phase=8 pid={pid} sha256={digest}", flush=True)
+            verified = at_barrier(digest)
+            require(console.poll() is None, "console exited while verifying accepted revision")
+            running = Path(output(["ps", "-ww", "-p", pid, "-o", "comm="]).decode().strip())
+            require(running.resolve() == executable.resolve(), "barrier PID is not the owned app")
+            os.kill(int(pid), signal.SIGKILL)
+            tail, _ = console.communicate(timeout=15)
+            require(not re.search(rb"^PASS scenario=8 ", tail, re.M), "interrupted pass returned")
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                print(f"STOPPED pid={pid} after native reply, before engine delivery; "
+                      f"simctl status={console.returncode}", flush=True)
+            else:
+                raise RuntimeError("interrupted app process still exists")
+            return pid, digest, verified
+        finally:
+            if console.poll() is None:
+                console.kill()
+
+
+def transfer(sim, udid, guest, root, vault, password, port, control, conflict_recovery, *, post_accept=False):
     writer = enroll(root, port, password, "iOS proof writer")
     reader = enroll(root, port, password, "iOS proof reader")
     reply = request(port, "/v1/recovery-wrap", token=reader["token"], vault=vault)
@@ -273,12 +326,12 @@ def transfer(sim, udid, guest, root, vault, password, port, control, conflict_re
     path = container / ".live-sync-bootstrap"
     pids = set()
 
-    def run_phase(phase):
+    def run_phase(phase, *, at_barrier=None):
         descriptor = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "wb") as secret:
             secret.write(wire)
         try:
-            pid, *result = launch(sim, udid, phase, port)
+            pid, *result = launch(sim, udid, phase, port, at_barrier=at_barrier)
             require(not path.exists(), "one-shot bootstrap still present")
             require(pid not in pids, "expected a fresh app process")
             pids.add(pid)
@@ -296,8 +349,8 @@ def transfer(sim, udid, guest, root, vault, password, port, control, conflict_re
         require(head["sequence"] == 2 and head["revisionId"] == REVISION, "live head mismatch")
         print(f"PASS head=2/{REVISION} bytes=4206649 chunk-lengths=4194304,12345; journal guards passed",
               flush=True)
-        if conflict_recovery:
-            verify_scenario(container / "Library", writer["device"], head, run_phase, query)
+        if conflict_recovery or post_accept:
+            verify_scenario(container / "Library", writer["device"], head, run_phase, query, post_accept=post_accept)
     finally:
         wire[:] = bytearray(len(wire))
 
@@ -369,7 +422,8 @@ def verify_clean(slot, head, observed, expected):
         return inventory, conflicts
 
 
-def verify_scenario(library, writer, base_head, run_phase, query, *, slots=None, verify_prepared=None):
+def verify_scenario(library, writer, base_head, run_phase, query, *, slots=None, verify_prepared=None,
+                    post_accept=False):
     if slots is None:
         slots = [library / str(uuid.UUID(json.loads((library / role).read_text())["handle"])).upper()
                  for role in ("writer", "reader")]
@@ -377,20 +431,48 @@ def verify_scenario(library, writer, base_head, run_phase, query, *, slots=None,
     require(sha(base) == DIGEST and files(slots[1]) == {FILENAME: base}, "edits lack a common base")
     left = base[:128] + bytes.fromhex("00fe8001") + base[132:]
     right = base[:128] + bytes.fromhex("00ff8102") + base[132:]
-    checkpoint, = run_phase(3)
-    require(query("/v1/head") == base_head, "server moved before intentional pre-send stop")
-    require([files(slot) for slot in slots] == [{FILENAME: left}, {FILENAME: right}], "overlap not staged")
-    proposed = verify_frozen(slots[0], writer, checkpoint)
-    if verify_prepared is not None:
-        verify_prepared(proposed)
+    writer_revision = f"/v1/revisions/{WRITER_EDIT}"
+    writer_head = (WRITER_EDIT, 3)
 
-    replay, = run_phase(4)
-    require(replay == checkpoint, "advance replay changed the frozen request")
-    revision = query(f"/v1/revisions/{WRITER_EDIT}")
-    require(revision["sequence"] == 3 and revision["revision"] == proposed, "wrong replay published")
-    require(files(slots[1]) == {FILENAME: right}, "replay touched the unsynced reader")
-    verify_clean(slots[0], (WRITER_EDIT, 3), (REVISION, 2), {FILENAME: left})
-    print(f"PASS exact replay head=3/{WRITER_EDIT}", flush=True)
+    def frozen(checkpoint):
+        require([files(slot) for slot in slots] == [{FILENAME: left}, {FILENAME: right}], "overlap not staged")
+        return verify_frozen(slots[0], writer, checkpoint)
+
+    def verify_accepted(proposed):
+        live = query("/v1/head")
+        require((live["revisionId"], live["sequence"]) == writer_head, "unexpected accepted head")
+        revision = query(writer_revision)
+        require(revision["sequence"] == 3 and revision["revision"] == proposed,
+                "live accepted revision differs from the frozen proposal")
+        return live
+
+    if post_accept:
+        def at_barrier(checkpoint):
+            proposed = frozen(checkpoint)
+            live = verify_accepted(proposed)
+            print(f"PASS live accepted head=3/{WRITER_EDIT}; engine journal still prepared", flush=True)
+            return proposed, live
+
+        checkpoint, (proposed, live) = run_phase(8, at_barrier=at_barrier)
+        require(frozen(checkpoint) == proposed, "frozen proposal did not survive the kill")
+        replay = run_phase(9)
+        require(verify_accepted(proposed) == live, "recovery changed the live head")
+        observed = writer_head
+    else:
+        checkpoint, = run_phase(3)
+        require(query("/v1/head") == base_head, "server moved before intentional pre-send stop")
+        proposed = frozen(checkpoint)
+        if verify_prepared is not None:
+            verify_prepared(proposed)
+        replay = run_phase(4)
+        revision = query(writer_revision)
+        require(revision["sequence"] == 3 and revision["revision"] == proposed, "wrong replay published")
+        observed = (REVISION, 2)
+    require(replay == [checkpoint] or (post_accept and not replay), "advance replay changed the frozen request")
+    require(files(slots[1]) == {FILENAME: right}, "recovery touched the unsynced reader")
+    verify_clean(slots[0], writer_head, observed, {FILENAME: left})
+    recovery_mode = "exact replay" if replay else "recovered without replay"
+    print(f"PASS {recovery_mode} head=3/{WRITER_EDIT}", flush=True)
 
     run_phase(5)
     head = query("/v1/head")
@@ -421,9 +503,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
     parser.add_argument("tools", help="private minibox-one directory containing pinned server and CLI")
-    parser.add_argument("--conflict-recovery", action="store_true", help="extend the opt-in native proof")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--conflict-recovery", action="store_true", help="interrupt before sending the advance")
+    mode.add_argument("--post-accept", action="store_true", help="interrupt after native reply, before engine delivery")
     args = parser.parse_args()
-    require(re.fullmatch(r"/tmp/nanosync-ios-live-tools\.[A-Za-z0-9]{8}", args.tools), "unexpected tools directory")
+    require(re.fullmatch(r"/tmp/nanosync-ios-(?:live|postaccept)-tools\.[A-Za-z0-9]{8}", args.tools),
+            "unexpected tools directory")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="ios-live-sync-", dir="/private/tmp") as directory:
         work = Path(directory)
@@ -431,7 +516,8 @@ def main():
         subprocess.run(build, check=True, timeout=600)
         with simulator(work) as (sim, udid, guest), server(args.tools) as (root, vault, password, remote_port):
             with forward(work, remote_port) as (port, control):
-                transfer(sim, udid, guest, root, vault, password, port, control, args.conflict_recovery)
+                transfer(sim, udid, guest, root, vault, password, port, control, args.conflict_recovery,
+                         post_accept=args.post_accept)
     print("CLEANUP removed local scratch, native app and journal state", flush=True)
 
 
