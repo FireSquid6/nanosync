@@ -469,3 +469,170 @@ empty. No application state, listener, service, configured argv or application G
 started. Inactive build artifacts and logs remain privately under `OUT` for parent
 review; after collecting them remove only that owned directory. No checklist gate is
 checked by this evidence.
+
+## Fourth slice: two-clock timer characterization after `ee725bc`
+
+### Disposition for t41
+
+Started clean in isolated `parity-cli`; HEAD and locally recorded
+`origin/blood-rewrite` both `ee725bc5c176cd2eabf8b741be7b749c68dc96e1`.
+**Characterization only; no runtime fix and no parity gate closed.** Added only
+`interop/job-clock.ts` and job/CLI/checklist evidence. Existing Blood scheduling,
+native clocks, native process/deadline controls, I/O concurrency, configuration
+acceptance, auth, server/daemon/mobile, dependency pins and default routing are
+unchanged. No other agents, staging, commits, pushes or goal changes.
+
+### What was already tested, and what was missing
+
+Read the checklist, job report, CLI evidence, baseline job documentation, actual
+`packages/cli/src/jobs.ts` Croner registration, pinned Croner implementation,
+Blood timer/runner/probe and job tests, and Blood/ponytail/codehygiene skills.
+Inspected every `job_cron_timer`, `take_job_cron`, and `job_wait` caller: runner,
+configuration probe and timing tests. The six existing timing tests cover fractional
+waits, startup grace, one late callback/no replay, earliest poll/service selection,
+range/errors, DST and cached-target suppression after one backward wall observation.
+They do not independently advance monotonic time. The original differential's fake
+timeouts are armed as `wall + delay` and dequeued against wall; its `nextRun()` query
+is not the target captured by the outstanding timeout. Existing evidence did not
+establish independent wall/monotonic jump decisions.
+
+The new fixture imports the unchanged, version-asserted Croner **11.0.1**, on Bun
+**1.4.2**. Only its isolated fake Date/setTimeout/clearTimeout observations establish
+timing: timeout deadlines are `mono + delay`; wall and monotonic observations are
+independent, monotonic never decreases. Date constructor arguments otherwise pass
+through unchanged. Globals are restored and Croner stopped/its fake timeout cleared
+for each case. Each service point invokes at most one already-due timeout, so a
+blocked loop is not silently converted into a catch-up drain. Croner callbacks only
+increment a counter. The Blood probe only parses/searches/decides, never dispatches.
+Both receive the exact same wall observations, in UTC with no Croner timezone override.
+The native child has only TZ, absent PATH and absent legacy CLI in its environment.
+Blood's current decision function does not accept monotonic time; the existing probe
+therefore needs no change. Its poll/service wait inputs remain the existing fixed
+`0, 1000`; logged waits are not claimed equal to Croner's timeout durations.
+
+### Exact counterexamples
+
+All numbers below are integer milliseconds, wall times since the Unix epoch and
+monotonic times since the fake timer origin. Rows mean service observations, not
+host clock operations. Full vectors, cached Blood targets/waits, queried Croner
+`nextRun` and actual outstanding timeout deadlines are in `clock.log`.
+
+| Expression / initial wall | Observations `(mono, wall)` | Croner callbacks | Blood callbacks |
+| --- | --- | --- | --- |
+| Every second / 0 | `(0,5000)`, `(1000,6000)` | false, true | true, true |
+| Every second / 0 (same first wall, elapsed timeout) | `(1000,5000)` | true | true |
+| Every second / 10000 | `(1000,5000)`, `(2000,6000)` | false, true | false, false |
+| Every second / 10000 | `(1000,11000)`, `(2000,5000)`, `(3000,6000)` | true, false, true | true, false, false |
+| Every minute / 0 | `(0,120000)`, `(29999,149999)`, `(30000,150000)`, `(60000,180000)` | false, false, true, true | true, false, false, true |
+| Every minute / 120000 | `(30000,60000)`, `(60000,90000)`, `(90000,120000)` | false, false, true | false, false, false |
+| One-shot at 1123 / 0 | `(0,5000)`, `(1122,6122)`, `(1123,6123)`, duplicate last row | false, false, true, false | true, false, false, false |
+
+The remaining five cases guard no-jump fractional/blocked behavior, a no-jump
+30-second minute recheck, a backward fractional one-shot, a blocked forward jump,
+and inclusive one-shot startup grace. Total **12 cases / 33 service observations:
+six differing decision vectors and six equal decision vectors**. All oracle decision
+vectors, actual monotonic timeout-deadline vectors, Blood decision vectors and Blood
+callback timestamps have explicit assertions. Known differences must remain visible,
+not be counted as parity successes or accepted product differences.
+
+Forward jumps do not expire Croner's monotonic timeout. At a due timeout Croner
+compares wall with its captured target. If wall is still earlier, it re-arms from
+the newly observed wall, capped at 30 seconds. Recurring jobs can then fire before
+the old cached target, including civil times earlier than a previously fired time.
+A one-shot instead retains its original instant on an early timeout. On a forward
+jump past one-shot startup grace, public `nextRun()` can be null while the pending
+callback still fires at its monotonic expiry; null is not proof that no callback
+remains. On a late due timeout, one callback fires and intervening occurrences are
+skipped, as in the earlier blocked-loop tests.
+
+### Why no one-decision fix; recommended next slice
+
+The two initial-wall-zero/every-second cases have identical Blood timer state and
+wall input 5000, but opposite Croner decisions at mono 0 versus 1000. No change to
+the current wall-only `take_job_cron` predicate can represent that distinction.
+Fixing only backward re-search would dispatch before Croner's timeout and would not
+fix forward jumps. A correct implementation needs per-timer monotonic expiry and
+re-arm state, consistent creation/service/wait/caller wiring, careful one-shot
+exhaustion and the existing bounds/error behavior. This exceeds the requested one
+small decision change, so no partial fix was attempted.
+
+Recommended next slice: authorize that bounded **Blood-only per-timer timeout state
+machine**, supplying the runner's existing monotonic timer observations; preserve
+25 ms signal/reap service, manual polling, native clocks/process controls and all
+other timing contracts. Expand the two-clock oracle to compare the new state,
+including multiple timers, startup grace, blocked loops, fractional boundaries,
+long rechecks, overflow/errors and DST. I/O concurrency remains a separate issue.
+All timestamp-range/grammar/YAML/regexp, synchronous-I/O, cross-platform/release and
+other checklist gaps remain open; this is not a cutover recommendation.
+
+### Exact verification and reproduction
+
+Private retained evidence: `/tmp/ns-parity-cli-ee725bc-clock.phzDS7` (`OUT`).
+All commands used existing project Nix tooling and cached dependencies offline.
+The optional 60-second probe subprocess cap is only a hang guard, not a timing test.
+No real-time sleeps, host clock adjustments, configured argv, listener/service,
+GUI, application/user state or network request was used.
+
+| Gate | Result / log under OUT |
+| --- | --- |
+| Original six Blood timing tests | **6 passed**, 0 failed/skipped/refused; `timing-tests.log` |
+| Scoped Blood job/config/cron/regexp/timer tests | **32 passed** (26 executed, six cached), 0 failed/skipped/refused; `job-tests.log` |
+| Unchanged job probe build | Passed; `build-probe.log` |
+| Two-clock characterization | **12 cases, six explicit decision differences**, all expected vectors asserted; `clock.log` |
+| Original configuration differential | **394 cases: 383 equality, 10 explicit refusals, one range difference**; `differential.log` |
+| CLI + job-probe check/lint | Passed, **0 lint findings**; `check.log`, `lint.log` |
+| New TS fixture strict/noUncheckedIndexedAccess typecheck | Passed; `tscheck.log` (empty) |
+| Codehygiene on new TS fixture | Final no squiggles; `codehygiene.json`. Initial layout warnings fixed by separating setup/assertion blocks. Preview 0.5.0 advertises 0.8.0; no update. |
+| Protected scope / whitespace / index | Unchanged oracle/runtime/pins, `git diff --check`, empty index; `scope-cleanup.log` |
+
+Probe SHA-256: `da94e51243ead60053e1f8ab1a756147f75fbbe51dbbb7288e38caefc15e4895`.
+No CLI binary was rebuilt or installed: runtime source did not change.
+From checkout root (choose a fresh private OUT on rerun):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-ee725bc-clock.XXXXXX)
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood test cli/jobs_timing_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+TZ=UTC nix develop --offline path:./blood-client --command "$BUN" blood-client/interop/job-clock.ts "$OUT/job-probe"
+(cd blood-client && nix develop --offline path:. --command "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+(cd blood-client && nix develop --offline path:. --command blood test cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood check nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && nix develop --offline path:. --command blood lint nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && nix develop --offline path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-clock.ts)
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/job-clock.ts --json
+git diff --quiet ee725bc -- packages blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --check
+git diff --cached --exit-code
+```
+
+The full workspace, CLI/PTY/installed-prefix matrix, live server/process/deadline
+fixtures, affected baseline job tests that execute commands, and non-Linux runtime
+were deliberately not rerun. Their historical passes are not new evidence here.
+
+### Cleanup for t41
+
+The single native probe child exited and was reaped; the original differential's
+oracle/native probe children also exited and were reaped. Fake Croner timers were
+cleared; no real job timer or application was launched. The frozen offline install
+started with no node_modules and created only disposable workspace dependencies.
+Removed exactly those generated directories after verification:
+
+```sh
+rm -rf -- node_modules apps/android/engine/node_modules \
+  apps/desktop/node_modules apps/site/node_modules packages/admin-ui/node_modules \
+  packages/cli/node_modules packages/client-local/node_modules \
+  packages/linux-client/node_modules packages/protocol/node_modules \
+  packages/server-core/node_modules packages/server-metadata/node_modules \
+  packages/server-object-storage/node_modules packages/sync-core/node_modules \
+  packages/ui-theme/node_modules
+find . -name node_modules -prune -print
+```
+
+The final find returned no entries; protected-scope diff, whitespace and empty-index
+checks passed. Only inactive probe/logs remain in the owned private OUT for t41's
+review. After collecting them: `rm -rf -- /tmp/ns-parity-cli-ee725bc-clock.phzDS7`.
+No preexisting user directory or unrelated temporary material was removed. No
+checklist checkbox is checked, and no difference is silently accepted.

@@ -129,7 +129,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Area | Tested limitation |
 | --- | --- |
 | ISO grammar | Ordinary minute/second local/`Z`/`±HH:mm` forms, compact `±HHmm` offsets and exact `24:00` end-of-day now agree in the bounded matrix. End-of-day minutes, seconds and every supplied fractional digit must be zero; the validated civil date rolls before local gap/fold resolution. Bun normalizes `2026-02-30T09:00:00Z` and `2026-02-30T24:00Z`; Blood deliberately refuses both. This is not general JavaScript `Date.parse` or arbitrary legacy-date support. No libc `mktime` substitution or silent invalid-date normalization. |
-| Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. OS wall-clock adjustments are not Croner's monotonic timeout/30-second recheck algorithm: Blood compares cached wall targets at its service points. Forward/backward system-clock-jump equivalence is not claimed. |
+| Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. OS wall-clock adjustments are not Croner's monotonic timeout/30-second recheck algorithm: Blood compares cached wall targets at its service points. The [two-clock characterization after ee725bc](cli-linux-parity-evidence.md#fourth-slice-two-clock-timer-characterization-after-ee725bc) reproduces six decision differences in 12 cases; no scheduler fix or forward/backward system-clock-jump equivalence is claimed. |
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
@@ -216,3 +216,37 @@ unchanged; previous `/tmp/ns-regexp-*` evidence belongs to `75ca03d`). The unrel
 command/help matrix, all client/daemon/server fixture families, exhaustive
 Date.parse/ECMAScript/IANA certification, non-Linux targets, exact OS-clock-jump equivalence
 and hard wall-clock bounds were not checked.
+
+## Two-clock characterization after `ee725bc`
+
+`interop/job-clock.ts` adds a separate, non-dispatched differential fixture against
+unchanged Croner **11.0.1** on Bun **1.4.2**. Unlike the original timer oracle, fake
+`setTimeout` deadlines use an independently supplied monotonic clock; fake `Date`
+uses the supplied wall clock. Each row services at most the already-due timeout,
+without draining a newly armed timeout. The unchanged Blood job probe receives the
+same wall observations; `take_job_cron` has no monotonic input/state. No host clocks,
+sleeps, configured commands or application state are involved.
+
+**12 cases, six known decision differences**, not 12 parity successes. Forward wall
+jumps do not advance a pending Croner timeout. On expiry, a backward jump can cause
+Croner to re-arm an earlier civil occurrence instead of retaining Blood's old target.
+Long waits recheck at 30 seconds; one-shots keep their original instant on an early
+recheck and are still exhausted after firing. Equal-wall/different-monotonic cases
+prove that changing only the existing wall predicate cannot match both outcomes.
+
+The original injected oracle schedules/dequeues its fake timeouts using wall time;
+its 394-case pass proves the existing co-advancing/blocked-loop observations, not
+independent clock jumps. Its `cron.nextRun()` is a computed public query, **not the
+captured target of the armed callback**. In particular it can be null after a forward
+jump past one-shot grace while a timeout still exists and later fires. The new trace
+therefore reports `timeoutAt` separately from `nextRun`, and does not compare either
+to Blood's cached `pending` as if they were the same state. Blood's 25 ms capped
+service waits are logged, not asserted equal to Croner's timeout duration.
+
+No runtime code changed: matching both directions needs per-timer monotonic deadline
+and re-arm state plus constructor/service/wait/caller changes, not one small scheduler
+decision. Recommended next slice: explicitly authorize that Blood-only state-machine
+change using the existing monotonic timer, preserve the native clocks/process controls
+and 25 ms signal/reap/manual-poll behavior, and extend this differential to compare the
+new state while retaining all existing timing tests. Exact counterexamples, commands,
+verification and cleanup: [CLI evidence](cli-linux-parity-evidence.md#fourth-slice-two-clock-timer-characterization-after-ee725bc).
