@@ -219,9 +219,11 @@ The unit tests cover consent, cancellation, one-shot submission,
 pending/fresh identity selection, force/nonempty
 opt-ins, stale state, secret-safe errors and administration-link eligibility.
 
-Linux x86-64/ADM software Vulkan is the tested target. No successful live systemd
-activation/login persistence, browser rendering, physical GPU, screen-reader,
-macOS/Windows/mobile or installed-release certification is claimed. Tray and
+Linux x86-64/ADM software Vulkan is the tested target. Successful installed-GUI
+Quick Setup with a real private systemd user manager is now verified in a
+[networkless disposable VM](../desktop-quick-setup-evidence.md). Login persistence,
+browser rendering, physical GPU, screen-reader, macOS/Windows/mobile and
+installed-release certification are not claimed. Tray and
 notifications remain unimplemented. Existing-window activation is the approved
 exception above: duplicate windows are refused, not focused. The follow-up verified
 automatic post-close transfer in both directions with the independent `16a5bef`
@@ -244,11 +246,14 @@ Duplicate refusal is verified and accepted, never counted as focus success.
 ### Remaining release gates
 
 Successful **GUI-triggered Quick Setup** enable/start/readiness with a real user
-systemd manager remains unverified. The installed run verifies consent, Cancel,
-private unit creation and truthful no-manager failure guidance only. Keep this
-open alongside installed daemon service/login/reboot verification in the
-[full parity checklist](../FULL-PARITY-CHECKLIST.md#client-daemon); do not claim
-successful activation from unit creation or an already-running daemon.
+systemd manager is verified for the Nix-backed installed preview in a
+[disposable Linux VM](../desktop-quick-setup-evidence.md): Cancel left no unit;
+Confirm started the installed CLI under the actual user manager; real status RPC
+and the rendered success notice established readiness; GUI exit left it running;
+explicit stop/disable removed ownership/socket before guest teardown. The earlier
+ADM run's no-manager failure evidence remains valid for that environment.
+Installed daemon login/reboot and supported-release verification remain open in
+the [full parity checklist](../FULL-PARITY-CHECKLIST.md#client-daemon).
 
 The Nix-backed extracted archive verifies the opt-in companion seam, paths with
 spaces, missing-companion failure and no legacy runtime fallback. It does **not**
