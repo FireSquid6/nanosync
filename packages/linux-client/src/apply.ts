@@ -77,13 +77,17 @@ class Root {
     expected?: { rootDevice: string; rootInode: string },
   ) {
     this.fd = openSync(path, dirFlags);
-    this.stat = fstatSync(this.fd);
-    safe(this.stat, "directory");
-    if (expected && (String(this.stat.dev) !== expected.rootDevice || String(this.stat.ino) !== expected.rootInode)) {
+    try {
+      this.stat = fstatSync(this.fd);
+      safe(this.stat, "directory");
+      if (expected && (String(this.stat.dev) !== expected.rootDevice ||
+          String(this.stat.ino) !== expected.rootInode))
+        throw new Error("root identity changed");
+      this.check();
+    } catch (error) {
       closeSync(this.fd);
-      throw new Error("root identity changed");
+      throw error;
     }
-    this.check();
   }
   check() {
     const current = lstatSync(this.path); safe(current, "directory");
@@ -96,18 +100,16 @@ class Root {
     if (!path || parts.some(p => !p || p === "." || p === "..")) throw new Error("invalid relative path");
     let fd = this.fd;
     const chain: { fd: number; name: string; dev: number; ino: number }[] = [];
+    const opened: number[] = [];
+    const close = () => { for (const owned of opened) closeSync(owned); };
     try {
       for (const name of parts.slice(0, -1)) {
         const next = openSync(`/proc/self/fd/${fd}/${name}`, dirFlags);
+        opened.push(next);
         const st = fstatSync(next); safe(st, "directory");
         chain.push({ fd, name, dev: st.dev, ino: st.ino });
         fd = next;
       }
-      const close = () => {
-        if (fd !== this.fd) closeSync(fd);
-        for (const item of chain.slice(0, -1))
-          if (item.fd !== this.fd) closeSync(item.fd);
-      };
       const check = () => {
         this.check();
         for (const item of chain) {
@@ -119,9 +121,7 @@ class Root {
       check();
       return { fd, leaf: parts.at(-1)!, close, check };
     } catch (error) {
-      if (fd !== this.fd) closeSync(fd);
-      for (const item of chain.slice(0, -1))
-        if (item.fd !== this.fd) closeSync(item.fd);
+      close();
       throw error;
     }
   }
@@ -420,9 +420,10 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
       plan.phase !== undefined && plan.phase !== "staging" && plan.phase !== "ready" ||
       !Buffer.from(encodeManifest(plan.manifest)).equals(Buffer.from(encodeManifest(manifest))))) throw new Error("corrupt apply intent");
   const root = new Root(resolve(rootInput), plan ?? undefined);
-  const ignore = new IgnoreRules(root.path);
-  if (plan && plan.ignoreSignature !== ignore.signature) { root.close(); throw new Error(".nanosyncignore changed during pending apply; restore prior rules to recover"); }
   try {
+    const ignore = new IgnoreRules(root.path);
+    if (plan && plan.ignoreSignature !== ignore.signature)
+      throw new Error(".nanosyncignore changed during pending apply; restore prior rules to recover");
     const authenticated = await remote.manifest(manifest.revisionId, master);
     if (!Buffer.from(encodeManifest(authenticated.manifest)).equals(Buffer.from(encodeManifest(manifest)))) throw new Error("manifest differs from authenticated revision");
     const refs = new Map<string, typeof authenticated.revision.references[number]>(authenticated.revision.references.map(r => [r.objectId, r]));

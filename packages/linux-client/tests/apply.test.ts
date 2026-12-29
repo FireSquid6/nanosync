@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ClientLocal } from "@nanosync/client-local";
 import { parseManifest, type HttpRemote } from "@nanosync/sync-core";
 import { applyNewFiles } from "../src/apply.ts";
+import { openVaultFds } from "./open-vault-fds.ts";
 
 const vault = "d4cb8e11-806e-46a4-b181-4fc39315533b", device = "2957f275-108f-4c6e-8e1d-d9150d9d97ba";
 const rev = "61e6f2c5-eb66-4b09-92ab-bc58c12cf668", rootId = "0269d767-61c9-4d43-9470-3596814718ed";
@@ -49,35 +50,42 @@ test("does not replace a symlink or confuse an unexpected deletion with eviction
   local.close();
 });
 
-test("nested download and verified replacement retain identity; old plaintext survives failed download", async () => {
+test("nested apply releases vault FDs on failure and success; old plaintext survives failed download", async () => {
   const { root, local, manifest } = setup();
-  mkdirSync(join(root, "folder")); writeFileSync(join(root, "folder", "note"), "old");
-  chmodSync(join(root, "folder"), 0o700); chmodSync(join(root, "folder", "note"), 0o600);
+  const innerId = "55555555-5555-4555-8555-555555555555";
+  const note = join(root, "folder/inner/note");
+  mkdirSync(join(root, "folder/inner"), { recursive: true, mode: 0o700 });
+  writeFileSync(note, "old", { mode: 0o600 });
   const old = createHash("sha256").update("old").digest("hex"), fresh = createHash("sha256").update("new").digest("hex");
-  const directory = statSync(join(root, "folder")), file = statSync(join(root, "folder", "note"));
+  const directory = statSync(join(root, "folder")), inner = statSync(join(root, "folder/inner")), file = statSync(note);
   local.recordScan([
     { id: rootId, path: "", kind: "directory", fingerprint: null, hydration: "downloaded", revision: rev },
     { id: dirId, path: "folder", kind: "directory", fingerprint: null, hydration: "downloaded", revision: rev },
-    { id: fileId, path: "folder/note", kind: "file", fingerprint: old, hydration: "downloaded", revision: rev },
+    { id: innerId, path: "folder/inner", kind: "directory", fingerprint: null, hydration: "downloaded", revision: rev },
+    { id: fileId, path: "folder/inner/note", kind: "file", fingerprint: old, hydration: "downloaded", revision: rev },
   ], [{ entryId: dirId, device: String(directory.dev), inode: String(directory.ino) },
+    { entryId: innerId, device: String(inner.dev), inode: String(inner.ino) },
     { entryId: fileId, device: String(file.dev), inode: String(file.ino) },
     { entryId: rootId, device: String(statSync(root).dev), inode: String(statSync(root).ino) }]);
   local.recordHead("accepted", { revisionId: nextRev, sequence: 2 });
   const reference = { objectId: "a".repeat(64), objectType: "chunk", ciphertextChecksum: "b".repeat(64), ciphertextLength: 99, objectFormatVersion: 1 };
   const next = parseManifest({ ...manifest, revisionId: nextRev, parents: [rev], entries: [
     { id: rootId, parentId: null, name: "", kind: "directory" }, { id: dirId, parentId: rootId, name: "folder", kind: "directory" },
-    { id: fileId, parentId: dirId, name: "note", kind: "file", size: 3, sha256: fresh, executable: false,
+    { id: innerId, parentId: dirId, name: "inner", kind: "directory" },
+    { id: fileId, parentId: innerId, name: "note", kind: "file", size: 3, sha256: fresh, executable: false,
       chunks: [{ objectId: reference.objectId, length: 3 }] }] });
   let tampered = true;
   const remote = { manifest: async () => ({ manifest: next, revision: { references: [reference] } }),
     async *downloadChunks() { yield Buffer.from(tampered ? "bad" : "new"); } } as unknown as HttpRemote;
   await expect(applyNewFiles(root, local, remote, next, 2, new Uint8Array(32))).rejects.toThrow(/digest/);
-  expect(readFileSync(join(root, "folder/note"), "utf8")).toBe("old");
+  expect(openVaultFds(root)).toEqual([]);
+  expect(readFileSync(note, "utf8")).toBe("old");
   expect(local.pendingApplies()).toHaveLength(1);
   tampered = false;
   await applyNewFiles(root, local, remote, next, 2, new Uint8Array(32));
-  expect(readFileSync(join(root, "folder/note"), "utf8")).toBe("new");
-  expect(local.entry(fileId)?.path).toBe("folder/note");
+  expect(openVaultFds(root)).toEqual([]);
+  expect(readFileSync(note, "utf8")).toBe("new");
+  expect(local.entry(fileId)?.path).toBe("folder/inner/note");
   local.close();
 });
 
