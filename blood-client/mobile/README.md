@@ -51,8 +51,9 @@ For Sync status preview, both build/accept scripts passed. The overview showed
 the new entry point on iOS 27.2 and Android API 37 arm64. The status frame was
 checked through the iOS C ABI and Android JNI. A separate Android run tapped
 **Sync status preview**, checked all three states in the accessibility tree,
-and captured `.cache/mobile-android/accept.SEdrKfub/status.png`. No iOS tap
-was tested. Both guests were deleted. Ignored logs are in `.cache/mobile-platform/`
+and captured `.cache/mobile-android/accept.SEdrKfub/status.png`. The
+[iOS XCUITest](ios/README.md#native-sync-status-taps) also opened the screen,
+checked the three rows, and navigated Back. All guests were deleted. Ignored logs are in `.cache/mobile-platform/`
 with the `ios-status-preview-` and `android-status-preview-` prefixes.
 Running upstream `scripts/android run sync` or `scripts/ios run sync` is not a
 Nanosync preview check. Mobile sync and physical-device verification remain open.
