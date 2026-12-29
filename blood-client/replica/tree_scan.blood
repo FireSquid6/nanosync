@@ -18,10 +18,17 @@ pub fn scan_tree(root: str, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ScannedP
     if !safe_scan_directory(expected) { fail .UnsafeRoot }
     let directory = std.os.DirFd.open_dir_nofollow(root)?
     defer directory.close() ?? ()
+    let paths = scan_tree_at(directory, expected, ignore)?
+    if !same_stamp(expected, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
+    paths
+}
+
+// The caller owns an authorized root descriptor and verifies its namespace binding.
+pub fn scan_tree_at(directory: std.os.DirFd, expected: std.sys.CStat, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ScannedPath>
+    needs { std.os.Libc, nanosync_sync.UnicodeNames } fails { TreeScanError, std.os.Errno } {
     let paths: Vec<ScannedPath> = []
     let ancestors: Set<str> = Set.new()
     walk_tree(directory, "", expected, ignore, mut paths, mut ancestors)?
-    if !same_stamp(expected, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
     paths
 }
 
@@ -30,6 +37,26 @@ pub fn open_scanned_file(root: str, root_stamp: std.sys.CStat, file: ScannedPath
     needs { std.sys.Fs, std.os.Libc }
     fails { TreeScanError, std.sys.IoError, std.os.Errno } {
     if !root.starts_with("/") || root.contains("\0") || std.sys.Fs.resolve(root)? != root { fail .UnsafeRoot }
+    let parts = scanned_file_parts(file)?
+    let directory = std.os.DirFd.open_dir_nofollow(root)?
+    defer directory.close() ?? ()
+    let opened = reopen_scanned_file_at(directory, root_stamp, parts, file.stamp)?
+    errdefer std.sys.Fs.close(move opened) ?? ()
+    if !same_stamp(root_stamp, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
+    opened
+}
+
+// Reopen an inventoried file beneath the same authorized descriptor, never by root path.
+pub fn open_scanned_file_at(directory: std.os.DirFd, root_stamp: std.sys.CStat, file: ScannedPath) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { TreeScanError, std.os.Errno } {
+    let parts = scanned_file_parts(file)?
+    let opened = reopen_scanned_file_at(directory, root_stamp, parts, file.stamp)?
+    errdefer std.sys.Fs.close(move opened) ?? ()
+    if !same_stamp(root_stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    opened
+}
+
+priv fn scanned_file_parts(file: ScannedPath) -> Vec<str> fails { TreeScanError } {
     if file.kind != .File || !safe_scan_file(file.stamp) || file.path.len() > nanosync_sync.MAX_MATERIALIZED_PATH_BYTES {
         fail .UnsafeEntry
     }
@@ -37,14 +64,14 @@ pub fn open_scanned_file(root: str, root_stamp: std.sys.CStat, file: ScannedPath
     for part in parts {
         if !nanosync_sync.valid_name(part) { fail .UnsafeEntry }
     }
-    let directory = std.os.DirFd.open_dir_nofollow(root)?
-    defer directory.close() ?? ()
+    parts
+}
+
+priv fn reopen_scanned_file_at(directory: std.os.DirFd, root_stamp: std.sys.CStat, parts: Vec<str>, stamp: std.sys.CStat) -> std.os.Fd
+    needs { std.sys.Fs, std.os.Libc } fails { TreeScanError, std.os.Errno } {
     let current = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
     if !safe_scan_directory(current) || !same_stamp(current, root_stamp) { fail .Changed }
-    let opened = reopen_file(directory, parts, 0, file.stamp)?
-    errdefer std.sys.Fs.close(move opened) ?? ()
-    if !same_stamp(current, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail .Changed }
-    opened
+    reopen_file(directory, parts, 0, stamp)?
 }
 
 priv fn reopen_file(directory: std.os.DirFd, parts: Vec<str>, index: u64, expected: std.sys.CStat) -> std.os.Fd

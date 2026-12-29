@@ -67,8 +67,10 @@ also removes the engine's direct OpenSSL and libunistring linkage. The optional
 sync crypto providers passed shared fixtures on owned guests. The optional
 [Unicode provider](unicode-provider-evidence.md) passed both guests using the
 same version and source as desktop. The [SQLite and replica journal proof](sqlite-evidence.md)
-verified initialization and fresh-process reopen on both guests. Distribution,
-app integration, and live mobile sync remain open.
+verified initialization and fresh-process reopen on both guests. The
+[iOS folder proof](ios-folder-evidence.md) verified a private opaque handle and
+descriptor-relative scan in an installed simulator app. External folders,
+Android folder authority, app integration, and live mobile sync remain open.
 
 ## Deterministic host checks
 

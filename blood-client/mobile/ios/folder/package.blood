@@ -1,0 +1,11 @@
+Package {
+    name: "nanosync_ios_folder_proof"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "nanosync_replica", source: .Path { path: "../../../replica" }, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "nanosync_sync", source: .Path { path: "../../../sync" }, caps: [.Random] }
+        Dep { name: "nanosync_sync_ios", source: .Path { path: "../sync-crypto" }, caps: [.Random], allow_ffi: true }
+        Dep { name: "nanosync_unicode_mobile", source: .Path { path: "../../unicode" }, caps: [.Random], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["nanosync_ios_folder_scan"] }
+}

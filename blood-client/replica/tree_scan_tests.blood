@@ -79,6 +79,41 @@ test "inventory files reopen by descriptor and reject replacement or symlinked p
     }
 }
 
+test "descriptor tree scan never redirects into a replacement root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.Unistring } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-tree-descriptor")?
+        defer scratch.close_quiet()
+        let root = scratch.join("root")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.write_text(scratch.join("root/original")?, "original")?
+        let leased = std.os.DirFd.open_dir_nofollow(root)?
+        defer leased.close_quiet()
+        std.sys.Fs.rename(root, scratch.join("moved")?)?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.write_text(scratch.join("root/replacement")?, "replacement")?
+        let replacement = std.os.DirFd.open_dir_nofollow(root)?
+        defer replacement.close_quiet()
+        let stamp = leased.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let refused = { scan_tree_at(replacement, stamp, ignore)?; false } catch {
+            TreeScanError.Changed => true,
+            _ => ?,
+        }
+        assert(refused)
+        let paths = scan_tree_at(leased, stamp, ignore)?
+        assert(paths.len() == 2 && paths[1].path == "original")
+        let opened = open_scanned_file_at(leased, stamp, paths[1])?
+        defer std.sys.Fs.close(move opened) ?? ()
+        assert(same_stamp(opened.fstat()?, paths[1].stamp))
+        let wrong_root = {
+            let wrong = open_scanned_file_at(replacement, stamp, paths[1])?
+            std.sys.Fs.close(move wrong)?
+            false
+        } catch { TreeScanError.Changed => true, _ => ? }
+        assert(wrong_root)
+    }
+}
+
 priv fn check_reopen(root: str, stamp: std.sys.CStat, file: ScannedPath) -> bool
     needs { std.sys.Fs, std.os.Libc } fails { TreeScanError, std.sys.IoError, std.os.Errno } {
     let opened = open_scanned_file(root, stamp, file)?
