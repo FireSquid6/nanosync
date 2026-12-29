@@ -1,0 +1,44 @@
+--- OnboardingCheck.kt
++++ OnboardingCheck.kt
+@@ -7,2 +7,3 @@
+ import android.os.Process
++import dev.blood.mobile.FixtureResult
+ import dev.blood.mobile.enrollment.ApprovedVaultJob
+@@ -15,3 +16,2 @@
+ import dev.blood.mobile.transport.AndroidHttp
+-import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.withTimeout
+@@ -44,14 +44,24 @@
+             check(args.keySet() == setOf("phase", "port", "vault"))
+-            val phase = Phase.values()[number(args, "phase", 0..6)]
++            val phase = Phase.values()[number(args, "phase", 0..3)]
+             val port = number(args, "port", 1..65535)
+             val vault = checkNotNull(args.getString("vault")).also { check(validVaultId(it)) }
+-            System.loadLibrary("live_jni")
+-            point = "anchor"
+-            val anchor = lockHome()
+-            point = "anchor-$anchor"
+-            check(anchor >= 0)
+-            val id = ParcelFileDescriptor.adoptFd(anchor).use { handle ->
+-                runBlocking { withTimeout(90_000) { step(handle.fd, phase, port, vault) } }
++            val expected = when (phase) {
++                Phase.PENDING -> FixtureResult.PENDING
++                Phase.WRONG_KEY -> FixtureResult.APPROVED
++                Phase.RECOVERED -> FixtureResult.RECOVERED
++                Phase.PUBLISHED -> FixtureResult.PUBLISHED
++                else -> error("unsupported bridge phase")
+             }
+-            Activity.RESULT_OK to "PASS phase=${phase.ordinal} pid=${Process.myPid()} device=$id$chunks"
++            val marker = BridgeDriver(this).run(expected) {
++                System.loadLibrary("live_jni")
++                point = "anchor"
++                val anchor = lockHome()
++                point = "anchor-$anchor"
++                check(anchor >= 0)
++                val id = ParcelFileDescriptor.adoptFd(anchor).use { handle ->
++                    withTimeout(90_000) { step(handle.fd, phase, port, vault) }
++                }
++                "PASS phase=${phase.ordinal} pid=${Process.myPid()} device=$id$chunks"
++            }
++            Activity.RESULT_OK to marker
+         } catch (_: Exception) {

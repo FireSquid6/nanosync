@@ -12,7 +12,13 @@ unicode_archive=${2:?pinned libunistring source archive}
 sqlite_archive=${3:?pinned SQLite source archive}
 cache=${4:?offline Gradle cache directory}
 mode=${5:-}
-[[ -z $mode || $mode == --onboarding ]]
+[[ -z $mode || $mode == --onboarding || $mode == --bridge-sync ]]
+bridge=no
+if [[ $mode == --bridge-sync ]]; then
+    bridge=yes
+    mode=--onboarding
+    export BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}"
+fi
 onboarding="$src/../onboarding-sync"
 gradle=$(nix eval --offline --no-write-lock-file --inputs-from "path:$runtime" --raw 'nixpkgs#gradle_9.outPath')/bin/gradle
 compiler="$ndk_bin/aarch64-linux-android28-clang"
@@ -103,7 +109,13 @@ printf '%s\n' 'Workspace { members: ["protocol", "http", "sync", "sync-native", 
         --rt-prefix nanosync_recovery_blood --emit-header "$out/recovery_internal.h" -o "$libs/librecovery.so")
 cc=("$compiler" -shared -fPIC -Wall -Wextra -Werror '-Wl,-z,max-page-size=16384' '-Wl,--no-undefined' -I"$out" -L"$libs")
 if [[ $mode == --onboarding ]]; then cc+=(-DNANOSYNC_ONBOARDING_SYNC); fi
-"${cc[@]}" "$src/worker.c" -llive -o "$libs/liblive_jni.so"
+worker="$src/worker.c"
+if [[ $bridge == yes ]]; then
+    worker="$out/worker.c"
+    sed 's/"org\.nanosync\.blood\.onboardingsync\.android"/"org.nanosync.blood.bridgesync.android"/' \
+        "$src/worker.c" > "$worker"
+fi
+"${cc[@]}" "$worker" -llive -o "$libs/liblive_jni.so"
 "${cc[@]}" "$android/recovery/bootstrap.c" -lrecovery -o "$libs/librecovery_jni.so"
 cp "$android/transport/"*.kt "$kotlin/transport/"
 cp "$android/sync-crypto/SyncCrypto.kt" "$kotlin/synccrypto/"
@@ -143,6 +155,10 @@ awk -v mode="$mode" -v runner="$runner" -v app="$app" '
      { sub("dev.blood.mobile.DiscoveryCheck", runner);
        sub("org.nanosync.blood.discovery.android", app); print }' \
     "$android/discovery/build.gradle" > "$project/build.gradle"
+if [[ $bridge == yes ]]; then
+    # shellcheck source=../bridge-sync/build.sh
+    source "$android/bridge-sync/build.sh"
+fi
 # The disposable debug key is generated only in scratch.
 "$gradle" -p "$project" --offline --no-daemon -Pandroid.useAndroidX=true -Pandroid.builder.sdkDownload=false \
     assembleDebug assembleDebugAndroidTest
@@ -151,13 +167,29 @@ cp "$project/build/outputs/apk/androidTest/debug/$name-debug-androidTest.apk" "$
 for apk in "$out/"{app,test}.apk; do
     "$build_tools/apksigner" verify "$apk"
     "$build_tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$apk.manifest"
-    if grep -E 'E: (activity|provider|receiver|service)' "$apk.manifest"; then exit 1; fi
+    if [[ $bridge == no || $apk == "$out/test.apk" ]]; then
+        if grep -E 'E: (activity|provider|receiver|service)' "$apk.manifest"; then exit 1; fi
+    else
+        verify_bridge_manifest "$apk.manifest"
+    fi
 done
 unzip -Z1 "$out/app.apk" | grep -E '^lib/.*\.so$' > "$out/apk-libs.log"
-printf 'lib/arm64-v8a/%s\n' liblive.so liblive_jni.so librecovery.so librecovery_jni.so | diff - "$out/apk-libs.log"
-"$ndk_bin/llvm-readelf" -h -d --dyn-syms "$libs/"*.so > "$out/abi.log"
-[[ $(grep -c 'Machine:.*AArch64' "$out/abi.log") == 4 ]]
-for symbol in nanosync_android_live_pass "$extra_symbol"; do
+expected_libs=(liblive.so liblive_jni.so librecovery.so librecovery_jni.so)
+symbols=(nanosync_android_live_pass "$extra_symbol")
+if [[ $bridge == yes ]]; then
+    expected_libs+=(libandroidx.graphics.path.so libbridge.so libmobile.so)
+    symbols+=(Java_dev_blood_mobile_MobileBridge_step mobile_dispatch nanosync_android_bridge_blood_last_trap_code)
+fi
+printf 'lib/arm64-v8a/%s\n' "${expected_libs[@]}" | LC_ALL=C sort | diff - "$out/apk-libs.log"
+abi_libs="$libs"
+if [[ $bridge == yes ]]; then
+    abi_libs="$out/packaged"
+    mkdir "$abi_libs"
+    unzip -jq "$out/app.apk" 'lib/arm64-v8a/*.so' -d "$abi_libs"
+fi
+"$ndk_bin/llvm-readelf" -h -d --dyn-syms "$abi_libs/"*.so > "$out/abi.log"
+[[ $(grep -c 'Machine:.*AArch64' "$out/abi.log") == "${#expected_libs[@]}" ]]
+for symbol in "${symbols[@]}"; do
     grep -E " (GLOBAL|WEAK) +DEFAULT +[0-9]+ +$symbol$" "$out/abi.log" >/dev/null
 done
 if [[ $mode == --onboarding ]] && grep -E 'live_(scenario|checkpoint|advance_checkpoint)|livesync_LiveCheck' "$out/abi.log"; then exit 1; fi

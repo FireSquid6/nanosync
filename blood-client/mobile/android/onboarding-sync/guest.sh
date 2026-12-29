@@ -83,5 +83,14 @@ onboarding_phase() {
         echo "FAIL phase=$phase private snapshot" >&2
         return 1
     fi
+    if [[ $bridge == yes ]]; then
+        local packets
+        packets=$(on_avd logcat -d --pid="$pid" -s NanosyncBridgeJNI:I | grep -Fc 'Blood dispatch returned a packet') || return 1
+        [[ $packets == 3 ]] || { echo "FAIL phase=$phase JNI packet count" >&2; return 1; }
+        if [[ $phase == 3 ]]; then
+            on_avd exec-out run-as "$app" cat files/bridge-published.png > "$snapshots/bridge-published.png" || return 1
+        fi
+        printf 'PASS owned guest touchscreen tap, three JNI packets and Compose result phase=%s\n' "$phase"
+    fi
     printf '%s\n' "$marker"
 }

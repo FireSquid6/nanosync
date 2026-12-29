@@ -63,6 +63,7 @@ def verify_server(root, vault, device, chunk_ids, cached):
         require(chunks == cached, "server references differ from the two verified cached chunks")
     print(f"PASS one Android session and author; live/journal/SQLite head=2/{REVISION}; "
           f"genesis={revisions[0][0]}; exact revision references", flush=True)
+    return revisions[0][0]
 
 
 def read_binding(tar):
@@ -161,6 +162,8 @@ def run_guest(args, port, vault, snapshots, forbidden):
     command = ["bash", LIVE / "accept.sh", args.apks, str(port), args.console, args.adb, snapshots, vault]
     if args.hydrate:
         command.append("--hydrate")
+    if args.bridge_sync:
+        command.append("--bridge-sync")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
             yield guest
@@ -192,6 +195,8 @@ def transfer(args, work, root, vault, password, port, control):
     pids = set()
     device = handle = history = published = None
     phases = range(len(PHASES)) if args.hydrate else (0, 1, 2, 3, 6)
+    if args.bridge_sync:
+        phases = range(4)
     with run_guest(args, port, vault, work, forbidden) as guest:
         for phase in phases:
             wire = f"NEXT {phase}\n".encode()
@@ -212,6 +217,10 @@ def transfer(args, work, root, vault, password, port, control):
                 handle, slot = read_snapshot(work, phase, handle)
                 recorded, cached = verify_snapshot(slot, phase, vault, device, expected, args.hydrate)
 
+                if args.bridge_sync:
+                    head = (REVISION, 2)
+                    genesis = verify_server(root, vault, device, chunk_ids, None)
+                    verify_clean(slot, head, (genesis, 1), expected)
                 if phase == 3:
                     published = chunk_ids
                 if phase == (5 if args.hydrate else 3):
@@ -221,6 +230,15 @@ def transfer(args, work, root, vault, password, port, control):
                     require(chunk_ids == published, "reopened manifest chunk order changed")
                     verify_server(root, vault, device, chunk_ids, cached if args.hydrate else None)
     outcome = "exact cold hydration" if args.hydrate else "unchanged reopen"
+    if args.bridge_sync:
+        capture = work / "bridge-published.png"
+        require(8 < capture.stat().st_size <= MAX_SNAPSHOT, "capture size limit")
+        with capture.open("rb") as source:
+            require(source.read(8) == b"\x89PNG\r\n\x1a\n", "invalid guest PNG")
+            source.seek(0)
+            with args.bridge_sync.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        outcome = "installed Compose published frame"
     print(f"PASS bytes={SIZE} sha256={DIGEST}; {outcome} and clean journal", flush=True)
 
 
@@ -230,8 +248,11 @@ def main():
     parser.add_argument("tools")
     parser.add_argument("console")
     parser.add_argument("adb")
-    parser.add_argument("--hydrate", action="store_true",
-                        help="exercise cold hydration on the disposable AVD")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hydrate", action="store_true",
+                      help="exercise cold hydration on the disposable AVD")
+    mode.add_argument("--bridge-sync", type=Path, metavar="CAPTURE.png",
+                      help="tap the opt-in Compose APK and save the verified published frame")
     args = parser.parse_args()
 
     tools_pattern = r"/tmp/nanosync-android-live-tools\.[A-Za-z0-9]{8}"

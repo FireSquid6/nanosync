@@ -18,7 +18,9 @@ adb_port=${4:?unused isolated adb server port}
 snapshots=${5:-}
 vault=${6:-}
 hydration=${7:-}
-[[ -z $hydration || ( -n $vault && $hydration == --hydrate ) ]]
+[[ -z $hydration || ( -n $vault && ( $hydration == --hydrate || $hydration == --bridge-sync ) ) ]]
+bridge=no
+if [[ $hydration == --bridge-sync ]]; then bridge=yes; fi
 [[ -z $snapshots || -d $snapshots ]]
 [[ $live_port =~ ^[1-9][0-9]{0,4}$ && $live_port -le 65535 ]]
 lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn 3<&- | grep -Fx "n127.0.0.1:$live_port" >/dev/null
@@ -29,6 +31,7 @@ input=.live-sync-bootstrap
 if [[ -n $vault ]]; then
     [[ -n $snapshots && $vault =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]
     app=org.nanosync.blood.onboardingsync.android
+    if [[ $bridge == yes ]]; then app=org.nanosync.blood.bridgesync.android; fi
     runner="$app.test/dev.blood.mobile.onboardingsync.OnboardingCheck"
     input=.onboarding-input
     # shellcheck source=../onboarding-sync/guest.sh
@@ -205,6 +208,7 @@ PY
     local phase
     if [[ -n $vault ]]; then
         for phase in 0 1 2 3; do onboarding_phase "$phase"; done
+        if [[ $bridge == yes ]]; then return; fi
         if [[ $hydration == --hydrate ]]; then
             for phase in 4 5; do onboarding_phase "$phase"; done
         fi
