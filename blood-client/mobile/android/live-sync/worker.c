@@ -209,14 +209,27 @@ static bool fixture_bytes(int fd, bool seed) {
     return true;
 }
 
+static bool base_file(int fd) {
+    struct stat info;
+    return fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
+        info.st_nlink == 1 && !(info.st_mode & 0111) && info.st_size == FIXTURE_SIZE && fixture_bytes(fd, false);
+}
+
+static bool edit_fixture(int root, bool writer) {
+    static const uint8_t variants[][4] = {{0x00, 0xff, 0x81, 0x02}, {0x00, 0xfe, 0x80, 0x01}};
+    enum { EDIT_OFFSET = 128 };
+    int fd = openat(root, FILENAME, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = base_file(fd) && pwrite(fd, variants[writer], sizeof variants[writer], EDIT_OFFSET) ==
+        (ssize_t)sizeof variants[writer] && fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
 static bool fixture(int root, bool seed) {
     int fd = seed ? new_file(root, FILENAME) :
         openat(root, FILENAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
-    struct stat info;
-    bool ok = seed ? fixture_bytes(fd, true) && fsync(fd) == 0 :
-        fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
-        info.st_nlink == 1 && !(info.st_mode & 0111) && info.st_size == FIXTURE_SIZE && fixture_bytes(fd, false);
+    bool ok = seed ? fixture_bytes(fd, true) && fsync(fd) == 0 : base_file(fd);
     return close(fd) == 0 && ok && (!seed || fsync(root) == 0);
 }
 
@@ -301,10 +314,21 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
     int result = 111;
     if (nanosync_android_live_crypto_enter((const uint8_t *)env, (const uint8_t *)crypto) == 1 &&
         !nanosync_android_transport_blood_last_trap_code()) {
-        result = nanosync_android_live_pass((const uint8_t *)root, strlen(root), (const uint8_t *)state,
-            strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
-            binding->vault, UUID_SIZE, binding->device, UUID_SIZE, binding->uploader, UUID_SIZE,
-            master, 32, journal, phase, report, REPORT_SIZE);
+        if (phase >= 3) {
+            nanosync_android_live_checkpoint_scope(journal);
+            if (!nanosync_android_transport_blood_last_trap_code()) {
+                result = nanosync_android_live_scenario((const uint8_t *)root, strlen(root), (const uint8_t *)state,
+                    strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
+                    binding->vault, UUID_SIZE, binding->device, UUID_SIZE, master, 32, journal, phase);
+            }
+            if (nanosync_android_transport_blood_last_trap_code()) result = 112;
+            nanosync_android_live_checkpoint_scope(-1);
+        } else {
+            result = nanosync_android_live_pass((const uint8_t *)root, strlen(root), (const uint8_t *)state,
+                strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
+                binding->vault, UUID_SIZE, binding->device, UUID_SIZE, binding->uploader, UUID_SIZE,
+                master, 32, journal, phase, report, REPORT_SIZE);
+        }
         if (nanosync_android_transport_blood_last_trap_code()) result = 112;
         if (nanosync_android_live_crypto_leave() || nanosync_android_transport_blood_last_trap_code()) result = 113;
     }
@@ -315,7 +339,7 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
 static bool select_binding(int anchor, bool writer, int phase, const struct binding *supplied,
                            struct binding *binding) {
     const char *name = writer ? "writer" : "reader";
-    if (phase == 2) {
+    if (phase >= 2) {
         return read_binding(anchor, name, binding) && binding->port == supplied->port &&
             !memcmp(binding->vault, supplied->vault, UUID_SIZE) &&
             !memcmp(binding->device, supplied->device, UUID_SIZE) &&
@@ -336,7 +360,8 @@ JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_runPass(
     uint8_t master[32], token[TOKEN_SIZE], ids[REPORT_SIZE] = {0};
     int slot = -1, root = -1, journal = -1, result = 101;
     supplied.port = (uint16_t)port;
-    if (port < 1 || port > 65535 || phase < 0 || phase > 2 || (phase != 2 && writer != (phase == 0)) ||
+    if (port < 1 || port > 65535 || phase < 0 || phase > 7 ||
+        ((phase == 0 || phase == 4 || phase == 6) && !writer) || ((phase == 1 || phase == 5) && writer) ||
         !pull(env, vault, supplied.vault, UUID_SIZE) || !pull(env, device, supplied.device, UUID_SIZE) ||
         !pull(env, uploader, supplied.uploader, UUID_SIZE) || !pull(env, bearer, token, TOKEN_SIZE) ||
         !pull(env, key, master, sizeof master) || !report ||
@@ -361,9 +386,12 @@ JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_runPass(
         if (fstatat(root, FILENAME, &existing, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) goto done;
     }
 
-    result = invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
+    if (phase == 3 && !edit_fixture(root, writer)) goto done;
+    result = phase == 3 && !writer ? 0 :
+        invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
     if (result != 0) goto done;
-    if (!verified_paths(anchor, slot, root, journal, &binding, root_path, state_path) || !fixture(root, false)) {
+    if (!verified_paths(anchor, slot, root, journal, &binding, root_path, state_path) ||
+        (phase < 3 && !fixture(root, false))) {
         result = 105;
         goto done;
     }

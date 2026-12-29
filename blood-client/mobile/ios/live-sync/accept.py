@@ -369,9 +369,10 @@ def verify_clean(slot, head, observed, expected):
         return inventory, conflicts
 
 
-def verify_scenario(library, writer, base_head, run_phase, query):
-    slots = [library / str(uuid.UUID(json.loads((library / role).read_text())["handle"])).upper()
-             for role in ("writer", "reader")]
+def verify_scenario(library, writer, base_head, run_phase, query, *, slots=None, verify_prepared=None):
+    if slots is None:
+        slots = [library / str(uuid.UUID(json.loads((library / role).read_text())["handle"])).upper()
+                 for role in ("writer", "reader")]
     base = files(slots[0])[FILENAME]
     require(sha(base) == DIGEST and files(slots[1]) == {FILENAME: base}, "edits lack a common base")
     left = base[:128] + bytes.fromhex("00fe8001") + base[132:]
@@ -380,6 +381,8 @@ def verify_scenario(library, writer, base_head, run_phase, query):
     require(query("/v1/head") == base_head, "server moved before intentional pre-send stop")
     require([files(slot) for slot in slots] == [{FILENAME: left}, {FILENAME: right}], "overlap not staged")
     proposed = verify_frozen(slots[0], writer, checkpoint)
+    if verify_prepared is not None:
+        verify_prepared(proposed)
 
     replay, = run_phase(4)
     require(replay == checkpoint, "advance replay changed the frozen request")

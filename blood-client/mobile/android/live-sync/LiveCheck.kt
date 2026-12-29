@@ -36,7 +36,7 @@ class LiveCheck : Instrumentation() {
 
     override fun onStart() {
         val (status, report) = try {
-            check(phase in 0..2 && port in 1..65535)
+            check(phase in 0..7 && port in 1..65535)
             System.loadLibrary("live_jni")
             point = "anchor"
             val anchor = lockHome()
@@ -45,7 +45,9 @@ class LiveCheck : Instrumentation() {
                 error("private anchor refused")
             }
             val ids = ParcelFileDescriptor.adoptFd(anchor).use { sync(it.fd) }
-            Activity.RESULT_OK to "PASS phase=$phase pid=${Process.myPid()} chunks=$ids sha256=$DIGEST"
+            val pid = Process.myPid()
+            Activity.RESULT_OK to if (phase < 3) "PASS phase=$phase pid=$pid chunks=$ids sha256=$DIGEST"
+                else "PASS scenario=$phase pid=$pid"
         } catch (_: Throwable) {
             Activity.RESULT_CANCELED to "FAIL phase=$phase check=$point"
         }
@@ -68,12 +70,13 @@ class LiveCheck : Instrumentation() {
         try {
             point = "recovery"
             check(Recovery.unlock(display, wrap, vaultBytes, master) == 1)
-            val ids = run(anchor, phase == 0, if (phase == 0) writer else reader, writer, vaultBytes, master)
-            if (phase == 2) {
+            val firstWriter = phase in listOf(0, 4, 6)
+            val ids = run(anchor, firstWriter, if (firstWriter) writer else reader, writer, vaultBytes, master)
+            if (phase in listOf(2, 3, 7)) {
                 val writerIds = run(anchor, true, writer, writer, vaultBytes, master)
                 check(ids == writerIds)
             }
-            return "${ids.substring(0, 64)},${ids.substring(64)}"
+            return if (phase < 3) "${ids.substring(0, 64)},${ids.substring(64)}" else ""
         } finally {
             display.fill(0)
             master.fill(0)
@@ -94,7 +97,7 @@ class LiveCheck : Instrumentation() {
         } finally { bearer.fill(0) }
         point = "blood-${status ?: -1}"
         check(status == 0)
-        return ids.decodeToString().also { check(chunks.matches(it)) }
+        return if (phase < 3) ids.decodeToString().also { check(chunks.matches(it)) } else ""
     }
 
     private class Credential(value: JSONObject) {

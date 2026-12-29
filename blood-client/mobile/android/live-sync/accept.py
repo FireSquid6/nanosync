@@ -2,6 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import http.client
 import json
 import os
 from pathlib import Path
@@ -9,14 +10,20 @@ import re
 import secrets
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 SOURCE = Path(__file__).resolve().parent
 sys.path.insert(0, str(SOURCE.parents[1] / "ios/live-sync"))
-from accept import DIGEST, PEER, REVISION, SSH, enroll, forward, output, recovery, request, require
+from accept import (DIGEST, PEER, REVISION, SSH, WRITER_EDIT, enroll, forward, journal, output,
+                    recovery, request, require, sha, verify_scenario)
+
+BASE_PHASE = rf"PASS phase=(\d) pid=([1-9][0-9]*) chunks=([0-9a-f]{{64}},[0-9a-f]{{64}}) sha256={DIGEST}"
+STOP = r"STOPPED phase=3 pid=([1-9][0-9]*) pre-send; instrumentation adb=0 code=0"
 
 
 def remote(*args, data=None):
@@ -116,14 +123,179 @@ def run_guest(apks, port, console, adb, wire):
     require(guest.returncode == 0, "owned emulator run or cleanup failed")
     lines = text.decode().splitlines()
     checks = []
-    chunk_pair = r"([0-9a-f]{64},[0-9a-f]{64})"
     for phase in range(3):
-        pattern = rf"PASS phase={phase} pid=([1-9][0-9]*) chunks={chunk_pair} sha256={DIGEST}"
-        matches = [match for line in lines if (match := re.fullmatch(pattern, line))]
+        matches = [match for line in lines
+                   if (match := re.fullmatch(BASE_PHASE, line)) and int(match[1]) == phase]
         require(len(matches) == 1, f"expected exactly one phase {phase} result")
-        checks.append(matches[0].groups())
+        checks.append(matches[0].groups()[1:])
     require(len({pid for pid, _ in checks}) == 3 and len({chunks for _, chunks in checks}) == 1,
             "fresh process and ordered chunk correlation")
+
+
+def read_snapshot(work, phase, slots, handles):
+    with tarfile.open(work / f"{phase}.tar", "r:") as snapshot:
+        current = []
+        for role in ("writer", "reader"):
+            binding = snapshot.getmember(role)
+            require(binding.isfile() and binding.mode == 0o600 and binding.size < 512,
+                    "invalid snapshot binding")
+            prefix = snapshot.extractfile(binding).read(33)
+            require(re.fullmatch(rb"[0-9a-f]{32}\0", prefix), "invalid slot handle")
+            current.append(prefix[:-1].decode())
+        require(len(set(current)) == 2 and (not handles or handles == current), "slot identity changed")
+        handles[:] = current
+        for slot in slots:
+            if slot.exists():
+                shutil.rmtree(slot)
+            for directory in ("files", "journal"):
+                (slot / directory).mkdir(parents=True)
+        destinations = dict(zip(handles, slots))
+        seen = set()
+        journal_names = {"local.sqlite", "local.sqlite-wal", ".advance-frozen", ".advance-replay"}
+        for entry in snapshot:
+            path = entry.name.split("/")
+            if entry.name in ("writer", "reader"):
+                continue
+            require(path[0] in destinations and entry.name not in seen,
+                    "foreign or duplicate snapshot entry")
+            seen.add(entry.name)
+            if len(path) == 2 and path[1] == "files" and entry.isdir():
+                continue
+            require(len(path) == 3 and path[2] not in ("", ".", "..") and entry.isfile() and
+                    not entry.mode & 0o111 and 0 < entry.size <= 16 * 1024**2 and
+                    (path[1] == "files" or (path[1] == "journal" and path[2] in journal_names)),
+                    "unexpected snapshot entry")
+            target = destinations[path[0]] / path[1] / path[2]
+            with snapshot.extractfile(entry) as source, target.open("xb") as copy:
+                shutil.copyfileobj(source, copy)
+    (work / f"{phase}.tar").unlink()
+
+
+def phase_result(guest, phase):
+    if phase < 3:
+        pattern = BASE_PHASE
+    elif phase == 3:
+        pattern = STOP
+    else:
+        pattern = rf"PASS scenario={phase} pid=([1-9][0-9]*)"
+    while True:
+        require(select.select([guest.stdout], [], [], 300)[0], f"guest barrier timeout at phase {phase}")
+        raw = guest.stdout.readline(8192)
+        require(raw, f"guest exited before phase {phase} checkpoint")
+        line = raw.decode(errors="replace").strip()
+        print(line, flush=True)
+        match = re.fullmatch(pattern, line)
+        if match:
+            if phase < 3:
+                require(int(match[1]) == phase, "unexpected baseline phase")
+                return int(match[2]), match[3]
+            return int(match[1]), None
+
+
+def verify_objects(port, token, vault, proposed, base):
+    request(port, f"/v1/revisions/{proposed['revisionId']}", token=token, vault=vault, expected=404)
+    before = {ref["objectId"] for ref in base["references"]}
+    fresh = [ref for ref in proposed["references"] if ref["objectId"] not in before]
+    require({ref["objectType"] for ref in fresh} >= {"chunk", "manifest"}, "no newly staged edit objects")
+    headers = {"X-Nanosync-Vault-Id": vault, "Authorization": "Bearer " + token}
+    for ref in proposed["references"]:
+        size, kind, name = ref["ciphertextLength"], ref["objectType"], ref["objectId"]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            connection.request("GET", f"/v1/objects/{kind}/{name}", headers=headers)
+            response = connection.getresponse()
+            require(response.status == 200, "prepared object not available before replay")
+            frame = response.read(size + 1)
+            require(len(frame) == size and sha(frame) == ref["ciphertextChecksum"],
+                    "uploaded frame mismatch")
+        finally:
+            connection.close()
+    print(f"PASS pre-send revision absent; all {len(proposed['references'])} exact referenced frames live "
+          f"({len(fresh)} new)", flush=True)
+
+
+def recorded_work(slots):
+    history = []
+    for slot in slots:
+        with journal(slot) as database:
+            history.append(tuple(database.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                                 for table in ("operations", "transfers")))
+    return history
+
+
+def conflict_guest(args, port, vault, writer, reader, wire):
+    with tempfile.TemporaryDirectory(prefix="android-live-snapshot-", dir="/private/tmp") as directory:
+        work = Path(directory)
+        slots = [work / role for role in ("writer", "reader")]
+        command = ["bash", SOURCE / "accept.sh", args.apks, str(port), args.console, args.adb, work]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
+            pids, handles = set(), []
+            frozen = work_after_merge = None
+
+            def run_phase(phase):
+                nonlocal frozen, work_after_merge
+                count = guest.stdin.write(wire)
+                require(count == len(wire), "short phase input")
+                pid, chunks = phase_result(guest, phase)
+                require(pid not in pids, "expected fresh app process")
+                pids.add(pid)
+                if phase >= 2:
+                    read_snapshot(work, phase, slots, handles)
+                if phase == 6:
+                    work_after_merge = recorded_work(slots)
+                if phase == 7:
+                    require(recorded_work(slots) == work_after_merge, "unchanged reopen duplicated work")
+                    print("PASS no duplicate operation or transfer records on reopen", flush=True)
+                if phase not in (3, 4):
+                    return [chunks] if phase < 3 else []
+                name = ".advance-frozen" if phase == 3 else ".advance-replay"
+                record = (slots[0] / "journal" / name).read_bytes()
+                recorded_pid, _, payload = record.partition(b"\n")
+                require(recorded_pid == str(pid).encode() and 0 < len(payload) <= 8192,
+                        "invalid advance record")
+                if phase == 3:
+                    frozen = payload
+                    wal = (slots[0] / "journal/local.sqlite-wal").is_file()
+                    print(f"READY stopped writer SQLite snapshot (WAL present: {wal})", flush=True)
+                else:
+                    require(payload == frozen, "replay changed the exact typed advance bytes")
+                    head = query("/v1/head")
+                    require((head["sequence"], head["revisionId"]) == (3, WRITER_EDIT), "wrong replay head")
+                digest = sha(payload)
+                print(f"ADVANCE phase={phase} pid={pid} sha256={digest}", flush=True)
+                return [digest]
+
+            def query(route):
+                return request(port, route, token=reader["token"], vault=vault)
+
+            try:
+                require(len({run_phase(phase)[0] for phase in range(3)}) == 1, "baseline chunk correlation")
+                head = query("/v1/head")
+                verify_base_head(head)
+                base = query(f"/v1/revisions/{REVISION}")["revision"]
+
+                def prepared(proposed):
+                    verify_objects(port, writer["token"], vault, proposed, base)
+                    require(query("/v1/head") == head, "server head changed before replay release")
+
+                verify_scenario(None, writer["device"], head, run_phase, query,
+                                slots=slots, verify_prepared=prepared)
+            finally:
+                guest.stdin.close()
+                guest.stdin = None
+                try:
+                    text, _ = guest.communicate(timeout=180)
+                except subprocess.TimeoutExpired:
+                    guest.terminate()
+                    text, _ = guest.communicate(timeout=180)
+                print(text.decode(errors="replace"), end="", flush=True)
+            require(guest.returncode == 0, "owned conflict emulator run or cleanup failed")
+    print("CLEANUP removed private read-only journal snapshots and advance records", flush=True)
+
+
+def verify_base_head(head):
+    require(head["sequence"] == 2 and head["revisionId"] == REVISION, "live server head mismatch")
+    print(f"PASS head=2/{REVISION} bytes=4206649 chunk-lengths=4194304,12345; journal guards passed", flush=True)
 
 
 def transfer(args, root, vault, password, port, control):
@@ -139,20 +311,21 @@ def transfer(args, root, vault, password, port, control):
                    recovery=base64.b64encode(recovery(control, f"{root}/recovery.key")).decode(),
                    wrap=base64.b64encode(json.dumps(reply["recoveryWrap"]).encode()).decode())
     line = json.dumps(payload, separators=(",", ":")).encode() + b"\n"
-    wire = bytearray(line * 3)
+    wire = bytearray(line if args.conflict_recovery else line * 3)
     del payload, line
     try:
-        run_guest(args.apks, port, args.console, args.adb, wire)
+        if args.conflict_recovery:
+            conflict_guest(args, port, vault, writer, reader, wire)
+        else:
+            run_guest(args.apks, port, args.console, args.adb, wire)
+            verify_base_head(request(port, "/v1/head", token=reader["token"], vault=vault))
     finally:
         wire[:] = bytearray(len(wire))
-    head = request(port, "/v1/head", token=reader["token"], vault=vault)
-    require(head["sequence"] == 2 and head["revisionId"] == REVISION, "live server head mismatch")
-    print(f"PASS head=2/{REVISION} bytes=4206649 chunk-lengths=4194304,12345; journal guards passed",
-          flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--conflict-recovery", action="store_true")
     parser.add_argument("apks", type=Path)
     parser.add_argument("tools")
     parser.add_argument("console")
@@ -175,7 +348,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     try:
         main()
-    except (KeyboardInterrupt, subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyError) as error:
+    except (KeyboardInterrupt, subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyError,
+            tarfile.TarError) as error:
         detail = str(error) if type(error) is RuntimeError else type(error).__name__
         if isinstance(error, subprocess.CalledProcessError):
             detail += f" ({Path(error.cmd[0]).name} exit {error.returncode})"

@@ -54,12 +54,13 @@ done
 mkdir -p "$workspace/mobile/ios/recovery"
 cp "$client/mobile/ios/recovery/recovery.h" "$workspace/mobile/ios/recovery/"
 # The exact same live oracle, with only the package, exported symbol and native layers changed.
-for input in pass.blood package.blood; do
+for input in pass.blood scenario.blood package.blood; do
     sed -e 's/nanosync_ios_live/nanosync_android_live/g' \
         -e 's/nanosync_http_ios/nanosync_http_android/g' -e 's/nanosync_sync_ios/nanosync_sync_android/g' \
         -e 's/\.IOS/\.Android/g' "$client/mobile/ios/live-sync/$input" > "$package/$input"
 done
 cp "$src/scope.blood.in" "$package/scope.blood"
+cp "$src/checkpoint.c" "$package/"
 python3 - "$package/package.blood" <<'PY'
 from pathlib import Path
 import sys
@@ -67,9 +68,11 @@ path = Path(sys.argv[1])
 original = 'symbols: ["nanosync_android_live_pass"]'
 text = path.read_text()
 assert text.count(original) == 1
-path.write_text(text.replace(original, '''symbols: ["nanosync_android_live_pass", "nanosync_android_http_proof_bind",
-            "nanosync_android_live_crypto_enter", "nanosync_android_live_crypto_leave"]
-        common: Link { c_sources: ["unicode.c"], include_dirs: ["native/include"], lib_dirs: ["native/lib"], libs: ["unistring"] }'''))
+path.write_text(text.replace(original, '''symbols: ["nanosync_android_live_pass", "nanosync_android_live_scenario",
+            "nanosync_android_http_proof_bind", "nanosync_android_live_crypto_enter", "nanosync_android_live_crypto_leave",
+            "nanosync_android_live_checkpoint_scope", "nanosync_android_live_set_checkpoint_stage",
+            "nanosync_android_live_advance_checkpoint"]
+        common: Link { c_sources: ["unicode.c", "checkpoint.c"], include_dirs: ["native/include"], lib_dirs: ["native/lib"], libs: ["unistring"] }'''))
 PY
 printf '%s\n' 'Workspace { members: ["protocol", "http", "sync", "sync-native", "sqlite", "replica", "mobile/unicode", "mobile/recovery", "mobile/android/transport", "mobile/android/recovery", "mobile/android/sync-crypto", "mobile/android/live-sync"], toolchain: "0.0.23" }' > "$workspace/workspace.blood"
 (cd "$workspace" && blood --db "$out/db" check && blood --db "$out/db" lint "$member" &&
@@ -112,5 +115,8 @@ unzip -Z1 "$out/app.apk" | grep -E '^lib/.*\.so$' > "$out/apk-libs.log"
 printf 'lib/arm64-v8a/%s\n' liblive.so liblive_jni.so librecovery.so librecovery_jni.so | diff - "$out/apk-libs.log"
 "$ndk_bin/llvm-readelf" -h -d --dyn-syms "$libs/"*.so > "$out/abi.log"
 [[ $(grep -c 'Machine:.*AArch64' "$out/abi.log") == 4 ]]
+for symbol in nanosync_android_live_pass nanosync_android_live_scenario; do
+    grep -E " (GLOBAL|WEAK) +DEFAULT +[0-9]+ +$symbol$" "$out/abi.log" >/dev/null
+done
 if grep -E 'NEEDED.*\[(libcurl|libssl|libcrypto|libsqlite)' "$out/abi.log"; then exit 1; fi
 printf 'PASS packaged AArch64 JNI, shared Android HTTP/JCA, pinned SQLite/Unicode and install\n'

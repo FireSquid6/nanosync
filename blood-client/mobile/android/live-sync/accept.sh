@@ -15,6 +15,8 @@ apks=${1:?directory of built app.apk and test.apk}
 live_port=${2:?exact loopback SSH listener port}
 console=${3:?unused even emulator console port}
 adb_port=${4:?unused isolated adb server port}
+snapshots=${5:-}
+[[ -z $snapshots || -d $snapshots ]]
 [[ $live_port =~ ^[1-9][0-9]{0,4}$ && $live_port -le 65535 ]]
 lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn 3<&- | grep -Fx "n127.0.0.1:$live_port" >/dev/null
 app=org.nanosync.blood.livesync.android
@@ -66,8 +68,44 @@ payload_cleanup() {
     exit "$result"
 }
 
+# Slot IDs stay inside the run-as shell and its private snapshot stream.
+# shellcheck disable=SC2016
+slot_script='
+    slot_handle() {
+        handle=$(head -c 32 "$1")
+        [ "${#handle}" -eq 32 ] || return 1
+        case "$handle" in *[!0-9a-f]*) return 1 ;; esac
+        printf "%s" "$handle"
+    }
+    writer=$(slot_handle writer)
+    reader=$(slot_handle reader)
+    [ "$writer" != "$reader" ]
+'
+
+snapshot() {
+    local phase=$1
+    # The worker is stopped; preserve the main DB and any frozen WAL without opening either on guest.
+    # shellcheck disable=SC2016
+    local archive='
+        phase=$1
+        set -- writer reader
+        for slot in "$writer" "$reader"; do
+            set -- "$@" "$slot/files" "$slot/journal/local.sqlite"
+            if [ -f "$slot/journal/local.sqlite-wal" ]; then
+                set -- "$@" "$slot/journal/local.sqlite-wal"
+            fi
+        done
+        case $phase in
+            3) set -- "$@" "$writer/journal/.advance-frozen" ;;
+            4) set -- "$@" "$writer/journal/.advance-replay" ;;
+        esac
+        exec tar -cf - "$@"
+    '
+    on_avd exec-out "run-as $app sh -ec '$slot_script $archive' proof $phase" > "$snapshots/$phase.tar"
+}
+
 phase_run() {
-    local phase=$1 wire result marker package_processes
+    local phase=$1 wire result marker package_processes pid status=0
     owned
     absent
     IFS= read -r wire <&3
@@ -76,18 +114,32 @@ phase_run() {
     printf '%s' "$wire" | on_avd shell -T \
         "run-as $app sh -c 'umask 077; set -C; cat >$input'" 3<&-
     unset wire
-    result=$(adb_timeout=120 on_avd shell -T am instrument -w -r -e phase "$phase" -e port "$live_port" "$runner" 3<&- 2>/dev/null)
+    result=$(adb_timeout=120 on_avd shell -T am instrument -w -r -e phase "$phase" -e port "$live_port" "$runner" 3<&- 2>/dev/null) || status=$?
     grep -Ex "FAIL phase=$phase check=(launch|anchor(--[0-9]+)?|input|recovery|transport|blood--?[0-9]+)" \
         <<< "$result" >&2 || :
-    grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result"
-    marker=$(grep -Ex "PASS phase=$phase pid=[1-9][0-9]* chunks=[0-9a-f]{64},[0-9a-f]{64} sha256=[0-9a-f]{64}" <<< "$result")
-    [[ $marker != *$'\n'* ]]
+    if [[ $phase == 3 ]]; then
+        grep -Fxq 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.' <<< "$result"
+        grep -Fxq 'INSTRUMENTATION_CODE: 0' <<< "$result"
+        pid=$(on_avd shell -T "run-as $app sh -ec '$slot_script head -n 1 \"\$writer/journal/.advance-frozen\"'")
+        [[ $pid =~ ^[1-9][0-9]*$ ]]
+        marker="STOPPED phase=3 pid=$pid pre-send; instrumentation adb=$status code=0"
+    else
+        [[ $status == 0 ]]
+        grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result"
+        if ((phase < 3)); then
+            marker=$(grep -Ex "PASS phase=$phase pid=[1-9][0-9]* chunks=[0-9a-f]{64},[0-9a-f]{64} sha256=[0-9a-f]{64}" <<< "$result")
+        else
+            marker=$(grep -Ex "PASS scenario=$phase pid=[1-9][0-9]*" <<< "$result")
+        fi
+        [[ $marker != *$'\n'* ]]
+        pid=${marker#* pid=}
+        pid=${pid%% *}
+        on_avd shell -T am force-stop "$app"
+    fi
     absent
-    on_avd shell -T am force-stop "$app"
     package_processes=$(on_avd shell -T ps -A -o PID,NAME)
-    local pid=${marker#* pid=}
-    pid=${pid%% *}
     awk -v pid="$pid" -v app="$app" '$1==pid || $2==app || index($2, app ":")==1 {found=1} END {exit found}' <<< "$package_processes"
+    if [[ -n $snapshots && $phase -ge 2 ]]; then snapshot "$phase"; fi
     printf '%s\n' "$marker"
 }
 
@@ -129,9 +181,14 @@ PY
     reverse=yes
     target=$(mapping)
     [[ $target == "$endpoint" ]]
-    printf 'READY verified reverse %s to Mac IPv4 loopback\n' "$endpoint"
+    printf 'READY verified reverse %s to Mac IPv4 loopback; %s emulator PID=%s private adb port=%s PID=%s\n' \
+        "$endpoint" "$serial" "$emu_pid" "$adb_port" "$adb_pid"
     local phase
     for phase in 0 1 2; do phase_run "$phase"; done
+    if [[ -n $snapshots ]]; then
+        # Each new one-shot input releases exactly the next phase after the host oracle checks.
+        for phase in 3 4 5 6 7; do phase_run "$phase"; done
+    fi
 )
 
 source "$folder/../../unicode/accept-android.sh" "$apks" "$console" "$adb_port" live_payload
