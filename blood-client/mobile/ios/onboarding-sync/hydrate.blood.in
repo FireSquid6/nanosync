@@ -1,0 +1,58 @@
+namespace nanosync_ios_live_sync
+
+@export("nanosync_ios_onboarding_hydrate")
+pub fn onboarding_hydrate(root_bytes: [u8], state_bytes: [u8], origin: [u8], bearer: [u8], vault: [u8],
+    device_bytes: [u8], master: [u8], download: u8) -> i32 {
+    if master.len() != 32 || download > 1 { return 50 }
+    let root = std.text.from_utf8_slice(root_bytes) ?? return 50
+    let state = std.text.from_utf8_slice(state_bytes) ?? return 50
+    let device = std.text.from_utf8_slice(device_bytes) ?? return 50
+    let base = std.text.from_utf8_slice(origin) ?? return 50
+    let token = std.text.from_utf8_slice(bearer) ?? return 50
+    let vault_id = std.text.from_utf8_slice(vault) ?? return 50
+    let remote = nanosync_http.Remote { base_url: move base, token: move token, vault_id: move vault_id }
+    provide { std.sys.Host, std.os.Libc, nanosync_sqlite.Native, nanosync_replica.NativeInstall,
+        nanosync_http_ios.IOS, nanosync_sync_ios.IOS, nanosync_unicode_mobile.Unistring } {
+        let db = nanosync_replica.open_replica(state, remote.vault_id, device) ?? return 51
+        let result = hydrate(db, state, root, remote, master, download == 1)
+        db.close() ?? return 52
+        result
+    }
+}
+
+priv fn hydrate(db: nanosync_sqlite.Database, state: str, root: str, remote: nanosync_http.Remote, master: [u8], download: bool)
+    -> i32 needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let head = nanosync_http.get_head(remote) ?? return 53
+    if head.sequence != 2 || head.revision_id != .Some(REVISION) { return 53 }
+    let cache = nanosync_replica.open_cache(db, state) ?? return 54
+    if download && (cached_chunks(db) ?? return 55) != 0 { return 55 }
+    let ignore = nanosync_sync.IgnoreMatcher.parse("") ?? return 56
+    let direction = if download { "download" } else { "evict" }
+    let operation = if download { "b79273ca-9ae9-4b6d-9efc-1366d1d31274" } else { "8ddc068e-f6f9-44bb-929d-3b194c9a3b4f" }
+    let hydrated: Option<bool> = try {
+        {
+            nanosync_replica.hydrate_file(db, cache, remote, master, root, ignore, "Étage.bin", direction, operation)?
+            true
+        } catch {
+            nanosync_http.HttpError.Remote { status, .. } => return 2000 + status,
+            std.os.Errno { code } => return 1000 + code,
+            nanosync_replica.ApplyError.Invalid => return 60,
+            nanosync_replica.ApplyError.Conflict => return 61,
+            nanosync_sqlite.SqlError.Native { code } => return 4000 + code,
+            _ => ?,
+        }
+    }
+    if hydrated.is_none() { return 57 }
+    if (nanosync_http.get_head(remote) ?? return 58) != head { return 58 }
+    if download && (cached_chunks(db) ?? return 59) != 2 { return 59 }
+    0
+}
+
+priv fn cached_chunks(db: nanosync_sqlite.Database) -> i64 needs { nanosync_sqlite.Native }
+    fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = db.prepare("SELECT count(*) FROM chunks")?
+    defer row.finish() ?? ()
+    if !row.next()? { return -1 }
+    row.integer(0)?
+}

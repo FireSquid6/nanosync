@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import SwiftUI
 
+#if !NANOSYNC_ONBOARDING_SYNC
 @main
 struct LiveSyncApp: App {
     var body: some Scene {
@@ -17,16 +18,18 @@ struct LiveSyncApp: App {
     }
 }
 
-private let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-private let filename = "Étage.bin"
+#endif
+
+let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+let filename = "Étage.bin"
 private let size = 4_206_649
 private let digest = "a8bf8f2229356e05220eee08a9b53a8b625bbad6083d700be0aac1a5fed1f567"
 
-private enum Refusal: Error {
+enum Refusal: Error {
     case input, namespace, locked, bytes, recovery, transport, io(Int32), anchor(Int, Int32), blood(Int32, Int32)
 }
 
-private struct Identity: Codable, Equatable {
+struct Identity: Codable, Equatable {
     let device: Int32
     let inode: UInt64
     let born: Int
@@ -40,6 +43,7 @@ private struct Identity: Codable, Equatable {
     }
 }
 
+#if !NANOSYNC_ONBOARDING_SYNC
 private struct Credential: Codable {
     let device: UUID
     let token: String
@@ -52,8 +56,9 @@ private struct Bootstrap: Decodable {
     var recovery: Data
     let wrap: Data
 }
+#endif
 
-private struct Binding: Codable {
+struct Binding: Codable {
     let handle: UUID
     let slot: Identity
     let root: Identity
@@ -64,7 +69,8 @@ private struct Binding: Codable {
     let device: UUID
 }
 
-private enum Proof {
+enum Proof {
+    #if !NANOSYNC_ONBOARDING_SYNC
     static func run() -> String {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
@@ -90,8 +96,8 @@ private enum Proof {
             var master = try unlock(fixture)
             defer { wipe(&master) }
             if phase == 0 {
-                try create(library, "writer", fixture.writer, fixture, port, seed: true)
-                try create(library, "reader", fixture.reader, fixture, port, seed: false)
+                try create(library, "writer", fixture.writer.device, fixture.writer.device, fixture.vault, port, seed: true)
+                try create(library, "reader", fixture.reader.device, fixture.writer.device, fixture.vault, port, seed: false)
             }
             if phase >= 3 {
                 if phase == 3 || phase == 5 || phase == 7 {
@@ -140,9 +146,10 @@ private enum Proof {
         }
         return master
     }
+    #endif
 
-    private static func create(_ library: Int32, _ record: String, _ credential: Credential, _ fixture: Bootstrap,
-                               _ port: UInt16, seed: Bool) throws {
+    static func create(_ library: Int32, _ record: String, _ device: UUID, _ uploader: UUID, _ vault: UUID,
+                       _ port: UInt16, seed: Bool) throws {
         let handle = UUID()
         let slot = try makeDirectory(library, handle.uuidString)
         defer { close(slot) }
@@ -155,11 +162,12 @@ private enum Proof {
             try privateWrite(root, filename, payload)
         }
         let binding = try Binding(handle: handle, slot: Identity(status(slot)), root: Identity(status(root)),
-                                  journal: Identity(status(journal)), port: port, vault: fixture.vault,
-                                  uploader: fixture.writer.device, device: credential.device)
+                                  journal: Identity(status(journal)), port: port, vault: vault,
+                                  uploader: uploader, device: device)
         try privateWrite(library, record, JSONEncoder().encode(binding))
     }
 
+    #if !NANOSYNC_ONBOARDING_SYNC
     private static func sync(_ library: Int32, _ libraryPath: String, _ fixture: Bootstrap,
                              _ masterKey: borrowing Data, _ port: UInt16, _ phase: UInt8,
                              writer: Bool) throws -> String {
@@ -241,8 +249,9 @@ private enum Proof {
         try file.write(contentsOf: Data(writer ? [0x00, 0xfe, 0x80, 0x01] : [0x00, 0xff, 0x81, 0x02]))
         try file.synchronize()
     }
+    #endif
 
-    private static func verifyFile(_ root: Int32) throws {
+    static func verifyFile(_ root: Int32) throws {
         let descriptor = try checked(openat(root, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? file.close() }
@@ -254,6 +263,7 @@ private enum Proof {
     }
 }
 
+#if !NANOSYNC_ONBOARDING_SYNC
 @_cdecl("nanosync_ios_live_advance_checkpoint")
 func advanceCheckpoint(_ payload: UnsafePointer<UInt8>, _ length: Int, _ phase: UInt8) {
     let digest = SHA256.hash(data: UnsafeRawBufferPointer(start: payload, count: length))
@@ -266,20 +276,23 @@ func advanceCheckpoint(_ payload: UnsafePointer<UInt8>, _ length: Int, _ phase: 
     }
 }
 
-private func bytes(_ uuid: UUID) -> [UInt8] { Array(uuid.uuidString.lowercased().utf8) }
+private func wipe(_ data: inout Data) { data.resetBytes(in: 0..<data.count) }
+#endif
 
-private func checked(_ result: Int32) throws -> Int32 {
+func bytes(_ uuid: UUID) -> [UInt8] { Array(uuid.uuidString.lowercased().utf8) }
+
+func checked(_ result: Int32) throws -> Int32 {
     guard result >= 0 else { throw Refusal.io(errno) }
     return result
 }
 
-private func status(_ descriptor: Int32) throws -> stat {
+func status(_ descriptor: Int32) throws -> stat {
     var info = stat()
     _ = try checked(fstat(descriptor, &info))
     return info
 }
 
-private func verifyDirectory(_ parent: Int32, _ leaf: String, _ fd: Int32,
+func verifyDirectory(_ parent: Int32, _ leaf: String, _ fd: Int32,
                              _ path: String, _ identity: Identity) throws {
     var attached = stat()
     _ = try checked(fstatat(parent, leaf, &attached, AT_SYMLINK_NOFOLLOW))
@@ -292,13 +305,13 @@ private func verifyDirectory(_ parent: Int32, _ leaf: String, _ fd: Int32,
     try verifyPath(fd, path)
 }
 
-private func verifyPath(_ fd: Int32, _ expected: String) throws {
+func verifyPath(_ fd: Int32, _ expected: String) throws {
     var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
     _ = try buffer.withUnsafeMutableBytes { try checked(fcntl(fd, F_GETPATH, $0.baseAddress!)) }
     guard buffer.prefix(while: { $0 != 0 }).elementsEqual(expected.utf8) else { throw Refusal.namespace }
 }
 
-private func openHome(_ path: String) throws -> Int32 {
+func openHome(_ path: String) throws -> Int32 {
     let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
     guard path.hasPrefix("/"), parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
         throw Refusal.namespace
@@ -319,7 +332,7 @@ private func openHome(_ path: String) throws -> Int32 {
     }
 }
 
-private func verifyExclusive(_ home: Int32, _ library: Int32) throws {
+func verifyExclusive(_ home: Int32, _ library: Int32) throws {
     let competing = try checked(openat(home, "Library", directoryFlags))
     defer { close(competing) }
     guard Identity(try status(competing)) == Identity(try status(library)),
@@ -332,7 +345,7 @@ private func makeDirectory(_ parent: Int32, _ leaf: String) throws -> Int32 {
     return try checked(openat(parent, leaf, directoryFlags))
 }
 
-private func privateRead(_ parent: Int32, _ leaf: String, consume: Bool) throws -> Data {
+func privateRead(_ parent: Int32, _ leaf: String, consume: Bool) throws -> Data {
     let descriptor = try checked(openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
     let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     defer { try? file.close() }
@@ -356,5 +369,3 @@ private func privateWrite(_ parent: Int32, _ leaf: String, _ data: Data) throws 
     try file.synchronize()
     _ = try checked(fsync(parent))
 }
-
-private func wipe(_ data: inout Data) { data.resetBytes(in: 0..<data.count) }

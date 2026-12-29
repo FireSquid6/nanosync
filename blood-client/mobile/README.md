@@ -75,8 +75,10 @@ app sandboxes. The [iOS](ios-live-sync-evidence.md) and
 transfer a two-chunk file through a disposable Blood server and reopen both
 journals. Both [iOS](ios-conflict-recovery-evidence.md) and
 [Android](android-conflict-recovery-evidence.md) replayed a pre-send interruption
-and preserved both conflicting edits. External folders, integrated enrollment
-and secure storage, and production app integration remain open.
+and preserved both conflicting edits. The [iOS onboarding proof](ios-onboarding-sync-evidence.md)
+also enrolled natively and synced after relaunch using its Keychain session and
+vault key. Android integrated onboarding, external folders, and production
+app integration remain open.
 
 ## Deterministic host checks
 

@@ -55,6 +55,15 @@ struct VaultKeychain {
         return true
     }
 
+    #if NANOSYNC_ONBOARDING_SYNC && DEBUG && targetEnvironment(simulator)
+    func runProofReplica(_ replica: OnboardingReplica, device: UUID, token: String) throws {
+        guard var key = try load() else { throw EnrollmentFailure.noRecord }
+        defer { wipeBytes(&key) }
+        guard key.count == Self.keySize else { throw VaultRecoveryFailure.invalidKey }
+        try replica.run(device: device, token: token, master: key)
+    }
+    #endif
+
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,

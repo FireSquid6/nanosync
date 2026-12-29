@@ -52,6 +52,11 @@ final class EnrollmentWorker {
         let record = Record(origin: origin, session: auth.sessionToken, body: try Self.encode(payload))
         // A single add publishes the session and the frozen request before any enrollment POST.
         try save(record)
+        #if NANOSYNC_ONBOARDING_SYNC
+        guard let persisted = try load(), persisted.body == record.body, persisted.session == record.session else {
+            throw EnrollmentFailure.keychain
+        }
+        #endif
         return try await submit(record, expectedID: payload.deviceId)
     }
 
@@ -98,6 +103,51 @@ final class EnrollmentWorker {
                 != nil else { throw EnrollmentFailure.input }
         guard let bundleID = Bundle.main.bundleIdentifier else { throw EnrollmentFailure.keychain }
         return VaultKeychain(service: bundleID + ".vault-master.v1", account: origin + "/" + vault)
+    }
+    #endif
+
+    #if NANOSYNC_ONBOARDING_SYNC && DEBUG && targetEnvironment(simulator)
+    func startProofEnrollment(home: Int32) async throws -> EnrollmentReceipt {
+        var input = try privateRead(home, ".onboarding-password", consume: true)
+        defer { wipeBytes(&input) }
+        guard (1...1024).contains(input.count), !input.contains(0), !input.contains(10), !input.contains(13),
+              let password = String(data: input, encoding: .utf8) else { throw EnrollmentFailure.input }
+        return try await start(password: password, deviceName: "iOS onboarding proof")
+    }
+
+    func checkProofRecoveryRejection(_ vault: String, pending: Bool) async throws {
+        let wrong = Data("aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aaaaa-aajn3-izuq".utf8)
+        do {
+            try await recoverVault(vault, recovery: wrong)
+            throw Refusal.recovery
+        } catch EnrollmentFailure.http(401) where pending {
+            guard try !hasRecoveredKey(vault) else { throw Refusal.recovery }
+        } catch VaultRecoveryFailure.rejected where !pending {
+            guard try !hasRecoveredKey(vault) else { throw Refusal.recovery }
+        }
+    }
+
+    func recoverProofVault(_ vault: String, home: Int32) async throws {
+        guard try !hasRecoveredKey(vault) else { throw Refusal.recovery }
+        var input = try privateRead(home, ".onboarding-recovery", consume: true)
+        defer { wipeBytes(&input) }
+        try await recoverVault(vault, recovery: input)
+        guard try hasRecoveredKey(vault) else { throw Refusal.recovery }
+    }
+
+    func syncProofVault(_ replica: OnboardingReplica) async throws -> UUID {
+        guard !busy else { throw EnrollmentFailure.busy }
+        busy = true
+        defer { busy = false }
+        guard origin == replica.origin, let record = try load() else { throw EnrollmentFailure.noRecord }
+        let receipt = try await submit(record, expectedID: record.requestID())
+        guard receipt.status == .approved else { throw EnrollmentFailure.invalidReply }
+        let slot = try vaultSlot(replica.vault)
+        try Task.checkCancellation()
+        try await Task.detached { [token = record.session] in
+            try slot.runProofReplica(replica, device: receipt.deviceID, token: token)
+        }.value
+        return receipt.deviceID
     }
     #endif
 
