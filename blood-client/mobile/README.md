@@ -89,8 +89,11 @@ Compose renderer. The [iOS UIKit](ios/bridge-sync/secure-input-evidence.md) and
 native submission without sending secrets through the bridge. The harness filled
 both native fields directly; Android also verified a separate injected touch on
 Submit. The [iOS Files picker probe](ios/folder/t41-external-files-evidence.md)
-reached an external folder but received no grant on the tested simulator.
-External folder authority and production integration remain open.
+reached an external folder but received no grant on the tested simulator. The
+[Android external folder probe](android/folder/t41-external-folder-evidence.md)
+verified separate picker and All Files grants, but shared storage did not provide
+the birth-time stamp required for durable root identity. External folder
+authority and production integration remain open.
 
 ## Deterministic host checks
 
