@@ -2,11 +2,17 @@ package dev.blood.mobile.enrollment
 
 import dev.blood.mobile.Recovery
 import dev.blood.mobile.Services
+import kotlinx.coroutines.runInterruptible
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.security.MessageDigest
+import java.util.UUID
+
+internal fun interface ApprovedVaultJob {
+    fun run(device: UUID, bearer: ByteArray, master: ByteArray)
+}
 
 // This native worker has no API that returns the session or the master key.
 internal class VaultRecovery(private val enrollment: EnrollmentWorker, private val vault: String) {
@@ -39,6 +45,11 @@ internal class VaultRecovery(private val enrollment: EnrollmentWorker, private v
         val saved = load(services) ?: return@locked false
         saved.fill(0)
         true
+    }
+
+    suspend fun runApproved(job: ApprovedVaultJob): UUID = enrollment.runApproved { services, device, bearer ->
+        val master = load(services) ?: fail("no_master")
+        try { runInterruptible { job.run(device, bearer, master) } } finally { master.fill(0) }
     }
 
     private suspend fun addOrMatch(services: Services, master: ByteArray) {

@@ -16,10 +16,18 @@
 #include "proof_internal.h"
 
 #define DIRECTORY (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+#ifdef NANOSYNC_ONBOARDING_SYNC
+#define APP "org.nanosync.blood.onboardingsync.android"
+#define INPUT ".onboarding-input"
+#define JNI_METHOD(name) Java_dev_blood_mobile_onboardingsync_OnboardingCheck_##name
+#else
+#define APP "org.nanosync.blood.livesync.android"
 #define INPUT ".live-sync-bootstrap"
+#define JNI_METHOD(name) Java_dev_blood_mobile_livesync_LiveCheck_##name
+#endif
 #define FILENAME "Étage.bin"
-#define HOME "/data/data/org.nanosync.blood.livesync.android"
-#define USER_HOME "/data/user/0/org.nanosync.blood.livesync.android"
+#define HOME "/data/data/" APP
+#define USER_HOME "/data/user/0/" APP
 
 enum { FIXTURE_SIZE = 4206649, INPUT_LIMIT = 8192, REPORT_SIZE = 128, UUID_SIZE = 36, TOKEN_SIZE = 43 };
 
@@ -161,7 +169,7 @@ refused:
     return result;
 }
 
-JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_lockHome(JNIEnv *env, jobject self) {
+JNIEXPORT jint JNICALL JNI_METHOD(lockHome)(JNIEnv *env, jobject self) {
     (void)env;
     (void)self;
     int fd = lock_home(HOME);
@@ -169,7 +177,7 @@ JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_lockHome(JNIEnv 
     return fd == -200 - ENOENT ? lock_home(USER_HOME) : fd;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_blood_mobile_livesync_LiveCheck_consume(
+JNIEXPORT jbyteArray JNICALL JNI_METHOD(consume)(
     JNIEnv *env, jobject self, jint anchor
 ) {
     (void)self;
@@ -215,6 +223,7 @@ static bool base_file(int fd) {
         info.st_nlink == 1 && !(info.st_mode & 0111) && info.st_size == FIXTURE_SIZE && fixture_bytes(fd, false);
 }
 
+#ifndef NANOSYNC_ONBOARDING_SYNC
 static bool edit_fixture(int root, bool writer) {
     static const uint8_t variants[][4] = {{0x00, 0xff, 0x81, 0x02}, {0x00, 0xfe, 0x80, 0x01}};
     enum { EDIT_OFFSET = 128 };
@@ -224,6 +233,8 @@ static bool edit_fixture(int root, bool writer) {
         (ssize_t)sizeof variants[writer] && fsync(fd) == 0;
     return close(fd) == 0 && ok;
 }
+
+#endif
 
 static bool fixture(int root, bool seed) {
     int fd = seed ? new_file(root, FILENAME) :
@@ -315,6 +326,11 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
     if (nanosync_android_live_crypto_enter((const uint8_t *)env, (const uint8_t *)crypto) == 1 &&
         !nanosync_android_transport_blood_last_trap_code()) {
         if (phase >= 3) {
+#ifdef NANOSYNC_ONBOARDING_SYNC
+            result = nanosync_android_onboarding_hydrate((const uint8_t *)root, strlen(root),
+                (const uint8_t *)state, strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
+                binding->vault, UUID_SIZE, binding->device, UUID_SIZE, master, 32, phase == 5);
+#else
             nanosync_android_live_checkpoint_scope(journal);
             if (!nanosync_android_transport_blood_last_trap_code()) {
                 result = nanosync_android_live_scenario((const uint8_t *)root, strlen(root), (const uint8_t *)state,
@@ -323,6 +339,7 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
             }
             if (nanosync_android_transport_blood_last_trap_code()) result = 112;
             nanosync_android_live_checkpoint_scope(-1);
+#endif
         } else {
             result = nanosync_android_live_pass((const uint8_t *)root, strlen(root), (const uint8_t *)state,
                 strlen(state), (const uint8_t *)origin, (size_t)length, token, TOKEN_SIZE,
@@ -336,10 +353,9 @@ static int invoke(JNIEnv *env, jclass crypto, const struct binding *binding, int
     return result;
 }
 
-static bool select_binding(int anchor, bool writer, int phase, const struct binding *supplied,
+static bool select_binding(int anchor, const char *name, bool create, const struct binding *supplied,
                            struct binding *binding) {
-    const char *name = writer ? "writer" : "reader";
-    if (phase >= 2) {
+    if (!create) {
         return read_binding(anchor, name, binding) && binding->port == supplied->port &&
             !memcmp(binding->vault, supplied->vault, UUID_SIZE) &&
             !memcmp(binding->device, supplied->device, UUID_SIZE) &&
@@ -351,7 +367,12 @@ static bool select_binding(int anchor, bool writer, int phase, const struct bind
     return create_slot(anchor, binding) && save_binding(anchor, name, binding);
 }
 
-JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_runPass(
+static bool fixture_absent(int root) {
+    struct stat existing;
+    return fstatat(root, FILENAME, &existing, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
     JNIEnv *env, jobject self, jint anchor, jclass crypto, jint phase, jboolean writer, jint port,
     jbyteArray vault, jbyteArray device, jbyteArray uploader, jbyteArray bearer, jbyteArray key, jbyteArray report
 ) {
@@ -360,15 +381,25 @@ JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_runPass(
     uint8_t master[32], token[TOKEN_SIZE], ids[REPORT_SIZE] = {0};
     int slot = -1, root = -1, journal = -1, result = 101;
     supplied.port = (uint16_t)port;
-    if (port < 1 || port > 65535 || phase < 0 || phase > 7 ||
-        ((phase == 0 || phase == 4 || phase == 6) && !writer) || ((phase == 1 || phase == 5) && writer) ||
+#ifdef NANOSYNC_ONBOARDING_SYNC
+    if (!writer || (phase != 0 && phase != 2 && phase != 4 && phase != 5)) goto done;
+#else
+    if (phase < 0 || phase > 7 || ((phase == 0 || phase == 4 || phase == 6) && !writer) ||
+        ((phase == 1 || phase == 5) && writer)) goto done;
+#endif
+    if (port < 1 || port > 65535 ||
         !pull(env, vault, supplied.vault, UUID_SIZE) || !pull(env, device, supplied.device, UUID_SIZE) ||
         !pull(env, uploader, supplied.uploader, UUID_SIZE) || !pull(env, bearer, token, TOKEN_SIZE) ||
         !pull(env, key, master, sizeof master) || !report ||
         (*env)->GetArrayLength(env, report) != REPORT_SIZE) goto done;
 
     result = 102;
-    if (!select_binding(anchor, writer, phase, &supplied, &binding)) goto done;
+#ifdef NANOSYNC_ONBOARDING_SYNC
+    if (memcmp(supplied.device, supplied.uploader, UUID_SIZE) ||
+        !select_binding(anchor, "onboarding", phase == 0, &supplied, &binding)) goto done;
+#else
+    if (!select_binding(anchor, writer ? "writer" : "reader", phase < 2, &supplied, &binding)) goto done;
+#endif
 
     result = 103;
     slot = openat(anchor, binding.handle, DIRECTORY);
@@ -381,17 +412,21 @@ JNIEXPORT jint JNICALL Java_dev_blood_mobile_livesync_LiveCheck_runPass(
     if (phase == 2 && !rejects_stale_or_link(slot, root, binding.root)) goto done;
     result = 104;
     if (phase == 0 && !fixture(root, true)) goto done;
-    if (phase == 1) {
-        struct stat existing;
-        if (fstatat(root, FILENAME, &existing, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) goto done;
-    }
-
+#ifdef NANOSYNC_ONBOARDING_SYNC
+    if (phase == 5 && !fixture_absent(root)) goto done;
+    result = invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
+    bool check_bytes = phase != 4;
+    if (result == 0 && phase == 4 && !fixture_absent(root)) result = 105;
+#else
+    if (phase == 1 && !fixture_absent(root)) goto done;
     if (phase == 3 && !edit_fixture(root, writer)) goto done;
     result = phase == 3 && !writer ? 0 :
         invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
+    bool check_bytes = phase < 3;
+#endif
     if (result != 0) goto done;
     if (!verified_paths(anchor, slot, root, journal, &binding, root_path, state_path) ||
-        (phase < 3 && !fixture(root, false))) {
+        (check_bytes && !fixture(root, false))) {
         result = 105;
         goto done;
     }

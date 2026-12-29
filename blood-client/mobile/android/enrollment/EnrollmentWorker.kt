@@ -63,11 +63,40 @@ internal class EnrollmentWorker(
             .put("fingerprint", base64Url(fingerprint)))
         val saved = JSONObject().put("origin", origin).put("session", token).put("body", base64Url(body))
         storage(services, "secure.put", mapOf("key" to key, "value" to saved.toString()))
-        submit(Record(id, token, body))
+        val record = load(services) ?: fail("secure_storage")
+        try {
+            if (record.id != id || record.token != token || !record.body.contentEquals(body)) fail("secure_storage")
+            submit(record)
+        } finally {
+            body.fill(0)
+            record.body.fill(0)
+        }
     }
 
     suspend fun resume(): EnrollmentReceipt = locked { services ->
-        submit(load(services) ?: fail("no_record"))
+        replay(services)
+    }
+
+    // Keep the lock through the approved native operation, including scoped key loading.
+    internal suspend fun runApproved(approved: suspend (Services, UUID, ByteArray) -> Unit): UUID = locked { services ->
+        val receipt = replay(services, approved)
+        if (receipt.status != EnrollmentReceipt.Status.APPROVED) fail("not_approved")
+        receipt.deviceId
+    }
+
+    private suspend fun replay(services: Services,
+                               approved: (suspend (Services, UUID, ByteArray) -> Unit)? = null): EnrollmentReceipt {
+        val record = load(services) ?: fail("no_record")
+        try {
+            val receipt = submit(record)
+            if (approved != null && receipt.status == EnrollmentReceipt.Status.APPROVED) {
+                val bearer = record.token.encodeToByteArray()
+                try { approved(services, receipt.deviceId, bearer) } finally { bearer.fill(0) }
+            }
+            return receipt
+        } finally {
+            record.body.fill(0)
+        }
     }
 
     private fun submit(record: Record): EnrollmentReceipt {

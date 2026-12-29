@@ -16,6 +16,9 @@ live_port=${2:?exact loopback SSH listener port}
 console=${3:?unused even emulator console port}
 adb_port=${4:?unused isolated adb server port}
 snapshots=${5:-}
+vault=${6:-}
+hydration=${7:-}
+[[ -z $hydration || ( -n $vault && $hydration == --hydrate ) ]]
 [[ -z $snapshots || -d $snapshots ]]
 [[ $live_port =~ ^[1-9][0-9]{0,4}$ && $live_port -le 65535 ]]
 lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn 3<&- | grep -Fx "n127.0.0.1:$live_port" >/dev/null
@@ -23,6 +26,14 @@ app=org.nanosync.blood.livesync.android
 runner="$app.test/dev.blood.mobile.livesync.LiveCheck"
 endpoint="tcp:$live_port"
 input=.live-sync-bootstrap
+if [[ -n $vault ]]; then
+    [[ -n $snapshots && $vault =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]
+    app=org.nanosync.blood.onboardingsync.android
+    runner="$app.test/dev.blood.mobile.onboardingsync.OnboardingCheck"
+    input=.onboarding-input
+    # shellcheck source=../onboarding-sync/guest.sh
+    source "$src/../onboarding-sync/guest.sh"
+fi
 
 owned() {
     kill -0 "$emu_pid" && [[ $(on_avd emu avd name | tr -d '\r') == "$avd"$'\nOK' ]]
@@ -104,8 +115,16 @@ snapshot() {
     on_avd exec-out "run-as $app sh -ec '$slot_script $archive' proof $phase" > "$snapshots/$phase.tar"
 }
 
+require_stopped() {
+    local pid=$1 package_processes
+    package_processes=$(on_avd shell -T ps -A -o PID,NAME) || return 1
+    awk -v pid="$pid" -v app="$app" '
+        $1==pid || $2==app || index($2, app ":")==1 {found=1}
+        END {if (found) exit 75}' <<< "$package_processes"
+}
+
 phase_run() {
-    local phase=$1 wire result marker package_processes pid status=0
+    local phase=$1 wire result marker pid status=0
     owned
     absent
     IFS= read -r wire <&3
@@ -137,8 +156,7 @@ phase_run() {
         on_avd shell -T am force-stop "$app"
     fi
     absent
-    package_processes=$(on_avd shell -T ps -A -o PID,NAME)
-    awk -v pid="$pid" -v app="$app" '$1==pid || $2==app || index($2, app ":")==1 {found=1} END {exit found}' <<< "$package_processes"
+    require_stopped "$pid"
     if [[ -n $snapshots && $phase -ge 2 ]]; then snapshot "$phase"; fi
     printf '%s\n' "$marker"
 }
@@ -181,9 +199,18 @@ PY
     reverse=yes
     target=$(mapping)
     [[ $target == "$endpoint" ]]
+    if [[ -n $vault ]]; then [[ $(on_avd reverse --list | awk 'NF {count++} END {print count+0}') == 1 ]]; fi
     printf 'READY verified reverse %s to Mac IPv4 loopback; %s emulator PID=%s private adb port=%s PID=%s\n' \
         "$endpoint" "$serial" "$emu_pid" "$adb_port" "$adb_pid"
     local phase
+    if [[ -n $vault ]]; then
+        for phase in 0 1 2 3; do onboarding_phase "$phase"; done
+        if [[ $hydration == --hydrate ]]; then
+            for phase in 4 5; do onboarding_phase "$phase"; done
+        fi
+        onboarding_phase 6
+        return
+    fi
     for phase in 0 1 2; do phase_run "$phase"; done
     if [[ -n $snapshots ]]; then
         # Each new one-shot input releases exactly the next phase after the host oracle checks.

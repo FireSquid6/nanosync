@@ -77,8 +77,10 @@ journals. Both [iOS](ios-conflict-recovery-evidence.md) and
 [Android](android-conflict-recovery-evidence.md) replayed a pre-send interruption
 and preserved both conflicting edits. The [iOS onboarding proof](ios-onboarding-sync-evidence.md)
 also enrolled natively and synced after relaunch using its Keychain session and
-vault key. Android integrated onboarding, external folders, and production
-app integration remain open.
+vault key. [Android onboarding](android-onboarding-sync-evidence.md) likewise
+published and reopened using Keystore; same-head cold hydration was refused
+by Android `linkat` (`EACCES`). External folders and production app integration
+remain open.
 
 ## Deterministic host checks
 
