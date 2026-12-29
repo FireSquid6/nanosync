@@ -2,7 +2,7 @@
 
 These opt-in clients use the shared Blood sync engine and Blood daemon with the same client directory, socket protocol, and vault state. The TypeScript release builds and production defaults are unchanged. No migration or re-enrollment is needed for existing clients.
 
-The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve.
+The [parity baseline](parity-baseline.md) records the workflows and formats the finished rewrite must preserve. The [full parity checklist](FULL-PARITY-CHECKLIST.md) tracks what remains before the Blood versions can replace the existing apps.
 
 The opt-in [Blood Mobile platform preview](mobile/README.md) runs the read-only Nanosync bridge in an iOS simulator and an Android arm64 emulator. Separate test-only probes exercise discovery and enrollment; the preview apps do not enroll, migrate, or synchronize files. The framework and native runtime share one upstream pin. Existing native apps and defaults are unchanged.
 
