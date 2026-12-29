@@ -1097,3 +1097,142 @@ No node_modules, checkout Blood store or application state was created. All test
 subprocesses completed; no worker, listener or configured job was launched. No
 other-agent contact, staging, commits, pushes or goal changes. After parent review:
 `rm -rf -- /tmp/ns-parity-cli-t41-serial.nILZMY`.
+
+## Local one-slot overlap proof after `44de79b`
+
+### Disposition for t41
+
+Started clean at `44de79b1a16db5df63bc4bf0b1dfea90a8d6628b`, also the locally
+recorded `origin/blood-rewrite`, in `parity-cli`. **Test-only local state proof and
+concrete blocking traces, not actual runner overlap/parity.** Changed only
+`cli/jobs_run_tests.blood`, this report and the open checklist evidence link.
+No runtime code, native clock/signal/deadline code, routing, credentials, network,
+job process, dependency, other subsystem, agent launch, staging/commit/push or goal
+change. Parent t41 reviews independently. Read CLI instructions, Blood effects/testing,
+Blood/ponytail/codehygiene skills and the prior stage plan. Blood is unsupported by
+codehygiene; Blood lint ran without suppressions.
+
+### Small proof, deliberately not a parallel runner
+
+Five additional tests reuse **the existing** `RunnerScript.Trace` and
+`JobRunnerIo.Scripted`, `job_cron_timer`/`take_job_cron`/`job_wait`, `file_changes`,
+`start_job`, `reap_jobs` and `stop_jobs`. There is no copied owner loop, thread,
+channel, second harness or production adapter. The local `HeldRunnerSnapshot`
+transition has one non-reusable operation ticket, one optional completed snapshot
+and one pending callback bit. All state and child mutations are on the test's
+single owner stack. The completion side can only supply fake file data; it cannot
+approve, dequeue, start, reap or release.
+
+**Barrier meaning:** creation means a modeled read is held; tests explicitly
+service timers before allowing completion. Only at the completion barrier does
+`JobRunnerIo.snapshot` supply its scripted result. No actual synchronous snapshot
+call is suspended and no thread-safety, worker drain/join or asynchronous transport
+behavior is claimed. Startup approval/snapshot/claim and a current lease are
+preconditions of this small post-startup model, not newly implemented startup.
+
+- While held, independent observations `(wall=5s, mono=0)` do not fire; at
+  `(wall=6s, mono=1s)` one actual recurring timer callback is serviced and a fake
+  existing child is reaped by the owner. No admission or start occurs. Repeated
+  service at the same observation does not replay, and the next target is 7s.
+  The actual wait helper still returns the 25ms service cap.
+- Wrong-ticket delivery leaves the slot held and unpublished. Valid completion
+  publishes one snapshot; duplicate delivery is rejected and the result is taken
+  once. Actual diffing yields one `source.ts` create. There is **no overlapping
+  destructive poll** in this proof: zero poll/dequeue/retry calls are allowed by its
+  ordered script. Actual manual/file admission ordering and destructive-poll
+  completion guarantees remain separate, unproven overlap gates.
+- The pending callback cannot be taken while held, before snapshot consumption,
+  after stop or twice. Once taken, the owner calls the **actual** `start_job`, not a
+  cached permit: exact approved bytes/binding, interruption, current-group/lease
+  heartbeat, approval again, interruption, literal argv and fake child bookkeeping
+  all use the existing checked script. Snapshot completion itself is never admission.
+- Stop immediately before or after completion invalidates both the callback and
+  result. A late success still drains the single held operation but cannot publish
+  or yield an admission. A scripted read failure is retained as `scripted snapshot`,
+  not converted into an empty successful snapshot; the slot drains and releases
+  once without retry. Release asserts stopped/drained/no pending result/callback,
+  then calls actual `stop_jobs`: kill/reap of accepted fake children precedes release.
+- Existing timing is unchanged. The local completion-relative poll arithmetic is
+  asserted as 2000ms after work finishes at 1000ms, not 1000ms from its start; this
+  is only a local assertion. The original actual-loop tests still independently
+  check one-second post-work polling, 25ms waits and no missed-tick replay.
+
+### Concrete limits and staged alternative
+
+Two limitations prevent presenting this as a safe full-runner design:
+
+1. **Synchronous admission blocks the sole owner.** Actual `start_job` enters at
+   fake mono 0, performs approval/interruption, then its fake heartbeat advances
+   time to 3500ms. The cron timeout stays armed at 1000ms throughout that call;
+   only after return does owner service consume one late callback and re-arm at
+   4000ms, without replay. Four traces cover heartbeat/lease rejection, post-read
+   approval rejection, post-read interruption and successful fake start. The
+   rejected/interrupted cases have zero starts; the accepted fake child is killed
+   and reaped before release. This proves neither real lease takeover nor real
+   binding mutation: those outcomes are injected failures at their actual seams.
+2. **A bounded pending bit cannot preserve unlimited callbacks.** Hold the read
+   across callback observations at 1000ms and 2000ms. The first occupies the bit;
+   the second explicitly fails `Overlap model callback capacity exceeded`, stops,
+   invalidates pending work and drains without publication. No coalescing, silent
+   drop, replay or growing queue is hidden. **This failure is a fixture safety
+   boundary, not an approved production policy or baseline-equivalent behavior.**
+   Stopping timer service instead would recreate the service-availability gap.
+
+Therefore merely moving snapshot/heartbeat to a worker is insufficient. A separately
+authorized next stage needs begin/completion states for admission's pre-approval,
+heartbeat and post-approval, owner-only commit with interruption/generation checks,
+and explicit worker drain/discard before child stop/reap/release. With one total I/O
+slot, a held main read delays admission I/O; no second heartbeat should sneak around
+it. Retaining every callback under arbitrarily long holds requires an accepted
+bounded overload/backpressure policy (or a different requirement), not an implicit
+single-bit queue. Test those choices first, including held destructive poll and
+heartbeat, one-shots/multiple timers, real order of manual/file dispatch, stop at
+all phases and stale failure/success delivery. Do not wire this fixture or its
+capacity-stop behavior into production. Native deadline/group/PID-reuse and real
+supported-platform runner gates remain for their authorized later stage.
+
+### Exact checks and cleanup
+
+Private OUT: `/tmp/ns-parity-cli-t41-overlap.jWzi97`. Pinned Blood **0.0.23** and
+existing cached project Nix shell, offline; no dependency install. From root:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+OUT=/tmp/ns-parity-cli-t41-overlap.jWzi97
+cd blood-client
+BLOOD_NO_VERDICT_CACHE=1 nix develop --offline path:. --command blood --db "$OUT/store" test --engine native cli/jobs_tests.blood cli/jobs_pattern_tests.blood cli/jobs_cron_tests.blood cli/jobs_timing_tests.blood cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+cd ..
+git diff --check
+git diff --cached --exit-code
+git diff --quiet 44de79b -- blood-client/cli/jobs_run.blood blood-client/cli/jobs_timing.blood packages blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+```
+
+| Check | Result / OUT log |
+| --- | --- |
+| Five CLI job test files, native, verdict cache disabled | **50 executed / 50 passed**, zero cached/failed/skipped/refused; `job-tests-final.log` |
+| CLI check | Passed; `check-cli.log` |
+| Touched tests lint | **0 findings**; `lint-tests.log` |
+| Actual CLI build, never run | Passed; `build-cli.log` |
+| Whitespace / empty index / protected scope | Passed; `scope-cleanup.log` |
+
+Initial `overlap-tests-1.log` records that the script companion layer is file-private;
+merged the prototype into the existing sibling test file instead of exporting or
+duplicating the harness. `overlap-tests-2.log` records two explicit type-annotation
+fixes. `overlap-tests-3.log` passes all 12 then-present runner tests; the final suite
+above includes the additional read-failure test and stronger pending/reap assertions.
+These preliminary failures are not acceptance passes.
+
+Removed the owned private Blood store, unexecuted CLI artifact and temporary guide
+output after verification. No checkout `.blood`, node_modules, application state,
+listener or worker was created. Only compiler/test subprocesses ran and completed;
+all process sinks were fakes, no configured argv executed. Only inactive logs and
+guide text remain in OUT; after parent review remove that owned directory. No other
+agent was launched or closed; the relevant report goes to `mac-mini/t41`.
+
+The Bun/Croner matrices, full workspace, actual async runner, native process/deadline
+fixtures, real approval/lease/network/filesystem behavior, installed runtime and
+non-Linux targets were **not** rerun. The original serial runner remains the only
+production route. No CLI checkbox is checked and no overlap/parity closure is claimed.

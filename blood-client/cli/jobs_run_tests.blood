@@ -238,6 +238,201 @@ test "serial runner output failure after accepted start still owns and stops the
     }
 }
 
+// Local completion barriers only: no worker, production wiring or asynchronous I/O.
+priv struct HeldRunnerSnapshot {
+    priv ticket: u64 = 1
+    priv held: bool = true
+    priv stopped: bool = false
+    priv pending: bool = false
+    priv ready: Option<Map<str, str>> = .None
+}
+
+priv fn stop_held_snapshot(mut state: HeldRunnerSnapshot) {
+    state.stopped = true
+    state.pending = false
+    state.ready = .None
+}
+
+priv fn hold_runner_callback(mut state: HeldRunnerSnapshot) fails { Failure } {
+    if state.stopped { fail invalid_jobs("Overlap model stopped") }
+    if state.pending {
+        stop_held_snapshot(mut state)
+        fail invalid_jobs("Overlap model callback capacity exceeded")
+    }
+    state.pending = true
+}
+
+priv fn complete_runner_snapshot(mut state: HeldRunnerSnapshot, ticket: u64, files: Map<str, str>) -> bool {
+    if ticket != state.ticket || !state.held { return false }
+    state.held = false
+    if !state.stopped { state.ready = .Some(files.clone()) }
+    true
+}
+
+priv fn take_runner_snapshot(mut state: HeldRunnerSnapshot) -> Option<Map<str, str>> {
+    std.mem.replace(mut state.ready, .None)
+}
+
+priv fn take_held_callback(mut state: HeldRunnerSnapshot) -> bool {
+    if state.held || state.stopped || state.ready.is_some() { return false }
+    std.mem.replace(mut state.pending, false)
+}
+
+priv fn release_held_runner(state: HeldRunnerSnapshot, children: Vec<RunningJob>)
+    needs { JobRunnerIo } fails { Failure, std.Malformed } {
+    assert(state.stopped && !state.held && state.ready.is_none() && !state.pending)
+    stop_jobs(children)
+    let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+}
+
+test "local held snapshot services timers then owner alone admits and consumes completion once" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "reap:17:0", status: 1 },
+            RunnerStep { label: "snapshot", text: "changed" }]
+        runner_append(mut steps, runner_start("cron", 11))
+        runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+            let state = HeldRunnerSnapshot {}
+            let children: Vec<RunningJob> = [RunningJob { pid: 17, name: "owned", started_ms: 0, timeout_ms: .None }]
+            let timer = std.time.Timer.start()
+            let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+            // Forward wall observation alone cannot expire the monotonic timeout.
+            assert(!take_job_cron(mut cron, 5_000_000_000, 0)?)
+            assert(job_wait([cron.clone()], 5_000_000_000, 0, 1000)?.ns == 25_000_000)
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+            assert(take_job_cron(mut cron, 6_000_000_000, timer.elapsed_ns())?)
+            hold_runner_callback(mut state)?
+            reap_jobs(mut children, timer.elapsed_ms(), true)?
+            assert(state.held && state.pending && children.is_empty())
+            assert(!take_held_callback(mut state))
+            assert(!take_job_cron(mut cron, 6_000_000_000, timer.elapsed_ns())?)
+            assert(cron.next == .Some(7_000_000_000))
+            // Wrong-generation delivery cannot free the only slot or publish a diff.
+            assert(!complete_runner_snapshot(mut state, 0, Map.new()))
+            assert(state.held && state.ready.is_none())
+            assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+            assert(!complete_runner_snapshot(mut state, 1, Map.new()))
+            assert(!take_held_callback(mut state))
+            let .Some(files) = take_runner_snapshot(mut state) else { assert(false); return }
+            let changes = file_changes(Map.new(), files)
+            assert(changes.len() == 1 && changes[0].path == "source.ts" && changes[0].event == "create")
+            assert(take_runner_snapshot(mut state).is_none())
+            assert(take_held_callback(mut state))
+            assert(!take_held_callback(mut state))
+            let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+            start_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML,
+                jobs[0], "cron", "", mut children, timer, true)?
+            assert(children.len() == 1 && children[0].pid == 11)
+            // Post-work polling remains relative to completion, not the read's start.
+            let next_poll = timer.elapsed_ms() + 1000
+            assert(next_poll == 2000)
+            assert(job_wait([cron], 6_000_000_000, timer.elapsed_ns(), next_poll)?.ns == 25_000_000)
+            stop_held_snapshot(mut state)
+            release_held_runner(state, children)?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "local held completion drains after stop and cannot publish or admit stale work" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for stopped_before_completion in [true, false] {
+            provide { RunnerScript.Trace([RunnerStep { label: "snapshot", text: "changed" },
+                RunnerStep { label: "kill:17" }, RunnerStep { label: "reap:17:1" }, RunnerStep { label: "release" }]), JobRunnerIo.Scripted } {
+                let state = HeldRunnerSnapshot {}
+                hold_runner_callback(mut state)?
+                if stopped_before_completion { stop_held_snapshot(mut state) }
+                assert(state.held)
+                // Barrier completion is drained even on stop; no second read/retry.
+                assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+                stop_held_snapshot(mut state)
+                assert(!complete_runner_snapshot(mut state, 1, Map.new()))
+                assert(take_runner_snapshot(mut state).is_none() && !state.pending)
+                assert(!take_held_callback(mut state))
+                release_held_runner(state, [RunningJob { pid: 17, name: "owned", started_ms: 0, timeout_ms: .None }])?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "local held read failure is drained once and remains a failure not an empty snapshot" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { RunnerScript.Trace([RunnerStep { label: "snapshot", failed: true }, RunnerStep { label: "release" }]), JobRunnerIo.Scripted } {
+            let state = HeldRunnerSnapshot {}
+            hold_runner_callback(mut state)?
+            let failure = try { let _ = JobRunnerIo.snapshot("/fake-root")?; "" }
+                catch { Failure { message, .. } => message.clone() }
+            assert(failure == "scripted snapshot")
+            stop_held_snapshot(mut state)
+            assert(state.held)
+            assert(complete_runner_snapshot(mut state, 1, Map.new()))
+            assert(take_runner_snapshot(mut state).is_none() && !take_held_callback(mut state))
+            release_held_runner(state, [])?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "local callback capacity fails closed rather than coalescing replaying or growing a queue" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HeldRunnerSnapshot {}
+        let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+        assert(take_job_cron(mut cron, 1_000_000_000, 1_000_000_000)?)
+        hold_runner_callback(mut state)?
+        assert(take_job_cron(mut cron, 2_000_000_000, 2_000_000_000)?)
+        let failure = try { hold_runner_callback(mut state)?; "" } catch { Failure { message, .. } => message.clone() }
+        assert(failure == "Overlap model callback capacity exceeded")
+        assert(state.stopped && state.held && !state.pending)
+        assert(complete_runner_snapshot(mut state, 1, Map.new()))
+        assert(take_runner_snapshot(mut state).is_none())
+        assert(!take_job_cron(mut cron, 2_000_000_000, 2_000_000_000)?)
+    }
+}
+
+test "actual admission heartbeat still blocks sole owner and checks approval again before start" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [2, 3, 4, 5]
+        for boundary in boundaries {
+            let steps = runner_start("cron", 11).slice(0, boundary + 1)
+            steps[2].advance_ns = 3_500_000_000
+            if boundary == 2 || boundary == 3 { steps[boundary].failed = true }
+            if boundary == 4 { steps[boundary].status = 1 }
+            if boundary == 5 {
+                runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+                let timer = std.time.Timer.start()
+                let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+                let children: Vec<RunningJob> = []
+                let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+                let failure = try {
+                    start_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML,
+                        jobs[0], "cron", "", mut children, timer, true)?
+                    ""
+                } catch {
+                    Failure { message, .. } => message.clone(),
+                    std.sys.IoError { .. } => "io",
+                    std.Malformed { .. } => "malformed",
+                }
+                if boundary == 2 { assert(failure == "scripted heartbeat") }
+                else if boundary == 3 { assert(failure == "scripted approval") }
+                else { assert(failure.is_empty()) }
+                assert(children.len() == if boundary == 5 { 1 } else { 0 })
+                // No owner service occurred inside start_job: the old deadline is still armed.
+                assert(timer.elapsed_ns() == 3_500_000_000 && cron.deadline == .Some(1_000_000_000))
+                assert(take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
+                assert(!take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
+                assert(cron.next == .Some(4_000_000_000))
+                stop_jobs(children)
+                let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
 test "serial runner interruption at either admission check suppresses start without skipping snapshot" {
     provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
         let boundaries: Vec<u64> = [1, 4]
