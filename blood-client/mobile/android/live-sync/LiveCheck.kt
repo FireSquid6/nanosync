@@ -36,7 +36,7 @@ class LiveCheck : Instrumentation() {
 
     override fun onStart() {
         val (status, report) = try {
-            check(phase in 0..7 && port in 1..65535)
+            check(phase in 0..9 && port in 1..65535)
             System.loadLibrary("live_jni")
             point = "anchor"
             val anchor = lockHome()
@@ -70,9 +70,9 @@ class LiveCheck : Instrumentation() {
         try {
             point = "recovery"
             check(Recovery.unlock(display, wrap, vaultBytes, master) == 1)
-            val firstWriter = phase in listOf(0, 4, 6)
+            val firstWriter = phase in listOf(0, 4, 6, 9)
             val ids = run(anchor, firstWriter, if (firstWriter) writer else reader, writer, vaultBytes, master)
-            if (phase in listOf(2, 3, 7)) {
+            if (phase in listOf(2, 3, 7, 8)) {
                 val writerIds = run(anchor, true, writer, writer, vaultBytes, master)
                 check(ids == writerIds)
             }

@@ -384,7 +384,7 @@ JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
 #ifdef NANOSYNC_ONBOARDING_SYNC
     if (!writer || (phase != 0 && phase != 2 && phase != 4 && phase != 5)) goto done;
 #else
-    if (phase < 0 || phase > 7 || ((phase == 0 || phase == 4 || phase == 6) && !writer) ||
+    if (phase < 0 || phase > 9 || ((phase == 0 || phase == 4 || phase == 6 || phase == 9) && !writer) ||
         ((phase == 1 || phase == 5) && writer)) goto done;
 #endif
     if (port < 1 || port > 65535 ||
@@ -419,8 +419,9 @@ JNIEXPORT jint JNICALL JNI_METHOD(runPass)(
     if (result == 0 && phase == 4 && !fixture_absent(root)) result = 105;
 #else
     if (phase == 1 && !fixture_absent(root)) goto done;
-    if (phase == 3 && !edit_fixture(root, writer)) goto done;
-    result = phase == 3 && !writer ? 0 :
+    bool interrupt = phase == 3 || phase == 8;
+    if (interrupt && !edit_fixture(root, writer)) goto done;
+    result = interrupt && !writer ? 0 :
         invoke(env, crypto, &binding, journal, (uint8_t)phase, root_path, state_path, token, master, ids);
     bool check_bytes = phase < 3;
 #endif

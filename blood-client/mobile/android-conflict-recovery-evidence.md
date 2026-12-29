@@ -67,8 +67,55 @@ without `--conflict-recovery` passed the original three phases on
 The iOS conflict and replay proof also passed with the shared verifier's new optional arguments
 left at their defaults (`.cache/mobile-platform/ios-replay-oracle-parity.log`).
 
-This is a **pre-send process interruption**, not recovery after a lost server
-response, a device power loss, or interruption at an arbitrary apply step.
+The original run above is a **pre-send process interruption**, not recovery
+from a device power loss or interruption at an arbitrary apply step.
 It does not verify external folders, app-driven enrollment or persistent
 Keystore storage, physical devices, production TLS, or distribution of the
 statically linked Unicode library.
+
+## Post-accept interruption (baseline `9f07d5a`)
+
+Build as above, with the Linux tools built from `9f07d5a`, and run:
+
+```bash
+python3 -B "$folder/accept.py" "$out" "${ANDROID_LIVE_TOOLS:?}" 5562 15069 --post-accept
+```
+
+The shared scenario accepts only the typed first-acceptance response for the
+expected sequence-3 revision. Android's native HTTP provider has received the
+reply when the proof parks before delivery to the replica engine. The host
+uses a private read-only snapshot to compare the exact accepted server revision
+with the local prepared proposal while all local heads are still at sequence 2.
+It checks the held PID belongs to the disposable app and uses Android Activity
+Manager's `am force-stop` on that test package. It waits for the process and
+package to disappear before copying the second snapshot. No signal from
+`run-as`, elevated permissions, or change to SELinux was used in the verified
+route. The original pre-send mode remains separate.
+
+In the first complete post-accept run, `NanosyncUnicode_H8L6myCb` (API 37,
+arm64-v8a, `emulator-5562`, private ADB 15069), PID 4068 was held and stopped.
+Fresh PID 4201 replayed digest
+`4bc300b798e2bd98ba0a2b892134c874ef52cc797f15d9bf282c67465d7f32b1`,
+retaining `3/ddc9a878-bdeb-43b3-a971-d70def61769e`. Both replicas converged
+at `4/c791f82a-19c9-8be4-b914-db9f5cfa3199` with one preserve-both conflict,
+clean journals and no duplicate records on unchanged reopen. The runner
+removed its reverse, app data, AVD, snapshots and Linux fixture, and closed
+ports 49872/60675. Log: `.cache/mobile-platform/android-postaccept-independent.log`.
+
+With the final harness, both modes passed after a fresh rebuild. Post-accept
+`NanosyncUnicode_CCXgvsjp` held PID 4086; fresh PID 4254 replayed digest
+`fe952c2124a9d718256760dbdea770fae989ba08ee9ba46bb579b9f265a9394a` and
+converged at `4/e247e610-852a-863f-a71e-52fefb05d749`. Pre-send
+`NanosyncUnicode_y4Ez7ABN` reproduced the unchanged live base while stopped,
+exact replay, and clean convergence. The final harness waits for observable
+process exit because an earlier pre-send regression encountered the old
+immediate process check before the OS reaped the app. Both final runs removed
+all disposable state and closed Mac/Linux port pairs `50612/34153` and
+`51145/56191`. Logs: `.cache/mobile-platform/android-post-accept-final.log` and
+`.cache/mobile-platform/android-conflict-recovery-final.log`. Blood check/lint,
+AArch64 JNI/APK assembly, Bash syntax, ShellCheck, Python AST and diff checks
+passed.
+
+This is post-accept recovery with native reply delivery interrupted **inside
+the app**, not a response lost on the wire, a power-loss test, or a physical
+Android run.

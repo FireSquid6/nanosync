@@ -75,8 +75,8 @@ app sandboxes. The [iOS](ios-live-sync-evidence.md) and
 transfer a two-chunk file through a disposable Blood server and reopen both
 journals. Both [iOS](ios-conflict-recovery-evidence.md) and
 [Android](android-conflict-recovery-evidence.md) replayed a pre-send interruption
-and preserved both conflicting edits. iOS also replayed after live acceptance
-when the process was killed before the replica engine received the native reply.
+and preserved both conflicting edits. Both also replayed after live acceptance
+when the process stopped before the replica engine received the native reply.
 The [iOS onboarding proof](ios-onboarding-sync-evidence.md)
 also enrolled natively and synced after relaunch using its Keychain session and
 vault key. [Android onboarding](android-onboarding-sync-evidence.md) likewise

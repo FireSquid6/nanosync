@@ -24,6 +24,8 @@ from accept import (DIGEST, PEER, REVISION, SSH, WRITER_EDIT, enroll, forward, j
 
 BASE_PHASE = rf"PASS phase=(\d) pid=([1-9][0-9]*) chunks=([0-9a-f]{{64}},[0-9a-f]{{64}}) sha256={DIGEST}"
 STOP = r"STOPPED phase=3 pid=([1-9][0-9]*) pre-send; instrumentation adb=0 code=0"
+HELD = r"HELD phase=8 pid=([1-9][0-9]*) post-accept"
+KILLED = r"STOPPED phase=8 pid=([1-9][0-9]*) post-accept; instrumentation adb=0 code=0"
 
 
 def remote(*args, data=None):
@@ -171,11 +173,13 @@ def read_snapshot(work, phase, slots, handles):
     (work / f"{phase}.tar").unlink()
 
 
-def phase_result(guest, phase):
+def phase_result(guest, phase, *, held=False):
     if phase < 3:
         pattern = BASE_PHASE
     elif phase == 3:
         pattern = STOP
+    elif phase == 8:
+        pattern = HELD if held else KILLED
     else:
         pattern = rf"PASS scenario={phase} pid=([1-9][0-9]*)"
     while True:
@@ -228,17 +232,38 @@ def conflict_guest(args, port, vault, writer, reader, wire):
         work = Path(directory)
         slots = [work / role for role in ("writer", "reader")]
         command = ["bash", SOURCE / "accept.sh", args.apks, str(port), args.console, args.adb, work]
+        if args.post_accept:
+            command += ["", "", "--post-accept"]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
             pids, handles = set(), []
             frozen = work_after_merge = None
 
-            def run_phase(phase):
+            def advance_record(name, pid):
+                record = (slots[0] / "journal" / name).read_bytes()
+                recorded_pid, _, payload = record.partition(b"\n")
+                require(recorded_pid == str(pid).encode() and 0 < len(payload) <= 8192,
+                        "invalid advance record")
+                return payload
+
+            def run_phase(phase, *, at_barrier=None):
                 nonlocal frozen, work_after_merge
                 count = guest.stdin.write(wire)
                 require(count == len(wire), "short phase input")
-                pid, chunks = phase_result(guest, phase)
+                pid, chunks = phase_result(guest, phase, held=phase == 8)
                 require(pid not in pids, "expected fresh app process")
                 pids.add(pid)
+                if phase == 8:
+                    read_snapshot(work, "8-live", slots, handles)
+                    frozen = advance_record(".advance-frozen", pid)
+                    checkpoint = sha(frozen)
+                    checked = at_barrier(checkpoint)
+                    release = f"KILL {pid}\n".encode()
+                    require(guest.stdin.write(release) == len(release), "short barrier release")
+                    stopped, _ = phase_result(guest, 8)
+                    require(stopped == pid, "stopped PID differs from held PID")
+                    read_snapshot(work, 8, slots, handles)
+                    require(advance_record(".advance-frozen", pid) == frozen, "frozen bytes changed across kill")
+                    return checkpoint, checked
                 if phase >= 2:
                     read_snapshot(work, phase, slots, handles)
                 if phase == 6:
@@ -246,13 +271,12 @@ def conflict_guest(args, port, vault, writer, reader, wire):
                 if phase == 7:
                     require(recorded_work(slots) == work_after_merge, "unchanged reopen duplicated work")
                     print("PASS no duplicate operation or transfer records on reopen", flush=True)
-                if phase not in (3, 4):
+                if phase not in (3, 4, 9):
                     return [chunks] if phase < 3 else []
                 name = ".advance-frozen" if phase == 3 else ".advance-replay"
-                record = (slots[0] / "journal" / name).read_bytes()
-                recorded_pid, _, payload = record.partition(b"\n")
-                require(recorded_pid == str(pid).encode() and 0 < len(payload) <= 8192,
-                        "invalid advance record")
+                if phase == 9 and not (slots[0] / "journal" / name).exists():
+                    return []
+                payload = advance_record(name, pid)
                 if phase == 3:
                     frozen = payload
                     wal = (slots[0] / "journal/local.sqlite-wal").is_file()
@@ -279,7 +303,7 @@ def conflict_guest(args, port, vault, writer, reader, wire):
                     require(query("/v1/head") == head, "server head changed before replay release")
 
                 verify_scenario(None, writer["device"], head, run_phase, query,
-                                slots=slots, verify_prepared=prepared)
+                                slots=slots, verify_prepared=prepared, post_accept=args.post_accept)
             finally:
                 guest.stdin.close()
                 guest.stdin = None
@@ -311,10 +335,11 @@ def transfer(args, root, vault, password, port, control):
                    recovery=base64.b64encode(recovery(control, f"{root}/recovery.key")).decode(),
                    wrap=base64.b64encode(json.dumps(reply["recoveryWrap"]).encode()).decode())
     line = json.dumps(payload, separators=(",", ":")).encode() + b"\n"
-    wire = bytearray(line if args.conflict_recovery else line * 3)
+    scenario = args.conflict_recovery or args.post_accept
+    wire = bytearray(line if scenario else line * 3)
     del payload, line
     try:
-        if args.conflict_recovery:
+        if scenario:
             conflict_guest(args, port, vault, writer, reader, wire)
         else:
             run_guest(args.apks, port, args.console, args.adb, wire)
@@ -325,7 +350,10 @@ def transfer(args, root, vault, password, port, control):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--conflict-recovery", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--conflict-recovery", action="store_true")
+    mode.add_argument("--post-accept", action="store_true",
+                      help="interrupt after native reply, before engine delivery")
     parser.add_argument("apks", type=Path)
     parser.add_argument("tools")
     parser.add_argument("console")

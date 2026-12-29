@@ -25,8 +25,9 @@ static int record(int fd, const void *bytes, size_t remaining) {
 }
 
 void nanosync_android_live_advance_checkpoint(const uint8_t *payload, size_t size, uint8_t phase) {
-    if (stage < 0 || (phase != 3 && phase != 4) || size == 0 || size > 8192) _exit(98);
-    const char *name = phase == 3 ? ".advance-frozen" : ".advance-replay";
+    if (stage < 0 || (phase != 3 && phase != 4 && phase != 8 && phase != 9) ||
+        size == 0 || size > 8192) _exit(98);
+    const char *name = (phase == 3 || phase == 8) ? ".advance-frozen" : ".advance-replay";
     const char *pending = ".advance-recording";
     struct stat prior;
     if (fstatat(stage, name, &prior, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) _exit(98);
@@ -37,6 +38,10 @@ void nanosync_android_live_advance_checkpoint(const uint8_t *payload, size_t siz
     if (fd < 0 || length <= 0 || (size_t)length >= sizeof header ||
         record(fd, header, (size_t)length) || record(fd, payload, size) ||
         fsync(fd) || close(fd) || fsync(stage) || renameat(stage, pending, stage, name)) _exit(98);
+    // The host force-stops the test package while the reply is still held here.
+    if (phase == 8) {
+        for (;;) pause();
+    }
     if (phase == 3) {
         kill(getpid(), SIGKILL);
         _exit(99);

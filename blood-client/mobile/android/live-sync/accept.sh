@@ -18,6 +18,8 @@ adb_port=${4:?unused isolated adb server port}
 snapshots=${5:-}
 vault=${6:-}
 hydration=${7:-}
+post_accept=${8:-}
+[[ -z $post_accept || ( $post_accept == --post-accept && -n $snapshots && -z $vault && -z $hydration ) ]]
 [[ -z $hydration || ( -n $vault && ( $hydration == --hydrate || $hydration == --bridge-sync ) ) ]]
 bridge=no
 if [[ $hydration == --bridge-sync ]]; then bridge=yes; fi
@@ -98,7 +100,7 @@ slot_script='
 
 snapshot() {
     local phase=$1
-    # The worker is stopped; preserve the main DB and any frozen WAL without opening either on guest.
+    # Only copy with the worker stopped or held before engine return; never open the guest DB.
     # shellcheck disable=SC2016
     local archive='
         phase=$1
@@ -110,8 +112,11 @@ snapshot() {
             fi
         done
         case $phase in
-            3) set -- "$@" "$writer/journal/.advance-frozen" ;;
+            3|8-live|8) set -- "$@" "$writer/journal/.advance-frozen" ;;
             4) set -- "$@" "$writer/journal/.advance-replay" ;;
+            9) if [ -f "$writer/journal/.advance-replay" ]; then
+                   set -- "$@" "$writer/journal/.advance-replay"
+               fi ;;
         esac
         exec tar -cf - "$@"
     '
@@ -119,15 +124,25 @@ snapshot() {
 }
 
 require_stopped() {
-    local pid=$1 package_processes
-    package_processes=$(on_avd shell -T ps -A -o PID,NAME) || return 1
-    awk -v pid="$pid" -v app="$app" '
-        $1==pid || $2==app || index($2, app ":")==1 {found=1}
-        END {if (found) exit 75}' <<< "$package_processes"
+    local pid=$1 package_processes deadline=$((SECONDS + 30))
+    # Activity Manager can return before the kernel has reaped the stopped process.
+    while ((SECONDS < deadline)); do
+        package_processes=$(on_avd shell -T ps -A -o PID,NAME) || return 1
+        if awk -v pid="$pid" -v app="$app" '
+            $1==pid || $2==app || index($2, app ":")==1 {found=1}
+            END {if (found) exit 75}' <<< "$package_processes"; then
+            return 0
+        else
+            [[ $? == 75 ]] || return 1
+        fi
+        sleep 0.2
+    done
+    echo "FAIL app process still present after stop: pid=$pid" >&2
+    return 75
 }
 
 phase_run() {
-    local phase=$1 wire result marker pid status=0
+    local phase=$1 capture=${2:-} wire result marker pid status=0
     owned
     absent
     IFS= read -r wire <&3
@@ -136,6 +151,10 @@ phase_run() {
     printf '%s' "$wire" | on_avd shell -T \
         "run-as $app sh -c 'umask 077; set -C; cat >$input'" 3<&-
     unset wire
+    if [[ $phase == 8 ]]; then
+        post_accept_phase "$capture"
+        return
+    fi
     result=$(adb_timeout=120 on_avd shell -T am instrument -w -r -e phase "$phase" -e port "$live_port" "$runner" 3<&- 2>/dev/null) || status=$?
     grep -Ex "FAIL phase=$phase check=(launch|anchor(--[0-9]+)?|input|recovery|transport|blood--?[0-9]+)" \
         <<< "$result" >&2 || :
@@ -164,8 +183,47 @@ phase_run() {
     printf '%s\n' "$marker"
 }
 
+held_process() {
+    local pid=$1
+    owned
+    # shellcheck disable=SC2016
+    on_avd shell -T "run-as $app sh -ec '$slot_script
+        pid=\$1
+        [ \"\$(head -n 1 \"\$writer/journal/.advance-frozen\")\" = \"\$pid\" ]
+        [ \"\$(tr -d \"\\000\" < \"/proc/\$pid/cmdline\")\" = \"\$2\" ]' proof $pid $app"
+}
+
+post_accept_phase() {
+    local capture=$1 instrumentation pid release
+    adb_timeout=240 on_avd shell -T am instrument -w -r -e phase 8 -e port "$live_port" "$runner" \
+        3<&- 2>/dev/null | grep -Fx -e 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.' \
+            -e 'INSTRUMENTATION_CODE: 0' > "$capture" &
+    instrumentation=$!
+    # shellcheck disable=SC2016
+    pid=$(adb_timeout=60 on_avd shell -T "run-as $app sh -ec '$slot_script
+        while [ ! -f \"\$writer/journal/.advance-frozen\" ]; do sleep 0.2; done
+        head -n 1 \"\$writer/journal/.advance-frozen\"'")
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+    absent
+    held_process "$pid"
+    snapshot 8-live
+    held_process "$pid"
+    printf 'HELD phase=8 pid=%s post-accept\n' "$pid"
+    IFS= read -r -t 120 release <&3
+    [[ $release == "KILL $pid" ]]
+    held_process "$pid"
+    on_avd shell -T am force-stop "$app"
+    wait "$instrumentation"
+    grep -Fxq 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.' "$capture"
+    grep -Fxq 'INSTRUMENTATION_CODE: 0' "$capture"
+    absent
+    require_stopped "$pid"
+    snapshot 8
+    printf 'STOPPED phase=8 pid=%s post-accept; instrumentation adb=0 code=0\n' "$pid"
+}
+
 live_payload() (
-    local action=$1 dir=$2 reverse=no installed=no kind expected target
+    local action=$1 dir=$2 run=${3:-} reverse=no installed=no kind expected target
     if [[ $action == preflight ]]; then
         for kind in app test; do
             "$build_tools/apksigner" verify "$dir/$kind.apk" >/dev/null
@@ -202,7 +260,9 @@ PY
     reverse=yes
     target=$(mapping)
     [[ $target == "$endpoint" ]]
-    if [[ -n $vault ]]; then [[ $(on_avd reverse --list | awk 'NF {count++} END {print count+0}') == 1 ]]; fi
+    if [[ -n $vault || -n $post_accept ]]; then
+        [[ $(on_avd reverse --list | awk 'NF {count++} END {print count+0}') == 1 ]]
+    fi
     printf 'READY verified reverse %s to Mac IPv4 loopback; %s emulator PID=%s private adb port=%s PID=%s\n' \
         "$endpoint" "$serial" "$emu_pid" "$adb_port" "$adb_pid"
     local phase
@@ -218,7 +278,13 @@ PY
     for phase in 0 1 2; do phase_run "$phase"; done
     if [[ -n $snapshots ]]; then
         # Each new one-shot input releases exactly the next phase after the host oracle checks.
-        for phase in 3 4 5 6 7; do phase_run "$phase"; done
+        if [[ -n $post_accept ]]; then
+            phase_run 8 "$run/phase8.instrumentation"
+            phase_run 9
+        else
+            for phase in 3 4; do phase_run "$phase"; done
+        fi
+        for phase in 5 6 7; do phase_run "$phase"; done
     fi
 )
 
