@@ -70,10 +70,11 @@ same version and source as desktop. The [SQLite and replica journal proof](sqlit
 verified initialization and fresh-process reopen on both guests. The
 [iOS](ios-folder-evidence.md) and [Android](android-folder-evidence.md) folder
 proofs verified private opaque handles and descriptor-relative scans in installed
-app sandboxes. An [iOS live replica proof](ios-live-sync-evidence.md) used that
-engine to transfer a two-chunk file through a disposable Blood server and reopen
-both journals. Android live sync, conflicts and interrupted-sync recovery on
-mobile, external folders, and production app integration remain open.
+app sandboxes. The [iOS](ios-live-sync-evidence.md) and
+[Android](android-live-sync-evidence.md) live replica proofs used that engine to
+transfer a two-chunk file through a disposable Blood server and reopen both
+journals. Mobile conflicts and interrupted-sync recovery, external folders,
+and production app integration remain open.
 
 ## Deterministic host checks
 

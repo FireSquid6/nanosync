@@ -1,0 +1,137 @@
+#!/bin/bash
+set +x
+set -euo pipefail
+umask 077
+[[ -p /dev/fd/0 ]]
+# Reserve the bootstrap pipe before inspecting the tools; they never need this input.
+exec 3<&0 </dev/null
+src=$(cd -- "$(dirname -- "$0")" && pwd -P)
+folder="$src/../folder"
+# shellcheck source=../folder/tools.sh
+source "$folder/tools.sh" 3<&-
+need "$(command -v timeout)"
+need "$(command -v python3)"
+apks=${1:?directory of built app.apk and test.apk}
+live_port=${2:?exact loopback SSH listener port}
+console=${3:?unused even emulator console port}
+adb_port=${4:?unused isolated adb server port}
+[[ $live_port =~ ^[1-9][0-9]{0,4}$ && $live_port -le 65535 ]]
+lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn 3<&- | grep -Fx "n127.0.0.1:$live_port" >/dev/null
+app=org.nanosync.blood.livesync.android
+runner="$app.test/dev.blood.mobile.livesync.LiveCheck"
+endpoint="tcp:$live_port"
+input=.live-sync-bootstrap
+
+owned() {
+    kill -0 "$emu_pid" && [[ $(on_avd emu avd name | tr -d '\r') == "$avd"$'\nOK' ]]
+}
+
+mapping() {
+    local listing
+    listing=$(on_avd reverse --list) || return 1
+    printf '%s\n' "$listing" | tr -d '\r' | awk -v endpoint="$endpoint" '$2 == endpoint {print $3}'
+}
+
+absent() {
+    on_avd shell -T "run-as $app sh -c 'test ! -e $input && test ! -L $input'"
+}
+
+payload_cleanup() {
+    local result=$? target
+    trap - EXIT
+    set +e
+    if ! owned; then echo 'FAIL lost AVD ownership during cleanup' >&2; exit 1; fi
+    if [[ $reverse == yes ]]; then
+        target=$(mapping) || result=1
+        if [[ $target == "$endpoint" ]]; then
+            on_avd reverse --remove "$endpoint" || result=1
+        fi
+        if target=$(mapping) && [[ -z $target ]]; then
+            printf 'CLEANUP verified reverse absent: %s\n' "$endpoint"
+        else
+            echo 'FAIL reverse still present or unverifiable' >&2; result=1
+        fi
+    fi
+    if [[ $installed == yes ]]; then
+        on_avd shell -T am force-stop "$app" || result=1
+        on_avd shell -T run-as "$app" rm -f "$input" && absent || result=1
+    fi
+    for package in "$app.test" "$app"; do
+        target=$(on_avd shell -T pm list packages "$package") || result=1
+        if grep -Fxq "package:$package" <<< "$target"; then on_avd uninstall "$package" || result=1; fi
+    done
+    target=$(on_avd shell -T pm list packages "$app") || result=1
+    [[ -z $target ]] || result=1
+    if ((result == 0)); then printf 'CLEANUP removed installed app, test and private state\n'; fi
+    exit "$result"
+}
+
+phase_run() {
+    local phase=$1 wire result marker package_processes
+    owned
+    absent
+    IFS= read -r wire <&3
+    [[ ${#wire} -ge 1 && ${#wire} -le 8192 ]]
+    # run-as writes directly into the owned debug app's cwd; no adb push or shared guest file.
+    printf '%s' "$wire" | on_avd shell -T \
+        "run-as $app sh -c 'umask 077; set -C; cat >$input'" 3<&-
+    unset wire
+    result=$(adb_timeout=120 on_avd shell -T am instrument -w -r -e phase "$phase" -e port "$live_port" "$runner" 3<&- 2>/dev/null)
+    grep -Ex "FAIL phase=$phase check=(launch|anchor(--[0-9]+)?|input|recovery|transport|blood--?[0-9]+)" \
+        <<< "$result" >&2 || :
+    grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$result"
+    marker=$(grep -Ex "PASS phase=$phase pid=[1-9][0-9]* chunks=[0-9a-f]{64},[0-9a-f]{64} sha256=[0-9a-f]{64}" <<< "$result")
+    [[ $marker != *$'\n'* ]]
+    absent
+    on_avd shell -T am force-stop "$app"
+    package_processes=$(on_avd shell -T ps -A -o PID,NAME)
+    local pid=${marker#* pid=}
+    pid=${pid%% *}
+    awk -v pid="$pid" -v app="$app" '$1==pid || $2==app || index($2, app ":")==1 {found=1} END {exit found}' <<< "$package_processes"
+    printf '%s\n' "$marker"
+}
+
+live_payload() (
+    local action=$1 dir=$2 reverse=no installed=no kind expected target
+    if [[ $action == preflight ]]; then
+        for kind in app test; do
+            "$build_tools/apksigner" verify "$dir/$kind.apk" >/dev/null
+            expected=$app
+            if [[ $kind == test ]]; then expected=$app.test; fi
+            "$build_tools/aapt" dump badging "$dir/$kind.apk" | grep -F "package: name='$expected' " >/dev/null
+        done
+        exit 0
+    fi
+    trap payload_cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    owned
+    "${local_only[@]}" python3 - 3<&- <<'PY'
+import errno
+import socket
+
+# These are documentation IPs; permission denial must happen before routing.
+for family, address in [(socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")]:
+    with socket.socket(family) as probe:
+        probe.setblocking(False)
+        if probe.connect_ex((address, 9)) not in (errno.EPERM, errno.EACCES):
+            raise SystemExit("expected the boot sandbox to deny non-loopback egress")
+print("PASS boot sandbox denies non-loopback IPv4 and IPv6")
+PY
+    adb_timeout=90 on_avd install "$dir/app.apk"
+    installed=yes
+    adb_timeout=90 on_avd install "$dir/test.apk"
+    on_avd shell -T pm list instrumentation "$app" | grep -Fx "instrumentation:$runner (target=$app)" >/dev/null
+    target=$(mapping)
+    [[ -z $target ]]
+    on_avd reverse --no-rebind "$endpoint" "$endpoint"
+    reverse=yes
+    target=$(mapping)
+    [[ $target == "$endpoint" ]]
+    printf 'READY verified reverse %s to Mac IPv4 loopback\n' "$endpoint"
+    local phase
+    for phase in 0 1 2; do phase_run "$phase"; done
+)
+
+source "$folder/../../unicode/accept-android.sh" "$apks" "$console" "$adb_port" live_payload

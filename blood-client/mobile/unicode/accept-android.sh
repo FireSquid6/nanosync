@@ -98,8 +98,9 @@ mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME" "$TMPDIR"
 local_only=(/usr/bin/sandbox-exec -p '(version 1) (allow default)
     (deny network-outbound) (allow network-outbound (remote ip "localhost:*"))
     (deny network-bind (local ip "*:*")) (allow network-bind (local ip "localhost:*"))')
-printf 'no\n' | "${local_only[@]}" "$avdmanager" create avd -n "$avd" -k "$image"
-"${local_only[@]}" "$adb_bin" -P "$server_port" nodaemon server > "$run/adb.log" 2>&1 &
+# A sourced payload may reserve fd 3 for private input; Android tools never need it.
+printf 'no\n' | "${local_only[@]}" "$avdmanager" create avd -n "$avd" -k "$image" 3<&-
+"${local_only[@]}" "$adb_bin" -P "$server_port" nodaemon server 3<&- > "$run/adb.log" 2>&1 &
 adb_pid=$!
 # A client can otherwise auto-start an adb daemon before the private one is ready.
 server_ready() { lsof -nP -a -p "$adb_pid" -iTCP:"$server_port" -sTCP:LISTEN >/dev/null; }
@@ -110,11 +111,11 @@ if ! timeout 15 bash -c 'until lsof -a -p "$1" -iTCP:"$2" -sTCP:LISTEN >/dev/nul
     exit 1
 fi
 on_avd() {
-    server_ready && timeout "${adb_timeout:-30}" "${local_only[@]}" "$adb_bin" -P "$server_port" -s "$serial" "$@"
+    server_ready && timeout "${adb_timeout:-30}" "${local_only[@]}" "$adb_bin" -P "$server_port" -s "$serial" "$@" 3<&-
 }
 
 "${local_only[@]}" "$emulator" -avd "$avd" -port "$port" -no-window -no-audio \
-    -no-snapshot -no-metrics -crash-report-mode disabled -gpu swiftshader > "$run/emulator.log" 2>&1 &
+    -no-snapshot -no-metrics -crash-report-mode disabled -gpu swiftshader 3<&- > "$run/emulator.log" 2>&1 &
 emu_pid=$!
 if ! adb_timeout=180 on_avd wait-for-device; then
     tail -50 "$run/emulator.log" >&2

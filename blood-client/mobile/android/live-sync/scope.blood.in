@@ -1,0 +1,18 @@
+namespace nanosync_android_live_sync
+
+@export("nanosync_android_http_proof_bind")
+pub fn bind_http(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { nanosync_http_android.AndroidRegistration } {
+        nanosync_http_android.AndroidRegistration.register(env, type)
+    }
+}
+
+@export("nanosync_android_live_crypto_enter")
+pub fn enter_crypto(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { nanosync_sync_android.JniScope } { nanosync_sync_android.JniScope.enter(env, type) }
+}
+
+@export("nanosync_android_live_crypto_leave")
+pub fn leave_crypto() -> i32 {
+    provide { nanosync_sync_android.JniScope } { nanosync_sync_android.JniScope.leave() }
+}

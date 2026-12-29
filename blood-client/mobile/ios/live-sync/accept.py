@@ -146,20 +146,20 @@ def request(port, path, body=None, *, token=None, vault=None, expected=200):
         connection.close()
 
 
-def enroll(root, port, password, name):
+def enroll(root, port, password, name, *, platform="ios", owner_action=owner):
     session = request(port, "/v1/auth/password", {"protocolVersion": 1, "password": password})
     require(session["status"] == "authenticated", "password session")
     token = session["sessionToken"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{43}", token), "session shape")
     identity = str(uuid.uuid4())
-    enrollment = dict(protocolVersion=1, deviceId=identity, displayName=name, platform="ios",
+    enrollment = dict(protocolVersion=1, deviceId=identity, displayName=name, platform=platform,
                       clientVersion="1", fingerprint=secrets.token_urlsafe(32))
     pending = request(port, "/v1/auth/enrollments", enrollment, token=token, expected=202)
     require(pending["deviceId"] == identity and pending["status"] == "pending", "pending enrollment")
-    records = owner(root, "pending", {})
+    records = owner_action(root, "pending", {})
     require(len(records) == 1 and records[0]["deviceId"] == identity
-            and records[0]["platform"] == "ios", "owner pending device mismatch")
-    owner(root, "decide", {"protocolVersion": 1, "deviceId": identity, "decision": "approve"})
+            and records[0]["platform"] == platform, "owner pending device mismatch")
+    owner_action(root, "decide", {"protocolVersion": 1, "deviceId": identity, "decision": "approve"})
     approved = request(port, "/v1/auth/enrollments", enrollment, token=token)
     require(approved["deviceId"] == identity and approved["status"] == "approved", "approval replay")
     return {"device": identity, "token": token}
