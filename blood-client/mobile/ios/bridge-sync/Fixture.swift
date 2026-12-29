@@ -16,7 +16,9 @@ enum BridgeFixture {
 
     private enum Mode: String {
         case fixtureEvent = "--fixture-event"
+        case fixtureStatusEvent = "--fixture-status-event"
         case native = "--native-input"
+        case nativeStatus = "--native-status"
         case nativeDriver = "--secure-input-event"
     }
 
@@ -25,7 +27,23 @@ enum BridgeFixture {
     }
 
     static var harnessEvent: Bool {
-        mode == .fixtureEvent || mode == .nativeDriver
+        mode == .fixtureEvent || mode == .fixtureStatusEvent || mode == .nativeDriver
+    }
+
+    static var statusOnly: Bool {
+        CommandLine.arguments.dropFirst().elementsEqual(["--status-only"])
+    }
+
+    static var statusAfterPublish: Bool {
+        mode == .fixtureStatusEvent || mode == .nativeStatus
+    }
+
+    static func readStatus() async -> String {
+        await Task.detached {
+            guard let values = try? Onboarding.readLocalStatus(),
+                  values.allSatisfy({ $0 <= UInt64(Int64.max) }) else { return "" }
+            return values.map { String($0) }.joined(separator: " ")
+        }.value
     }
 
     static func run() async -> Result {
@@ -46,7 +64,7 @@ enum BridgeFixture {
         default: return .error
         }
         do {
-            if mode == .native || mode == .nativeDriver {
+            if mode == .native || mode == .nativeStatus || mode == .nativeDriver {
                 var submitted: String?
                 if phase == .pending || phase == .recovered {
                     let kind: SecureInput.Kind = phase == .pending ? .password : .recovery

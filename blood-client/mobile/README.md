@@ -37,7 +37,8 @@ Only app `nanosync` is supported, with routes `""`, `android`, `ios`, and
 Event values are discarded. The standalone Sync status preview has no bound
 replica, so it shows no local result and no recorded success time. It does not
 inspect local files or start sync. See the [local status source audit](sync-status-source.md)
-for the journal fields that a bound host can display.
+for the journal fields that a bound host can display. The opt-in [iOS bound-host status](ios/bridge-sync/status-evidence.md)
+reads those fields locally and was verified after the test server shut down.
 The snapshot contains only an allowlisted route; `persist=false`, `effects=[]`.
 Unknown apps/actions/states, malformed input, input over 16 KiB and separate state
 over 32 bytes fail closed. There are no secret-entry fields or credential-bearing

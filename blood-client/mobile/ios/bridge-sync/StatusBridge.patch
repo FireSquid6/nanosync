@@ -1,0 +1,116 @@
+--- bridge.blood
++++ bridge.blood
+@@ -1,11 +1,16 @@
+ namespace nanosync_mobile
+
+ priv fn reduce(event: mobile.Event) -> Option<mobile.Frame> {
+-    if event.app != "nanosync" || !event.value.is_empty() { return .None }
++    if event.app != "nanosync" { return .None }
++    if event.action == "status:result" { return show_status(event) }
++    if !event.value.is_empty() { return .None }
+     let phase = if event.state.is_empty() { "ready" } else { event.state.clone() }
+     let effects: Vec<mobile.Effect> = []
+     match event.action {
+         "" | "lifecycle" => ()
++        "status-only" if event.state.is_empty() => { phase = "offline" }
++        "back" if phase == "offline-status" => { phase = "offline" }
++        "back" if phase == "published-status" => { phase = "published-status-ready" }
+         "run-fixture" if phase == "ready" => {
+             phase = "working"
+             effects.push(mobile.effect("fixture", "nanosync.ios.fixture"))
+@@ -16,6 +21,7 @@
+                 "fixture:approved" => "approved"
+                 "fixture:recovered" => "recovered"
+                 "fixture:published" => "published"
++                "fixture:published-status" => "published-status-ready"
+                 "fixture:error" => "error"
+                 _ => return .None
+             }
+@@ -28,7 +34,8 @@
+         "pending" => "Enrollment pending approval."
+         "approved" => "Enrollment approved. Incorrect recovery input refused."
+         "recovered" => "Vault recovered in Keychain."
+-        "published" => "Sync complete. The private replica published to the test server."
++        "published" | "published-status-ready" => "Sync complete. The private replica published to the test server."
++        "offline" => "Read the status of this app’s private replica."
+         "error" => "Native fixture failed."
+         _ => return .None
+     }
+@@ -36,11 +43,38 @@
+     title.style = "title"
+     let nodes: Vec<mobile.View> = [move title, mobile.text("status", move status)]
+     if phase == "ready" { nodes.push(mobile.button("run-fixture", "Run native fixture")) }
++    if phase == "offline" || phase == "published-status-ready" {
++        nodes.push(mobile.button("sync-status", "Sync status"))
++    }
+     let root = mobile.column("bridge-sync", move nodes)
+     root.padding = 24
+     .Some(mobile.Frame { state: move phase, root: move root, effects: move effects })
+ }
+
++priv fn show_status(event: mobile.Event) -> Option<mobile.Frame> {
++    let route = match event.state {
++        "offline" => "offline-status"
++        "published-status-ready" => "published-status"
++        _ => return .None
++    }
++    let local: Option<LocalSyncStatus> = if event.value.is_empty() { .None } else {
++        if event.value.len() > 59 { return .None }
++        let fields = event.value.split(" ")
++        if fields.len() != 3 { return .None }
++        let values: Vec<u64> = []
++        for field in fields {
++            let number = std.num.parse_u64(field) ?? return .None
++            if number > 9_223_372_036_854_775_807 || field != "$number" { return .None }
++            values.push(number)
++        }
++        if values[0] > values[1] || (values[1] == 0 && values[2] == 0) { return .None }
++        .Some(LocalSyncStatus { applied: values[0], accepted: values[1], conflicts: values[2] })
++    }
++    let root = status_view(local)
++    root.padding = 24
++    .Some(mobile.Frame { state: move route, root: move root })
++}
++
+ @export("mobile_dispatch")
+ pub fn dispatch(input: [u8], state: [u8], mut output: [u8]) -> u64 {
+     if input.len() > 16384 || state.len() > 32 { return 0 }
+@@ -71,3 +105,38 @@
+     completion.state = "published"
+     assert reduce(completion).is_none()
+ }
++
++test "status-only and verified publication accept only bounded local results and Back" {
++    let .Some(offline) = reduce(mobile.Event { app: "nanosync", action: "status-only" }) else { assert false; return }
++    assert offline.state == "offline" && offline.effects.is_empty() && !offline.persist
++    let .Some(published) = reduce(mobile.Event { app: "nanosync", action: "fixture:published-status", state: "working" })
++        else { assert false; return }
++    assert published.state == "published-status-ready" && published.effects.is_empty() && !published.persist
++    let event = mobile.Event { app: "nanosync", state: "offline", action: "run-fixture" }
++    assert reduce(event).is_none()
++    event.action = "status:result"
++    let .Some(empty) = reduce(event) else { assert false; return }
++    assert empty.root.children[1].label == "No local sync result available."
++    assert empty.root.children[2].label == "Last successful sync: Not recorded."
++    event.state = "published-status-ready"
++    event.value = "2 3 1"
++    let .Some(status) = reduce(event) else { assert false; return }
++    assert status.state == "published-status" && status.effects.is_empty() && !status.persist
++    assert status.root.children[1].label == "Locally applied revision: 2."
++    assert status.root.children[2].key == "pending" && status.root.children[3].key == "conflicts"
++    for invalid in ["0 0 0", "2 1 0", "02 2 0", "2 9223372036854775808 0", "2 3 /private/path", "2 3 0 extra"] {
++        event.value = invalid.clone()
++        assert reduce(event).is_none()
++    }
++    event.state = "working"
++    event.value = "2 2 0"
++    assert reduce(event).is_none()
++    event.value = ""
++    event.action = "back"
++    event.state = "published-status"
++    let .Some(back) = reduce(event) else { assert false; return }
++    assert back.state == "published-status-ready" && back.effects.is_empty() && !back.persist
++    event.state = "offline-status"
++    let .Some(offline_back) = reduce(event) else { assert false; return }
++    assert offline_back.state == "offline" && offline_back.effects.is_empty() && !offline_back.persist
++}

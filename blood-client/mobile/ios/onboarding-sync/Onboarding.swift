@@ -133,6 +133,60 @@ enum Onboarding {
             return try await worker.syncProofVault(replica)
         }
     }
+
+    #if NANOSYNC_BRIDGE_SYNC
+    nonisolated static func readLocalStatus() throws -> [UInt64]? {
+        let anchor = try Anchor.open()
+        defer { anchor.close() }
+        let binding = try JSONDecoder().decode(ProofBinding.self,
+            from: privateRead(anchor.library, "onboarding", consume: false))
+        guard binding.port != 0, binding.uploader == binding.device else { throw Refusal.input }
+        return try OnboardingReplica.withOwnedReplica(anchor, binding) { _, _, journal, journalPath, verify in
+            let leaf = "local.sqlite"
+            let path = journalPath + "/" + leaf
+            let file = try checked(openat(journal, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
+            defer { close(file) }
+            let identity = Identity(try status(file))
+            func verifyJournal() throws {
+                var entry = stat()
+                _ = try checked(fstatat(journal, leaf, &entry, AT_SYMLINK_NOFOLLOW))
+                guard Identity(entry) == identity, entry.st_uid == geteuid(),
+                      entry.st_mode & 0o170177 == 0o100000, entry.st_nlink == 1 else { throw Refusal.namespace }
+                try verifyPath(file, path)
+                try verifyCheckpointed(journal, leaf)
+            }
+            try verifyJournal()
+            let uri = Array((URL(fileURLWithPath: path).absoluteString + "?immutable=1").utf8)
+            let vault = bytes(binding.vault), device = bytes(binding.device)
+            var report = [UInt8](repeating: 0, count: 24)
+            guard nanosync_ios_live_blood_thread_enter() == 0 else { return nil }
+            defer { nanosync_ios_live_blood_thread_leave() }
+            let result = nanosync_ios_read_status(uri, uri.count, vault, vault.count, device, device.count,
+                                                  &report, report.count)
+            guard result == 0, nanosync_ios_live_blood_last_trap_code() == 0 else { return nil }
+            try verify()
+            try verifyJournal()
+            return report.withUnsafeBytes { buffer in
+                stride(from: 0, to: buffer.count, by: MemoryLayout<UInt64>.size).map { offset in
+                    UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                }
+            }
+        }
+    }
+
+    private nonisolated static func verifyCheckpointed(_ journal: Int32, _ leaf: String) throws {
+        // SQLite may leave an empty WAL and its SHM index at close. Neither holds unapplied pages.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            var entry = stat()
+            let found = fstatat(journal, leaf + suffix, &entry, AT_SYMLINK_NOFOLLOW)
+            if found == -1 && errno == ENOENT { continue }
+            guard found == 0, suffix != "-journal", suffix == "-shm" || entry.st_size == 0,
+                  entry.st_uid == geteuid(), entry.st_mode & 0o170177 == 0o100000, entry.st_nlink == 1 else {
+                throw Refusal.namespace
+            }
+        }
+    }
+    #endif
 }
 
 private struct Anchor: Sendable {
@@ -187,6 +241,17 @@ struct OnboardingReplica: Sendable {
         guard binding.port == port, binding.vault == vaultID, binding.uploader == device, binding.device == device else {
             throw Refusal.input
         }
+        try Self.withOwnedReplica(anchor, binding) { root, rootPath, journal, journalPath, verify in
+            if phase == .downloaded { try requireAbsent(root) }
+            try pass(rootPath: rootPath, journalPath: journalPath, journal: journal, device: device, token: token, master: master)
+            try verify()
+            if phase == .evicted { try requireAbsent(root) } else { try Proof.verifyFile(root) }
+        }
+    }
+
+    fileprivate static func withOwnedReplica<T>(_ anchor: Anchor, _ binding: ProofBinding,
+        _ body: (Int32, String, Int32, String, () throws -> Void) throws -> T) throws -> T {
+        let library = anchor.library
         let slotName = binding.handle.uuidString
         let slot = try checked(openat(library, slotName, directoryFlags))
         defer { close(slot) }
@@ -206,10 +271,7 @@ struct OnboardingReplica: Sendable {
             }
         }
         try verify()
-        if phase == .downloaded { try requireAbsent(root) }
-        try pass(rootPath: rootPath, journalPath: journalPath, journal: journal, device: device, token: token, master: master)
-        try verify()
-        if phase == .evicted { try requireAbsent(root) } else { try Proof.verifyFile(root) }
+        return try body(root, rootPath, journal, journalPath, verify)
     }
 
     private func requireAbsent(_ root: Int32) throws {
