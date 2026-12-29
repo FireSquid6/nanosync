@@ -1,0 +1,132 @@
+namespace nanosync_ios_live_sync
+
+priv const REVISION: str = "17ba30c9-a7e4-4788-96a6-52c57155a865"
+priv const NEXT: str = "ceffe35e-14bb-4557-9ff4-95a836361d0e"
+priv const HASH: str = "a8bf8f2229356e05220eee08a9b53a8b625bbad6083d700be0aac1a5fed1f567"
+
+// The private native worker holds the namespace lease and owns the borrowed stage FD.
+@export("nanosync_ios_live_pass")
+pub fn run(root_bytes: [u8], state_bytes: [u8], origin: [u8], bearer: [u8], vault: [u8], device_bytes: [u8],
+    uploader_bytes: [u8], master: [u8], stage_fd: i32, phase: u8, mut report: [u8]) -> i32 {
+    if master.len() != 32 || stage_fd < 0 || phase > 2 || report.len() != 128 { return 10 }
+    let root = std.text.from_utf8_slice(root_bytes) ?? return 10
+    let state = std.text.from_utf8_slice(state_bytes) ?? return 10
+    let device = std.text.from_utf8_slice(device_bytes) ?? return 10
+    let uploader = std.text.from_utf8_slice(uploader_bytes) ?? return 10
+    let base = std.text.from_utf8_slice(origin) ?? return 10
+    let token = std.text.from_utf8_slice(bearer) ?? return 10
+    let vault_id = std.text.from_utf8_slice(vault) ?? return 10
+    let remote = nanosync_http.Remote { base_url: move base, token: move token, vault_id: move vault_id }
+    provide { std.sys.Host, std.os.Libc, nanosync_sqlite.Native, nanosync_replica.NativeInstall,
+        nanosync_http_ios.IOS, nanosync_sync_ios.IOS, nanosync_unicode_mobile.Unistring } {
+        let stage = std.os.DirFd.from_raw(stage_fd)
+        defer { let _ = stage.into_raw() }
+        let db = nanosync_replica.open_replica(state, remote.vault_id, device) ?? return 11
+        let status = pass(db, state, root, remote, device, uploader, master, stage, phase, mut report)
+        db.close() ?? return 12
+        status
+    }
+}
+
+priv fn pass(db: nanosync_sqlite.Database, state: str, root: str, remote: nanosync_http.Remote, device: str,
+    uploader: str, master: [u8], stage: std.os.DirFd, phase: u8, mut report: [u8]) -> i32
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let expected = nanosync_protocol.Head { sequence: 2, revision_id: .Some(REVISION) }
+    let before = nanosync_http.get_head(remote) ?? return 13
+    if phase == 0 {
+        if before.sequence != 1 || before.revision_id.is_none() { return 14 }
+    } else if before != expected { return 14 }
+    if phase == 2 {
+        let observed = if device == uploader {
+            let published = nanosync_sync.fetch_manifest(remote, REVISION, master) ?? return 15
+            if published.revision.parents.len() != 1 { return 15 }
+            nanosync_protocol.Head { revision_id: .Some(published.revision.parents[0].clone()), sequence: 1 }
+        } else { expected.clone() }
+        if !journal_ok(db, expected, observed) { return 15 }
+    }
+    let cache = nanosync_replica.open_cache(db, state) ?? return 16
+    let revision = if phase == 0 { REVISION } else { NEXT }
+    let attempt: Option<nanosync_replica.SyncPassResult> = try { nanosync_replica.sync_replica(db, cache, remote, master, root, stage, "", revision,
+        "2026-09-28T12:34:56.000Z") catch {
+        std.os.Errno { code } => return 1000 + code,
+        nanosync_http.HttpError.Remote { status, .. } => return 2000 + status,
+        nanosync_http.HttpError.Transport { code } => return 3000 - code,
+        nanosync_http.HttpError.Input => return 31,
+        nanosync_http.HttpError.Limit => return 32,
+        nanosync_http.HttpError.UnexpectedResponse => return 33,
+        nanosync_replica.TreeScanError.UnsafeEntry => return 34,
+        nanosync_replica.InstallError.UnsafeStage => return 35,
+        nanosync_replica.InstallError.Changed => return 36,
+        nanosync_sqlite.SqlError.Native { code } => return 4000 + code,
+        _ => ?,
+    } }
+    let .Some(result) = attempt else { return 39 }
+    match result {
+        .Applied { head, counts } => {
+            if phase == 2 || head != expected || counts.auto_merged_files != 0 || counts.conflict_copies != 0 { return 18 }
+        },
+        .Unchanged { head, counts } => {
+            if phase == 1 || head != expected || counts.auto_merged_files != 0 || counts.conflict_copies != 0 { return 18 }
+        },
+        .Deferred { .. } => return 19,
+    }
+    // A local publication advances accepted/applied; the next observation records its new head.
+    let observed = if phase == 0 { before.clone() } else { expected.clone() }
+    if !journal_ok(db, expected, observed) { return 20 }
+    let verified = nanosync_sync.fetch_manifest(remote, REVISION, master) ?? return 21
+    if verified.sequence != .Some(2) || verified.revision.creating_device_id != uploader ||
+        verified.revision.parents.len() != 1 || verified.manifest.entries.len() != 2 || verified.revision.references.len() != 3 {
+        return 22
+    }
+    if phase == 0 && before.revision_id != .Some(verified.revision.parents[0].clone()) { return 22 }
+    for entry in verified.manifest.entries {
+        if entry.name != "Étage.bin" { continue }
+        let .File { size, sha256, executable, chunks } = entry.data else { return 23 }
+        if size != 4_206_649 || sha256 != HASH || executable || chunks.len() != 2 ||
+            chunks[0].length != nanosync_protocol.CHUNK_SIZE || chunks[1].length != 12_345 ||
+            chunks[0].object_id == chunks[1].object_id { return 23 }
+        for index in 0..64 {
+            report[index] = chunks[0].object_id.byte(index)
+            report[index + 64] = chunks[1].object_id.byte(index)
+        }
+    }
+    if report[0] == 0 { return 23 }
+    if phase == 2 && !refuses_identity(state, remote.vault_id, device) { return 24 }
+    0
+}
+
+priv fn journal_ok(db: nanosync_sqlite.Database, expected: nanosync_protocol.Head, observed: nanosync_protocol.Head)
+    -> bool needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    if (nanosync_replica.read_head(db, .Observed) ?? return false) != observed { return false }
+    for kind in [nanosync_replica.HeadKind.Accepted, .Applied] {
+        if (nanosync_replica.read_head(db, kind) ?? return false) != expected { return false }
+    }
+    if (nanosync_replica.read_proposal(db) ?? return false).is_some() ||
+        !(nanosync_replica.pending_applies(db) ?? return false).is_empty() { return false }
+    let empty = nanosync_protocol.Head { sequence: 0, revision_id: .None }
+    let fork = nanosync_protocol.Head { sequence: expected.sequence, revision_id: .Some(NEXT) }
+    if !rejects_head(db, empty) || !rejects_head(db, fork) { return false }
+    (nanosync_replica.read_head(db, .Accepted) ?? return false) == expected
+}
+
+priv fn rejects_head(db: nanosync_sqlite.Database, head: nanosync_protocol.Head) -> bool needs { nanosync_sqlite.Native } {
+    let refused: Option<bool> = try {
+        { nanosync_replica.record_head(db, .Accepted, head)?; false } catch {
+            nanosync_replica.JournalError.RollbackOrFork => true,
+            _ => ?,
+        }
+    }
+    refused == .Some(true)
+}
+
+priv fn refuses_identity(state: str, vault: str, device: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, nanosync_sqlite.Native } {
+    let wrong = if device == NEXT { REVISION } else { NEXT }
+    let refused: Option<bool> = try { {
+        let opened = nanosync_replica.open_replica(state, vault, wrong)?
+        opened.close()?
+        false
+    } catch { nanosync_replica.JournalError.Identity => true, _ => ? } }
+    refused == .Some(true)
+}
