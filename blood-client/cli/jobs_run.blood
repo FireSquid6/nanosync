@@ -130,18 +130,18 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
     let next_poll: u64 = 0
     let schedules: Vec<JobCronTimer> = []
     for index in 0..jobs.len() {
-        if jobs[index].cron is .Some(cron) { schedules.push(job_cron_timer(index, cron, std.time.wall_ns())?) }
+        if jobs[index].cron is .Some(cron) { schedules.push(job_cron_timer(index, cron, std.time.wall_ns(), timer.elapsed_ns())?) }
     }
     while Native.interrupted() == 0 {
         reap_jobs(mut children, timer.elapsed_ms(), machine)?
         for pending in mut schedules {
-            if take_job_cron(mut pending, std.time.wall_ns())? {
+            if take_job_cron(mut pending, std.time.wall_ns(), timer.elapsed_ns())? {
                 start_job(directory, binding, remote, group, lease, approved, jobs[pending.index], "cron", "", mut children, timer, machine)?
             }
         }
         let now_ms = timer.elapsed_ms()
         if now_ms < next_poll {
-            std.time.sleep(job_wait(schedules, std.time.wall_ns(), now_ms, next_poll)?)
+            std.time.sleep(job_wait(schedules, std.time.wall_ns(), timer.elapsed_ns(), next_poll)?)
             continue
         }
         require_job_approval(directory, binding, approved)?

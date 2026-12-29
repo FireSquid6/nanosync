@@ -4,38 +4,66 @@ pub struct JobCronTimer {
     pub index: u64
     pub cron: JobCron
     pub next: Option<i64>
+    pub deadline: Option<u64>
+    pub last_run: Option<i64> = .None
 }
 
-pub fn job_cron_timer(index: u64, cron: JobCron, wall_ns: i64) -> JobCronTimer
+priv fn job_timer_deadline(at: Option<i64>, wall_ns: i64, mono_ns: u64) -> Option<u64> fails { Failure } {
+    let .Some(target) = at else { return .None }
+    let delay = if target > wall_ns { std.num.min(target - wall_ns, 30_000_000_000).to_u64() } else { 0 }
+    if mono_ns > std.u64.MAX - delay { fail invalid_jobs("Job timer monotonic deadline overflow") }
+    .Some(mono_ns + delay)
+}
+
+pub fn job_cron_timer(index: u64, cron: JobCron, wall_ns: i64, mono_ns: u64) -> JobCronTimer
     needs { std.sys.Clock } fails { Failure } {
     if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
     // Croner admits a one-shot up to one second old when first arming, but never replays cron.
     let after_ns = if cron.once.is_some() || cron.local_once.is_some() {
         (wall_ns / 1_000_000) * 1_000_000 - 1_000_000_001
     } else { wall_ns }
-    JobCronTimer { index, cron: cron.clone(), next: next_job_cron(cron, after_ns)? }
+    let next = next_job_cron(cron, after_ns)?
+    JobCronTimer { index, cron: cron.clone(), next, deadline: job_timer_deadline(next, wall_ns, mono_ns)? }
 }
 
-pub fn take_job_cron(mut timer: JobCronTimer, wall_ns: i64) -> bool
+pub fn take_job_cron(mut timer: JobCronTimer, wall_ns: i64, mono_ns: u64) -> bool
     needs { std.sys.Clock } fails { Failure } {
     if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
-    let .Some(at) = timer.next else { return false }
-    if wall_ns < at { return false }
-    // One pending timer survives a blocked loop; all intervening occurrences are skipped.
-    timer.next = next_job_cron(timer.cron, wall_ns)?
-    true
+    let .Some(deadline) = timer.deadline else { return false }
+    if mono_ns < deadline { return false }
+    let .Some(at) = timer.next else { fail invalid_jobs("Job timer deadline without a target") }
+    let fired = wall_ns >= at
+    if fired && (timer.cron.once.is_some() || timer.cron.local_once.is_some()) {
+        timer.next = .None
+        timer.deadline = .None
+        return true
+    }
+    let last_run: Option<i64> = if fired { .Some(wall_ns) } else { timer.last_run }
+    let next = next_job_cron(timer.cron, wall_ns)?
+    // Croner derives the delay from now, but captures the target after currentRun unless it is in the future.
+    let target = if last_run is .Some(last) && last <= wall_ns && last != wall_ns {
+        next_job_cron(timer.cron, last)?
+    } else { next }
+    let deadline: Option<u64> = if target.is_some() { job_timer_deadline(next, wall_ns, mono_ns)? } else { .None }
+    timer.next = target
+    timer.deadline = deadline
+    timer.last_run = last_run
+    fired
 }
 
-pub fn job_wait(timers: Vec<JobCronTimer>, wall_ns: i64, now_ms: u64, next_poll: u64) -> std.time.Duration fails { Failure } {
+pub fn job_wait(timers: Vec<JobCronTimer>, wall_ns: i64, now_ns: u64, next_poll: u64) -> std.time.Duration fails { Failure } {
     if wall_ns < 0 { fail invalid_jobs("Job cron requires a nonnegative wall clock") }
+    let now_ms = now_ns / 1_000_000
     if now_ms >= next_poll { return std.time.Duration { ns: 0 } }
-    // Retain the runner's signal/reap service cap without rounding a nearer cron target.
-    let wait_ns = (std.num.min(next_poll - now_ms, 25) * 1_000_000).to_i64()
+    // Retain the runner's signal/reap service cap without rounding a nearer cron deadline.
+    let wait_ns = if next_poll - now_ms > 25 { 25_000_000 } else {
+        (next_poll - now_ms) * 1_000_000 - now_ns % 1_000_000
+    }
     for timer in timers {
-        if timer.next is .Some(at) {
-            if at <= wall_ns { return std.time.Duration { ns: 0 } }
-            wait_ns = std.num.min(wait_ns, at - wall_ns)
+        if timer.deadline is .Some(at) {
+            if at <= now_ns { return std.time.Duration { ns: 0 } }
+            wait_ns = std.num.min(wait_ns, at - now_ns)
         }
     }
-    std.time.Duration { ns: wait_ns }
+    std.time.Duration { ns: wait_ns.to_i64() }
 }

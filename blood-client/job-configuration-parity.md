@@ -1,6 +1,10 @@
 # Job configuration parity — next-due timer continuation after `d0563c8`
 
-The timing evidence below is retained from that continuation. The subsequent bounded
+The timing evidence below is retained from that continuation. The bounded
+[t41 timer-state slice after d847537](cli-linux-parity-evidence.md#fifth-slice-bounded-monotonic-timer-parity-after-d847537)
+now resolves the six characterized wall-jump decision differences with Blood-only
+per-timer monotonic deadlines/re-arm. Historical gate counts below are not new runs.
+The subsequent bounded
 [one-shot grammar slice](cli-linux-parity-evidence.md#second-slice-one-shot-timestamp-grammar-after-2e1b04b)
 after `2e1b04b` adds compact offsets and exact `24:00`; its 394-case results do not
 replace or claim reruns of the historical process/server gates below.
@@ -129,7 +133,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Area | Tested limitation |
 | --- | --- |
 | ISO grammar | Ordinary minute/second local/`Z`/`±HH:mm` forms, compact `±HHmm` offsets and exact `24:00` end-of-day now agree in the bounded matrix. End-of-day minutes, seconds and every supplied fractional digit must be zero; the validated civil date rolls before local gap/fold resolution. Bun normalizes `2026-02-30T09:00:00Z` and `2026-02-30T24:00Z`; Blood deliberately refuses both. This is not general JavaScript `Date.parse` or arbitrary legacy-date support. No libc `mktime` substitution or silent invalid-date normalization. |
-| Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. OS wall-clock adjustments are not Croner's monotonic timeout/30-second recheck algorithm: Blood compares cached wall targets at its service points. The [two-clock characterization after ee725bc](cli-linux-parity-evidence.md#fourth-slice-two-clock-timer-characterization-after-ee725bc) reproduces six decision differences in 12 cases; no scheduler fix or forward/backward system-clock-jump equivalence is claimed. |
+| Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. The [t41 timer-state slice](cli-linux-parity-evidence.md#fifth-slice-bounded-monotonic-timer-parity-after-d847537) adds per-timer monotonic deadlines, 30-second rechecks and Croner-style re-arm. All 12 characterized cases and 20 additional injected cases now agree on callbacks, actual timeout deadlines and capped waits. This certifies the tested already-armed static timers, not concurrent I/O, real host-clock changes or exhaustive scheduling equivalence. |
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
@@ -218,6 +222,11 @@ Date.parse/ECMAScript/IANA certification, non-Linux targets, exact OS-clock-jump
 and hard wall-clock bounds were not checked.
 
 ## Two-clock characterization after `ee725bc`
+
+**Historical characterization, superseded for timer decisions by the
+[t41 state-machine evidence](cli-linux-parity-evidence.md#fifth-slice-bounded-monotonic-timer-parity-after-d847537).**
+The six differences described below are now regression assertions requiring equality;
+no timestamp/grammar/resource/concurrency gap was closed by that change.
 
 `interop/job-clock.ts` adds a separate, non-dispatched differential fixture against
 unchanged Croner **11.0.1** on Bun **1.4.2**. Unlike the original timer oracle, fake

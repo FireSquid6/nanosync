@@ -10,7 +10,7 @@ interface Case {
   start: number;
   observations: Observation[];
   oracleDue: boolean[];
-  bloodDue: boolean[];
+  bloodDue: boolean[]; // Historical wall-only decisions retained for the original twelve rows.
   timeoutAt: (number | null)[];
 }
 interface OracleTrace { due: boolean; timeoutAt: number | null; nextRun: number | null }
@@ -21,6 +21,7 @@ interface BloodResult {
   times: number[];
   pending: (number | null)[];
   waits: number[];
+  deadlines: (number | null)[];
 }
 
 function clockOracle(item: Case): OracleTrace[] {
@@ -72,6 +73,12 @@ function clockOracle(item: Case): OracleTrace[] {
     }
   }
 }
+
+assert.equal(Bun.version, '1.4.2');
+const manifest = new URL('../../packages/cli/node_modules/croner/package.json', import.meta.url);
+assert.equal((await Bun.file(manifest).json()).version, '11.0.1');
+assert.equal(process.env.TZ, 'UTC', 'run with TZ=UTC; no Croner timezone override');
+assert(process.argv[2], 'usage: TZ=UTC bun job-clock.ts BLOOD_JOB_CONFIGURATION_FIXTURE');
 
 const cases: Case[] = [
   { label: 'no jump: fractional boundary and blocked loop', expression: '* * * * * *', start: 100,
@@ -131,13 +138,56 @@ const cases: Case[] = [
     oracleDue: [true, false], bloodDue: [true, false], timeoutAt: [null, null] },
 ];
 
-assert.equal(Bun.version, '1.4.2');
-const manifest = new URL('../../packages/cli/node_modules/croner/package.json', import.meta.url);
-assert.equal((await Bun.file(manifest).json()).version, '11.0.1');
-assert.equal(process.env.TZ, 'UTC', 'run with TZ=UTC; no Croner timezone override');
-assert(process.argv[2], 'usage: TZ=UTC bun job-clock.ts BLOOD_JOB_CONFIGURATION_FIXTURE');
+// Additional rows use the independently executed oracle rather than freezing its internal targets.
+for (const [label, expression, start, observations] of [
+  ['last callback before forward early recheck', '* * * * *', 0,
+    [{ mono: 60_000, wall: 60_000 }, { mono: 90_000, wall: 119_000 },
+      { mono: 91_000, wall: 119_000 }, { mono: 92_000, wall: 120_000 }]],
+  ['last callback target differs from delay search', '* * * * *', 0,
+    [{ mono: 60_000, wall: 60_000 }, { mono: 90_000, wall: 100_000 },
+      { mono: 110_000, wall: 150_000 }, { mono: 140_000, wall: 180_000 }]],
+  ['last callback discarded as target origin after rollback', '* * * * *', 0,
+    [{ mono: 60_000, wall: 60_000 }, { mono: 90_000, wall: 5000 },
+      { mono: 120_000, wall: 35_000 }, { mono: 145_000, wall: 60_000 }]],
+  ['one-shot repeated thirty-second rollback checks', '1970-01-01T00:01:00.123Z', 0,
+    [{ mono: 30_000, wall: 0 }, { mono: 60_000, wall: 0 },
+      { mono: 90_000, wall: 60_122 }, { mono: 90_001, wall: 60_123 },
+      { mono: 120_001, wall: 0 }]],
+  ['one-shot outside startup grace stays exhausted', '1970-01-01T00:00:01.123Z', 2124,
+    [{ mono: 0, wall: 0 }, { mono: 100_000, wall: 1123 }]],
+  ['one-shot at epoch with immediate callback', '1970-01-01T00:00:00Z', 0,
+    [{ mono: 0, wall: 0 }, { mono: 0, wall: 0 }, { mono: 1000, wall: 0 }]],
+  ['year-restricted cron exhaustion cannot revive', '1 0 0 1 1 * 1970', 0,
+    [{ mono: 1000, wall: 1000 }, { mono: 2000, wall: 0 }, { mono: 3000, wall: 1000 }]],
+  ['impossible calendar has no timeout', '0 0 30 FEB *', 0,
+    [{ mono: 0, wall: 120_000 }, { mono: 120_000, wall: 0 }]],
+] satisfies [string, string, number, Observation[]][]) {
+  const item: Case = { label, expression, start, observations,
+    oracleDue: [], bloodDue: [], timeoutAt: [] };
+  const trace = clockOracle(item);
+  item.oracleDue = trace.map(point => point.due);
+  item.bloodDue = item.oracleDue;
+  item.timeoutAt = trace.map(point => point.timeoutAt);
+  cases.push(item);
+}
+
+for (const expression of ['* * * * * *', '* * * * *', '1970-01-01T00:01:00.123Z']) {
+  for (const shift of [-40_000, -1000, 1000, 90_000]) {
+    const start = 50_000;
+    const observations = [0, 999, 1000, 29_999, 30_000, 60_000, 60_000, 120_000]
+      .map(mono => ({ mono, wall: start + mono + shift }));
+    const item: Case = { label: `clock grid ${expression} shift ${shift}`, expression, start,
+      observations, oracleDue: [], bloodDue: [], timeoutAt: [] };
+    const trace = clockOracle(item);
+    item.oracleDue = trace.map(point => point.due);
+    item.bloodDue = item.oracleDue;
+    item.timeoutAt = trace.map(point => point.timeoutAt);
+    cases.push(item);
+  }
+}
 
 const requests = cases.map(item => ({ mode: 'timer', expression: item.expression,
+  monotonic: item.observations.map(observation => observation.mono * 1_000_000),
   after: new Date(item.start).toISOString(),
   paths: item.observations.map(observation => new Date(observation.wall).toISOString()) }));
 const child = Bun.spawn([resolve(process.argv[2])], {
@@ -152,7 +202,7 @@ assert.equal(err, '');
 const results = JSON.parse(out) as BloodResult[];
 assert.equal(results.length, cases.length);
 
-let differences = 0;
+let historicalDifferences = 0;
 for (const [index, item] of cases.entries()) {
   const baseline = clockOracle(item);
   const blood = results[index]!;
@@ -161,16 +211,25 @@ for (const [index, item] of cases.entries()) {
   assert.deepEqual(baseline.map(point => point.due), item.oracleDue, `${item.label}: Croner`);
   assert.deepEqual(baseline.map(point => point.timeoutAt), item.timeoutAt,
     `${item.label}: armed monotonic deadline`);
-  assert.deepEqual(blood.due, item.bloodDue, `${item.label}: Blood`);
-  assert.deepEqual(blood.times, item.observations.filter((_, position) => item.bloodDue[position])
+  assert.deepEqual(blood.due, item.oracleDue, `${item.label}: Blood parity`);
+  assert.deepEqual(blood.deadlines, item.timeoutAt.map(at => at === null ? null : at * 1_000_000),
+    `${item.label}: Blood armed monotonic deadline`);
+  const expectedWaits = baseline.map((point, position) => {
+    if (point.timeoutAt === null) return 25_000_000;
+    const remaining = point.timeoutAt - item.observations[position]!.mono;
+    return Math.min(25, Math.max(0, remaining)) * 1_000_000;
+  });
+  assert.deepEqual(blood.waits, expectedWaits, `${item.label}: bounded monotonic waits`);
+  assert.deepEqual(blood.times, item.observations.filter((_, position) => item.oracleDue[position])
     .map(point => point.wall), `${item.label}: callback observations`);
 
   const different = item.oracleDue.some((due, position) => due !== item.bloodDue[position]);
-  if (different) differences++;
+  if (different) historicalDifferences++;
   console.log(JSON.stringify({ label: item.label, different, observations: item.observations,
-    baseline, blood: { due: blood.due, pending: blood.pending, waits: blood.waits } }));
+    baseline, blood: { due: blood.due, pending: blood.pending,
+      deadlines: blood.deadlines, waits: blood.waits } }));
 }
 
-assert.equal(differences, 6);
-console.log(`Clock characterization: ${cases.length} cases, ${differences} known decision differences; `
-  + 'not parity successes; fake wall/monotonic clocks only; no configured argv');
+assert.equal(historicalDifferences, 6);
+console.log(`Clock parity: ${cases.length} cases; six historical decision differences resolved; `
+  + 'callback/deadline/wait equality; fake wall/monotonic clocks only; no configured argv');

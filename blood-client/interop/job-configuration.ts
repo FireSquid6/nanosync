@@ -26,11 +26,13 @@ interface Result {
   due: boolean[];
   pending: (number | null)[];
   waits: number[];
+  deadlines: (number | null)[];
 }
 interface Case { label: string; request: Request; gap?: 'refused' | 'range' }
 
 function timerOracle(request: Request, result: Result): void {
   let wall = +new Date(request.after!);
+  const start = wall;
   const originalDate = Object.getOwnPropertyDescriptor(globalThis, 'Date')!;
   const originalSet = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout')!;
   const originalClear = Object.getOwnPropertyDescriptor(globalThis, 'clearTimeout')!;
@@ -61,7 +63,9 @@ function timerOracle(request: Request, result: Result): void {
       result.due.push(result.times.length !== firedBefore);
       const next = cron.nextRun()?.getTime() ?? null;
       result.pending.push(next);
-      result.waits.push(Math.min(25, next === null ? 25 : Math.max(0, next - wall)) * 1_000_000);
+      const timeout = [...callbacks.values()][0]?.at ?? null;
+      result.deadlines.push(timeout === null ? null : (timeout - start) * 1_000_000);
+      result.waits.push(Math.min(25, timeout === null ? 25 : Math.max(0, timeout - wall)) * 1_000_000);
     }
   } finally {
     cron?.stop();
@@ -74,7 +78,7 @@ function timerOracle(request: Request, result: Result): void {
 function oracle(request: Request): Result {
   const result: Result = {
     accepted: true, message: '', groups: {}, group_order: [], times: [], matches: [], due: [],
-    pending: [], waits: [],
+    pending: [], waits: [], deadlines: [],
   };
   try {
     if (request.mode === 'config') {
