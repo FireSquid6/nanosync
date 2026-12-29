@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import SwiftUI
 
+#if !NANOSYNC_BRIDGE_SYNC
 @main
 struct OnboardingSyncApp: App {
     var body: some Scene {
@@ -12,13 +13,15 @@ struct OnboardingSyncApp: App {
         }
     }
 }
+#endif
 
-private enum Phase: UInt8 {
+enum Phase: UInt8 {
     case pending, approved, recovered, published, evicted, downloaded, reopened
 }
 
 @MainActor
-private enum Onboarding {
+enum Onboarding {
+    #if !NANOSYNC_BRIDGE_SYNC
     static func run() async {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
@@ -27,12 +30,7 @@ private enum Onboarding {
                   let vault = UUID(uuidString: args[2]), vault.uuidString.lowercased() == args[2] else {
                 throw Refusal.input
             }
-            umask(0o077)
-            let anchor = try Anchor.open()
-            defer { anchor.close() }
-            let replica = OnboardingReplica(anchor: anchor, phase: phase, port: port, vault: args[2])
-            let worker = try EnrollmentWorker(origin: replica.origin, developmentLoopbackPort: port)
-            let device = try await step(worker, replica, anchor.home, vault, phase, port)
+            let device = try await runPhase(phase, port: port, vault: vault)
             print("PASS phase=\(rawPhase) pid=\(getpid()) device=\(device.uuidString.lowercased())")
             fflush(nil)
             exit(0)
@@ -47,6 +45,16 @@ private enum Onboarding {
         }
         fflush(nil)
         exit(1)
+    }
+    #endif
+
+    static func runPhase(_ phase: Phase, port: UInt16, vault: UUID) async throws -> UUID {
+        umask(0o077)
+        let anchor = try Anchor.open()
+        defer { anchor.close() }
+        let replica = OnboardingReplica(anchor: anchor, phase: phase, port: port, vault: vault.uuidString.lowercased())
+        let worker = try EnrollmentWorker(origin: replica.origin, developmentLoopbackPort: port)
+        return try await step(worker, replica, anchor.home, vault, phase, port)
     }
 
     private static func step(_ worker: EnrollmentWorker, _ replica: OnboardingReplica, _ home: Int32,
@@ -128,7 +136,7 @@ struct OnboardingReplica: Sendable {
         if phase == .published {
             try Proof.create(library, "onboarding", device, device, vaultID, port, seed: true)
         }
-        let binding = try JSONDecoder().decode(Binding.self, from: privateRead(library, "onboarding", consume: false))
+        let binding = try JSONDecoder().decode(ProofBinding.self, from: privateRead(library, "onboarding", consume: false))
         guard binding.port == port, binding.vault == vaultID, binding.uploader == device, binding.device == device else {
             throw Refusal.input
         }

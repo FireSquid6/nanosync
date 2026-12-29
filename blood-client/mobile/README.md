@@ -80,7 +80,10 @@ also enrolled natively and synced after relaunch using its Keychain session and
 vault key. [Android onboarding](android-onboarding-sync-evidence.md) likewise
 published and reopened using Keystore. Its same-head cold hydration now passes
 using a journaled atomic no-replace rename instead of the hard link refused
-by Android. External folders and production app integration remain open.
+by Android. The [opt-in iOS bridge proof](ios-bridge-sync-evidence.md) drove
+native onboarding and publication through `mobile_dispatch` and rendered the
+completion without credentials. Android bridge integration, user-driven input,
+external folders, and production app integration remain open.
 
 ## Deterministic host checks
 

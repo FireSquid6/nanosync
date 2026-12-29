@@ -1,0 +1,73 @@
+namespace nanosync_mobile
+
+priv fn reduce(event: mobile.Event) -> Option<mobile.Frame> {
+    if event.app != "nanosync" || !event.value.is_empty() { return .None }
+    let phase = if event.state.is_empty() { "ready" } else { event.state.clone() }
+    let effects: Vec<mobile.Effect> = []
+    match event.action {
+        "" | "lifecycle" => ()
+        "run-fixture" if phase == "ready" => {
+            phase = "working"
+            effects.push(mobile.effect("fixture", "nanosync.ios.fixture"))
+        }
+        action if phase == "working" && action.starts_with("fixture:") => {
+            phase = match action {
+                "fixture:pending" => "pending"
+                "fixture:approved" => "approved"
+                "fixture:recovered" => "recovered"
+                "fixture:published" => "published"
+                "fixture:error" => "error"
+                _ => return .None
+            }
+        }
+        _ => return .None
+    }
+    let status = match phase {
+        "ready" => "Ready to run the private simulator fixture."
+        "working" => "Running native worker…"
+        "pending" => "Enrollment pending approval."
+        "approved" => "Enrollment approved. Incorrect recovery input refused."
+        "recovered" => "Vault recovered in Keychain."
+        "published" => "Sync complete. The private replica published to the test server."
+        "error" => "Native fixture failed."
+        _ => return .None
+    }
+    let title = mobile.text("title", "Nanosync · iOS sync proof")
+    title.style = "title"
+    let nodes: Vec<mobile.View> = [move title, mobile.text("status", move status)]
+    if phase == "ready" { nodes.push(mobile.button("run-fixture", "Run native fixture")) }
+    let root = mobile.column("bridge-sync", move nodes)
+    root.padding = 24
+    .Some(mobile.Frame { state: move phase, root: move root, effects: move effects })
+}
+
+@export("mobile_dispatch")
+pub fn dispatch(input: [u8], state: [u8], mut output: [u8]) -> u64 {
+    if input.len() > 16384 || state.len() > 32 { return 0 }
+    let event: mobile.Event = std.json.decode_bytes(input) ?? return 0
+    event.state = std.text.from_utf8_slice(state) ?? return 0
+    let .Some(frame) = reduce(event) else { return 0 }
+    mobile.write_packet(move frame, mut output)
+}
+
+test "the private fixture accepts only one start and a redacted native completion" {
+    let .Some(initial) = reduce(mobile.Event { app: "nanosync" }) else { assert false; return }
+    assert initial.state == "ready" && initial.effects.is_empty() && !initial.persist
+    let start = mobile.Event { app: "nanosync", action: "run-fixture", state: "ready" }
+    let .Some(working) = reduce(start) else { assert false; return }
+    assert working.state == "working" && working.effects.len() == 1 && !working.persist
+    assert working.effects[0].id == "fixture" && working.effects[0].op == "nanosync.ios.fixture"
+    assert working.effects[0].args.is_empty()
+    let completion = mobile.Event { app: "nanosync", action: "fixture:published", state: "working" }
+    let .Some(done) = reduce(completion) else { assert false; return }
+    assert done.state == "published" && done.effects.is_empty() && !done.persist
+    start.state = "working"
+    assert reduce(start).is_none()
+    completion.value = "must-not-cross"
+    assert reduce(completion).is_none()
+    completion.value = ""
+    completion.state = "ready"
+    assert reduce(completion).is_none()
+    completion.state = "published"
+    assert reduce(completion).is_none()
+}

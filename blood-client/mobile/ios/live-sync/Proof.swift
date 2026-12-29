@@ -58,7 +58,7 @@ private struct Bootstrap: Decodable {
 }
 #endif
 
-struct Binding: Codable {
+struct ProofBinding: Codable {
     let handle: UUID
     let slot: Identity
     let root: Identity
@@ -161,9 +161,9 @@ enum Proof {
             let payload = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 * 31 + $0 / 251) })
             try privateWrite(root, filename, payload)
         }
-        let binding = try Binding(handle: handle, slot: Identity(status(slot)), root: Identity(status(root)),
-                                  journal: Identity(status(journal)), port: port, vault: vault,
-                                  uploader: uploader, device: device)
+        let binding = try ProofBinding(handle: handle, slot: Identity(status(slot)), root: Identity(status(root)),
+                                       journal: Identity(status(journal)), port: port, vault: vault,
+                                       uploader: uploader, device: device)
         try privateWrite(library, record, JSONEncoder().encode(binding))
     }
 
@@ -174,7 +174,7 @@ enum Proof {
         let record = writer ? "writer" : "reader"
         let credential = writer ? fixture.writer : fixture.reader
         let data = try privateRead(library, record, consume: false)
-        let binding = try JSONDecoder().decode(Binding.self, from: data)
+        let binding = try JSONDecoder().decode(ProofBinding.self, from: data)
         guard binding.port == port, binding.vault == fixture.vault, binding.uploader == fixture.writer.device,
               binding.device == credential.device, credential.token.utf8.count == 43,
               credential.token.wholeMatch(of: /[A-Za-z0-9_-]{43}/) != nil else { throw Refusal.input }
