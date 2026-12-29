@@ -9,8 +9,13 @@
  import dev.blood.mobile.transport.AndroidHttp
 -import kotlinx.coroutines.runBlocking
  import kotlinx.coroutines.withTimeout
-@@ -43,15 +44,37 @@
+@@ -43,15 +44,42 @@
              val args = checkNotNull(arguments)
++            if (args.keySet() == setOf("status")) {
++                val marker = BridgeDriver(this) { point = it }.status(checkNotNull(args.getString("status")))
++                finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\n$marker\n") })
++                return
++            }
 -            check(args.keySet() == setOf("phase", "port", "vault"))
 -            val phase = Phase.values()[number(args, "phase", 0..6)]
 +            val mode = args.getString("input")
@@ -56,7 +61,7 @@
 -            Activity.RESULT_OK to "PASS phase=${phase.ordinal} pid=${Process.myPid()} device=$id$chunks"
 +            Activity.RESULT_OK to marker
          } catch (_: Exception) {
-@@ -65,1 +88,9 @@
+@@ -65,1 +93,9 @@
 +    private fun openAnchor(): ParcelFileDescriptor {
 +        point = "anchor"
 +        val anchor = lockHome()
@@ -66,17 +71,17 @@
 +    }
 +
      private fun number(args: Bundle, name: String, range: IntRange): Int {
-@@ -70,2 +101,3 @@
+@@ -70,2 +106,3 @@
 -    private suspend fun step(anchor: Int, phase: Phase, port: Int, vault: String): UUID {
 +    private suspend fun step(anchor: Int, phase: Phase, port: Int, vault: String,
 +                             readInput: () -> ByteArray): UUID {
          val origin = "http://127.0.0.1:$port"
-@@ -76,3 +108,3 @@
+@@ -76,3 +113,3 @@
              Phase.PENDING -> {
 -                val input = checkNotNull(consume(anchor))
 +                val input = readInput()
                  val receipt = try {
-@@ -92,3 +124,3 @@
+@@ -92,3 +129,3 @@
                      check(!recovery.exists())
 -                    val input = checkNotNull(consume(anchor))
 +                    val input = readInput()

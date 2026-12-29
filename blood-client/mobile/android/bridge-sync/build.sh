@@ -9,9 +9,13 @@ upstream="$render/src/main/java/dev/blood/mobile"
     printf '] }\n'
 } > "$workspace/package.lock"
 sed 's/symbols: \[.*\]/symbols: ["mobile_dispatch"]/' "$client/mobile/package.blood" > "$workspace/mobile/package.blood"
-sed -e 's/nanosync\.ios\.fixture/nanosync.android.fixture/g' \
+ios_fixture="$client/mobile/ios/bridge-sync"
+cp "$ios_fixture/bridge.blood.in" "$workspace/mobile/bridge.blood"
+patch --batch --forward --fuzz=0 -d "$workspace/mobile" -p0 < "$ios_fixture/StatusBridge.patch"
+sed -i '' -e 's/nanosync\.ios\.fixture/nanosync.android.fixture/g' \
     -e 's/private simulator fixture/private emulator fixture/' -e 's/iOS sync proof/Android sync proof/' \
-    -e 's/in Keychain/in Android Keystore/' "$client/mobile/ios/bridge-sync/bridge.blood.in" > "$workspace/mobile/bridge.blood"
+    -e 's/in Keychain/in Android Keystore/' "$workspace/mobile/bridge.blood"
+cp "$client/mobile/sync_status.blood" "$workspace/mobile/"
 # Append to the already verified native worker workspace, without changing the shared engine.
 sed 's/"mobile\/android\/live-sync"\]/"mobile\/android\/live-sync", "mobile"]/' \
     "$workspace/workspace.blood" > "$out/bridge-workspace.blood"

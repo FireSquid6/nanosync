@@ -23,6 +23,9 @@ private const val RUN = "run-fixture"
 private const val BUTTON = "Run native fixture"
 private const val TITLE = "Nanosync · Android sync proof"
 private const val MAX_PACKET = 8 * 1024 * 1024
+private const val OFFLINE = "offline"
+private const val OFFLINE_STATUS = "offline-status"
+private const val STATUS_LABEL = "Read the status of this app’s private replica."
 private val fixtureEffect = Effect("fixture", "nanosync.android.fixture", emptyMap())
 
 enum class FixtureResult(val snapshot: String, val label: String) {
@@ -31,6 +34,20 @@ enum class FixtureResult(val snapshot: String, val label: String) {
     RECOVERED("recovered", "Vault recovered in Android Keystore."),
     PUBLISHED("published", "Sync complete. The private replica published to the test server."),
     ERROR("error", "Native fixture failed.");
+}
+
+private data class LocalStatus(val applied: Long, val accepted: Long, val conflicts: Long) {
+    companion object {
+        fun decode(report: ByteArray?): LocalStatus? {
+            if (report?.size != 3 * Long.SIZE_BYTES) return null
+            val bytes = ByteBuffer.wrap(report).order(ByteOrder.LITTLE_ENDIAN)
+            val status = LocalStatus(bytes.long, bytes.long, bytes.long)
+            return status.takeIf {
+                it.applied >= 0 && it.accepted >= it.applied && it.conflicts >= 0 &&
+                    (it.accepted != 0L || it.conflicts != 0L)
+            }
+        }
+    }
 }
 
 class BridgeActivity : ComponentActivity() {
@@ -42,14 +59,26 @@ class BridgeActivity : ComponentActivity() {
     private var kind: EntryKind? = null
     private var entry: SecureEntry? = null
     private var secureJob: Job? = null
+    private var statusJob: Job? = null
+    private var statusOnly = false
     private var active = false
+
+    private external fun readStatus(): ByteArray?
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
                 MobileScreen(root, failed) { action, value ->
-                    if (action == RUN && value.isEmpty()) startFixture()
+                    if (value.isEmpty()) {
+                        when {
+                            !statusOnly && action == RUN -> startFixture()
+                            statusOnly && action == "sync-status" && root?.key == "bridge-sync" -> showStatus()
+                            statusOnly && action == "back" && root?.key == "sync-status" ->
+                                dispatch("back", OFFLINE, STATUS_LABEL)
+                            else -> Unit
+                        }
+                    }
                 }
             }
         }
@@ -68,10 +97,31 @@ class BridgeActivity : ComponentActivity() {
     }
 
     internal fun armFixture(input: EntryKind?, run: suspend (ByteArray?) -> FixtureResult) {
-        check(state.isEmpty() && worker == null)
+        check(state.isEmpty() && worker == null && !statusOnly)
         kind = input
         worker = run
         check(dispatch("", "ready", "Ready to run the private emulator fixture."))
+    }
+
+    internal fun openStatusOnly() {
+        check(state.isEmpty() && worker == null && !statusOnly)
+        statusOnly = true
+        check(dispatch("status-only", OFFLINE, STATUS_LABEL))
+    }
+
+    private fun showStatus() {
+        if (statusJob?.isActive == true) return
+        statusJob = lifecycleScope.launch {
+            val local = withContext(Dispatchers.IO) {
+                try {
+                    System.loadLibrary("live_jni")
+                    LocalStatus.decode(readStatus())
+                } catch (_: LinkageError) {
+                    null
+                }
+            }
+            dispatch("status:result", OFFLINE_STATUS, "", local)
+        }
     }
 
     internal fun nativeSubmitBounds() = if (active) entry?.submitBounds() else null
@@ -125,9 +175,10 @@ class BridgeActivity : ComponentActivity() {
         dispatch("fixture:${result.snapshot}", result.snapshot, result.label)
     }
 
-    private fun dispatch(action: String, expected: String, label: String): Boolean = try {
+    private fun dispatch(action: String, expected: String, label: String, local: LocalStatus? = null): Boolean = try {
+        val value = local?.let { "${it.applied} ${it.accepted} ${it.conflicts}" }.orEmpty()
         val input = JSONObject().put("app", "nanosync").put("action", action)
-            .put("value", "").toString().encodeToByteArray()
+            .put("value", value).toString().encodeToByteArray()
         var size = MobileBridge.step(input, state, packet)
         if (size in (packet.size + 1L)..MAX_PACKET.toLong()) {
             packet = ByteArray(size.toInt())
@@ -144,7 +195,7 @@ class BridgeActivity : ComponentActivity() {
         require(JSONObject(json).getString("state").isEmpty())
         val frame = Frame.decode(json)
         require(!frame.persist && frame.effects == if (action == RUN) listOf(fixtureEffect) else emptyList())
-        validateRoot(frame.root, expected == "ready", label)
+        validateRoot(frame.root, expected, label)
         state = next
         root = frame.root
         true
@@ -156,13 +207,29 @@ class BridgeActivity : ComponentActivity() {
         false
     }
 
-    private fun validateRoot(node: Node, ready: Boolean, label: String) {
-        require(node.kind == "column" && node.key == "bridge-sync" && node.label.isEmpty())
-        val views = listOf(Triple("text", "title", TITLE), Triple("text", "status", label)) +
-            if (ready) listOf(Triple("button", RUN, BUTTON)) else emptyList()
-        require(node.children.map { Triple(it.kind, it.key, it.label) } == views)
+    private fun validateRoot(node: Node, route: String, label: String) {
+        val inStatus = route == OFFLINE_STATUS
+        require(node.kind == "column" && node.key == (if (inStatus) "sync-status" else "bridge-sync") &&
+            node.label.isEmpty())
         require((node.children + node).all {
             it.value.isEmpty() && it.hint.isEmpty() && it.icon.isEmpty() && !it.selectable && !it.disabled
         } && node.children.all { it.children.isEmpty() })
+        if (inStatus) {
+            val back = node.children.last()
+            require(back.kind == "button" && back.key == "back" && back.label == "Back")
+            val texts = node.children.dropLast(1)
+            val keys = texts.map { it.key }
+            require(texts.all { it.kind == "text" } && keys.first() == "title" && keys[1] == "summary" &&
+                keys.last() == "last-success" && keys.size == keys.toSet().size &&
+                keys.all { it in setOf("title", "summary", "pending", "conflicts", "last-success") })
+            return
+        }
+        val views = buildList {
+            add(Triple("text", "title", TITLE))
+            add(Triple("text", "status", label))
+            if (route == "ready") add(Triple("button", RUN, BUTTON))
+            if (route == OFFLINE) add(Triple("button", "sync-status", "Sync status"))
+        }
+        require(node.children.map { Triple(it.kind, it.key, it.label) } == views)
     }
 }

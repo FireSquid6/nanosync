@@ -20,9 +20,14 @@ vault=${6:-}
 hydration=${7:-}
 post_accept=${8:-}
 [[ -z $post_accept || ( $post_accept == --post-accept && -n $snapshots && -z $vault && -z $hydration ) ]]
-[[ -z $hydration || ( -n $vault && ( $hydration == --hydrate || $hydration == --bridge-sync ) ) ]]
+[[ -z $hydration || ( -n $vault && ( $hydration == --hydrate || $hydration == --bridge-sync ||
+    $hydration == --bridge-status ) ) ]]
 bridge=no
-if [[ $hydration == --bridge-sync ]]; then bridge=yes; fi
+if [[ $hydration == --bridge-sync || $hydration == --bridge-status ]]; then bridge=yes; fi
+if [[ $hydration == --bridge-status ]]; then
+    # shellcheck source=../bridge-sync/status.sh
+    source "$src/../bridge-sync/status.sh"
+fi
 [[ -z $snapshots || -d $snapshots ]]
 [[ $live_port =~ ^[1-9][0-9]{0,4}$ && $live_port -le 65535 ]]
 lsof -nP -a -iTCP:"$live_port" -sTCP:LISTEN -Fn 3<&- | grep -Fx "n127.0.0.1:$live_port" >/dev/null
@@ -254,6 +259,7 @@ PY
     installed=yes
     adb_timeout=90 on_avd install "$dir/test.apk"
     on_avd shell -T pm list instrumentation "$app" | grep -Fx "instrumentation:$runner (target=$app)" >/dev/null
+    if [[ $hydration == --bridge-status ]]; then onboarding_status empty; fi
     target=$(mapping)
     [[ -z $target ]]
     on_avd reverse --no-rebind "$endpoint" "$endpoint"
@@ -268,6 +274,16 @@ PY
     local phase
     if [[ -n $vault ]]; then
         for phase in 0 1 2 3; do onboarding_phase "$phase"; done
+        if [[ $hydration == --bridge-status ]]; then
+            local release
+            IFS= read -r -t 120 release <&3
+            [[ $release == 'STATUS published' ]]
+            owned
+            [[ $(mapping) == "$endpoint" ]]
+            on_avd reverse --remove "$endpoint"
+            printf 'CLEANUP removed publish reverse %s before offline status\n' "$endpoint"
+            onboarding_status published
+        fi
         if [[ $bridge == yes ]]; then return; fi
         if [[ $hydration == --hydrate ]]; then
             for phase in 4 5; do onboarding_phase "$phase"; done

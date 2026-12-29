@@ -81,7 +81,13 @@ else
     cp "$src/scope.blood.in" "$package/scope.blood"
     cp "$src/checkpoint.c" "$package/"
 fi
-python3 - "$package/package.blood" "$mode" <<'PY'
+if [[ $bridge == yes ]]; then
+    fixture="$client/mobile/ios/bridge-sync"
+    android_oracle "$fixture/read-status.blood.in" | sed 's/nanosync_ios_read_status/nanosync_android_read_status/g' \
+        > "$package/read_status.blood"
+    patch --batch --forward --fuzz=0 -d "$workspace/sqlite" -p0 < "$fixture/SQLite.patch"
+fi
+python3 - "$package/package.blood" "$mode" "$bridge" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -92,6 +98,8 @@ assert text.count(original) == 1
 symbols = ["nanosync_android_live_pass", "nanosync_android_http_proof_bind",
            "nanosync_android_live_crypto_enter", "nanosync_android_live_crypto_leave"]
 sources = ["unicode.c"]
+if sys.argv[3] == "yes":
+    symbols.append("nanosync_android_read_status")
 if sys.argv[2] == "--onboarding":
     symbols.append("nanosync_android_onboarding_hydrate")
 else:
@@ -109,13 +117,8 @@ printf '%s\n' 'Workspace { members: ["protocol", "http", "sync", "sync-native", 
         --rt-prefix nanosync_recovery_blood --emit-header "$out/recovery_internal.h" -o "$libs/librecovery.so")
 cc=("$compiler" -shared -fPIC -Wall -Wextra -Werror '-Wl,-z,max-page-size=16384' '-Wl,--no-undefined' -I"$out" -L"$libs")
 if [[ $mode == --onboarding ]]; then cc+=(-DNANOSYNC_ONBOARDING_SYNC); fi
-worker="$src/worker.c"
-if [[ $bridge == yes ]]; then
-    worker="$out/worker.c"
-    sed 's/"org\.nanosync\.blood\.onboardingsync\.android"/"org.nanosync.blood.bridgesync.android"/' \
-        "$src/worker.c" > "$worker"
-fi
-"${cc[@]}" "$worker" -llive -o "$libs/liblive_jni.so"
+if [[ $bridge == yes ]]; then cc+=(-DNANOSYNC_BRIDGE_SYNC); fi
+"${cc[@]}" "$src/worker.c" -llive -o "$libs/liblive_jni.so"
 "${cc[@]}" "$android/recovery/bootstrap.c" -lrecovery -o "$libs/librecovery_jni.so"
 cp "$android/transport/"*.kt "$kotlin/transport/"
 cp "$android/sync-crypto/SyncCrypto.kt" "$kotlin/synccrypto/"
@@ -178,7 +181,8 @@ expected_libs=(liblive.so liblive_jni.so librecovery.so librecovery_jni.so)
 symbols=(nanosync_android_live_pass "$extra_symbol")
 if [[ $bridge == yes ]]; then
     expected_libs+=(libandroidx.graphics.path.so libbridge.so libmobile.so)
-    symbols+=(Java_dev_blood_mobile_MobileBridge_step mobile_dispatch nanosync_android_bridge_blood_last_trap_code)
+    symbols+=(Java_dev_blood_mobile_MobileBridge_step mobile_dispatch nanosync_android_bridge_blood_last_trap_code
+        Java_dev_blood_mobile_BridgeActivity_readStatus nanosync_android_read_status)
 fi
 printf 'lib/arm64-v8a/%s\n' "${expected_libs[@]}" | LC_ALL=C sort | diff - "$out/apk-libs.log"
 abi_libs="$libs"
@@ -189,6 +193,7 @@ if [[ $bridge == yes ]]; then
 fi
 "$ndk_bin/llvm-readelf" -h -d --dyn-syms "$abi_libs/"*.so > "$out/abi.log"
 [[ $(grep -c 'Machine:.*AArch64' "$out/abi.log") == "${#expected_libs[@]}" ]]
+if [[ $bridge == no ]] && grep -E 'nanosync_android_read_status|BridgeActivity_readStatus' "$out/abi.log"; then exit 1; fi
 for symbol in "${symbols[@]}"; do
     grep -E " (GLOBAL|WEAK) +DEFAULT +[0-9]+ +$symbol$" "$out/abi.log" >/dev/null
 done

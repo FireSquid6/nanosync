@@ -17,7 +17,11 @@
 
 #define DIRECTORY (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 #ifdef NANOSYNC_ONBOARDING_SYNC
+#ifdef NANOSYNC_BRIDGE_SYNC
+#define APP "org.nanosync.blood.bridgesync.android"
+#else
 #define APP "org.nanosync.blood.onboardingsync.android"
+#endif
 #define INPUT ".onboarding-input"
 #define JNI_METHOD(name) Java_dev_blood_mobile_onboardingsync_OnboardingCheck_##name
 #else
@@ -162,19 +166,24 @@ static int lock_home(const char *path) {
     if (second >= 0) close(second);
     result = -303;
     if (!exclusive) goto refused;
-    umask(077);
     return fd;
 refused:
     close(fd);
     return result;
 }
 
-JNIEXPORT jint JNICALL JNI_METHOD(lockHome)(JNIEnv *env, jobject self) {
-    (void)env;
-    (void)self;
+static int lock_app_home(void) {
     int fd = lock_home(HOME);
     // On other API images /data/user/0 may be a real directory rather than an alias.
     return fd == -200 - ENOENT ? lock_home(USER_HOME) : fd;
+}
+
+JNIEXPORT jint JNICALL JNI_METHOD(lockHome)(JNIEnv *env, jobject self) {
+    (void)env;
+    (void)self;
+    int fd = lock_app_home();
+    if (fd >= 0) umask(077);
+    return fd;
 }
 
 JNIEXPORT jbyteArray JNICALL JNI_METHOD(consume)(
@@ -286,6 +295,78 @@ static bool verified_paths(int anchor, int slot, int root, int journal, const st
         descriptor_path(root, actual) && !strcmp(root_path, actual) &&
         descriptor_path(journal, actual) && !strcmp(state_path, actual);
 }
+
+#ifdef NANOSYNC_BRIDGE_SYNC
+#define LOCAL_DB "local.sqlite"
+enum { STATUS_REPORT_SIZE = 3 * sizeof(uint64_t) };
+
+static bool safe_status_sidecar(int journal, const char *leaf, bool empty) {
+    struct stat entry;
+    if (fstatat(journal, leaf, &entry, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+    return S_ISREG(entry.st_mode) && entry.st_uid == geteuid() && entry.st_nlink == 1 &&
+        (entry.st_mode & 07777) == 0600 && (!empty || entry.st_size == 0);
+}
+
+static bool checkpointed(int journal) {
+    // Immutable SQLite cannot see WAL updates and must not create or touch sidecars.
+    struct stat rollback;
+    return fstatat(journal, LOCAL_DB "-journal", &rollback, AT_SYMLINK_NOFOLLOW) != 0 &&
+        errno == ENOENT && safe_status_sidecar(journal, LOCAL_DB "-wal", true) &&
+        safe_status_sidecar(journal, LOCAL_DB "-shm", false);
+}
+
+static bool verified_status_db(int journal, int file) {
+    struct stat opened, attached;
+    return private_file(file, &opened) &&
+        fstatat(journal, LOCAL_DB, &attached, AT_SYMLINK_NOFOLLOW) == 0 &&
+        opened.st_dev == attached.st_dev && opened.st_ino == attached.st_ino && checkpointed(journal);
+}
+
+static bool read_replica_status(int anchor, uint8_t report[STATUS_REPORT_SIZE]) {
+    struct binding binding;
+    if (!read_binding(anchor, "onboarding", &binding) || binding.port == 0 ||
+        memcmp(binding.device, binding.uploader, UUID_SIZE)) return false;
+    int slot = openat(anchor, binding.handle, DIRECTORY);
+    if (slot < 0) return false;
+    int root = openat(slot, "files", DIRECTORY);
+    int journal = openat(slot, "journal", DIRECTORY);
+    int file = -1;
+    bool available = false;
+    char root_path[PATH_MAX], state_path[PATH_MAX], uri[PATH_MAX];
+    if (root < 0 || journal < 0 ||
+        !verified_paths(anchor, slot, root, journal, &binding, root_path, state_path)) goto done;
+    file = openat(journal, LOCAL_DB, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (file < 0 || !verified_status_db(journal, file)) goto done;
+    // The verified home and hex slot have no URI metacharacters.
+    int length = snprintf(uri, sizeof uri, "file://%s/" LOCAL_DB "?immutable=1", state_path);
+    if (length <= 0 || (size_t)length >= sizeof uri) goto done;
+    if (nanosync_android_transport_blood_thread_enter() != 0) goto done;
+    int result = nanosync_android_read_status((const uint8_t *)uri, (size_t)length,
+        binding.vault, UUID_SIZE, binding.device, UUID_SIZE, report, STATUS_REPORT_SIZE);
+    available = result == 0 && !nanosync_android_transport_blood_last_trap_code();
+    nanosync_android_transport_blood_thread_leave();
+    available = available && verified_paths(anchor, slot, root, journal, &binding, root_path, state_path) &&
+        verified_status_db(journal, file);
+done:
+    if (file >= 0) close(file);
+    if (journal >= 0) close(journal);
+    if (root >= 0) close(root);
+    close(slot);
+    return available;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_blood_mobile_BridgeActivity_readStatus(JNIEnv *env, jobject self) {
+    (void)self;
+    int anchor = lock_app_home();
+    if (anchor < 0) return NULL;
+    uint8_t report[STATUS_REPORT_SIZE];
+    bool available = read_replica_status(anchor, report);
+    if (close(anchor) != 0 || !available) return NULL;
+    jbyteArray result = (*env)->NewByteArray(env, sizeof report);
+    if (result) (*env)->SetByteArrayRegion(env, result, 0, sizeof report, (const jbyte *)report);
+    return result;
+}
+#endif
 
 static bool pull(JNIEnv *env, jbyteArray array, uint8_t *bytes, jsize length) {
     if (!array || (*env)->GetArrayLength(env, array) != length) return false;

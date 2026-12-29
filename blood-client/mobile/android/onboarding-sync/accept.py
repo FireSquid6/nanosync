@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import json
 import os
@@ -172,7 +172,7 @@ def run_guest(args, port, vault, snapshots, forbidden):
     if args.hydrate:
         command.append("--hydrate")
     if args.bridge_sync:
-        command.append("--bridge-sync")
+        command.append("--bridge-status" if args.bridge_status else "--bridge-sync")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as guest:
         try:
             yield guest
@@ -209,7 +209,15 @@ def verify_empty_entry(guest, root, vault, forbidden):
     return pid
 
 
-def transfer(args, work, root, vault, password, port, control):
+def status_result(guest, route, forbidden, pids):
+    pattern = rf"PASS status={route} pid=([1-9][0-9]*) taps=2 uid-network-delta=0"
+    match = guest_marker(guest, pattern, f"status {route}", forbidden)
+    require(match[1] not in pids, "status route reused an earlier process")
+    pids.add(match[1])
+    print(match[0], flush=True)
+
+
+def transfer(args, work, root, vault, password, port, control, fixture):
     require(re.fullmatch(UUID4, vault), "invalid fixture vault")
     expected = {FILENAME: bytes((index * 31 + index // 251) % 256 for index in range(SIZE))}
     require(sha(expected[FILENAME]) == DIGEST, "fixture definition changed")
@@ -220,6 +228,8 @@ def transfer(args, work, root, vault, password, port, control):
     if args.bridge_sync:
         phases = range(4)
     with run_guest(args, port, vault, work, forbidden) as guest:
+        if args.bridge_status:
+            status_result(guest, "empty", forbidden, pids)
         if args.secure_entry:
             pids.add(verify_empty_entry(guest, root, vault, forbidden))
         for phase in phases:
@@ -253,6 +263,11 @@ def transfer(args, work, root, vault, password, port, control):
                     require(recorded == history, "unchanged reopen duplicated work")
                     require(chunk_ids == published, "reopened manifest chunk order changed")
                     verify_server(root, vault, device, chunk_ids, cached if args.hydrate else None)
+        if args.bridge_status:
+            fixture.close()
+            release = b"STATUS published\n"
+            require(guest.stdin.write(release) == len(release), "short status release")
+            status_result(guest, "published", forbidden, pids)
     outcome = "exact cold hydration" if args.hydrate else "unchanged reopen"
     if args.bridge_sync:
         capture = work / "bridge-published.png"
@@ -277,10 +292,12 @@ def main():
                       help="exercise cold hydration on the disposable AVD")
     mode.add_argument("--bridge-sync", type=Path, metavar="CAPTURE.png",
                       help="tap the opt-in Compose APK and save the verified published frame")
+    mode.add_argument("--bridge-status", type=Path, metavar="CAPTURE.png",
+                      help="verify fresh status before and offline after the existing bridge publication")
     mode.add_argument("--secure-entry", type=Path, metavar="CAPTURE.png",
                       help="tap the opt-in native password field submit, then save only the published frame")
     args = parser.parse_args()
-    args.bridge_sync = args.bridge_sync or args.secure_entry
+    args.bridge_sync = args.bridge_sync or args.secure_entry or args.bridge_status
 
     tools_pattern = r"/tmp/nanosync-android-live-tools\.[A-Za-z0-9]{8}"
     require(re.fullmatch(tools_pattern, args.tools), "invalid tools directory")
@@ -288,9 +305,10 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="android-onboarding-", dir="/private/tmp") as directory:
         work = Path(directory)
-        with android.server(args.tools) as (root, vault, password, remote_port):
-            with android.forward(work, remote_port) as (port, control):
-                transfer(args, work, root, vault, password, port, control)
+        with ExitStack() as fixture:
+            root, vault, password, remote_port = fixture.enter_context(android.server(args.tools))
+            port, control = fixture.enter_context(android.forward(work, remote_port))
+            transfer(args, work, root, vault, password, port, control, fixture)
     print("CLEANUP removed private local snapshots and SSH control scratch", flush=True)
 
 

@@ -4,6 +4,8 @@ import android.app.Instrumentation
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.TrafficStats
+import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -18,10 +20,39 @@ internal class BridgeDriver(private val test: Instrumentation, private val mark:
     private val ui = test.uiAutomation
     private val context = test.targetContext
 
+    private fun launch() = test.startActivitySync(Intent(context, BridgeActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as BridgeActivity
+
+    fun status(expected: String): String {
+        val uid = Process.myUid()
+        val rx = TrafficStats.getUidRxBytes(uid)
+        val tx = TrafficStats.getUidTxBytes(uid)
+        check(rx >= 0 && tx >= 0)
+        val activity = launch()
+        test.runOnMainSync { activity.openStatusOnly() }
+        mark("status-tap")
+        check(view("Run native fixture") == null)
+        tap("Sync status")
+        val summary = when (expected) {
+            "empty" -> "No local sync result available."
+            "published" -> "Locally applied revision: 2."
+            else -> error("unsupported status proof")
+        }
+        mark("status-frame")
+        awaitView(summary)
+        awaitView("Last successful sync: Not recorded.")
+        mark("status-back")
+        tap("Back")
+        awaitView("Read the status of this app’s private replica.")
+        check(view(summary) == null && view("Run native fixture") == null)
+        mark("status-network")
+        check(TrafficStats.getUidRxBytes(uid) == rx && TrafficStats.getUidTxBytes(uid) == tx)
+        return "PASS status=$expected pid=${Process.myPid()} taps=2 uid-network-delta=0"
+    }
+
     fun run(expected: FixtureResult, input: EntryKind?, inject: (() -> ByteArray)?,
             nativeWork: suspend (ByteArray?) -> String): String {
-        val activity = test.startActivitySync(Intent(context, BridgeActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as BridgeActivity
+        val activity = launch()
         val report = CompletableFuture<String>()
         val invoked = AtomicBoolean(false)
         test.runOnMainSync {
