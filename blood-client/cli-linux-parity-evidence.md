@@ -147,7 +147,7 @@ codehygiene-clean claim**. Installed 0.5.0 advertises 0.8.0; no update was perfo
 
 | Area | Proven now vs remaining |
 | --- | --- |
-| Job ISO parsing | Tested ordinary minute/second ISO local/Z/offset forms agree. Blood refuses Bun-normalized `2026-02-30T09:00:00Z`; general Date.parse strings, `24:00`, compact offsets and broader legacy grammar remain missing/uncertified. |
+| Job ISO parsing | Ordinary minute/second ISO local/Z/offset forms agree. The [second slice](#second-slice-one-shot-timestamp-grammar-after-2e1b04b) also proves compact `±HHmm` and exact `24:00` within existing bounds. Blood still refuses Bun-normalized invalid dates; general Date.parse and broader legacy grammar remain missing/uncertified. |
 | Job timestamp range | Signed i64 nanoseconds (~1677–2262), with nonnegative runner wall time. Year-2263 cron parses but has no representable runs; year-3000 one-shot is refused. Croner's year 1–9999 runtime range is not covered. |
 | Job YAML | Safe scalar-key coercion, collision/last-key-wins and integer-key ordering are differentially proven. Unsafe numeric keys (`9007199254740993`, `1e20`, `0x10000000000000000`) and `!!str 1` are explicit refusals. General tags/merges/complex keys/value coercion and unpaired surrogates remain uncertified; existing size/depth/node/alias bounds are stricter. |
 | Job RegExp | 98 in-budget UTF-16/syntax cases agree, using native standalone libregexp. Source/input UTF-8 caps 4096/65536 bytes, UTF-16/code/allocation/stack/work limits can reject baseline-valid expressions. The explicit 4097-byte source and benign `z` search in 12,000 `a` characters are refusals, never nonmatches. Not exhaustive ECMAScript/Test262 or ill-formed-path certification. |
@@ -204,5 +204,128 @@ not installed commands or services. After collecting them, remove with:
 rm -rf -- /tmp/ns-parity-cli-01b3105
 ```
 
-Final tracked-tree scope: this report, the checklist evidence link, and the new offline
-fixture only. No CLI checkbox was checked. Parent reviews and integrates independently.
+Final tracked-tree scope of the first slice: this report, the checklist evidence link,
+and the new offline fixture only. No CLI checkbox was checked. Parent reviews and
+integrates independently.
+
+## Second slice: one-shot timestamp grammar after `2e1b04b`
+
+Starting HEAD and observed `origin/blood-rewrite` both
+`2e1b04b4bb4e344493e2fd70f82f971eb6eb5b50`, isolated `parity-cli` checkout.
+Only `cli/jobs_cron.blood`, its tests, `interop/job-configuration.ts`, and these
+job/CLI/checklist notes changed. No new dependency, JS runtime fallback, clock,
+timer, timestamp-range, YAML, regexp, process-control, server/auth or default change.
+No other agents, staging, commit, push or goal changes. Parent verifies independently.
+
+### Semantics and remaining limits
+
+- A four-digit numeric offset suffix becomes `±HH:mm`, then uses the same strict
+  parser and existing minute-only expansion. Both signs, zero, fractional-hour
+  offsets, seconds/fractions and maximum valid `23:59` offsets are compared.
+  Missing digits, nonnumeric suffixes, hour 24 and minute 60 are still invalid.
+- Exact `24:00` / `24:00:00` with absent or all-zero fraction becomes midnight
+  on the next validated civil date. Check **every** fractional digit before
+  millisecond truncation: `.0000000001` must not become an accepted zero.
+  Month/leap-day/year rollover, local/explicit/compact offsets, New York transition
+  dates, Kathmandu and Apia's skipped date agree. Local rollover precedes the
+  unchanged local timezone resolver, not an elapsed-day addition after resolution.
+- Bun normalizes invalid `2026-02-30T24:00Z`; Blood explicitly refuses it alongside
+  the existing February-30 gap. The signed-nanosecond range is unchanged:
+  `2262-04-11T24:00Z` overflows and is an explicit refusal, not a parity success.
+  The original midnight must also fit the strict parser before rollover; no
+  expanded near-boundary acceptance or general Date.parse grammar is claimed.
+- Next-run/current-second checks and fake-timer cases verify not-before, exact
+  millisecond targets, one-shot exhaustion/non-repetition and blocked observations.
+  Production clock/timer implementations are untouched. All other remaining-gap
+  rows above, including prompt differences and clock-jump behavior, remain open.
+
+### Results and exact commands
+
+Private retained evidence: `/tmp/ns-parity-cli-2e1b04b-timestamp` (`OUT` below).
+Pinned Bun **1.4.2**, Croner **11.0.1** (asserted by the fixture), Blood **0.0.23**.
+The local locked Nix shell and offline frozen Bun install supplied tools/dependencies;
+no lifecycle scripts or network dependency resolution were used. Native probe PATH
+is `/absent` with absent legacy CLI; configured argv is never executed.
+Both artifacts are stripped host Linux x86-64 PIEs with the Nix glibc interpreter
+shown in `artifacts.log`, not portable supported-release/installed-runtime evidence.
+CLI SHA-256: `b3fd6ae4da662c3c463f4330e03194851cb4595ea25e936021b4252c375ad5e4`;
+probe: `da94e51243ead60053e1f8ab1a756147f75fbbe51dbbb7288e38caefc15e4895`.
+
+| Gate | Result / retained log |
+| --- | --- |
+| Focused Blood cron tests | **11 passed**, no failures/skips/refusals; `cron-tests.log` |
+| Scoped Blood CLI tests | **41 passed**, no failures/skips/refusals (28 cached); `cli-tests.log` |
+| CLI namespace check/lint | Passed, **0 lint findings**; `check-cli.log`, `lint-cli.log` |
+| CLI and differential probe builds | Passed; `build-cli.log`, `build-probe.log` |
+| Job differential | **394 cases: 383 equality, 10 explicit refusals, 1 explicit range difference**; `differential.log`. All original 356 cases remain; 38 added, not 394 parity successes. |
+| Strict TS fixture typecheck | Passed; `tscheck.log` (empty) |
+| Baseline affected job tests | **18 passed**, 0 failed; `baseline-jobs.log` |
+| Exploratory oracle | Date.parse/Croner in UTC/New York/Apia; `oracle.ts`, `oracle.log` |
+| Codehygiene | Touched TS lines clean after wrapping the new Apia case; unchanged warnings retained in `codehygiene.json`. Blood unsupported; preview 0.5.0 advertises 0.8.0, no update. |
+
+One overly broad `blood test` selected the workspace's desktop package too. Its exact
+summary was `picked=284 executed=249 passed=260 failed=0 skipped=0 refused=24 cached=11`.
+The 24 desktop refusals report the external `ui/linux/wayland_stubs.c` Clang resource
+header resolving outside the package root. `test.log` preserves this unsuccessful
+broad attempt; **no full-suite pass is claimed**, no workaround or desktop change was
+attempted. The following loop stopped at that failure, so its bare `check`/`lint`
+iterations did not run. Scoped CLI gates subsequently passed as recorded above.
+A preliminary oracle launch lacked Nix on PATH; exporting the documented PATH fixed
+command lookup, without installing/substituting tools.
+
+Run from the checkout root (choose a fresh private `OUT` on rerun):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-2e1b04b-timestamp
+mkdir -m 700 "$OUT"
+git rev-parse HEAD origin/blood-rewrite
+nix develop path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+nix develop path:./blood-client --command blood guide
+for zone in UTC America/New_York Pacific/Apia; do
+  TZ=$zone nix develop path:./blood-client --command "$BUN" "$OUT/oracle.ts"
+done
+(cd blood-client && nix develop path:. --command blood test cli/jobs_cron_tests.blood)
+(cd blood-client && nix develop path:. --command blood build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+(cd blood-client && nix develop path:. --command "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+# Unsuccessful broad attempt; exits on desktop package-root refusal, not acceptance evidence:
+(cd blood-client; for gate in test check lint; do nix develop path:. --command blood "$gate" > "$OUT/$gate.log" 2>&1 || exit 1; done)
+(cd blood-client && nix develop path:. --command blood test cli/args_tests.blood cli/client_tests.blood cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood)
+(cd blood-client && nix develop path:. --command blood check nanosync_cli)
+(cd blood-client && nix develop path:. --command blood lint nanosync_cli)
+(cd blood-client && nix develop path:. --command blood build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts)
+nix develop path:./blood-client --command "$BUN" test packages/cli/tests/jobs.test.ts packages/server-core/tests/jobs.test.ts
+nix develop path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/job-configuration.ts --json
+git diff --check
+git diff --quiet 2e1b04b -- packages blood-client/flake.nix blood-client/flake.lock blood-client/package.lock
+```
+
+### Cleanup / retained artifacts
+
+No installed prefix, application state, listener, daemon, service or configured job
+was started in this slice. Oracle/probe children exited and were reaped; the baseline
+job tests used their existing disposable fixtures. The offline install created only
+these dependency directories in this initially dependency-free checkout; they were
+removed after verification (do not reuse on a checkout with preexisting installs):
+
+```sh
+rm -rf -- node_modules apps/android/engine/node_modules \
+  apps/desktop/node_modules apps/site/node_modules packages/admin-ui/node_modules \
+  packages/cli/node_modules packages/client-local/node_modules \
+  packages/linux-client/node_modules packages/protocol/node_modules \
+  packages/server-core/node_modules packages/server-metadata/node_modules \
+  packages/server-object-storage/node_modules packages/sync-core/node_modules \
+  packages/ui-theme/node_modules
+find . -name node_modules -prune -print
+git diff --check
+git diff --cached --exit-code
+```
+
+Only inactive build/probe binaries, oracle source and logs remain under `OUT` for
+parent review; no repository test source or lockfile was generated by the install.
+After collecting evidence: `rm -rf -- /tmp/ns-parity-cli-2e1b04b-timestamp`.
+The command/PTY matrix, installed-prefix, live server/process fixtures, non-Linux
+runtime and full workspace acceptance were **not** rerun successfully by this slice.
+No CLI checklist gate is checked by this evidence.

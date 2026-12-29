@@ -1,5 +1,10 @@
 # Job configuration parity — next-due timer continuation after `d0563c8`
 
+The timing evidence below is retained from that continuation. The subsequent bounded
+[one-shot grammar slice](cli-linux-parity-evidence.md#second-slice-one-shot-timestamp-grammar-after-2e1b04b)
+after `2e1b04b` adds compact offsets and exact `24:00`; its 394-case results do not
+replace or claim reruns of the historical process/server gates below.
+
 **Bounded compatibility, not a production cutover.** This continuation changes only job
 timing, narrow minute-only ISO acceptance, tests and documentation under `blood-client`.
 The parser/search, YAML and regexp engines/budgets from `d0563c8` are otherwise unchanged.
@@ -123,7 +128,7 @@ payloads, sleeps or runtime-speed assertions are used.
 
 | Area | Tested limitation |
 | --- | --- |
-| ISO grammar | Ordinary minute-only local/`Z`/`±HH:mm` forms now agree. Bun normalizes `2026-02-30T09:00:00Z`; Blood still deliberately refuses it. This is not general JavaScript `Date.parse`, support for `24:00`, compact offsets or arbitrary legacy date strings. No libc `mktime` substitution or silent date normalization. |
+| ISO grammar | Ordinary minute/second local/`Z`/`±HH:mm` forms, compact `±HHmm` offsets and exact `24:00` end-of-day now agree in the bounded matrix. End-of-day minutes, seconds and every supplied fractional digit must be zero; the validated civil date rolls before local gap/fold resolution. Bun normalizes `2026-02-30T09:00:00Z` and `2026-02-30T24:00Z`; Blood deliberately refuses both. This is not general JavaScript `Date.parse` or arbitrary legacy-date support. No libc `mktime` substitution or silent invalid-date normalization. |
 | Blocking and clock changes | Synchronous coordinator HTTP/snapshot/search/dispatch work still delays timer service; a pending callback is retained, then intervening occurrences are skipped as with a blocked Croner loop. Unlike baseline async HTTP/filesystem awaits, Blood cannot dispatch concurrently during those calls. Idle timers now wake at the actual target, but this is not a hard realtime guarantee. OS wall-clock adjustments are not Croner's monotonic timeout/30-second recheck algorithm: Blood compares cached wall targets at its service points. Forward/backward system-clock-jump equivalence is not claimed. |
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
@@ -145,7 +150,7 @@ and a nonexistent legacy CLI. Separate oracle processes run with explicit `TZ`, 
 No sleeps, real-time deadlines or speed assertions establish correctness; the subprocess
 60-second timeout is only a hang safety cap.
 
-The differential suite contains **356 cases**: **347 equality cases**, eight explicit
+The original timing differential run contained **356 cases**: **347 equality cases**, eight explicit
 baseline-valid refusals (including the two unchanged regexp budget refusals), and one
 explicit signed-nanosecond range difference. These limitations fail the test if they stop
 being the documented difference; they are **not** counted as parity successes. All

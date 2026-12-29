@@ -156,6 +156,39 @@ test "job minute only ISO expands seconds through the strict parser without norm
     }
 }
 
+test "job one shots accept compact offsets and exact end of day without relaxing validation" {
+    provide { std.sys.Clock.Fixed } {
+        for pair in [
+            ["2026-06-01T09:00+0545", "2026-06-01T03:15:00Z"],
+            ["2026-06-01T09:00:00-0400", "2026-06-01T13:00:00Z"],
+            ["2026-06-01T09:00:00.123456789+0545", "2026-06-01T03:15:00.123Z"],
+            ["2026-06-01T24:00", "2026-06-02T00:00:00Z"],
+            ["2026-12-31T24:00Z", "2027-01-01T00:00:00Z"],
+            ["2024-02-29T24:00:00.0000000000+0545", "2024-02-29T18:15:00Z"],
+        ] {
+            let cron = parse_job_cron(pair[0])?
+            let at = cron_ns(pair[1])?
+            assert(next_job_cron(cron, at - 1)? == .Some(at))
+            assert(next_job_cron(cron, at)?.is_none())
+            assert(!job_cron_due(cron, at - 1)?)
+            assert(job_cron_due(cron, at)?)
+        }
+        for text in ["2026-06-01T24:01Z", "2026-06-01T24:00:01Z", "2026-06-01T24:00:00.0000000001Z",
+            "2026-02-30T24:00Z", "2026-06-01T09:00+2400", "2026-06-01T09:00+2360",
+            "2026-06-01T09:00+545", "2026-06-01T09:00+05", "2026-06-01T09:00+05x5",
+            "2026-06-01T24:00:00.Z", "2026-06-01T24:00.000Z", "2262-04-11T24:00Z",
+            "2026-06-01T24:00:💡Z", "2026-06-01T09:00+💡", "3000-06-01T24:00Z"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+    let gap = cron_ns("2011-12-30T10:00:00Z")?
+    provide { JobClock(gap, -36000, 50400) } {
+        let cron = parse_job_cron("2011-12-29T24:00")?
+        assert(next_job_cron(cron, gap - 1)? == .Some(gap))
+        assert(next_job_cron(cron, gap)?.is_none())
+    }
+}
+
 test "job cron day steps use Croner OR rather than POSIX star-prefix logic" {
     provide { std.sys.Clock.Fixed } {
         let cron = parse_job_cron("0 0 */2 * MON")?

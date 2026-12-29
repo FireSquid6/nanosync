@@ -98,13 +98,33 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     let fields: Vec<str> = []
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
+        if text.len() >= 21 {
+            let start = text.len() - 5
+            if text.byte(start) == 43 || text.byte(start) == 45 {
+                let _ = cron_number(text[start + 1..text.len()])?
+                text = "${text[0..start + 3]}:${text[start + 3..text.len()]}"
+            }
+        }
         let minute_only = text.len() == 16 || (text.len() == 17 && (text.ends_with("Z") || text.ends_with("z")))
             || (text.len() == 22 && (text.byte(16) == 43 || text.byte(16) == 45))
         if minute_only && text.is_char_boundary(16) { text = "${text[0..16]}:00${text[16..text.len()]}" }
         if text.len() < 19 || !text.is_char_boundary(10) { fail invalid_jobs("One-shot jobs require an ISO date/time") }
         let cron = parse_job_cron("* * * * *")?
         let explicit = text.ends_with("Z") || text.ends_with("z") || text[10..text.len()].contains("+") || text[10..text.len()].contains("-")
+        let end_of_day = text.byte(11) == 50 && text.byte(12) == 52
+        if end_of_day {
+            if !text[13..text.len()].starts_with(":00:00") { fail invalid_jobs("24:00 requires zero minutes and seconds") }
+            if text.len() > 19 && text.byte(19) == 46 {
+                for char in text[20..text.len()].chars() {
+                    if char < 48 || char > 57 { break }
+                    if char != 48 { fail invalid_jobs("24:00 requires a zero fraction") }
+                }
+            }
+            text = "${text[0..11]}00${text[13..text.len()]}"
+        }
         let once = std.time.parse_rfc3339(if explicit { text.clone() } else { "${text}Z" }) catch { _ => fail invalid_jobs("One-shot jobs require an ISO date/time") }
+        // Roll the validated civil date before resolving local timezone gaps/folds.
+        if end_of_day { once = std.time.add(once, std.time.Duration { ns: 86_400_000_000_000 }) catch { _ => fail invalid_jobs("One-shot exceeds timestamp bounds") } }
         let rounded = std.time.add(once, std.time.Duration { ns: 0 - std.i64.rem_floor(once.ns, 1_000_000) }) catch { _ => fail invalid_jobs("One-shot exceeds timestamp bounds") }
         let ns = rounded.ns
         if explicit { cron.once = .Some(ns) } else { cron.local_once = .Some(ns) }
