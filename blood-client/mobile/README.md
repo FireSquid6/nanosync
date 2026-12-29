@@ -36,7 +36,8 @@ Only app `nanosync` is supported, with routes `""`, `android`, `ios`, and
 `sync-status`. Actions select one of those routes or send `back`/`lifecycle`.
 Event values are discarded. The Sync status preview uses sample data for
 progress, last successful sync, and a folder that needs attention; it does
-not inspect local files or start sync.
+not inspect local files or start sync. See the [local status source audit](sync-status-source.md)
+for which journal fields can replace the sample data and what remains unavailable.
 The snapshot contains only an allowlisted route; `persist=false`, `effects=[]`.
 Unknown apps/actions/states, malformed input, input over 16 KiB and separate state
 over 32 bytes fail closed. There are no secret-entry fields or credential-bearing
