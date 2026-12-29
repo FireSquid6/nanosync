@@ -15,7 +15,8 @@ printf 'SQLite proof build: %s\n' "$slice"
 workspace="$slice/workspace"
 mkdir -p "$workspace/proof"
 cp -R "$client/sqlite" "$workspace/"
-cp "$src/sqlite.blood" "$workspace/proof/"
+# These files are source templates for a scratch-only package, not part of mobile's package.
+cp "$src/sqlite.blood.in" "$workspace/proof/sqlite.blood"
 members='"sqlite", "proof"'
 deps='Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }'
 extra=()
@@ -26,7 +27,7 @@ if [[ $scope == replica ]]; then
     # Resolve the replica/sync test dependency, but do not compile the desktop providers.
     mkdir "$workspace/sync-native"
     cp "$client/sync-native/"*.blood "$workspace/sync-native/"
-    cp "$src/journal.blood" "$workspace/proof/"
+    cp "$src/journal.blood.in" "$workspace/proof/journal.blood"
     members+=', "replica", "protocol", "http", "sync", "sync-native"'
     deps+=', Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Fs, .Random] }'
     deps+=', Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }'

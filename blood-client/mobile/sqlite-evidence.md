@@ -29,6 +29,8 @@ compatibility.
   All replica package sources resolve; only the initialization/head paths are
   reached. No stubs, alternate journal, or desktop provider linked into either
   probe. The scratch-only manifests change native link inputs, not behavior.
+  The `.blood.in` sources become `.blood` only in the generated package, so
+  workspace discovery does not treat the proofs as part of `nanosync_mobile`.
 
 ## Build and run
 
