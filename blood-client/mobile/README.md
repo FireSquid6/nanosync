@@ -64,8 +64,9 @@ transports exercised shared HTTP requests and object transfers against synthetic
 fixtures. Neither is wired into the preview. The [shared sync provider split](sync-provider-evidence.md)
 also removes the engine's direct OpenSSL and libunistring linkage. The optional
 [iOS](ios-sync-crypto-evidence.md) and [Android](android-sync-crypto-evidence.md)
-sync crypto providers passed shared fixtures on owned guests. Native Unicode
-providers and app integration remain open.
+sync crypto providers passed shared fixtures on owned guests. The optional
+[Unicode provider](unicode-provider-evidence.md) passed both guests using the
+same version and source as desktop. Distribution and app integration remain open.
 
 ## Deterministic host checks
 
