@@ -35,7 +35,8 @@ class PreviewCheck : Instrumentation() {
         check(preview.dispatch("ios").root.children.first().label == "iOS adapter not connected")
         val status = preview.dispatch("sync-status")
         check(status.route == "sync-status" && status.root.children.first().label == "Sync status")
-        check(status.root.children.any { it.label.contains("Needs attention") })
+        check(status.root.children.any { it.label == "No local sync result available." })
+        check(status.root.children.any { it.label == "Last successful sync: Not recorded." })
         check(preview.dispatch("back").route.isEmpty())
         check(PreviewSession().dispatch("").route.isEmpty())
 

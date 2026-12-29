@@ -1,0 +1,28 @@
+namespace nanosync_mobile
+
+@derive(Copy)
+priv struct LocalSyncStatus {
+    priv applied: u64
+    priv accepted: u64
+    priv conflicts: u64
+}
+
+priv fn status_view(status: Option<LocalSyncStatus>) -> mobile.View {
+    let summary = if status is .Some(local) {
+        if local.applied == 0 { "No revision applied yet." } else { "Locally applied revision: ${local.applied}." }
+    } else {
+        "No local sync result available."
+    }
+    let nodes: Vec<mobile.View> = [mobile.text("title", "Sync status"), mobile.text("summary", move summary)]
+    if status is .Some(local) {
+        if local.accepted > local.applied {
+            nodes.push(mobile.text("pending", "A newer accepted revision is pending local apply."))
+        }
+        if local.conflicts > 0 {
+            nodes.push(mobile.text("conflicts", "Needs attention: ${local.conflicts} open conflicts."))
+        }
+    }
+    nodes.push(mobile.text("last-success", "Last successful sync: Not recorded."))
+    nodes.push(mobile.button("back", "Back"))
+    mobile.column("sync-status", move nodes)
+}

@@ -509,7 +509,7 @@ PY
 on_avd shell input tap "$status_x" "$status_y"
 on_avd shell uiautomator dump /data/local/tmp/nanosync-preview.xml >> "$run/ui-dump.log"
 on_avd exec-out cat /data/local/tmp/nanosync-preview.xml > "$run/status.xml"
-for label in 'Sample data only' 'Up to date' 'Syncing: 2 of 5 files' 'Needs attention'; do
+for label in 'No local sync result available.' 'Last successful sync: Not recorded.'; do
     grep -qF "$label" "$run/status.xml"
 done
 on_avd exec-out screencap -p > "$run/status.png"

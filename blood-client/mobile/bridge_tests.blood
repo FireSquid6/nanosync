@@ -16,14 +16,23 @@ test "preview navigation contains only allowlisted routes and never persists or 
     }
 }
 
-test "sync status shows distinct sample outcomes with no effects" {
+test "standalone sync status does not invent a result or a timestamp" {
     let .Some(frame) = preview(mobile.Event { app: "nanosync", action: "sync-status" }) else { assert false; return }
     assert frame.root.key == "sync-status"
     let json = std.json.encode(frame.root)
-    assert json.contains("Sample data only")
-    assert json.contains("Up to date") && json.contains("Syncing: 2 of 5 files") && json.contains("Needs attention")
-    assert json.contains("Last synced")
+    assert json.contains("No local sync result available.") && json.contains("Last successful sync: Not recorded.")
     assert !frame.persist && frame.effects.is_empty()
+}
+
+test "local journal status distinguishes no applied revision, pending apply and conflicts" {
+    let empty = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 0, accepted: 0, conflicts: 0 })))
+    assert empty.contains("No revision applied yet.") && !empty.contains("pending local apply")
+    let applied = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 2, accepted: 2, conflicts: 0 })))
+    assert applied.contains("Locally applied revision: 2.") && !applied.contains("Needs attention")
+    let attention = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 2, accepted: 3, conflicts: 2 })))
+    assert attention.contains("Locally applied revision: 2.") && attention.contains("pending local apply")
+    assert attention.contains("Needs attention: 2 open conflicts.")
+    for view in [empty, applied, attention] { assert view.contains("Last successful sync: Not recorded.") }
 }
 
 test "event values never enter frames including lifecycle and unknown credential callbacks" {

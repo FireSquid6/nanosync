@@ -35,14 +35,14 @@ not open Simulator.app or select an existing device. Inspect `overview.png`
 under the printed evidence path: it should show “Nanosync mobile platform
 preview”, the read-only warning, the two platform-gap buttons, and **Sync status preview**. The bridge log
 must show an accepted frame and no rejected transitions. The probe checks the
-iOS, fixture-only sync status, and Back routes at the ABI, not by tapping SwiftUI buttons. If the script is
+iOS, standalone sync status, and Back routes at the ABI, not by tapping SwiftUI buttons. If the script is
 forcibly killed before cleanup, recover its owned UUID from the evidence path's
 `udid` file and delete it with `xcrun simctl --set "$run/device-set" delete "$udid"`,
 where `run` is that exact evidence path.
 
 See [verification evidence](../ios-evidence.md) for the native results and limits.
 
-### Native Sync status taps
+### Native Sync status taps (fixture checkpoint)
 
 On `d19a0c2`, one XCUITest passed on an owned iPhone 17 simulator (iOS 27.2,
 24B8117, Xcode 27.3). It tapped **Sync status preview**, checked the sample-only

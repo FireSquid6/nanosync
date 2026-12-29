@@ -21,14 +21,7 @@ priv fn preview(event: mobile.Event) -> Option<mobile.Frame> {
             mobile.text("limits", "Needs Xcode, simulator, Files/bookmark and journal adapters, Keychain and background ownership."),
             mobile.button("back", "Back")
         ])
-        "sync-status" => mobile.column("sync-status", [
-            mobile.text("title", "Sync status"),
-            mobile.text("sample", "Sample data only. No files are syncing."),
-            mobile.text("complete", "Notes — Up to date. Last synced today at 9:30 AM."),
-            mobile.text("running", "Photos — Syncing: 2 of 5 files. Last synced today at 8:15 AM."),
-            mobile.text("paused", "Projects — Needs attention: folder unavailable. Last synced yesterday at 4:20 PM."),
-            mobile.button("back", "Back")
-        ])
+        "sync-status" => status_view(.None)
         _ => mobile.column("overview", [
             mobile.text("title", "Nanosync mobile platform preview"),
             mobile.text("limits", "Read-only bridge. No enrollment, migration or file synchronization. Keep using the existing native apps."),

@@ -45,7 +45,8 @@ int main(void) {
     size = dispatch(status_event, "", out, sizeof out - 1);
     assert(size >= sizeof status_prefix && memcmp(out, status_prefix, sizeof status_prefix - 1) == 0);
     const char *status = (const char *)out + sizeof status_prefix - 1;
-    assert(strstr(status, "Sample data only") && strstr(status, "Needs attention"));
+    assert(strstr(status, "No local sync result available."));
+    assert(strstr(status, "Last successful sync: Not recorded."));
     assert(strstr(status, "\"effects\":[]") && strstr(status, "\"persist\":false"));
 
     memset(out, 0, sizeof out);
