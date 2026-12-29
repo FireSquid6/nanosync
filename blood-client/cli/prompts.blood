@@ -16,7 +16,10 @@ pub fn prompt(label: str, input: Invocation, secret: bool = false, fallback: str
         std.mem.volatile_zero(mut buffer)
     }
     let length = Native.prompt(output, if secret { 1 } else { 0 }, title, mut bytes.items.slice_mut(0, 8192))
-    if length == -std.os.EINTR { fail Failure { code: "INTERRUPTED", message: "User force closed the prompt", exit_code: 130 } }
+    if length == -std.os.EINTR {
+        let suffix = if Native.interrupted() == std.os.SIGINT { " with SIGINT" } else { "" }
+        fail Failure { code: "INTERRUPTED", message: "User force closed the prompt$suffix", exit_code: 130 }
+    }
     if length < 0 { fail Failure { code: "OPERATION_FAILED", message: "Could not read terminal input." } }
     let value = std.text.from_utf8_slice(bytes[0..length.to_u64()])?
     if value.is_empty() && !fallback.is_empty() { fallback.clone() } else { value }
@@ -29,11 +32,16 @@ pub fn need(input: Invocation, flag: str, title: str) -> str
 }
 
 pub fn acknowledge(title: str, input: Invocation) -> bool
-    needs { Native, std.sys.Env } fails { Failure, std.Malformed } {
+    needs { Native, std.sys.Env, std.sys.Stdio } fails { Failure, std.Malformed, std.sys.IoError } {
     if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$title; explicit confirmation flag required" } }
-    let response = prompt("$title (y/N)", input)?
-    let normalized = std.text.ascii_lower_str(response.trim())
-    normalized == "y" || normalized == "yes"
+    while true {
+        let response = prompt("$title (y/N)", input)?
+        let normalized = std.text.ascii_lower_str(response.trim())
+        if normalized == "y" || normalized == "ye" || normalized == "yes" { return true }
+        if normalized.is_empty() || normalized == "n" || normalized == "no" { return false }
+        diagnostic("You must answer with \"Yes\" or \"No\"", input.machine)?
+    }
+    false
 }
 
 pub struct Choice { pub name: str, pub value: str }

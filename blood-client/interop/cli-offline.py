@@ -7,13 +7,15 @@ from pathlib import Path
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import termios
 
 
-binary, bun = map(Path, sys.argv[1:])
+binary, bun = map(Path, sys.argv[1:3])
+prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 else None
 repository = Path(__file__).resolve().parents[2]
 
 
@@ -43,7 +45,7 @@ def controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def terminal(command, arguments, environment, work, label=None, redirected=False):
+def terminal(command, arguments, environment, work, label=None, redirected=False, actions=None):
     master, slave = pty.openpty()
     process = subprocess.Popen(
         command + arguments, cwd=work, env=environment, stdin=slave,
@@ -53,14 +55,19 @@ def terminal(command, arguments, environment, work, label=None, redirected=False
     )
     transcript = b""
     try:
-        if label:
-            while label not in transcript:
+        consumed = 0
+        for marker, answer in actions if actions is not None else ([(label, b"\x03")] if label else []):
+            while marker not in transcript[consumed:]:
                 ready, _, _ = select.select([master], [], [], 60)
                 assert ready, f"prompt did not arrive: {transcript!r}"
                 block = os.read(master, 65536)
                 assert block, f"prompt stream closed: {transcript!r}"
                 transcript += block
-            os.write(master, b"\x03")
+            consumed = len(transcript)
+            if isinstance(answer, int):
+                process.send_signal(answer)
+            else:
+                os.write(master, answer)
         stdout, stderr = process.communicate(timeout=60)
     finally:
         if process.poll() is None:
@@ -143,7 +150,16 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
                 if flags:
                     error = json.loads(transcript[transcript.index(b'{"ok":'):])
                     assert error["ok"] is False and error["exitCode"] == 130
-                    assert error["code"] == "INTERRUPTED"
+                    assert error == {"ok": False, "code": "INTERRUPTED",
+                                     "message": "User force closed the prompt with SIGINT", "exitCode": 130}
+                    assert transcript[transcript.index(b'{"ok":'):] == (
+                        b'{"ok":false,"code":"INTERRUPTED",'
+                        b'"message":"User force closed the prompt with SIGINT","exitCode":130}\r\n'
+                    ), transcript
+                else:
+                    assert transcript.endswith(
+                        b"Error [INTERRUPTED]: User force closed the prompt with SIGINT\r\n"
+                    ), transcript
                 print(json.dumps({"prompt": arguments, "json": bool(flags),
                                   "native": command == commands[1],
                                   "transcript": transcript.decode()}))
@@ -167,6 +183,102 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
                     else:
                         assert stderr == b"" and b"Error [INPUT_REQUIRED]:" in output
                     suppressed += 1
+
+    if prompt_probe:
+        probe_commands = [
+            [str(bun.resolve()), str(repository / "blood-client/interop/cli-prompts.ts")],
+            [str(prompt_probe.resolve())],
+        ]
+        terminal_environment = {**environment, "TERM": "xterm-256color"}
+        for mode in ["text", "default", "confirm", "choose", "empty"]:
+            for flags in [["--non-interactive"], ["--non-interactive", "--json"]]:
+                expected, actual = [
+                    run(command, [mode] + flags, environment, work) for command in probe_commands
+                ]
+                assert (actual.returncode, actual.stdout, actual.stderr) == (
+                    expected.returncode, expected.stdout, expected.stderr,
+                ), (mode, flags, expected, actual)
+                assert actual.returncode == 2
+        print("Public non-secret noninteractive checks: 10 exact oracle comparisons.")
+        ordinary = [
+            ("text", b"Fixture text", b"hello world\n", b'"hello world"'),
+            ("text", b"Fixture text", b"\n", b'""'),
+            ("default", b"Fixture text", b"\n", b'"fallback"'),
+            ("default", b"Fixture text", b"override\n", b'"override"'),
+            ("confirm", b"Continue?", b"\n", b"false"),
+            ("confirm", b"Continue?", b"y\n", b"true"),
+            ("confirm", b"Continue?", b"YES\n", b"true"),
+            ("confirm", b"Continue?", b"ye\n", b"true"),
+            ("confirm", b"Continue?", b" YeS \n", b"true"),
+            ("confirm", b"Continue?", b"n\n", b"false"),
+            ("confirm", b"Continue?", b"no\n", b"false"),
+            ("choose", b"Choose item", b"2\n", b'"beta"'),
+        ]
+        checked = 0
+        for mode, marker, answer, expected in ordinary:
+            for flags in [[], ["--json"]]:
+                for command in probe_commands:
+                    status, stdout, stderr, transcript = terminal(
+                        command, [mode] + flags, terminal_environment, work,
+                        actions=[(marker, answer)],
+                    )
+                    result = b"RESULT " + expected + (b"\n" if flags else b"\r\n")
+                    assert status == 0 and stderr == b"", (mode, command, status, stderr, transcript)
+                    assert (stdout == result and result not in transcript) if flags else (
+                        stdout == b"" and transcript.endswith(result)
+                    ), (mode, command, stdout, transcript)
+                    checked += 1
+        for flags in [[], ["--json"]]:
+            for command, answer in zip(probe_commands, [b"\x15y\n", b"y\n"]):
+                status, stdout, stderr, transcript = terminal(
+                    command, ["confirm"] + flags, terminal_environment, work,
+                    actions=[(b"Continue?", b"maybe\n"), (b'You must answer with "Yes" or "No"', answer)],
+                )
+                result = b"RESULT true" + (b"\n" if flags else b"\r\n")
+                assert status == 0 and stderr == b""
+                assert stdout == result if flags else stdout == b"" and transcript.endswith(result)
+                checked += 1
+
+        # The same public selection contract, using each implementation's existing UI.
+        for flags in [[], ["--json"]]:
+            for command, answer in zip(probe_commands, [b"\x1b[B\n", b"2\n"]):
+                status, stdout, stderr, transcript = terminal(
+                    command, ["choose"] + flags, terminal_environment, work,
+                    actions=[(b"Choose item", answer)],
+                )
+                result = b'RESULT "beta"' + (b"\n" if flags else b"\r\n")
+                assert status == 0 and stderr == b""
+                assert stdout == result if flags else stdout == b"" and transcript.endswith(result)
+                checked += 1
+
+        for flags in [[], ["--json"]]:
+            for command in probe_commands:
+                status, stdout, stderr, transcript = terminal(
+                    command, ["empty"] + flags, terminal_environment, work,
+                )
+                error = (
+                    b'{"ok":false,"code":"NOT_FOUND","message":"No fixture choices","exitCode":2}\r\n'
+                    if flags else b"Error [NOT_FOUND]: No fixture choices\r\n"
+                )
+                assert (status, stdout, stderr, transcript) == (2, b"", b"", error)
+                checked += 1
+
+        # Native EOF and SIGTERM share EINTR, but neither may claim a SIGINT occurred.
+        for flags in [[], ["--json"]]:
+            for answer in [b"\x04", signal.SIGTERM]:
+                status, stdout, stderr, transcript = terminal(
+                    probe_commands[1], ["text"] + flags, terminal_environment, work,
+                    actions=[(b"Fixture text", answer)],
+                )
+                assert status == 130 and stdout == stderr == b""
+                error = (
+                    b'{"ok":false,"code":"INTERRUPTED",'
+                    b'"message":"User force closed the prompt","exitCode":130}\r\n'
+                    if flags else b"Error [INTERRUPTED]: User force closed the prompt\r\n"
+                )
+                assert transcript == b"Fixture text: " + error, transcript
+                checked += 1
+        print(f"Public non-secret prompt checks: {checked} (including 4 native-only EOF/SIGTERM guards).")
 
     assert list((prefix / "bin").iterdir()) == [cli]
     assert not (client / "daemon/control.sock").exists()

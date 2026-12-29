@@ -329,3 +329,143 @@ After collecting evidence: `rm -rf -- /tmp/ns-parity-cli-2e1b04b-timestamp`.
 The command/PTY matrix, installed-prefix, live server/process fixtures, non-Linux
 runtime and full workspace acceptance were **not** rerun successfully by this slice.
 No CLI checklist gate is checked by this evidence.
+
+## Third slice: public non-secret prompts after `3689ab7`
+
+Starting HEAD and observed `origin/blood-rewrite` were both
+`3689ab7e16de2aa52460fccfa46382469fad193b`. Oracle CLI/packages remain byte-identical
+to `fe20891`, using pinned Bun **1.4.2**, Blood **0.0.23**, and the locked local Nix
+dev shell. No native C, TTY security, hidden/credential implementation, networking,
+auth, daemon/server/mobile, defaults or dependency pins changed. No other agents,
+staging, commits, pushes or goal changes. Reported to `mac-mini/t41`; parent verifies
+and integrates. This section supersedes only the earlier interruption-message and
+ordinary public-helper confirmation gaps, not the remaining CLI checklist.
+
+### Small contract fixes and caller review
+
+- Real terminal Ctrl-C originally returned **130 in both**, but the exact messages
+  were Bun `User force closed the prompt with SIGINT` versus native
+  `User force closed the prompt`. The strengthened fixture fails on the old native
+  output (`red.log`). Native now adds ` with SIGINT` **only** when the existing
+  `Native.interrupted()` API equals `std.os.SIGINT`. No native signal-handler or
+  terminal-mode change was necessary. Native EOF and SIGTERM still return 130 with
+  the generic message; four exact guards prove neither is mislabeled SIGINT.
+- Public `acknowledge` now accepts the oracle's `y`/`ye`/`yes`, rejects with false
+  for `n`/`no`/empty, and reprompts other input with
+  `You must answer with "Yes" or "No"`. Case folding/trimming and the **false default
+  are unchanged**. Before the fix, `ye` and `maybe` returned false immediately;
+  `confirm-red.log` and `explore-final.log` preserve that evidence. The native prompt
+  remains a plain new line rather than Inquirer's editable retained answer.
+- Inspected all `prompt`, `need`, `choose`, `acknowledge`, and `can_prompt` callers.
+  Confirmation callers in `client.blood`, `server.blood`, and `jobs.blood` already
+  allow Stdio/I/O failures, so the retry diagnostic requires no caller changes.
+  No flag, default value, result envelope or dispatch route changed.
+- Added test-only `cli/prompts_fixture.blood` and `interop/cli-prompts.ts`, invoking
+  only public non-secret helpers. The native probe is a separate build entry,
+  never installed or dispatched by `nanosync`. The TS probe imports the unchanged
+  oracle helpers/output context; it does not replace the oracle implementation.
+
+### Exact tested possibilities
+
+`interop/cli-offline.py` keeps its original two arguments and optionally accepts the
+native prompt probe as a third. PTY answers wait for output markers, never sleeps;
+60-second limits are hang guards, not timing assertions. Every subprocess and private
+HOME/XDG/client/CWD/prefix is owned, killed/reaped if needed, and removed on exit.
+
+| Gate | Result / log under `/tmp/ns-parity-cli-3689ab7-prompts.C5AuUD` |
+| --- | --- |
+| Existing installed-prefix offline comparisons | **28 exact exit/stdout/stderr comparisons**, **2 help checks**; `offline-final.log` |
+| Existing real Ctrl-C and suppression cases | **12 cancellations**, **36 suppressed prompts** across Bun/Blood and human/JSON; `offline-final.log` |
+| Public helper noninteractive errors | **10 exact oracle comparisons**: text, default text, confirmation, populated choice, empty choice, human/JSON; `offline-final.log` |
+| Public helper PTYs | **64 checks**: 60 across both implementations plus **4 native-only** EOF/SIGTERM guards; `offline-final.log` |
+| Existing scoped CLI unit tests | **41 passed**, no failures/skips/refusals; `cli-tests-final.log` |
+| Applicable oracle output unit tests | **9 passed**, 90 assertions; `output-tests.log` |
+| CLI + probe build / check / lint | Passed; **0 lint findings**; `build-nanosync.log`, `build-prompt-probe.log`, `check-final.log`, `lint-final.log` |
+| Strict TS probe typecheck | Passed; `tscheck.log` |
+| Oracle/pins/native unchanged, whitespace | `git diff --quiet` commands below; `git diff --check` passed |
+
+The 64 helper PTYs consist of **48 ordinary checks** (12 cases × human/JSON ×
+Bun/native), **4 invalid-answer/retry checks**, **4 alternate-UI selection checks**,
+**4 empty-choice errors**, and **4 native-only interruption guards**. Ordinary cases:
+text `hello world`, empty text, Enter accepting `fallback`, overriding that fallback,
+confirmation Enter/`y`/`YES`/`ye`/` YeS `/`n`/`no`, and numeric choice `2` returning
+`beta`. Invalid `maybe` must reprompt and then accept `y`; oracle Ctrl-U clears its
+retained line, while native uses its existing fresh prompt. Arrow-down/Enter on Bun
+and numbered `2` on native also return `beta`. These prove helper contracts, **not
+successful end-to-end server/destructive workflows**.
+
+Every successful helper check asserts exit **0**, exact `RESULT <JSON>\n` bytes on
+stdout in JSON mode (absent from the prompt stream), or exact result-line suffix on
+the human stdout PTY, with empty opposite stream. Empty interactive choice asserts
+exact human error or JSON envelope, exit **2**. Ctrl-C asserts exact human error-line
+suffix or exact serialized JSON error envelope, exit **130**, on the selected prompt
+stream with the other stream empty. Full decorated prompt transcripts are deliberately
+**not** compared byte-for-byte: styling differences remain open for user approval.
+
+### Differences deliberately left open
+
+- Plain numbered/canonical input versus Inquirer cursor movement, decorations,
+  animations, retained editable invalid answers and inline validation layout.
+  No acceptance of these presentation differences is implied.
+- Enter-only populated selection selects the first item in Bun but reprompts native;
+  reproduced with the isolated helper. **No selection default changed**, as requested.
+- External SIGTERM at the isolated JSON text prompt terminates Bun by signal
+  (Python returncode **−15**, shell convention 143), whereas native emits generic
+  `INTERRUPTED` and returns **130**. Preserved, not papered over with a SIGINT suffix.
+- Native Ctrl-D/EOF generic interruption is guarded, **not claimed equal to Bun**.
+  An exploratory Bun Ctrl-D sequence hit the hang cap; it and an initial invalid-
+  confirmation script that failed to clear Inquirer's retained input were unsuccessful
+  probes, not product parity failures or passing evidence. `explore.log` and
+  `explore-after.log` retain those attempts; their children were killed/reaped.
+- Hidden/password/recovery flows, active-work cancellation, real server selections,
+  destructive workflows, networking/auth/daemon/mobile, cross-platform runtime and
+  the full command matrix/full workspace suite were not rerun by this slice.
+
+### Reproduction, artifact and cleanup
+
+Run from the checkout root; choose a fresh private `OUT` on rerun. The offline frozen
+install used only cached packages, no lifecycle scripts or dependency resolution over
+network. Runtime native PATH still contains only the copied CLI with an absent legacy
+fallback. The probe also runs from the disposable outside-checkout CWD.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-3689ab7-prompts.C5AuUD
+# This run created OUT with mktemp -d; use a new directory on reproduction.
+nix develop path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop path:. --command blood build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop path:. --command blood build nanosync_prompt_fixture.main -o "$OUT/prompt-probe")
+nix develop path:./blood-client --command python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" "$OUT/prompt-probe"
+(cd blood-client && nix develop path:. --command blood test cli/args_tests.blood cli/client_tests.blood cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood)
+(cd blood-client && nix develop path:. --command blood check nanosync_cli cli/prompts_fixture.blood)
+(cd blood-client && nix develop path:. --command blood lint nanosync_cli cli/prompts_fixture.blood)
+nix develop path:./blood-client --command "$BUN" test packages/cli/tests/output.test.ts
+(cd blood-client && nix develop path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/cli-prompts.ts)
+nix develop path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py blood-client/interop/cli-prompts.ts --json
+git diff --quiet fe20891 -- packages
+git diff --quiet 3689ab7 -- blood-client/cli/native.c blood-client/cli/rpc.blood blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --check
+```
+
+Both artifacts are stripped host Linux x86-64 ELF PIEs with Nix glibc interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+CLI SHA-256: `b9d446ebf1753352e348ca2259ce77a6185160f6261af90b117003d3e88db61e`;
+probe: `8cb7e9d755712b11c54e3e7cc93a15dcbfd60632cb87344037e9db78dd6c451a`.
+This is a copied Nix-backed prefix, not a portable archive/installer release.
+
+An initial lint invocation by the probe namespace failed lookup; targeting the probe
+file worked, then specific diagnostic catch arms removed two fixture silent-catch
+warnings. Final check/lint passed. Codehygiene ran twice; long test literals were
+wrapped and the TS mode branch was flattened. It still flags the existing two Python
+suppression-matrix nesting lines and two TS error-mapping ternaries that deliberately
+mirror the oracle's mapping. Kept those small explicit branches; not a zero-warning
+claim. Preview **0.5.0** advertises **0.8.0**; no tool update performed.
+
+No preexisting node_modules existed. Removed only the frozen install's generated
+workspace dependency directories after verification, as in the prior slice's cleanup;
+`find . -name node_modules -prune -print` then returned nothing. The index remains
+empty. No application state, listener, service, configured argv or application GUI was
+started. Inactive build artifacts and logs remain privately under `OUT` for parent
+review; after collecting them remove only that owned directory. No checklist gate is
+checked by this evidence.
