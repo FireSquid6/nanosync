@@ -88,7 +88,9 @@ Compose renderer. The [iOS UIKit](ios/bridge-sync/secure-input-evidence.md) and
 [Android EditText](android/bridge-sync/secure-input-evidence.md) proofs verified
 native submission without sending secrets through the bridge. The harness filled
 both native fields directly; Android also verified a separate injected touch on
-Submit. External folders and production integration remain open.
+Submit. The [iOS Files picker probe](ios/folder/t41-external-files-evidence.md)
+reached an external folder but received no grant on the tested simulator.
+External folder authority and production integration remain open.
 
 ## Deterministic host checks
 
