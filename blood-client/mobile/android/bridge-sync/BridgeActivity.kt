@@ -9,7 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -35,7 +38,11 @@ class BridgeActivity : ComponentActivity() {
     private var failed by mutableStateOf(false)
     private var state = byteArrayOf()
     private var packet = ByteArray(256)
-    private var worker: (suspend () -> FixtureResult)? = null
+    private var worker: (suspend (ByteArray?) -> FixtureResult)? = null
+    private var kind: EntryKind? = null
+    private var entry: SecureEntry? = null
+    private var secureJob: Job? = null
+    private var active = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,28 +55,74 @@ class BridgeActivity : ComponentActivity() {
         }
     }
 
-    fun armFixture(run: suspend () -> FixtureResult) {
+    override fun onResume() {
+        super.onResume()
+        active = true
+    }
+
+    override fun onPause() {
+        active = false
+        entry?.dismiss()
+        secureJob?.cancel()
+        super.onPause()
+    }
+
+    internal fun armFixture(input: EntryKind?, run: suspend (ByteArray?) -> FixtureResult) {
         check(state.isEmpty() && worker == null)
+        kind = input
         worker = run
         check(dispatch("", "ready", "Ready to run the private emulator fixture."))
     }
 
+    internal fun nativeSubmitBounds() = if (active) entry?.submitBounds() else null
+
+    internal fun fillNativeField(input: ByteArray) {
+        check(active)
+        checkNotNull(entry).fillField(input)
+    }
+
     private fun startFixture() {
         val run = worker ?: return
+        val inputKind = kind
+        if (inputKind != null && !active) return
         if (!dispatch(RUN, "working", "Running native worker…")) return
         worker = null
-        lifecycleScope.launch {
+        if (inputKind == null) {
+            launchWorker(run, null)
+            return
+        }
+        entry = SecureEntry(this, inputKind) { input ->
+            entry = null
+            if (!active || input == null) {
+                input?.fill(0)
+                complete(FixtureResult.ERROR)
+            } else {
+                secureJob = launchWorker(run, input)
+            }
+        }.also { it.show() }
+    }
+
+    private fun launchWorker(run: suspend (ByteArray?) -> FixtureResult, input: ByteArray?) =
+        lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val result = try {
-                withContext(Dispatchers.IO) { run() }
+                withContext(Dispatchers.IO) {
+                    ensureActive()
+                    run(input)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 FixtureResult.ERROR
             } catch (_: LinkageError) {
                 FixtureResult.ERROR
+            } finally {
+                input?.fill(0)
             }
-            dispatch("fixture:${result.snapshot}", result.snapshot, result.label)
+            complete(result)
         }
+
+    private fun complete(result: FixtureResult) {
+        dispatch("fixture:${result.snapshot}", result.snapshot, result.label)
     }
 
     private fun dispatch(action: String, expected: String, label: String): Boolean = try {

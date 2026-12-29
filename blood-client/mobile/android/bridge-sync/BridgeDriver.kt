@@ -9,32 +9,61 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import dev.blood.mobile.BridgeActivity
+import dev.blood.mobile.EntryKind
 import dev.blood.mobile.FixtureResult
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
-internal class BridgeDriver(private val test: Instrumentation) {
+internal class BridgeDriver(private val test: Instrumentation, private val mark: (String) -> Unit) {
     private val ui = test.uiAutomation
     private val context = test.targetContext
 
-    fun run(expected: FixtureResult, nativeWork: suspend () -> String): String {
+    fun run(expected: FixtureResult, input: EntryKind?, inject: (() -> ByteArray)?,
+            nativeWork: suspend (ByteArray?) -> String): String {
         val activity = test.startActivitySync(Intent(context, BridgeActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as BridgeActivity
         val report = CompletableFuture<String>()
+        val invoked = AtomicBoolean(false)
         test.runOnMainSync {
-            activity.armFixture {
-                report.complete(nativeWork())
+            activity.armFixture(input) { submitted ->
+                check(invoked.compareAndSet(false, true) && expected != FixtureResult.ERROR)
+                report.complete(nativeWork(submitted))
                 expected
             }
         }
-        val button = awaitView("Run native fixture")
-        val clickable = generateSequence(button) { it.parent }.first { it.isClickable && it.isEnabled }
-        val bounds = Rect().also(clickable::getBoundsInScreen)
-        check(!bounds.isEmpty)
-        tap(bounds)
+        mark("bridge-run")
+        tap("Run native fixture")
+        if (input != null) {
+            mark("native-bounds")
+            awaitReady { nativeBounds(activity) }
+            if (inject != null) {
+                mark("native-inject")
+                val bytes = inject()
+                try {
+                    test.runOnMainSync { activity.fillNativeField(bytes) }
+                } finally { bytes.fill(0) }
+            }
+            check(!invoked.get())
+            mark("native-submit")
+            tap(awaitReady { nativeBounds(activity) })
+            mark("native-result")
+        }
+        if (expected == FixtureResult.ERROR) mark("refusal-frame")
         awaitView(expected.label)
+        test.runOnMainSync { check(activity.nativeSubmitBounds() == null) }
         check(view("Run native fixture") == null)
+        if (expected == FixtureResult.ERROR) {
+            check(!invoked.get())
+            return "REFUSED native-empty pid=${android.os.Process.myPid()}"
+        }
         if (expected == FixtureResult.PUBLISHED) capture()
         return checkNotNull(report.getNow(null))
+    }
+
+    private fun nativeBounds(activity: BridgeActivity): Rect? {
+        var bounds: Rect? = null
+        test.runOnMainSync { bounds = activity.nativeSubmitBounds() }
+        return bounds
     }
 
     private fun view(label: String): AccessibilityNodeInfo? {
@@ -52,15 +81,30 @@ internal class BridgeDriver(private val test: Instrumentation) {
         return null
     }
 
-    private fun awaitView(label: String): AccessibilityNodeInfo {
+    private fun awaitView(label: String): AccessibilityNodeInfo =
+        awaitReady(allowError = label == FixtureResult.ERROR.label) { view(label) }
+
+    private fun <T : Any> awaitReady(allowError: Boolean = false, read: () -> T?): T {
         val deadline = SystemClock.uptimeMillis() + 100_000
         do {
-            view(label)?.let { return it }
-            check(view(FixtureResult.ERROR.label) == null)
+            read()?.let { return it }
+            check(allowError || view(FixtureResult.ERROR.label) == null)
             val remaining = deadline - SystemClock.uptimeMillis()
             check(remaining > 0)
             ui.waitForIdle(100, remaining)
         } while (true)
+    }
+
+    private fun tap(label: String) {
+        val button = awaitView(label)
+        val clickable = generateSequence(button) { it.parent }.first {
+            it.isVisibleToUser && it.isClickable && it.isEnabled && it.packageName == context.packageName
+        }
+        val bounds = Rect().also(clickable::getBoundsInScreen)
+        val window = checkNotNull(ui.rootInActiveWindow)
+        val windowBounds = Rect().also(window::getBoundsInScreen)
+        check(window.packageName == context.packageName && !bounds.isEmpty && windowBounds.contains(bounds))
+        tap(bounds)
     }
 
     private fun tap(bounds: Rect) {

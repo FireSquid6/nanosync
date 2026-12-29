@@ -45,8 +45,12 @@ with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
 """
 
 
+def server_rows(root, vault):
+    return json.loads(android.remote("python3", "-", root, vault, REVISION, data=SERVER_QUERY.encode()))
+
+
 def verify_server(root, vault, device, chunk_ids, cached):
-    rows = json.loads(android.remote("python3", "-", root, vault, REVISION, data=SERVER_QUERY.encode()))
+    rows = server_rows(root, vault)
     require(rows["sessions"] == [[device]] and rows["enrollments"] == [[device, "approved", "android"]]
             and rows["devices"] == [[device, "active", "android"]], "not one approved Android session")
     revisions = rows["revisions"]
@@ -139,22 +143,27 @@ def safe_line(raw, forbidden):
 
 
 def phase_result(guest, phase, forbidden):
-    deadline = time.monotonic() + 300
     pattern = rf"PASS phase={phase} pid=([1-9][0-9]*) device=({UUID4})"
     if phase in (3, 6):
         pattern += r" chunks=([0-9a-f]{64},[0-9a-f]{64})"
+    match = guest_marker(guest, pattern, f"phase {phase}", forbidden)
+    print(f"{match[0]} {PHASES[phase]}", flush=True)
+    return match[1], match[2], match[3] if phase in (3, 6) else None
+
+
+def guest_marker(guest, pattern, barrier, forbidden):
+    deadline = time.monotonic() + 300
     while (remaining := deadline - time.monotonic()) > 0:
         if not select.select([guest.stdout], [], [], remaining)[0]:
             break
         raw = guest.stdout.readline(8192)
-        require(raw.endswith(b"\n"), f"guest exited or sent an invalid line at phase {phase}")
+        require(raw.endswith(b"\n"), f"guest exited or sent an invalid line at {barrier}")
         line = safe_line(raw, forbidden)
         match = re.fullmatch(pattern, line)
         if match:
-            print(f"{line} {PHASES[phase]}", flush=True)
-            return match[1], match[2], match[3] if phase in (3, 6) else None
+            return match
         print(line, flush=True)
-    raise RuntimeError(f"guest barrier timeout at phase {phase}")
+    raise RuntimeError(f"guest barrier timeout at {barrier}")
 
 
 @contextmanager
@@ -187,6 +196,19 @@ def approve_exact(root, device):
     print(f"PASS owner approved only pending Android UUID {device}", flush=True)
 
 
+def verify_empty_entry(guest, root, vault, forbidden):
+    require(guest.stdin.write(b"EMPTY 0\n") == len(b"EMPTY 0\n"), "short refusal release")
+    pattern = r"REFUSED native-empty pid=([1-9][0-9]*)"
+    pid = guest_marker(guest, pattern, "native empty submit", forbidden)[1]
+    rows = server_rows(root, vault)
+    require(not any(rows[key] for key in ("sessions", "enrollments", "devices")),
+            "empty submit created a session, enrollment or device")
+    require(len(rows["revisions"]) == 1 and rows["head"] == rows["revisions"][0][:2]
+            and rows["head"][1] == 1, "empty submit changed the live head")
+    print(f"PASS empty touchscreen submit refused pid={pid}; no enrollment, session or device", flush=True)
+    return pid
+
+
 def transfer(args, work, root, vault, password, port, control):
     require(re.fullmatch(UUID4, vault), "invalid fixture vault")
     expected = {FILENAME: bytes((index * 31 + index // 251) % 256 for index in range(SIZE))}
@@ -198,6 +220,8 @@ def transfer(args, work, root, vault, password, port, control):
     if args.bridge_sync:
         phases = range(4)
     with run_guest(args, port, vault, work, forbidden) as guest:
+        if args.secure_entry:
+            pids.add(verify_empty_entry(guest, root, vault, forbidden))
         for phase in phases:
             wire = f"NEXT {phase}\n".encode()
             if phase == 0:
@@ -253,7 +277,10 @@ def main():
                       help="exercise cold hydration on the disposable AVD")
     mode.add_argument("--bridge-sync", type=Path, metavar="CAPTURE.png",
                       help="tap the opt-in Compose APK and save the verified published frame")
+    mode.add_argument("--secure-entry", type=Path, metavar="CAPTURE.png",
+                      help="tap the opt-in native password field submit, then save only the published frame")
     args = parser.parse_args()
+    args.bridge_sync = args.bridge_sync or args.secure_entry
 
     tools_pattern = r"/tmp/nanosync-android-live-tools\.[A-Za-z0-9]{8}"
     require(re.fullmatch(tools_pattern, args.tools), "invalid tools directory")

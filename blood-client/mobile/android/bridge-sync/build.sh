@@ -30,9 +30,10 @@ sed -e 's/blood_last_trap_code/nanosync_android_bridge_blood_last_trap_code/' \
     awk '/^internal object MobileBridge / { copy = 1 } /^internal class HostFailure/ { exit } copy' \
         "$upstream/MobileRuntime.kt"
 } > "$kotlin/Wire.kt"
-mkdir -p "$main/res/drawable"
+mkdir -p "$main/res/drawable" "$main/res/layout"
 cp "$render/src/main/res/drawable/ic_folder.xml" "$main/res/drawable/"
-cp "$upstream/MobileScreen.kt" "$fixture/BridgeActivity.kt" "$kotlin/"
+cp "$fixture/secure_input.xml" "$main/res/layout/"
+cp "$upstream/MobileScreen.kt" "$fixture/"{BridgeActivity,SecureEntry}.kt "$kotlin/"
 cp "$fixture/BridgeDriver.kt" "$checks/"
 patch --batch --forward --fuzz=0 -d "$checks" -p0 < "$fixture/OnboardingCheck.patch"
 sed "s/org.nanosync.blood.preview.android/org.nanosync.blood.bridgesync.android/; s/dev.blood.mobile.PreviewCheck/$runner/" \
