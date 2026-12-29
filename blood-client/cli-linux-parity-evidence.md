@@ -1236,3 +1236,148 @@ The Bun/Croner matrices, full workspace, actual async runner, native process/dea
 fixtures, real approval/lease/network/filesystem behavior, installed runtime and
 non-Linux targets were **not** rerun. The original serial runner remains the only
 production route. No CLI checkbox is checked and no overlap/parity closure is claimed.
+
+## Bounded live CLI regression at `df9be98`
+
+### Results for t41 (parent verifies)
+
+Started clean in isolated `/home/firesquid/worktrees/nanosync/parity-cli`.
+HEAD and locally recorded `origin/blood-rewrite` both resolved to
+`df9be98d6cfbc46b8d6f53f3769a230b9e5119f7`; no fetch or remote freshness claim.
+Read the CLI checklist/baseline, server and Linux evidence, job documentation,
+existing driver/helper/matrix, CLI instructions and Blood/ponytail skills.
+Only this evidence and the checklist source link changed. No agents, goal changes,
+staging, commit, push, production/test implementation edits, tool upgrades,
+installers, user configuration or credentials were used. Dependencies were restored
+from cache with the existing frozen lock and scripts disabled, then removed.
+
+Private retained OUT: `/tmp/ns-parity-cli-df9be98-live.8H7Fpy`.
+Linux x86-64, Blood **0.0.23** (`#304e45c1`, store vintage `#ce5d0f30`),
+Bun **1.4.2**, existing pinned local Nix shell, offline throughout.
+
+| Gate | Exact result / OUT log |
+| --- | --- |
+| Actual CLI build, private Blood store | Exit **0**, `nanosync_cli.main`; `build-cli.log` |
+| Existing native helper strict build | Exit **0**, `-Wall -Wextra -Werror -O2`; `build-helper.log` |
+| Unchanged real `interop/cli-server.ts` with helper | Exit **0**, all assertions passed; `cli-server.log`, `cli-server-exit.log` |
+| Unchanged complete command matrix | Exit **0**, **2,551 exact cases**; `matrix.log`, `matrix-exit.log` |
+| CLI check / lint | Both exit **0**, **0 lint findings**; `check-cli.log`, `lint-cli.log` |
+| Scope / cleanup | No owned children or new fixture scratch remained; `before-runtime.log`, `after-runtime.log`, `cleanup.log` |
+
+### What actually ran
+
+The pre-existing driver has no job-only switch. It was practical to run it unchanged
+with its entire disposable local prerequisite fixture; no new isolation/admission/
+process/security behavior was added. The server is **only a job fixture**, not server
+parity work or certification. Its bundled setup/assertions (including receipt replay,
+owner decisions, guarded deletion, proxy metadata, schema upgrade and the local
+Unix-socket launcher helper) completed incidentally. No GUI was launched.
+
+The fixture copies the CLI outside the checkout, sets runtime PATH to that private
+bin only, uses an absent legacy executable and creates private server/client/vault/
+password/recovery/approval state under its own `/tmp/ns-cli-server-*` directory.
+An outer `env -i` also removes inherited secrets/configuration variables and supplies
+only disposable HOME/XDG paths, absent PATH, TERM and UTC. Fixture credentials are
+synthetic, never user credentials. All TCP listeners/requests are IPv4 `127.0.0.1`;
+server run defaults were inspected before execution. The existing `--host 0.0.0.0`
+negative case fails before binding without exposure acknowledgement. Example external
+origins/proxy IPs are validation/header data, not remote connection destinations.
+The launcher test uses a disposable Unix socket, not a public network listener.
+
+Live job assertions passed:
+
+- Missing approval/confirmation and missing group are refused. Exact local approved
+  YAML bytes are persisted; only the selected `dev` group is dispatched.
+- Existing manual trigger via server/vault selector produces exactly
+  **`check:manual:`** in `result`; `wrong` does not exist. Runner SIGTERM returns
+  **0** with successful JSON `{stopped:true}`.
+- Existing `* * * * * *` cron produces exactly **`clock:cron:`** in `cron-result`,
+  with the other group's `wrong` still absent; SIGTERM again returns **0** and
+  `{stopped:true}`. Readiness is diagnostic-output synchronized, not a latency test.
+- Appending a newline to approved YAML refuses another run. For the approved
+  `--hold-group` helper, configuration change after `fixture-ready` makes the
+  runner exit **2**, empty stdout, final JSON **`OPERATION_FAILED`** and
+  `Job configuration changed`. Reading diagnostics to EOF also checks closure of
+  the holding grandchild's inherited pipe.
+
+Only reviewed existing helper argv were eligible: `result`, `cron-result`,
+`--hold-group`, and the bundled launcher's `--client-dir <disposable-client>`.
+The `wrong` command is configured only as the existing non-execution guard.
+No synced script, shell command, production job or additional process test was used.
+
+The matrix checks all 39 recorded help paths, flags, inherited/scoped options,
+missing operands, equals/duplicates, nested/group help, unknown commands/flags and
+error stream/exit bytes against the unchanged Bun oracle and checked-in help.
+**2,551 cases is the driver's total**, including native help assertions; it is not
+2,551 successful business workflows or 2,551 paired process comparisons.
+Help returns **0**; exercised noninteractive input/operation errors return **2**;
+fixture successful operations return **0**, success JSON on stdout/errors on stderr.
+No new certification of exits 3/4/5/130 or interactive/PTY behavior is claimed.
+
+### Exact reproduction commands
+
+From the checkout root, choose a fresh private OUT. Commands below reproduce the
+successful run; redirects correspond to the logs above. No package/tool update ran.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-df9be98-live.XXXXXX)
+mkdir -m 700 "$OUT/harness-home" "$OUT/xdg-config" "$OUT/xdg-cache" "$OUT/xdg-data" "$OUT/xdg-runtime"
+git rev-parse HEAD origin/blood-rewrite
+blood --version
+"$BUN" --version
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+nix develop --offline path:./blood-client --command env -i HOME="$OUT/harness-home" XDG_CONFIG_HOME="$OUT/xdg-config" XDG_CACHE_HOME="$OUT/xdg-cache" XDG_DATA_HOME="$OUT/xdg-data" XDG_RUNTIME_DIR="$OUT/xdg-runtime" PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture"
+nix develop --offline path:./blood-client --command env -i HOME="$OUT/harness-home" XDG_CONFIG_HOME="$OUT/xdg-config" XDG_CACHE_HOME="$OUT/xdg-cache" XDG_DATA_HOME="$OUT/xdg-data" XDG_RUNTIME_DIR="$OUT/xdg-runtime" PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-matrix.ts "$OUT/nanosync"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+file "$OUT/nanosync" "$OUT/job-fixture"
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture"
+git diff --quiet fe20891 -- packages/cli/src/main.ts packages/cli/src/jobs.ts
+git diff --quiet df9be98 -- packages blood-client/cli blood-client/interop blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --check
+git diff --cached --exit-code
+```
+
+CLI SHA-256: `8dd26e64ae34b6df228b58da076e2fb322a51bb4f4b613e5e104f54ee12cd8cd`.
+Helper SHA-256: `86993e90d105931472c38fc2d8539eb5681f4f495a7a707b431224c0cfe92aaf`.
+`refs.log` records source/pin/driver hashes. `artifacts.log` records the host ELF PIEs
+and Nix dynamic dependencies, including interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+These are Nix-backed preview artifacts, not portable releases or Nix GC roots.
+
+### Cleanup and explicit boundaries
+
+Both existing drivers completed normally and their `finally` blocks removed copied
+prefixes, fixture credentials, state and sockets and killed/reaped owned children.
+Before/after scratch listings match: only the **preexisting**, unrelated
+`/tmp/ns-cli-matrix-MNYpzP` remains, untouched. Process inspection found no surviving
+fixture job, launcher, CLI runner, server or Bun driver. Existing unrelated host
+services were not stopped or used. Removed the private Blood store and empty
+harness HOME/XDG directories. No checkout `.blood` was created.
+
+The checkout initially had no node_modules. Removed only this frozen install's
+14 generated dependency directories, exactly:
+
+```sh
+rm -rf -- node_modules apps/android/engine/node_modules apps/desktop/node_modules apps/site/node_modules packages/admin-ui/node_modules packages/cli/node_modules packages/client-local/node_modules packages/linux-client/node_modules packages/protocol/node_modules packages/server-core/node_modules packages/server-metadata/node_modules packages/server-object-storage/node_modules packages/sync-core/node_modules packages/ui-theme/node_modules
+rm -rf -- "$OUT/store" "$OUT/harness-home" "$OUT/xdg-config" "$OUT/xdg-cache" "$OUT/xdg-data" "$OUT/xdg-runtime"
+find . -name node_modules -prune -print
+```
+
+Final find is empty; runtime/oracle/pins remain unchanged and the index is empty.
+Only inactive CLI/helper binaries and logs remain in OUT for t41; after parent
+review remove `/tmp/ns-parity-cli-df9be98-live.8H7Fpy`.
+
+**Not rerun/claimed live:** fake-clock differentials, modeled held-I/O/one-slot
+barriers, actual asynchronous/blocked-I/O overlap, real clock jumps, deadline
+precision/native injected-deadline suite, file-trigger workflows, full workspace,
+PTYs/hidden prompts, service activation, portable installers or other platforms.
+In particular this ordinary serial live success does not close the previously
+recorded synchronous admission/service-availability or bounded-backlog gaps.
+No source changes required codehygiene; documentation-only changes were checked
+with `git diff --check`. No CLI or server checkbox is checked. Parent verifies.
