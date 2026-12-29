@@ -1,0 +1,95 @@
+namespace nanosync_sqlite_proof
+
+priv const LABEL: str = "Étage\0O'Brien𐐀"
+priv const VALUE: i64 = -9_007_199_254_740_993
+priv const BLOB: [u8; 5] = [0, 255, 128, 0, 39]
+
+priv extern service SQLiteVersion {
+    fn number() -> i32 = "sqlite3_libversion_number"
+}
+
+@export("sqlite_proof_version")
+pub fn version() -> i32 {
+    provide { SQLiteVersion } { SQLiteVersion.number() }
+}
+
+@export("sqlite_proof")
+pub fn check(phase: u8) -> u8 {
+    provide { nanosync_sqlite.Native } {
+        let result: Option<()> = try run(phase)
+        if result.is_some() { 0 } else { 1 }
+    }
+}
+
+priv fn run(phase: u8) needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let db = nanosync_sqlite.Database.open_existing("typed.sqlite", phase == 2)?
+    defer { assert((try db.close()).is_ok()) }
+    if phase == 1 {
+        db.exec("CREATE TABLE probe (number INTEGER, label TEXT, bytes BLOB, absent TEXT, empty BLOB) STRICT")?
+        db.exec("BEGIN IMMEDIATE")?
+        {
+            let row = db.prepare("INSERT INTO probe VALUES (?, ?, ?, ?, ?)")?
+            defer row.finish() ?? ()
+            row.bind_int(1, VALUE)?
+            row.bind_text(2, LABEL)?
+            row.bind_blob(3, BLOB)?
+            row.bind_null(4)?
+            row.bind_blob(5, [])?
+            assert(!row.next()?)
+        }
+        db.exec("COMMIT")?
+        db.exec("BEGIN IMMEDIATE; DELETE FROM probe; ROLLBACK")?
+    } else {
+        let rejected = { db.exec("DELETE FROM probe")?; false } catch {
+            nanosync_sqlite.SqlError.Native { code } => code == 8,
+            _ => ?,
+        }
+        assert(rejected)
+    }
+    verify_row(db)?
+    verify_invalid(db)?
+    for path in ["missing.sqlite", "linked.sqlite"] {
+        let refused = {
+            let unexpected = nanosync_sqlite.Database.open_existing(path)?
+            unexpected.close()?
+            false
+        } catch { nanosync_sqlite.SqlError.Open => true, _ => ? }
+        assert(refused)
+    }
+}
+
+priv fn verify_row(db: nanosync_sqlite.Database) needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = db.prepare("SELECT * FROM probe")?
+    defer row.finish() ?? ()
+    assert((try row.integer(0)).is_err())
+    assert(row.next()?)
+    assert(row.integer(0)? == VALUE)
+    assert(row.text(1, LABEL.len())? == LABEL)
+    assert(row.blob(2, BLOB.len())? == BLOB)
+    assert(row.is_null(3)?)
+    assert(row.blob(4, 0)?.is_empty())
+    assert(!row.is_null(4)?)
+    let limited = { row.blob(2, BLOB.len() - 1)?; false } catch { nanosync_sqlite.SqlError.Limit => true, _ => ? }
+    let wrong_type = { row.integer(1)?; false } catch { nanosync_sqlite.SqlError.Type => true, _ => ? }
+    let bad_index = { row.is_null(-1)?; false } catch { nanosync_sqlite.SqlError.Type => true, _ => ? }
+    assert(limited && wrong_type && bad_index)
+    assert(!row.next()?)
+    assert(!row.next()?)
+    assert((try row.integer(0)).is_err())
+}
+
+priv fn verify_invalid(db: nanosync_sqlite.Database) needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let nul = { db.exec("SELECT 1\0; SELECT 2")?; false } catch { std.Malformed { .. } => true, _ => ? }
+    assert(nul)
+    let multi = {
+        let row = db.prepare("SELECT 1; SELECT 2")?
+        row.finish()?
+        false
+    } catch { nanosync_sqlite.SqlError.Prepare => true, _ => ? }
+    assert(multi)
+    let row = db.prepare("SELECT CAST(x'c0af' AS TEXT)")?
+    defer row.finish() ?? ()
+    assert(row.next()?)
+    let invalid = { row.text(0, 2)?; false } catch { std.Malformed { .. } => true, _ => ? }
+    assert(invalid)
+}

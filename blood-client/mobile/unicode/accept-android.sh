@@ -2,6 +2,32 @@
 set -euo pipefail
 umask 077
 
+unicode_payload() {
+    local phase=$1 exe_dir=$2
+    if [[ $phase == preflight ]]; then
+        [[ -x "$exe_dir/unicode-check" && -f "$exe_dir/libnanosync_unicode_proof.so" ]]
+        return
+    fi
+    local run=$3 guest=/data/local/tmp/nanosync-unicode-proof
+    on_avd shell -T mkdir -m 700 "$guest"
+    on_avd push "$exe_dir/unicode-check" "$exe_dir/libnanosync_unicode_proof.so" "$guest/"
+    on_avd shell -T chmod 700 "$guest/unicode-check"
+    if ! on_avd shell -T "$guest/unicode-check" > "$run/probe.stdout" 2> "$run/probe.stderr"; then
+        tail -30 "$run/probe.stdout" "$run/probe.stderr" >&2
+        exit 1
+    fi
+    cmp -s "$run/probe.stdout" <(printf 'Shared Unicode proof passed (libunistring 1.4.2, Unicode 17.0)\n')
+    test ! -s "$run/probe.stderr"
+    on_avd shell -T "rm -rf '$guest' && test ! -e '$guest'"
+    printf 'Shared Unicode proof passed (libunistring 1.4.2, Unicode 17.0)\n'
+}
+
+# Other proofs may source this runner in a subshell with a payload function.
+payload=unicode_payload
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    payload=${4:?provide an Android payload function}
+    declare -F "$payload" >/dev/null
+fi
 exe_dir=$(cd -- "${1:?provide the Android proof executable directory}" && pwd)
 port=${2:-5570}
 server_port=${3:-15073}
@@ -27,8 +53,8 @@ image='system-images;android-37.0;google_apis;arm64-v8a'
 for tool in "$adb_bin" "$emulator" "$avdmanager" "$JAVA_HOME/bin/java" /usr/bin/sandbox-exec; do
     [[ -x $tool ]] || { echo "Required installed tool missing: $tool" >&2; exit 1; }
 done
-[[ -f "$sdk/system-images/android-37.0/google_apis/arm64-v8a/system.img" &&
-    -x "$exe_dir/unicode-check" && -f "$exe_dir/libnanosync_unicode_proof.so" ]]
+[[ -f "$sdk/system-images/android-37.0/google_apis/arm64-v8a/system.img" ]]
+"$payload" preflight "$exe_dir"
 
 run=$(mktemp -d "${TMPDIR:-/tmp}/nanosync-unicode-avd.XXXXXXXX")
 avd="NanosyncUnicode_${run##*.}"
@@ -107,15 +133,4 @@ printf 'AVD %s: %s SDK %s\n' "$avd" "$abi" "$api"
 on_avd shell -T svc wifi disable
 on_avd shell -T svc data disable
 
-guest=/data/local/tmp/nanosync-unicode-proof
-on_avd shell -T mkdir -m 700 "$guest"
-on_avd push "$exe_dir/unicode-check" "$exe_dir/libnanosync_unicode_proof.so" "$guest/"
-on_avd shell -T chmod 700 "$guest/unicode-check"
-if ! on_avd shell -T "$guest/unicode-check" > "$run/probe.stdout" 2> "$run/probe.stderr"; then
-    tail -30 "$run/probe.stdout" "$run/probe.stderr" >&2
-    exit 1
-fi
-cmp -s "$run/probe.stdout" <(printf 'Shared Unicode proof passed (libunistring 1.4.2, Unicode 17.0)\n')
-test ! -s "$run/probe.stderr"
-on_avd shell -T "rm -rf '$guest' && test ! -e '$guest'"
-printf 'Shared Unicode proof passed (libunistring 1.4.2, Unicode 17.0)\n'
+"$payload" run "$exe_dir" "$run"

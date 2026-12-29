@@ -66,7 +66,9 @@ also removes the engine's direct OpenSSL and libunistring linkage. The optional
 [iOS](ios-sync-crypto-evidence.md) and [Android](android-sync-crypto-evidence.md)
 sync crypto providers passed shared fixtures on owned guests. The optional
 [Unicode provider](unicode-provider-evidence.md) passed both guests using the
-same version and source as desktop. Distribution and app integration remain open.
+same version and source as desktop. The [SQLite and replica journal proof](sqlite-evidence.md)
+verified initialization and fresh-process reopen on both guests. Distribution,
+app integration, and live mobile sync remain open.
 
 ## Deterministic host checks
 
