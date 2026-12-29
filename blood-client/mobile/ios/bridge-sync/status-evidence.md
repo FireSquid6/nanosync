@@ -2,8 +2,8 @@
 
 Baseline: pushed `87d9291`; see the [local source audit](../../sync-status-source.md).
 The app is `org.nanosync.blood.bridgesync`, not the preview's sandbox.
-`--status-only` opens an offline overview with **Sync status** and no fixture
-worker. After a verified publication in `<phase> <port> <vault> --native-status`,
+An ordinary launch with no arguments opens an offline overview with **Sync
+status** and no fixture worker. The explicit `--status-only` option still works. After a verified publication in `<phase> <port> <vault> --native-status`,
 the same button is available on the publication overview. The file-driven test
 opt-in is `--fixture-status-event`. The existing `--fixture-event`,
 `--secure-input-event`, and `--native-input` modes are unchanged.
@@ -112,3 +112,19 @@ local revision 2 and **Not recorded**. The test again verified unchanged
 journal and sidecar files. It removed the simulator and server fixture and
 closed ports `55112/40063`. See `.cache/mobile-platform/ios-status-journal-review.log`
 and `.cache/mobile-platform/ios-status-t41/independent/`.
+
+## Ordinary app launch
+
+Starting from `b117f2c`, rebuilt the opt-in arm64 `IOSSIMULATOR` app with the
+same build command and the fixture tools from `b117f2c`. Ran the same verifier
+from `.cache/mobile-platform/ios-status-launcher/`, with `app.launchArguments = []`
+in `SyncStatusTests.swift` for both fresh launches. The owned iPhone 17
+simulator `75C10AB7-0BD3-4415-9F4B-F62A4C646B4D` passed all three tap cases.
+The ordinary launch exposed **Sync status** without a fixture button, showed
+an empty result before enrollment, and later displayed **Locally applied
+revision: 2.** after the fixture and forward had stopped. Both showed **Last
+successful sync: Not recorded.** and returned to the overview on **Back**.
+The publication path still passed. The journal and sidecar namespace, metadata
+and digests were unchanged. Simulator, app state and fixture were removed;
+Mac/Linux ports `57282/39281` closed. Build, run and XCUITest artifacts are in
+`.cache/mobile-platform/ios-status-launcher/`. No production routing changed.

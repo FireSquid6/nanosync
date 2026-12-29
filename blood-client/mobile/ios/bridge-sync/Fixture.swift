@@ -31,7 +31,8 @@ enum BridgeFixture {
     }
 
     static var statusOnly: Bool {
-        CommandLine.arguments.dropFirst().elementsEqual(["--status-only"])
+        let arguments = CommandLine.arguments.dropFirst()
+        return arguments.isEmpty || arguments.elementsEqual(["--status-only"])
     }
 
     static var statusAfterPublish: Bool {
