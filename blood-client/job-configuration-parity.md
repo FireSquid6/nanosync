@@ -139,7 +139,7 @@ payloads, sleeps or runtime-speed assertions are used.
 
 | Area | Tested limitation |
 | --- | --- |
-| ISO grammar | Ordinary minute/second local/`Z`/`±HH:mm` forms, compact `±HHmm` offsets and exact `24:00` end-of-day now agree in the bounded matrix. End-of-day minutes, seconds and every supplied fractional digit must be zero; the validated civil date rolls before local gap/fold resolution. Bun normalizes `2026-02-30T09:00:00Z` and `2026-02-30T24:00Z`; Blood deliberately refuses both. This is not general JavaScript `Date.parse` or arbitrary legacy-date support. No libc `mktime` substitution or silent invalid-date normalization. |
+| ISO grammar | Ordinary minute/second local/`Z`/`±HH:mm` forms, compact `±HHmm` offsets and exact `24:00` end-of-day now agree in the bounded matrix. End-of-day minutes, seconds and every supplied fractional digit must be zero; the validated civil date rolls before local gap/fold resolution. Bun normalizes `2026-02-30T09:00:00Z` and `2026-02-30T24:00Z`; Blood deliberately refuses both. The [bounded UTC/GMT suffix slice](#t41-literal-space-utcgmt-one-shots-after-e1abe16) additionally accepts only those two proven zero-offset names on the existing literal-space civil-date/clock subset. This is not general JavaScript `Date.parse` or arbitrary legacy-date support. No libc `mktime` substitution or silent invalid-date normalization. |
 | Blocking and clock changes | Production snapshot and standalone Curl periodic/admission heartbeat workers now service owner timers/reaping through joined waits; [deterministic admission tests](cli-job-backlog-evidence.md#standalone-curl-admission-heartbeat-at-903224c--t41) cover pending/skipped callbacks and safeguards, not general concurrent dispatch. Generic HTTP heartbeat, poll/claim/release/fs/approval/search remain serial; stuck I/O can delay join/stop. [Destructive poll stays serial pending policy/design](cli-job-backlog-evidence.md#destructive-poll-characterization-at-832aeda--t41-no-production-change), because heartbeat-style completion discard can newly abandon a consumed batch. The [32-case timer-state evidence](cli-linux-parity-evidence.md#fifth-slice-bounded-monotonic-timer-parity-after-d847537) certifies injected already-armed static timer decisions, not real clock jumps or exhaustive scheduling. [Paired live deadline cleanup](cli-job-backlog-evidence.md#real-configured-cli-timeout-at-1894db3--t41-opt-in-paired-observation) is ordinary unblocked observation, not watchdog-only/blocked-owner attribution or exact-latency certification. |
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
@@ -836,3 +836,146 @@ OUT pointer; inactive binaries/logs/verification script remain for t41 review.
 No agents, staging, commit, push, goals, services, defaults or other milestones.
 Full workspace/live runner/other-platform and exhaustive ECMAScript checks were
 not run; all other documented resource/semantic gaps remain.
+
+## t41 literal-space UTC/GMT one-shots after e1abe16
+
+Started clean at `e1abe1654d84125a1c91861e789da97660a42cef`, equal to local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already
+up to date. No fetch/network or live-remote freshness claim. Read the actual
+`fe20891` parser and registration path, configuration evidence, strict one-shot
+parser/callers/tests, matrix and installed Croner. `packages/cli/src/jobs.ts` is
+byte-identical to `fe20891` (SHA-256
+`73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`).
+`parseJobList` validates the original string with `new Cron(job.cron, { paused:
+true }).stop()`; `runJobs` registers that same string with `new Cron(job.cron,
+callback)`, neither with a timezone override. No actual registration/argv dispatch
+was run here. The unchanged existing `--oracle` uses actual `parseJobs` for quoted
+config and Croner for occurrences, asserting Bun **1.4.2** / Croner **11.0.1**.
+Croner's constructor selects one-shots for strings containing `:`; its `CronDate`
+string path uses its installed date/time conversion and preserves the parsed
+instant with the default system zone. No substitute Date.parse-only oracle,
+pre-normalized input or modified vendor/oracle function was used.
+
+### Proven subset and deliberately retained refusals
+
+Only three literal-space-separated tokens are adapted: an already-supported
+civil date, an already-supported unzoned clock, and ASCII case-insensitive `UTC`
+or `GMT`. Repeated/surrounding literal spaces work. The ten-line shared parser
+adapter requires printable ASCII source and clock characters restricted to decimal
+digits, colon and dot, then recursively parses `date clockZ`. This is a smaller
+input with no named suffix, so recursion terminates. It reuses existing padding,
+calendar, time, millisecond truncation, range and exact-zero `24:00` validation;
+there is no new date normalizer or timezone resolver. It stores `once`, never
+`local_once`. Callers, public/native ABI, C/FFI, dependencies and timer policy are
+unchanged. The original 256-byte input guard still precedes adaptation.
+
+Unchanged actual oracle characterization in UTC, America/New_York,
+Asia/Kathmandu and Pacific/Apia establishes both names as zero-offset instants,
+including mixed/lowercase, seconds/fractions, valid leap/end-of-day, range edges
+and civil times coinciding with New York gaps/folds or Apia's skipped date:
+
+| Exact supplied input | Oracle instant, identical in all four TZs |
+| --- | --- |
+| `2026-06-01 09:00 UTC` | `2026-06-01T09:00:00Z` |
+| `2026-6-1 09:00:15.123456789 gMt` | `2026-06-01T09:00:15.123Z` |
+| `2026-03-08 02:30:15.125 UTC` | `2026-03-08T02:30:15.125Z`, not local gap resolution |
+| `2026-11-01 01:30:15.125 GMT` | `2026-11-01T01:30:15.125Z`, not either local fold occurrence |
+| `2024-02-29 24:00 UTC` | `2024-03-01T00:00:00Z` |
+
+The oracle also accepts legacy invalid-date rollover, unpadded clocks, excess date
+padding, slash dates, duplicate names, US abbreviations/`UT`, numeric offsets next
+to names and nonzero sub-millisecond `24:00` fractions. **These stay refused.**
+For example `09:00+0545 UTC` is accepted by Bun with UTC overriding the offset;
+the adapter refuses it rather than silently ignoring either zone. Year 0000 is
+interpreted as 2000 by the legacy oracle; Blood still refuses it. Signed-nanosecond
+range is not widened. All four zones agree on the tested subset, not all legacy
+Date.parse strings. T/t-plus-name, missing space before name, malformed fractions,
+invalid month/day ranges and arbitrary/Unicode-lookalike names remain rejected.
+Tabs/CR/LF/FF/NBSP and some VT positions accepted by Bun remain deliberate refusals;
+VT immediately before the name and U+2028/U+2029 fail the oracle too. Existing
+unnamed T/local/Z/offset whitespace behavior is untouched. No names except UTC/GMT
+are added, even where a name is zero-offset in the oracle.
+
+### Deterministic results (retained private OUT)
+
+OUT: **`/tmp/ns-parity-cli-zone.IqaCN0`** (0700).
+
+| Gate | Result / artifact |
+| --- | --- |
+| Unedited original complete matrix / pre-edit probe | **2,481: 2,038 equality, 442 refusals, one range difference**; `matrix-before.log` |
+| Extended complete paired matrix | **4,705: 3,527 equality, 1,177 explicit refusals, one range difference**; `matrix.log` |
+| Native focused cron tests | **14/14**; `cron-tests.log` |
+| Scoped native job/config/cron/pattern/timing suites | **48/48**, zero failures/skips/refusals; `tests.log` |
+| CLI/probe check, lint, builds | Passed, **0 lint findings**; `check.log`, `lint.log`, `build-{cli,probe}.log` |
+| Strict TS/noUncheckedIndexedAccess | Passed; `tscheck.log` |
+| Retained before/after corpus | **246 exact strings × four TZs × quoted-config/cron = 1,968 paired observations**; 104 previously accepted results unchanged, 1,088 new acceptances exactly equal unchanged oracle, 776 retained refusals; `characterize.py`, `characterization.json`, `after.json`, `verify-after.py`, `sweep-summary.log` |
+
+The matrix retains the original UTC-suffix refusal as equality and replaces the
+nonpadded UTC-suffix refusal with equality coverage across all four zones, not a
+silently dropped case. Added assertions cover both month/day widths independently,
+case, repeated/surrounding spaces, seconds/fractions, UTC rather than local DST
+semantics, valid/invalid calendars, offset collisions/ranges, signed timestamp
+bounds, exact-zero end-of-day, whitespace and T/name controls. Native tests also
+assert signed fractional timestamps, `once`/`local_once` storage, strict-future
+exhaustion and invariance under injected nonzero offsets. No sleeps, host-clock
+changes, speed assertions, real jobs, network or credentials. Existing pre-epoch
+runner observations remain nonnegative; native assertions inspect signed instants.
+
+Codehygiene ran offline on the touched TS file (Blood unsupported). Split its one
+new long-line finding. New remaining naming warnings on the whitespace-expression
+tuple are false positives: `position`/`expression` are descriptive and position 1
+explicitly selects the zone separator whose VT oracle behavior differs. Existing
+findings elsewhere are unchanged. Preview 0.5.0 advertises 0.8.0; no update.
+An initial Blood build rejected an array-literal `.contains` (fixed to two explicit
+suffix comparisons); the first extended matrix exposed the old padded UTC refusal
+assertion (changed to equality). Final gates below pass; no workaround/dependency.
+
+### Exact offline commands, ABI and cleanup for t41/parent
+
+Commands run from checkout root; pre-existing dependencies reused without install:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-zone.IqaCN0 # mktemp -d /tmp/ns-parity-cli-zone.XXXXXX
+git merge --ff-only origin/blood-rewrite
+blood guide > "$OUT/guide.txt"
+blood guide std > "$OUT/guide-std.txt"
+# Before editing:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/probe-before")
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/probe-before")
+python3 "$OUT/characterize.py" > "$OUT/characterization.log"
+# After editing:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_cron_tests.blood --engine native)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+PROBE=job-probe python3 "$OUT/characterize.py" > "$OUT/after.log"
+# Full exact gate script retained; all commands/log paths visible in that file:
+bash "$OUT/verify.sh" > "$OUT/verify.log" 2>&1
+python3 "$OUT/verify-after.py" > "$OUT/sweep-summary.log"
+# verify.sh runs the existing scoped native suites, check/lint, CLI/probe builds,
+# complete matrix, strict tsc, codehygiene, ABI/hashes and unchanged-scope checks.
+# It uses nix develop --offline path:. and blood --db "$OUT/store" throughout.
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store"
+```
+
+`verify.sh` includes exact dependency-directory before/after comparison, unchanged
+`fe20891` oracle/pins/packages/C/fixture/callers checks, and `uname -sm`,
+`blood --version`, `file`, `readelf -l`, `ldd`, `sha256sum`; full output in `abi.txt`.
+Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`); Linux x86-64 ELF64 PIE/SYSV,
+stripped, dynamic loader
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+No target/CPU override or portability certification. CLI SHA-256
+`11334f0f9de278a24d5c8c9fef333b072dcd4ef81d5c5a40a943ccb8e45c3237`;
+probe `0643c4ee784584df80420b3009c62351665ade66eeb2444aef1139c0a299e773`.
+
+All owned oracle/probe children exited and were awaited, with absent PATH/legacy
+helper in probe children; configured argv stayed data. Removed only owned
+`$OUT/store`; inactive binaries, scripts and logs remain for independent review.
+No native/provider ABI change, actual jobs, host settings, network, credentials,
+dependency/default/other milestone changes, agents, staging/commit/push or goals.
+No full workspace/live runner/other-platform or exhaustive legacy-date/IANA
+certification. Existing resource/range/concurrency limits and other refusals remain.
+**Parent verifies independently; this is bounded compatibility, not a cutover.**

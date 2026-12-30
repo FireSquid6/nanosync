@@ -231,8 +231,9 @@ if (process.argv[2] === '--oracle') {
   }
   cron('\v2026-06-01 09:00:00', undefined, 'refused');
   for (const expression of ['2026-02-30 09:00Z', '2026-02-29 24:00', '2026-04-31 09:00:00+0545',
-    '2026-06-01 09:00+05', '2026-06-01 09:00 UTC', '2026-06-01 09:00+2400',
+    '2026-06-01 09:00+05', '2026-06-01 09:00+2400',
   ]) cron(expression, undefined, 'refused');
+  cron('2026-06-01 09:00 UTC');
   cron('2026-02-30T24:00Z', undefined, 'refused');
   cron('2262-04-11T24:00Z', undefined, 'refused');
   cron('2026-02-30T09:00:00Z', undefined, 'refused');
@@ -558,7 +559,7 @@ if (process.argv[2] === '--oracle') {
     '2026-6-1 24:01Z', '2026-6-1 24:00:01Z', '2026-6-1 09:00.123Z', '2026-6-1 09:00:00.Z',
     '026-6-1 09:00Z']) dateCase(expression);
   for (const expression of ['2026-2-29 09:00Z', '2026-2-30 24:00Z', '2026-4-31 09:00Z', '1900-2-29 09:00Z',
-    '2026-6-1 9:00Z', '2026-6-1 09:0Z', '2026-6-1 09:00 UTC', '2026/6/1 09:00Z',
+    '2026-6-1 9:00Z', '2026-6-1 09:0Z', '2026/6/1 09:00Z',
     '2026-6-1 09:00+05', '2026-6-1 09:00+545', '2026-6-1 09:00+2400', '2026-6-1 09:00+2360',
     '2026-6-1 24:00:00.0000000001Z', '+2026-6-1 09:00Z', '2026-006-1 09:00Z', '2026-6-001 09:00Z',
     '3000-6-1 09:00Z', '1677-9-21 00:00Z', '2262-4-11 24:00Z', '2262-4-11 23:47:16.855Z',
@@ -568,6 +569,46 @@ if (process.argv[2] === '--oracle') {
       `2026-6-1 09:00Z${whitespace}`]) {
       dateCase(expression, whitespace === '\u2028' || whitespace === '\u2029' ? undefined : 'refused');
     }
+  }
+  for (const date of ['2026-06-01', '2026-6-1', '2026-6-01', '2026-06-1']) {
+    for (const clock of ['09:00', '09:00:15', '09:00:15.123456789', '24:00', '24:00:00.0000000000']) {
+      for (const suffix of ['UTC', 'GMT', 'utc', 'gmt', 'UtC', 'gMt']) {
+        dateCase(`${date} ${clock} ${suffix}`);
+      }
+    }
+  }
+  for (const suffix of ['UTC', 'GMT']) {
+    for (const core of [' 2026-06-01  09:00 ', '2024-02-29 24:00', '1969-06-01 09:00:00.123',
+      '1677-09-22 00:00', '2262-04-11 23:47:16.854', '2026-03-08 02:30:15.125',
+      '2026-11-01 01:30:15.125', '2011-12-30 12:30:15.125']) dateCase(`${core} ${suffix} `);
+    for (const core of ['2026-06-01T09:00', '2026-06-01t09:00', '2026-6-1T09:00',
+      '2026-06-01 09:00:00.', '2026-06-01 09:00.123', '2026-06-01 24:01', '2026-06-01 24:00:01',
+      '2026-00-01 09:00', '2026-13-01 09:00', '2026-01-00 09:00', '2026-01-32 09:00',
+      '026-06-01 09:00']) dateCase(`${core} ${suffix}`);
+    dateCase(`2026-06-01 09:00${suffix}`);
+    for (const core of ['2026-06-01 9:00', '2026-06-01 09:0', '2026-06-01 09:00:1',
+      '2026-06-01 24:00:00.0000000001', '2026-02-30 09:00', '2026-02-29 24:00', '2026-04-31 09:00',
+      '0000-06-01 09:00', '3000-06-01 09:00', '1677-09-21 00:00', '2262-04-11 23:47:16.855',
+      '2262-04-11 24:00', '2026-06-01 09:00Z', '2026-06-01 09:00+0545', '2026-006-01 09:00',
+      '2026/06/01 09:00']) dateCase(`${core} ${suffix}`, 'refused');
+    for (const offset of ['+0545', '-0400', '+2400', '-2360']) {
+      dateCase(`2026-06-01 09:00 ${suffix}${offset}`, 'refused');
+    }
+    for (const whitespace of ['\t', '\r', '\n', '\f', '\v', '\u00a0', '\u2028', '\u2029']) {
+      for (const [position, expression] of [`2026-06-01${whitespace}09:00 ${suffix}`,
+        `2026-06-01 09:00${whitespace}${suffix}`, `${whitespace}2026-06-01 09:00 ${suffix}`,
+        `2026-06-01 09:00 ${suffix}${whitespace}`].entries()) {
+        const rejectedByOracle = whitespace === '\u2028' || whitespace === '\u2029'
+          || (whitespace === '\v' && position === 1);
+        dateCase(expression, rejectedByOracle ? undefined : 'refused');
+      }
+    }
+  }
+  for (const suffix of ['UT', 'Z', 'EST', 'EDT', 'PST', 'UTC GMT', 'UTC UTC']) {
+    dateCase(`2026-06-01 09:00 ${suffix}`, 'refused');
+  }
+  for (const suffix of ['CET', 'Europe/London', 'Etc/UTC', 'UTCx', 'GMTx', 'ＵＴＣ']) {
+    dateCase(`2026-06-01 09:00 ${suffix}`);
   }
   const dateCases = cases.slice(dateStart);
   const utcRequests = cases.map(item => item.request);

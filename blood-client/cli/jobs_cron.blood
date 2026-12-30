@@ -98,6 +98,16 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     let fields: Vec<str> = []
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
+        let suffix = if tokens.len() == 3 { std.text.ascii_lower_str(tokens[2]) } else { "" }
+        if suffix == "utc" || suffix == "gmt" {
+            for char in source.chars() {
+                if char < 32 || char > 126 { fail invalid_jobs("Named zero-offset dates require literal spaces") }
+            }
+            for char in tokens[1].chars() {
+                if (char < 48 || char > 57) && char != 58 && char != 46 { fail invalid_jobs("Named zero-offset dates require an unzoned clock") }
+            }
+            return parse_job_cron("${tokens[0]} ${tokens[1]}Z")?
+        }
         if tokens.len() == 2 {
             let date = tokens[0].split("-")
             if date.len() == 3 && date[0].len() == 4
