@@ -14,8 +14,8 @@ import { METADATA_MIGRATIONS } from '../../packages/server-metadata/src/migratio
 import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index.ts';
 
 assert.equal(Bun.version, '1.4.2');
-assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE [--held-heartbeat-probe]]');
-assert(process.argv[4] === undefined || process.argv[4] === '--held-heartbeat-probe');
+assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE [--held-heartbeat-probe|--held-admission-probe]]');
+assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe'].includes(process.argv[4]));
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -360,14 +360,20 @@ try {
     assert.deepEqual(pairedResults[0], pairedResults[1]);
 
     // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
-    if (process.argv[4] === '--held-heartbeat-probe') {
+    if (process.argv[4]) {
+      const admission = process.argv[4] === '--held-admission-probe';
+      const candidate = 'fresh-approval-candidate';
+      const candidateResult = join(files, 'fresh-approval-result');
+      assert(!existsSync(candidateResult));
       const pipe = join(scratch, 'heartbeat-release.pipe');
       const probeConfig = JSON.stringify({ jobs: {
-        dev: [{ name: 'pipe', command: [job, '--hold-pipe', pipe] }],
+        dev: admission
+          ? [{ name: candidate, command: [job, 'fresh-approval-result'] }]
+          : [{ name: 'pipe', command: [job, '--hold-pipe', pipe] }],
       } });
       writeFileSync(join(files, 'nanosync-jobs.yaml'), probeConfig);
       await success(jobArgs(['approve', '--yes']));
-      await success(jobArgs(['trigger', 'pipe', '--group', 'dev']));
+      if (!admission) await success(jobArgs(['trigger', 'pipe', '--group', 'dev']));
       const ready = Promise.withResolvers<void>();
       const held = Promise.withResolvers<void>();
       const reaped = Promise.withResolvers<void>();
@@ -382,7 +388,8 @@ try {
       const forwarding = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0,
         async fetch(request) {
           const path = new URL(request.url).pathname;
-          assert.match(path, /^\/v1\/jobs\/(claim|heartbeat|poll|release)$/);
+          assert.match(path, /^\/v1\/jobs\/(trigger|claim|heartbeat|poll|release)$/);
+          if (!admission) assert.notEqual(path, '/v1/jobs/trigger');
           sequence.push(path.slice('/v1/jobs/'.length));
           const response = await fetch(`${running.url}${path}`, {
             method: request.method, headers: request.headers, body: await request.arrayBuffer(),
@@ -390,13 +397,22 @@ try {
           });
           assert.equal(response.status, 200);
           const body = await response.arrayBuffer();
-          if (path === '/v1/jobs/heartbeat' && ++heartbeats === 3) {
-            // With no cron/file jobs, heartbeat after claim/HB/poll/admission-HB is periodic.
-            assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
-            await ready.promise;
-            assert(started && !observedReap);
+          if (path === '/v1/jobs/poll' && admission) {
+            const polled = JSON.parse(new TextDecoder().decode(body));
+            assert.deepEqual(polled.triggers.map((trigger: { name: string }) => trigger.name), [candidate]);
+          }
+          if (path === '/v1/jobs/heartbeat' && ++heartbeats === (admission ? 2 : 3)) {
+            // No cron/file sources: the second heartbeat admits the single destructively polled candidate.
+            if (admission) {
+              assert.deepEqual(sequence, ['trigger', 'claim', 'heartbeat', 'poll', 'heartbeat']);
+              assert(!started && !existsSync(candidateResult));
+            } else {
+              assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
+              await ready.promise;
+              assert(started && !observedReap);
+            }
             responseHeld = true;
-            barriers.push('response-held-after-child-ready');
+            barriers.push(admission ? 'admission-200-buffered' : 'response-held-after-child-ready');
             held.resolve();
             await release.promise;
             barriers.push('response-released');
@@ -411,6 +427,12 @@ try {
         writeFileSync(registrationPath, JSON.stringify({ ...info,
           baseUrl: `http://127.0.0.1:${forwarding.port}`,
         }), { mode: 0o600 });
+        if (admission) {
+          assert.equal(readFileSync(join(files, 'nanosync-jobs.yaml'), 'utf8'), probeConfig);
+          assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), probeConfig);
+          await success(jobArgs(['trigger', candidate, '--group', 'dev']));
+          assert.deepEqual(sequence, ['trigger']);
+        }
         const probing = Bun.spawn([cli, ...args], {
           cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
         });
@@ -419,7 +441,7 @@ try {
           let text = '';
           for await (const bytes of probing.stderr) {
             text += new TextDecoder().decode(bytes);
-            started = text.includes('Started job pipe (manual)\n');
+            started = text.includes(`Started job ${admission ? candidate : 'pipe'} (manual)\n`);
             if (started && text.includes('fixture-pipe-ready\n')) ready.resolve();
             if (!observedReap && text.includes('Job pipe exited with code 0\n')) {
               assert(responseHeld, 'actual owner must reap before fixture HTTP response release');
@@ -435,29 +457,51 @@ try {
           throw new Error(`heartbeat runner exited ${code}: ${await probeErrors}`);
         });
         await Promise.race([held.promise, unexpectedExit]);
-        const descriptor = openSync(pipe,
-          constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-        try {
-          assert(fstatSync(descriptor).isFIFO());
-          assert.equal(writeSync(descriptor, 'x'), 1);
-          barriers.push('pipe-released');
-        } finally { closeSync(descriptor); }
-        await Promise.race([reaped.promise, unexpectedExit]);
-        assert(responseHeld && observedReap);
-        assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
-        release.resolve();
+        if (admission) {
+          assert(responseHeld);
+          writeFileSync(join(files, 'nanosync-jobs.yaml'), `${probeConfig}\n`);
+          assert.equal(readFileSync(join(files, 'nanosync-jobs.yaml'), 'utf8'), `${probeConfig}\n`);
+          assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), probeConfig);
+          barriers.push('approval-bytes-mutated');
+          release.resolve();
+          assert.equal(await probing.exited, 2);
+          const diagnostics = await probeErrors;
+          assert.equal(await probeOutput, '');
+          assert.equal(JSON.parse(diagnostics.trim().split('\n').at(-1)!).code, 'OPERATION_FAILED');
+          assert(diagnostics.includes('Job configuration changed'));
+          assert(!diagnostics.includes('Started job '));
+          assert(!existsSync(candidateResult));
+          assert.deepEqual(sequence, ['trigger', 'claim', 'heartbeat', 'poll', 'heartbeat', 'release']);
+          assert.equal(heartbeats, 2);
+          assert.deepEqual(barriers, ['admission-200-buffered', 'approval-bytes-mutated', 'response-released']);
+          console.log(JSON.stringify({ t41: 'held admission fresh approval', runner: probing.pid,
+            sequence, barriers, candidateAbsent: true, exit: 2, code: 'OPERATION_FAILED',
+            diagnostic: 'Job configuration changed', stdoutEmpty: true, streamsEOF: true }));
+        } else {
+          const descriptor = openSync(pipe,
+            constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+          try {
+            assert(fstatSync(descriptor).isFIFO());
+            assert.equal(writeSync(descriptor, 'x'), 1);
+            barriers.push('pipe-released');
+          } finally { closeSync(descriptor); }
+          await Promise.race([reaped.promise, unexpectedExit]);
+          assert(responseHeld && observedReap);
+          assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
+          release.resolve();
 
-        probing.kill('SIGTERM');
-        assert.equal(await probing.exited, 0, await probeErrors);
-        assert.deepEqual(JSON.parse(await probeOutput).data, { stopped: true });
-        const diagnostics = await probeErrors;
-        assert.equal(diagnostics.split('Job pipe exited with code 0\n').length - 1, 1);
-        assert.equal(sequence.at(-1), 'release');
-        assert.equal(heartbeats, 3);
-        assert.deepEqual(barriers, ['response-held-after-child-ready', 'pipe-released',
-          'owner-reap-diagnostic', 'response-released']);
-        console.log(JSON.stringify({ t41: 'held periodic Curl heartbeat', runner: probing.pid,
-          sequence, barriers, stopped: true }));
+          probing.kill('SIGTERM');
+          assert.equal(await probing.exited, 0, await probeErrors);
+          assert.deepEqual(JSON.parse(await probeOutput).data, { stopped: true });
+          const diagnostics = await probeErrors;
+          assert.equal(diagnostics.split('Job pipe exited with code 0\n').length - 1, 1);
+          assert.equal(sequence.at(-1), 'release');
+          assert.equal(heartbeats, 3);
+          assert.deepEqual(barriers, ['response-held-after-child-ready', 'pipe-released',
+            'owner-reap-diagnostic', 'response-released']);
+          console.log(JSON.stringify({ t41: 'held periodic Curl heartbeat', runner: probing.pid,
+            sequence, barriers, stopped: true }));
+        }
       } finally {
         release.resolve();
         await forwarding.stop(true);

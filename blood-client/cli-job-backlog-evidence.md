@@ -2108,3 +2108,209 @@ failures/cancellation/deadlines, stronger lease fencing, release install/upgrade
 Linux arm64 or macOS. Payload-free tracing cannot directly certify HTTP endpoint
 success or join semantics; a stuck worker can still delay stop/join indefinitely.
 **t41 independently reviews this bounded live evidence; no broader parity claim.**
+
+## One held live admission: fresh exact approval at `7c484a7`
+
+### Scope and outcome
+
+Started clean on `parity-cli` at **`7c484a7afc901770b007f8fb13e0ee97798d798c`**.
+`git fetch origin` and `git merge --ff-only origin/blood-rewrite` succeeded;
+fetched origin and HEAD matched. Read the admission deterministic/native/live
+sections above and the existing opt-in periodic probe. Only
+`interop/cli-server.ts` and this evidence change. No agents, goals, staging,
+commit/push, production/C/transport/runtime/default/dependency changes or auth
+bypass. **t41 independently verifies; no checklist closure.**
+
+Added **`--held-admission-probe`**, reusing the opt-in periodic probe's owned
+IPv4 forwarding server, buffered-response/release promises, registration restore,
+stream collectors and cleanup. No ordinary/default CI timing gate is added;
+`--held-heartbeat-probe` retains its third-heartbeat pipe/reap assertions and
+SIGTERM stop behavior. Exactly **one** live fixture execution was performed,
+with the new admission flag; the existing ordinary cases also ran in that same
+invocation. No second live run or optional child-reaping case was added.
+
+Private retained OUT: **`/tmp/ns-parity-cli-held-admission.GhsmlA`** (0700).
+Fresh offline frozen install, standalone build, strict unchanged helper build,
+and live fixture all exited **0**. `fixture-summary.log` records:
+
+- Harmless distinct manual candidate **`fresh-approval-candidate`**, argv pointing
+  only to the owned native helper and `fresh-approval-result`. No cron/file sources
+  exist in this probe config; no real user job/config/state is accessed.
+- Exact asserted coordinator order is **trigger (queue) → claim → heartbeat
+  (periodic) → poll → heartbeat (admission) → release**. Poll response names are
+  asserted to equal exactly this candidate. Requests are forwarded with original
+  authorization to the owned real Blood server; every status is asserted **200**
+  and its entire body buffered before any hold. The admission hold is heartbeat
+  **2**, not inferred from elapsed time or a successful socket connect.
+- Before mutation, approved YAML and source exactly equal `probeConfig`. After
+  the admission 200 is buffered, the barrier is resolved while its response is
+  withheld; only then does the collector append one newline to source YAML,
+  assert the exact changed bytes and unchanged approval bytes, and release.
+  Barrier ledger is exactly **`admission-200-buffered`,
+  `approval-bytes-mutated`, `response-released`**. No sleeps, elapsed-time
+  assertions or production timeout changes; Curl remains **5000 ms**.
+- Actual standalone owner **1386643** exits **2**, stdout empty, diagnostic
+  containing **`Job configuration changed`**, final JSON code
+  **`OPERATION_FAILED`**, both streams consumed to EOF. No `Started job `
+  diagnostic and no candidate result file. Exact final request sequence excludes
+  later poll, heartbeat, retry or replay. These assertions run after owner exit,
+  not merely while the response is held.
+- Payload-free trace adds a stronger lifecycle negative: this owner creates only
+  two **CLONE_THREAD** workers, **1386644 / 1386645**, and **no child process**.
+  Both connect to owned proxy **127.0.0.1:40325** and exit **0** before the owner's
+  final release connection and exit 2. Admission worker exits at
+  `1798616511.226880`; release connection is at `1798616511.246310`.
+  `admission-ledger.json` assert-checks this ordering. There is no candidate
+  process to kill/reap. Actual unconditional `Thread.join` precedes fresh approval
+  and lease cleanup in `jobs_run.blood:199-224`; **join is source-correlated**, not
+  a separately traced pthread operation. The fixture directly observes the HTTP
+  endpoint/status/order, unlike the older socket-only attribution above.
+
+Existing paired Blood/Bun file cases and ordinary manual/cron, approval-change
+process-group cleanup, owner/admin/enrollment and launcher assertions also pass
+in this invocation. Their historical wider guarantees are not expanded here.
+All **84** traced INET connects target IPv4 **127.0.0.1**, none IPv6/public.
+Trace options exclude payload reads/writes and decode neither exec argv nor env.
+Only four synthetic success-summary lines were retained; **2151 stderr bytes**
+were discarded in memory. No real credentials or request bodies are logged.
+
+### Reproduction, ABI and checks
+
+Use the pinned paths and fresh OUT as in the preceding reproduction, then:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-parity-cli-held-admission.XXXXXX)
+mkdir "$OUT"/{home,config,cache,data,runtime}
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+# Copy retained run.py to fresh OUT; it derives OUT from its own path.
+python3 "$OUT/run.py"
+```
+
+`runtime-command.json` contains the exact expanded traced command. `run.py` uses
+`env -i` with private HOME/XDG, PATH=/absent, TERM=dumb, TZ=UTC under the locked
+offline Nix shell, then pinned Bun, this fixture, fresh CLI/helper and
+`--held-admission-probe`. Its 120-second safety guard with TERM/15-second/KILL
+fallback is teardown-only and did not fire. No sampling/sleeps form barriers.
+
+Linux x86-64; Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30**;
+Bun **1.4.2**. CLI/helper are dynamic ELF x86-64 PIE, GNU/Linux 3.10.0,
+CLI stripped/helper unstripped; Bun is dynamic ELF EXEC, GNU/Linux 3.2.0.
+Interpreter for all is
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Complete `file`/`readelf -l`/`ldd` output is in `abi.log`; no missing libraries.
+`sha256.log` records:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Fresh standalone CLI | `4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa` |
+| Unchanged native helper | `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818` |
+| Pinned Bun | `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f` |
+| Final interop fixture | `a89a8d682d8542eb0410707019b69f97ed1e1b5c966a27d2fa92a4e1a9043d89` |
+| Unchanged helper source | `8a7f15555648aa1ce8fd241f9d2c6279c90eb35a7ba00aab68a8d67592fdf9b0` |
+| Unchanged Blood flake lock | `386cf1884c8eb0defd07d9fa1698bd33acdaaece10740641ba1b50763f6af4a4` |
+
+Post-run edits only reindent the periodic branch and restore the original
+always-throw unexpected-exit observer (the race already handles its later
+rejection). Pinned Bun assert-based `race-self-check.log` verifies that settled
+hold-race/expected later exit behavior; no second live run was made. Existing
+`tsc -p tsconfig.tools.json --noEmit` exits 0, but **does not include interop**;
+the interop assertion path was exercised by the live run, not claimed typechecked.
+Codehygiene ran twice, with scoped long-line/nesting warnings retained in
+`hygiene-final.json`; no safety assertions were split into abstractions merely
+for its scoring. It advertises 0.8.0 versus installed 0.5.0; no update/install.
+Protected-source, index and whitespace checks pass (`protected-scope.log`).
+
+### Cleanup and limits
+
+`lifecycle-check.json` asserts all **338 trace-observed tasks absent**, no LISTEN
+on any observed INET port, and before/after fixture scratch listings both empty.
+Exact owned scratch **`/tmp/ns-cli-server-blyviM`** was removed. The fixture joins
+tracked subprocesses, stops its proxy, restores registration and removes scratch.
+`cleanup.json` records removal of all **14** generated node_modules trees (none
+existed initially), private Blood store, binaries, private HOME/XDG and owned OUT
+pointer. Only inactive metadata traces, synthetic summaries, collectors and
+ABI/build/check logs remain in this exact OUT for t41. No owned process, listener,
+fixture state, dependency tree or installed application remains.
+
+Not rerun: periodic probe, standalone ordinary invocation, Blood unit/native
+suites, full workspace or release/install/platform matrices. No new proof of
+live cron/file approval races, timer/backlog service, cancellation, bounded join
+latency or stronger fencing. A stuck worker can still delay shutdown; this is one
+fresh-exact-approval refusal after a held successful manual admission, not broad
+concurrency/parity closure. **t41 independently verifies final fixture/evidence.**
+
+### Requested follow-up: existing periodic probe regression, unchanged source
+
+At t41's explicit pre-integration request, ran the existing
+**`--held-heartbeat-probe` exactly once** through the newly shared forwarding
+branch. This follows the admission run above; its earlier “periodic not rerun”
+limit describes that initial invocation only and is superseded by this follow-up.
+No production or fixture edit was made for this run. `source-before.sha256` and
+`source-unchanged.log` verify exact before/after bytes for the interop fixture,
+C helper, all CLI Blood sources, HTTP-Curl sources, Blood flake/lock and Bun lock.
+The fixture hash remains
+`a89a8d682d8542eb0410707019b69f97ed1e1b5c966a27d2fa92a4e1a9043d89`;
+this run also exercises the final restored unexpected-exit observer.
+
+Private OUT: **`/tmp/ns-parity-cli-periodic-regression.UNypN5`** (0700).
+Fresh pinned offline frozen install, private-store standalone CLI build and strict
+unchanged C helper build all exit **0**. Live fixture exits **0** and retains
+its ordinary cases, including paired Blood/Bun file assertions. The periodic
+summary directly asserts:
+
+```text
+owner: 1387920; harmless owned pipe child: 1387923
+requests: claim → heartbeat → poll → heartbeat → heartbeat → release
+barriers: response-held-after-child-ready → pipe-released
+          → owner-reap-diagnostic → response-released
+```
+
+The third heartbeat is the later periodic request; its real owned-server **200**
+body is buffered before holding. Owner reap diagnostic occurs while the response
+is still held; pipe release uses the existing nonblocking/no-follow FIFO checks.
+Child completes exactly once. After response release, existing SIGTERM stop
+assertions require owner exit **0**, stopped JSON, exactly three heartbeats and
+final lease release. No guard, assertion, event barrier or teardown was skipped;
+no sleep/time assertion or new default CI gate, and production **5000 ms** is
+unchanged. `periodic-ledger.json` additionally checks actual blocking
+`wait4(1387923)` before held network worker **1387925** exits 0, before the owner
+release connection to **127.0.0.1:37865**. Actual Thread.join remains
+source-correlated, not separately traced.
+
+Reproduction is the same fresh-build sequence above with OUT prefix
+`/tmp/ns-parity-cli-periodic-regression.XXXXXX`; copy this follow-up's retained
+`run.py` into the fresh OUT and invoke it. Relative to the admission collector,
+only the flag and expected success-summary label change. Exact expanded argv is
+in `runtime-command.json`: pinned offline Nix, `env -i`, private HOME/XDG,
+PATH=/absent, TERM=dumb, TZ=UTC and pinned Bun **1.4.2**. The same **120-second**
+safety guard with TERM/**15-second**/KILL fallback remained enabled and did not
+fire. Payload-free raw-exec tracing and in-memory stderr discard are unchanged:
+four synthetic success-summary lines retained, **2151 stderr bytes discarded**.
+No user jobs, real secrets, auth bypass, public runtime networking or host services.
+
+`abi.log` retains fresh file/readelf/ldd output, with the same Linux x86-64,
+Blood **0.0.23** (`304e45c1` / `ce5d0f30`), ELF types and Nix interpreter as above;
+no missing libraries. `sha256.log` confirms fresh CLI/helper/Bun and unchanged
+helper-source/lock hashes equal the admission table. No provider/pin/dependency
+or runtime changes. Protected-source/index/whitespace checks pass.
+
+`lifecycle-check.json` asserts all **342 trace-observed tasks absent**, all **85**
+INET connects to IPv4 **127.0.0.1**, no IPv6/public INET connects, no LISTEN on
+observed ports and before/after fixture-scratch lists empty. Exact scratch
+**`/tmp/ns-cli-server-Np67qh`** is absent. Fixture proxy/server stop, registration
+restore, tracked subprocess joins and scratch removal all completed. `cleanup.json`
+records removal of **14** generated node_modules trees (none initially present),
+private store/binaries, private HOME/XDG and exact owned pointer. Only inactive
+metadata traces, synthetic summaries, collectors and ABI/build/check logs remain
+in this exact OUT for t41. No staging, commit or push.
+
+This closes only the requested existing periodic-probe regression on the final
+shared fixture branch. No additional live cases, unit/native/workspace or platform
+matrices were run. Stuck I/O can still delay join/shutdown; no broader deadline,
+timer/backlog, concurrency or parity closure is claimed. **t41 verifies.**
