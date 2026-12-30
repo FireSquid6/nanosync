@@ -35,6 +35,12 @@ struct server_connection {
     size_t body_length;
     uint32_t error;
 };
+struct request_parse {
+    llhttp_settings_t settings;
+    llhttp_t parser;
+    size_t total;
+};
+enum request_parse_result { REQUEST_NEEDS_INPUT, REQUEST_COMPLETE, REQUEST_REFUSED };
 static volatile sig_atomic_t stopping;
 static void stop_server(int signal) { (void)signal; stopping = 1; }
 
@@ -170,6 +176,32 @@ static int body_part(llhttp_t *parser, const char *text, size_t size) {
 }
 static int message_end(llhttp_t *parser) { (void)parser; return HPE_PAUSED; }
 
+// Keep this state at a stable address until parsing ends: llhttp borrows its settings.
+static void request_parse_init(struct request_parse *state, struct server_connection *conn) {
+    llhttp_settings_init(&state->settings);
+    state->settings.on_url = url_part;
+    state->settings.on_header_field = field_part;
+    state->settings.on_header_value = value_part;
+    state->settings.on_header_value_complete = header_end;
+    state->settings.on_headers_complete = headers_end;
+    state->settings.on_body = body_part;
+    state->settings.on_message_complete = message_end;
+    llhttp_init(&state->parser, HTTP_REQUEST, &state->settings);
+    state->parser.data = conn;
+    state->total = 0;
+}
+static enum request_parse_result request_parse_feed(struct request_parse *state,
+    const char *input, size_t size) {
+    if (state->total > BODY_LIMIT + 32768) return REQUEST_REFUSED;
+    state->total += size;
+    llhttp_errno_t result = llhttp_execute(&state->parser, input, size);
+    // Preserve completion precedence over the next-iteration total-budget check.
+    if (result == HPE_PAUSED && llhttp_get_error_pos(&state->parser) == input + size)
+        return REQUEST_COMPLETE;
+    if (result != HPE_OK || state->total > BODY_LIMIT + 32768) return REQUEST_REFUSED;
+    return REQUEST_NEEDS_INPUT;
+}
+
 void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length) {
     if (error_length != 1) return NULL;
     *error = 0;
@@ -184,32 +216,19 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
     conn->lengths[PEER] = strlen(conn->fields[PEER]);
     conn->body = malloc(BODY_LIMIT);
     if (!conn->body) { free(conn); return NULL; }
-    llhttp_settings_t settings;
-    llhttp_settings_init(&settings);
-    settings.on_url = url_part;
-    settings.on_header_field = field_part;
-    settings.on_header_value = value_part;
-    settings.on_header_value_complete = header_end;
-    settings.on_headers_complete = headers_end;
-    settings.on_body = body_part;
-    settings.on_message_complete = message_end;
-
-    llhttp_t parser;
-    llhttp_init(&parser, HTTP_REQUEST, &settings);
-    parser.data = conn;
+    struct request_parse state;
+    request_parse_init(&state, conn);
 
     int64_t deadline = monotonic_ms() + 10000;
-    size_t total = 0;
     char input[16384];
-    while (total <= BODY_LIMIT + 32768) {
+    for (;;) {
         if (wait_socket(fd, POLLIN, deadline)) break;
         ssize_t size = recv(fd, input, sizeof(input), MSG_DONTWAIT);
         if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (size <= 0) break;
-        total += size;
-        llhttp_errno_t result = llhttp_execute(&parser, input, size);
-        if (result == HPE_PAUSED && llhttp_get_error_pos(&parser) == input + size) return conn;
-        if (result != HPE_OK) break;
+        enum request_parse_result result = request_parse_feed(&state, input, (size_t)size);
+        if (result == REQUEST_COMPLETE) return conn;
+        if (result == REQUEST_REFUSED) break;
     }
     *error = conn->error;
     OPENSSL_cleanse(conn->body, conn->body_length);
