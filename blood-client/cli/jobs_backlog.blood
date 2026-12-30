@@ -1,0 +1,44 @@
+namespace nanosync_cli
+
+// shortcut: owner-only policy, integrate only after asynchronous admission and drain are verified.
+@derive(Copy)
+priv struct JobCronBacklog {
+    priv pending: bool = false
+    priv skipped: u64 = 0
+    priv saturated: bool = false
+    priv stopped: bool = false
+}
+
+@derive(Copy)
+priv struct JobCronBatch {
+    priv pending: bool
+    priv skipped: u64
+    priv saturated: bool
+}
+
+priv fn skip_job_cron(mut backlog: JobCronBacklog) {
+    if backlog.skipped == std.u64.MAX { backlog.saturated = true }
+    else { backlog.skipped += 1 }
+}
+
+// Offer only callbacks actually returned by take_job_cron, not inferred wall-clock occurrences.
+priv fn queue_job_cron(mut backlog: JobCronBacklog) {
+    if backlog.stopped { return }
+    if backlog.pending { skip_job_cron(mut backlog) }
+    else { backlog.pending = true }
+}
+
+// Owner calls after I/O/result consumption, then uses fresh checked admission, never a cached permit.
+priv fn take_job_cron_batch(mut backlog: JobCronBacklog) -> JobCronBatch {
+    let batch = JobCronBatch { pending: backlog.pending, skipped: backlog.skipped, saturated: backlog.saturated }
+    backlog.pending = false
+    backlog.skipped = 0
+    backlog.saturated = false
+    batch
+}
+
+// Count the canceled pending occurrence; preserve counts for the final drained-owner report.
+priv fn stop_job_cron_backlog(mut backlog: JobCronBacklog) {
+    backlog.stopped = true
+    if backlog.pending { skip_job_cron(mut backlog); backlog.pending = false }
+}

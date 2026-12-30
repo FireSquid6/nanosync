@@ -1,0 +1,72 @@
+namespace nanosync_cli
+
+test "cron backlog keeps one pending per job and reports skipped callbacks once without replay" {
+    provide { std.sys.Clock.Test } {
+        let timer = std.time.Timer.start()
+        let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+        let backlog = JobCronBacklog {}
+        let independent = JobCronBacklog {}
+        let once = job_cron_timer(1, parse_job_cron("1970-01-01T00:00:03Z")?, 0, 0)?
+        for second in 1..=5 {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+            assert(take_job_cron(mut cron, timer.elapsed_ns().to_i64(), timer.elapsed_ns())?)
+            queue_job_cron(mut backlog)
+            assert(!take_job_cron(mut cron, timer.elapsed_ns().to_i64(), timer.elapsed_ns())?)
+            if take_job_cron(mut once, timer.elapsed_ns().to_i64(), timer.elapsed_ns())? {
+                assert(second == 3)
+                queue_job_cron(mut independent)
+                let other = take_job_cron_batch(mut independent)
+                assert(other.pending && other.skipped == 0 && !other.saturated)
+                assert(backlog.pending && backlog.skipped == 2)
+            }
+        }
+        assert(!take_job_cron_batch(mut independent).pending && once.next.is_none())
+        let batch = take_job_cron_batch(mut backlog)
+        assert(batch.pending && batch.skipped == 4 && !batch.saturated)
+        let empty = take_job_cron_batch(mut backlog)
+        assert(!empty.pending && empty.skipped == 0 && !empty.saturated)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        assert(take_job_cron(mut cron, timer.elapsed_ns().to_i64(), timer.elapsed_ns())?)
+        queue_job_cron(mut backlog)
+        let next = take_job_cron_batch(mut backlog)
+        assert(next.pending && next.skipped == 0)
+    }
+}
+
+test "cron backlog one shot exhausts and unserviced wall occurrences are not invented" {
+    provide { std.sys.Clock.Test } {
+        let once = job_cron_timer(0, parse_job_cron("1970-01-01T00:00:01Z")?, 0, 0)?
+        let cron = job_cron_timer(1, parse_job_cron("* * * * * *")?, 0, 0)?
+        let backlog = JobCronBacklog {}
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+        assert(take_job_cron(mut once, 5_000_000_000, 5_000_000_000)?)
+        queue_job_cron(mut backlog)
+        assert(!take_job_cron(mut once, 6_000_000_000, 6_000_000_000)?)
+        let batch = take_job_cron_batch(mut backlog)
+        assert(batch.pending && batch.skipped == 0)
+        assert(take_job_cron(mut cron, 5_000_000_000, 5_000_000_000)?)
+        queue_job_cron(mut backlog)
+        assert(!take_job_cron(mut cron, 5_000_000_000, 5_000_000_000)?)
+        let delayed = take_job_cron_batch(mut backlog)
+        assert(delayed.pending && delayed.skipped == 0 && cron.next == .Some(6_000_000_000))
+    }
+}
+
+test "cron backlog saturates counts explicitly and stop cancels once without late starts" {
+    let backlog = JobCronBacklog { pending: true, skipped: std.u64.MAX - 1 }
+    queue_job_cron(mut backlog)
+    assert(backlog.skipped == std.u64.MAX && !backlog.saturated)
+    queue_job_cron(mut backlog)
+    let saturated = take_job_cron_batch(mut backlog)
+    assert(saturated.pending && saturated.skipped == std.u64.MAX && saturated.saturated)
+    queue_job_cron(mut backlog)
+    queue_job_cron(mut backlog)
+    stop_job_cron_backlog(mut backlog)
+    stop_job_cron_backlog(mut backlog)
+    queue_job_cron(mut backlog)
+    let final_batch = take_job_cron_batch(mut backlog)
+    assert(!final_batch.pending && final_batch.skipped == 2 && !final_batch.saturated)
+    queue_job_cron(mut backlog)
+    let empty = take_job_cron_batch(mut backlog)
+    assert(!empty.pending && empty.skipped == 0 && !empty.saturated)
+}
