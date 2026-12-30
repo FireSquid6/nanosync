@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [standalone Curl admission heartbeat at `903224c`](#standalone-curl-admission-heartbeat-at-903224c--t41).
+Current continuation: [ordinary live admission regression at `4553dca`](#ordinary-live-admission-regression-at-4553dca--t41).
+Previous continuation: [standalone Curl admission heartbeat at `903224c`](#standalone-curl-admission-heartbeat-at-903224c--t41).
 Previous continuation: [admission-heartbeat plan at `262edaa`](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change).
 Previous continuation: [paired production file triggers at `cf1ae73`](#paired-production-file-triggers-at-cf1ae73--t41).
 Previous continuation: [one held later periodic heartbeat at `7f72e21`](#one-held-later-periodic-heartbeat-at-7f72e21--t41).
@@ -1890,3 +1891,220 @@ regressions, not a new live admission network proof. Not run: full workspace, li
 admission/host-network tests, TS differential, installed/release/PTY matrices,
 Linux arm64 or macOS. A blocked I/O worker can still delay stop/join indefinitely;
 no bounded drain deadline or stronger lease fencing is promised.
+
+## Ordinary live admission regression at `4553dca` — t41
+
+### Baseline and bounded disposition
+
+Clean `parity-cli` began at **`4553dca63e562ed72ad66d37a278cb4389769778`**.
+`git fetch origin` succeeded; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date.` Both HEAD and freshly fetched origin equal that revision.
+Runtime admission implementation is **`293368d72ed649a80258395a2eda30f555f3c031`**.
+Read the admission plan/implementation evidence, paired fixture evidence, full
+unchanged `interop/cli-server.ts`, actual owner/heartbeat/native helper sources
+and pinned build configuration. **One** fresh standalone build and **one** ordinary
+existing live fixture execution; **no `--held-heartbeat-probe`**, forwarding proxy,
+HTTP hold/fault, instrumented runtime or fixture edit. The fixture's existing
+`--hold-group` child is used unchanged for its approval-change cleanup case.
+
+Only this backlog evidence changes. No production, test, dependency/pin,
+milestone/default or Linux handoff edit; no agents, goals, staging, commit or push.
+**Report to t41 for independent review; no checklist closure claimed.**
+Private retained OUT: **`/tmp/ns-parity-cli-t41-live-admission.6DCnTx`** (0700).
+
+### Fresh ordinary-fixture results
+
+Offline frozen cached install, fresh private-store Blood CLI build and strict
+native helper build all exited **0**. Unchanged `cli-server.ts` exited **0**;
+`fixture-summary.log` contains its two paired summaries and final success line.
+The unchanged fixture's assertions, not socket connection outcomes, establish:
+
+- Native manual `check` completed with exact `check:manual:` and no `wrong` output;
+  runner **1384695** consumed diagnostic/stdout EOF and exited **0** after SIGTERM
+  with stopped JSON. Exact approval/config-change refusal before a new run passed.
+- Native cron `clock` completed with exact `clock:cron:` and no unselected-group
+  output; runner **1384702** stopped on SIGTERM with exit **0**, stopped JSON and
+  consumed EOF. This is a finite scheduled execution, not timer/backlog stress.
+- Paired Blood **1384710** / pinned Bun **1384765** production runners independently
+  completed ready/manual, then update → create → delete using completion barriers.
+  Both emitted exactly:
+
+  ```text
+  watch-update:update:owned-source.txt
+  watch-create:create:owned-created.txt
+  watch-delete:delete:owned-created.txt
+  ```
+
+  Each selected `dev`, excluded `other`/`wrong`, started/completed each file job
+  exactly once and stopped with exit **0**, exact
+  `{"ok":true,"code":"OK","data":{"stopped":true}}`, diagnostic tail
+  `Job watch-delete exited with code 0`, and both streams consumed to EOF.
+- Changed exact approval/config bytes stopped native runner **1384794** with exit
+  **2**, empty stdout, `OPERATION_FAILED` / `Job configuration changed` diagnostic.
+  Trace shows helper leader **1384797** calling `setpgid(0, 0)`, then forking
+  grandchild **1384799**. Owner `kill(-1384797, SIGKILL)` succeeded; both members
+  died by SIGKILL; owner blocking `wait4(1384797, ...)` returned that leader before
+  exit 2. Fixture diagnostic EOF also proves the grandchild's inherited pipe
+  closed. No independent wait/reap of the grandchild by this owner is asserted.
+- Existing owner/admin/enrollment/deletion, receipt interoperability, proxy-header,
+  schema-upgrade and native launcher-helper assertions also passed unchanged.
+  Four server instances were sequentially used, not additional job runners.
+
+No unexpected exit, collector timeout or escalation occurred. The 120-second
+collector guard and TERM/15-second/KILL fallback are teardown safeguards, not
+performance assertions. No new sleeps, scheduling tests or real clock changes.
+The collector samples only already-traced `/proc` tasks at 10 ms for identity;
+that sampling is not a fixture completion barrier or timing correctness gate.
+
+### Payload-free observation and source correlation
+
+Host **strace 6.19**, `-ff -ttt`, traces only process creation/exit/wait/group/signals
+and socket address metadata. `execve`/`execveat` use **raw pointer arguments**:
+no argv/environment decoding. No read/write/send/recv, HTTP path, header, auth,
+request/response body, status, verification code or credential value is traced.
+The `/proc` sampler classifies job-run implementation/root in memory without
+persisting raw argv or environment. Thread tasks inherit cmdline, so sampled
+labels alone are **not** process identities: clone flags and per-task traces
+separate owners, workers and native child processes. `worker-ledger.json` retains
+assert-checked creation/connect/exit relationships for four native runners.
+
+Source at this HEAD: `main.blood:122` → `jobs.blood:64-68` →
+`jobs_run.blood:275-289` selects standalone Curl plus admission callback enabled.
+`jobs_run.blood:132-145` checks approval/stop, invokes the fresh callback, then
+checks approval/stop before launch. `:354-385` orders periodic HB → destructive
+poll → manual admissions → snapshot → file admissions. Cron dispatch is
+`:336-351`. `jobs_heartbeat.blood:12-53` owns/captures the request, restores
+worker TLS, performs `job_request`, joins and decodes the result. Shared join
+is `jobs_run.blood:199-224`; native group creation/kill/reap is `jobs.c:113-208`.
+
+Observed ordered tasks (all named network-worker TIDs made their own loopback
+`connect` and exited 0; snapshot candidates made no traced `connect`):
+
+| Native owner | Initial main-loop worker | Later within-dispatch worker(s) | Child start / further observations |
+| --- | --- | --- | --- |
+| Manual 1384695 | **1384696** | **1384697**, after owner-side socket activity between the two workers | Later worker exited at `1798616025.113278`; helper **1384698** created at `.136343`; no-connect worker **1384699** followed |
+| Cron 1384702 | **1384703** | **1384705**, after owner-side socket activity and no-connect **1384704** | Later worker exited `1798616026.008745`; helper **1384706** created at `.029815` |
+| Paired Blood 1384710 | **1384711** | ready **1384712**; update **1384717**; create **1384728**; delete **1384733** | Helpers respectively **1384713**, **1384718**, **1384729**, **1384734**; later periodic workers **1384715**, **1384726**, **1384731** are separate |
+| Approval-change 1384794 | **1384795** | **1384796** | Later worker exited `1798616034.008330`; group leader **1384797** created at `.030759`; no-connect **1384798** followed; subsequent approval failure cleaned group |
+
+For the paired update specifically, periodic **1384715** exited at
+`1798616027.534960`, owner made loopback socket calls at `.556391`, no-connect
+**1384716** exited at `.561548`, later network worker **1384717** connected at
+`.588294` and exited at `.591489`, then helper **1384718** was created at
+`.613775`. Create/delete show the same periodic → owner socket → no-connect
+worker → later network worker → native child pattern. These later network
+workers cannot be counted as the initial periodic worker or as snapshot-only
+workers. Native child creation is owner-side after each later worker exit.
+
+**Observed versus inferred:** addresses, task/thread creation, per-task connects,
+worker exit before child start, group kill/reap, signals and exit codes are direct
+syscall evidence; exact result contents and clean stream completion come from
+unchanged fixture assertions. Assigning the owner calls to claim/poll/release,
+network workers to periodic/admission heartbeats, and no-connect workers to
+snapshots is **source-correlated attribution**, not decoded endpoint evidence.
+No syscall stack/symbol probe or pthread-join/fd-inode probe was used. The code
+unconditionally joins, and the observed worker exits precede later owner actions;
+that is not a separate direct measurement of the join operation or request status.
+`connect` returned **EINPROGRESS**, not HTTP success. Fixture success plus actual
+source control flow supports the successful finite admission interpretation; no
+individual endpoint response/status/body is claimed from the trace. There is no
+held admission, slow-I/O timer service, cancellation race or drain-latency proof.
+
+All **72** traced INET connects target IPv4 **127.0.0.1**; no IPv6 or non-loopback
+INET connect was observed. Job server: **44277**; later existing fixture servers:
+**35233**, **46625**, **35197**. Other traced connects are only the existing Nix
+daemon socket (shell startup) and owned `launcher.sock`. Example external origins
+remain validation/header inputs, not runtime destinations. Git fetch is repository
+metadata networking before the offline build/run, not application traffic.
+
+### Exact reproduction and ABI/artifact ledger
+
+Commands from checkout root (choose a fresh OUT on repeat; retained `run.py`
+derives OUT from its location, while `analyze.py` is specific to this run's PIDs):
+
+```sh
+git status --short
+git fetch origin
+git merge --ff-only origin/blood-rewrite
+git rev-parse HEAD origin/blood-rewrite
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-live-admission.XXXXXX)
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+# Copy retained run.py into fresh OUT, then run exactly once:
+python3 "$OUT/run.py"
+# For this retained execution only (fixed observed PIDs):
+python3 /tmp/ns-parity-cli-t41-live-admission.6DCnTx/analyze.py
+file "$OUT/nanosync" "$OUT/job-fixture" "$BUN"
+readelf -l "$OUT/nanosync"
+readelf -l "$OUT/job-fixture"
+ldd "$OUT/nanosync"
+ldd "$OUT/job-fixture"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock
+git diff --exit-code fe20891 -- packages/cli/src/main.ts packages/cli/src/jobs.ts
+git diff --exit-code HEAD -- blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock bun.lock blood-client/cli/jobs_run.blood
+git diff --check
+git diff --cached --exit-code
+```
+
+`runtime-command.json` preserves expanded argv. The runtime portion is exactly
+`strace -ff -ttt -o "$OUT/trace" -e
+trace=clone,clone3,fork,vfork,execve,execveat,wait4,waitid,exit,exit_group,kill,tgkill,setpgid,connect,bind,listen,getsockname
+-e raw=execve,execveat` around `nix develop --offline path:./blood-client
+--command env -i HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config"
+XDG_CACHE_HOME="$OUT/cache" XDG_DATA_HOME="$OUT/data"
+XDG_RUNTIME_DIR="$OUT/runtime" PATH=/absent TERM=dumb TZ=UTC "$BUN"
+blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture"`.
+Those HOME/XDG directories were private 0700. The unchanged fixture copies the
+CLI/helper into its disposable prefix and supplies only its fixture-bin PATH.
+No personal configuration, real secrets, installed CLI, external runtime service
+or host desktop was used. Only explicit success summaries were retained from
+stdout; **all stderr (2151 bytes) was discarded in memory**, not persisted even
+redacted. Fixture synthetic credentials/results/approvals disappeared with scratch.
+
+Linux **x86_64**, Blood **0.0.23** (`304e45c1`, store `ce5d0f30`), Bun **1.4.2**,
+existing locked offline Nix shell, no CPU/target override. Nixpkgs revision
+`c59305bab2065cfecc4944690d9eedbb56f3a9fa`, QuickJS revision
+`f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a`; neither pin changed.
+CLI/helper: dynamic x86-64 ELF PIE, GNU/Linux 3.10.0 annotation, CLI stripped,
+helper unstripped. Bun: dynamic x86-64 ELF EXEC, GNU/Linux 3.2.0 annotation.
+All request interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` retains complete interpreter/library output; no missing libraries.
+Nix-backed preview artifacts, not portable release or generic-x64 certification.
+
+| Artifact/source | SHA-256 |
+| --- | --- |
+| Fresh standalone CLI | `4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa` |
+| Fresh unchanged native helper | `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818` |
+| Pinned Bun | `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f` |
+| Unchanged `interop/cli-server.ts` | `e648a072efd7bc05772111f10077aa6192f4bc68252b416575e5533546c10453` |
+| Unchanged `interop/job-fixture.c` | `8a7f15555648aa1ce8fd241f9d2c6279c90eb35a7ba00aab68a8d67592fdf9b0` |
+| Unchanged `blood-client/flake.lock` | `386cf1884c8eb0defd07d9fa1698bd33acdaaece10740641ba1b50763f6af4a4` |
+
+### Cleanup and limits
+
+`lifecycle-check.json` asserts all **333** trace-observed/created task IDs absent
+from `/proc`, no TCP LISTEN on any observed port, before/after fixture-scratch
+listings both empty, and observed scratch **`/tmp/ns-cli-server-akdOqx`** absent.
+The fixture's `finally` reaped its tracked runners/servers and removed scratch;
+metadata trace verifies task disappearance, not host-wide fd/resource accounting.
+`cleanup.json` records removal of exactly **14** generated node_modules trees
+(none initially existed), private Blood store, private HOME/XDG directories and
+owned temporary OUT pointer. No checkout `.blood`, dependency tree, fixture
+prefix/state, listener, child process or worker remains. Inactive binaries,
+metadata-only traces, nonsensitive collectors and sanitized summary/build/ABI logs
+remain in this exact OUT for t41; it is not a GC root and may be removed after
+independent collection. No previous evidence artifact was touched.
+
+No production/fixture code changed, so unit/check/lint/TS/PTY/workspace matrices
+were not rerun; historical counts above are not new passes. Not checked: held or
+blocked admission, timer service during I/O, exhaustive cron/file/approval races,
+failures/cancellation/deadlines, stronger lease fencing, release install/upgrade,
+Linux arm64 or macOS. Payload-free tracing cannot directly certify HTTP endpoint
+success or join semantics; a stuck worker can still delay stop/join indefinitely.
+**t41 independently reviews this bounded live evidence; no broader parity claim.**
