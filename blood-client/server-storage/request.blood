@@ -21,7 +21,20 @@ pub struct Request {
     pub body: Vec<u8> = []
 }
 
-pub struct Reply { pub status: u64 = 200, pub headers: str = "", pub body: Vec<u8> }
+pub linear struct Reply {
+    pub status: u64 = 200
+    pub headers: str = ""
+    pub body: Vec<u8>
+    priv file: i32 = -1
+    priv file_length: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+pub fn Reply.close(move reply: Reply) needs { Native } {
+    let Reply { status: _, headers: _, body: _, file, file_length: _, start: _, end: _ } = move reply
+    if file >= 0 { let _ = Native.close_fd(file) }
+}
 
 pub fn json_reply(body: str, status: u64 = 200, headers: str = "") -> Reply {
     Reply { status, headers: "Content-Type: application/json; charset=utf-8\r\n$headers", body: std.bytes.of_str(body) }
@@ -66,8 +79,14 @@ priv fn request_field(handle: std.ffi.Ptr<u8>, index: u32) -> str needs { Native
     std.text.from_utf8_slice(bytes[0..size.to_u64()]) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
 }
 
-pub fn write_reply(fd: i32, reply: Reply) needs { Native } fails { Error } {
+pub fn write_reply(fd: i32, move reply: Reply) needs { Native } fails { Error } {
+    defer reply.close()
+    let length = if reply.file >= 0 { reply.end - reply.start } else { reply.body.len() }
     let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
-    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\n$cache\r\n"
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: $length\r\nConnection: close\r\n$cache\r\n"
+    if reply.file >= 0 {
+        if Native.file_reply(fd, reply.file, reply.file_length, reply.start, reply.end, header) != 0 { fail Error.Storage }
+        return
+    }
     if Native.reply(fd, header) != 0 || Native.reply(fd, reply.body) != 0 { fail Error.Storage }
 }

@@ -1,0 +1,65 @@
+namespace nanosync_server_storage
+
+test "existing large reads preverify before ranges retain ownership and mark missing or corrupt" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-large-read")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+        let identity = Identity { principal: "", device: "", vault: MAINTENANCE_VAULT.clone(), legacy: true }
+        let length = OBJECT_LIMIT + 1
+        let bytes: Vec<u8> = Vec.filled(length, 0)
+        let checksum = digest(bytes)?
+        read_catalog(database, length, checksum)?
+        let request = Request { method: "GET", path: "", range: "bytes=80-95" }
+        let missing = download(database, disk, identity, request, .Manifest, ZERO_DIGEST) catch {
+            Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+            _ => ?,
+        }
+        missing.close()
+        assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='missing'")?)
+        assert(disk.put(object_key(true, identity.vault, .Manifest, ZERO_DIGEST), bytes)?)
+        let reply = download(database, disk, identity, request, .Manifest, ZERO_DIGEST)?
+        assert(reply.status == 206 && reply.file >= 0 && reply.body.is_empty())
+        assert(reply.start == 80 && reply.end == 96 && reply.file_length == length)
+        let file = reply.file
+        reply.close()
+        assert(Native.close_fd(file) == -1)
+        let failed_write = download(database, disk, identity, request, .Manifest, ZERO_DIGEST)?
+        let output = failed_write.file
+        // A regular descriptor fails send immediately, without a deadline-dependent test.
+        assert((try write_reply(output, move failed_write)).is_err())
+        assert(Native.close_fd(output) == -1)
+        let invalid = request.clone()
+        invalid.range = "bytes=$length-"
+        let refused = download(database, disk, identity, invalid, .Manifest, ZERO_DIGEST)?
+        assert(refused.status == 416 && refused.file == -1)
+        assert(refused.headers.contains("Content-Range: bytes */$length\r\n"))
+        refused.close()
+        execute(database, "DELETE FROM object_catalog")?
+        read_catalog(database, length, ZERO_DIGEST)?
+        let corrupt = download(database, disk, identity, invalid, .Manifest, ZERO_DIGEST) catch {
+            Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+            _ => ?,
+        }
+        corrupt.close()
+        assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='corrupt'")?)
+        execute(database, "DELETE FROM object_catalog")?
+        read_catalog(database, EXISTING_READ_LIMIT + 1, checksum)?
+        let capped = download(database, disk, identity, request, .Manifest, ZERO_DIGEST) catch {
+            Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+            _ => ?,
+        }
+        capped.close()
+        assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='verified'")?)
+    }
+}
+
+priv fn read_catalog(database: nanosync_sqlite.Database, length: u64, checksum: str) needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status) VALUES(?,?,'manifest',?,?,1,0,'verified')", [MAINTENANCE_VAULT.clone(), ZERO_DIGEST.clone(), checksum.clone(), "$length"])?
+}

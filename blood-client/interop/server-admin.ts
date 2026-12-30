@@ -124,7 +124,9 @@ async function maintenanceObjects(token: string, vaultId: string, masterKey: str
   const scanned = await (await request('/v1/admin/integrity/scan', 200, { token, method: 'POST' })).json();
   assert.deepEqual(scanned.counts, { verified: 2, missing: 1, corrupt: 1 });
   assert.equal(scanned.done, true);
-  await request(`/v1/objects/manifest/${objects[0]!.reference.objectId}`, 503, { token });
+  const downloaded = await request(
+    `/v1/objects/manifest/${objects[0]!.reference.objectId}`, 200, { token });
+  assert.deepEqual(new Uint8Array(await downloaded.arrayBuffer()), large);
   for (const path of ['/v1/admin/storage', '/v1/admin/retention/dry-run', '/v1/admin/gc/dry-run', '/v1/admin/diagnostics']) {
     const response = await request(path, 200, { token });
     assert.equal(response.headers.get('cache-control'), 'no-store');

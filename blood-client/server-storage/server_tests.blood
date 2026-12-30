@@ -1,5 +1,11 @@
 namespace nanosync_server_storage
 
+priv fn reply_failed(move result: Result<Reply, Error>) -> bool needs { Native } {
+    let .Some(reply) = result.ok() else { return true }
+    reply.close()
+    false
+}
+
 priv const REVISION: str = "11111111-1111-4111-8111-111111111111"
 
 test "server byte ranges include suffixes and refuse unsatisfiable or multiple ranges" {

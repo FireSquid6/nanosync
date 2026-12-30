@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -229,8 +230,7 @@ int64_t nanosync_server_body(void *handle, unsigned char *out, uint64_t capacity
     memcpy(out, conn->body, conn->body_length);
     return conn->body_length;
 }
-int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t size) {
-    int64_t deadline = monotonic_ms() + 10000;
+static int send_before(int fd, const unsigned char *data, uint64_t size, int64_t deadline) {
     while (size) {
         int result = wait_socket(fd, POLLOUT, deadline);
         if (result) return result;
@@ -242,6 +242,35 @@ int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t si
     }
     return 0;
 }
+int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t size) {
+    return send_before(fd, data, size, monotonic_ms() + 10000);
+}
+
+int32_t nanosync_server_file_reply(int32_t fd, int32_t file, uint64_t length,
+    uint64_t start, uint64_t end, const unsigned char *header, uint64_t header_length) {
+    _Static_assert(sizeof(off_t) >= 8, "positioned reads require 64-bit off_t");
+    if (length <= 8388608 || length > 67108864 || start > end || end > length) return -EINVAL;
+    struct stat info;
+    if (fstat(file, &info)) return -errno;
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_nlink != 1 ||
+        (info.st_mode & 07777) != 0600 || info.st_size < 0 || (uint64_t)info.st_size != length)
+        return -EIO;
+    int64_t deadline = monotonic_ms() + 10000;
+    int result = send_before(fd, header, header_length, deadline);
+    unsigned char buffer[65536];
+    while (!result && start < end) {
+        size_t take = end - start;
+        if (take > sizeof(buffer)) take = sizeof(buffer);
+        if (stopping) return -ECANCELED;
+        ssize_t size = pread(file, buffer, take, (off_t)start);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) return size ? -errno : -EIO;
+        result = send_before(fd, buffer, (uint64_t)size, deadline);
+        start += (uint64_t)size;
+    }
+    return result;
+}
+
 void nanosync_server_connection_close(void *handle) {
     struct server_connection *conn = handle;
     OPENSSL_cleanse(conn->body, conn->body_length);

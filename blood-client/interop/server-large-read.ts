@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync, unlinkSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
 import { runServer } from '../../packages/cli/src/server.ts';
 import { provisionSecret } from '../../packages/cli/src/security.ts';
+import { acquireServerStorage } from '../../packages/cli/src/server-ownership.ts';
 import { parseCiphertextChecksum } from '../../packages/protocol/src/index.ts';
 import {
   HttpRemote, encryptChunk, encryptRandomized, type EncryptedObject,
@@ -20,7 +23,7 @@ let legacy: Awaited<ReturnType<typeof runServer>> | undefined;
 let preview: Awaited<ReturnType<typeof startPreview>> | undefined;
 let stage = 'setup';
 
-async function startPreview() {
+async function startPreview(integrityFailures = false) {
   const child = Bun.spawn([binary, '--disposable-existing', directory, '--port', '0'], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
@@ -47,7 +50,10 @@ async function startPreview() {
       const stderr = await errors;
       assert.equal(status, 0);
       assert(stdout === url + '\n', 'unexpected preview stdout (not printed)');
-      assert(stderr === '', 'unexpected preview stderr (not printed)');
+      const lines = stderr.trim().split('\n').filter(Boolean);
+      assert(integrityFailures
+        ? lines.length > 0 && lines.every(line => line === 'Integrity failures: missing=1, corrupt=1')
+        : stderr === '', 'unexpected preview stderr (not printed)');
     } };
   } catch (error) {
     if (child.exitCode === null) child.kill('SIGKILL');
@@ -69,7 +75,15 @@ async function compare(
   url: string, token: string, vault: string, object: EncryptedObject, unavailable: boolean,
 ) {
   const path = `/v1/objects/${object.reference.objectType}/${object.reference.objectId}`;
-  for (const range of [undefined, 'bytes=80-95']) {
+  const length = object.frame.length;
+  const spans = [
+    { range: undefined, start: 0, end: length },
+    { range: 'bytes=80-95', start: 80, end: 96 },
+    { range: `bytes=${length - 1}-`, start: length - 1, end: length },
+    { range: 'bytes=-1', start: length - 1, end: length },
+    ...(length > 65550 ? [{ range: 'bytes=65530-65549', start: 65530, end: 65550 }] : []),
+  ];
+  for (const { range, start, end } of spans) {
     const response = await fetch(new URL(path, url), { headers: {
       authorization: `Bearer ${token}`, 'x-nanosync-vault-id': vault,
       ...(range ? { range } : {}),
@@ -85,10 +99,10 @@ async function compare(
       });
       assert.equal(response.headers.get('content-range'), null);
     } else {
-      const expected = range ? object.frame.subarray(80, 96) : object.frame;
+      const expected = object.frame.subarray(start, end);
       assert.equal(bytes.length, expected.length);
       assert(bytes.every((byte, index) => byte === expected[index]), 'response bytes differ');
-      const expectedRange = range ? `bytes 80-95/${object.frame.length}` : null;
+      const expectedRange = range ? `bytes ${start}-${end - 1}/${object.frame.length}` : null;
       assert.equal(response.headers.get('content-range'), expectedRange);
       assert.equal(response.headers.get('accept-ranges'), 'bytes');
       assert.equal(response.headers.get('x-nanosync-ciphertext-sha256'),
@@ -99,6 +113,30 @@ async function compare(
       ` content-length=${length ?? 'absent'} content-range=${contentRange}` +
       ` ${unavailable ? 'UNAVAILABLE' : 'byte-equal'}`);
   }
+  if (!unavailable) {
+    const response = await fetch(new URL(path, url), { headers: {
+      authorization: `Bearer ${token}`, 'x-nanosync-vault-id': vault, range: `bytes=${length}-`,
+    } });
+    assert.equal(response.status, 416);
+    assert.equal(response.headers.get('content-range'), `bytes */${length}`);
+    await response.arrayBuffer();
+  }
+}
+
+async function opaque(length: number, master: Uint8Array, vault: string) {
+  // Same server-admin.ts opaque-frame provenance: framing/checksum, NOT decryption.
+  const seed = await encryptRandomized('manifest', new Uint8Array([7]), master, vault);
+  const frame = new Uint8Array(length);
+  frame.set(seed.frame);
+  new DataView(frame.buffer).setBigUint64(64, BigInt(frame.length - 108));
+  new DataView(frame.buffer).setBigUint64(72, BigInt(frame.length - 108));
+  return { frame, reference: { ...seed.reference, ciphertextLength: frame.length,
+    ciphertextChecksum: parseCiphertextChecksum(createHash('sha256').update(frame).digest('hex')) } };
+}
+
+function objectPath(object: EncryptedObject) {
+  const { objectType, objectId } = object.reference;
+  return join(directory, 'objects', 'objects', 'v1', objectType, objectId.slice(0, 2), objectId);
 }
 
 try {
@@ -114,14 +152,11 @@ try {
   stage = 'encrypt/upload';
   const saved = credentials(client);
   const master = Buffer.from(saved.masterKey, 'hex');
-  // Same opaque-frame provenance as server-admin.ts: valid framing/checksum, not decryption.
-  const seed = await encryptRandomized('manifest', new Uint8Array([7]), master, saved.vaultId);
-  const frame = new Uint8Array(9 * 1024 * 1024 + 108);
-  frame.set(seed.frame);
-  new DataView(frame.buffer).setBigUint64(64, BigInt(frame.length - 108));
-  new DataView(frame.buffer).setBigUint64(72, BigInt(frame.length - 108));
-  const large = { frame, reference: { ...seed.reference, ciphertextLength: frame.length,
-    ciphertextChecksum: parseCiphertextChecksum(createHash('sha256').update(frame).digest('hex')) } };
+  const large = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
+  const boundaries: EncryptedObject[] = [];
+  for (const length of [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
+    boundaries.push(await opaque(length, master, saved.vaultId));
+  }
   const control = await encryptChunk(new Uint8Array([1, 2, 3]), master, saved.vaultId);
   master.fill(0);
 
@@ -129,22 +164,23 @@ try {
   const caps = await remote.capabilities();
   assert.equal(caps.limits.maximumObjectCiphertextBytes, 68_719_476_736);
   assert.equal(large.frame.length, 9_437_292);
-  const upload = await fetch(new URL(`/v1/objects/manifest/${large.reference.objectId}`, legacy.url), {
-    method: 'PUT', headers: {
-      authorization: `Bearer ${saved.token}`, 'x-nanosync-vault-id': saved.vaultId,
-      'content-length': String(frame.length), 'x-nanosync-protocol-version': '1',
-      'x-nanosync-object-format-version': '1',
-      'x-nanosync-ciphertext-sha256': large.reference.ciphertextChecksum,
-      'idempotency-key': 'large-read-opaque',
-    }, body: frame,
-  });
-  assert.equal(upload.status, 201);
-  assert.deepEqual(await upload.json(), { protocolVersion: 1, status: 'stored' });
+  for (const [index, object] of [large, ...boundaries].entries()) {
+    const url = new URL(`/v1/objects/manifest/${object.reference.objectId}`, legacy.url);
+    const upload: Response = await fetch(url, {
+      method: 'PUT', headers: {
+        authorization: `Bearer ${saved.token}`, 'x-nanosync-vault-id': saved.vaultId,
+        'content-length': String(object.frame.length), 'x-nanosync-protocol-version': '1',
+        'x-nanosync-object-format-version': '1',
+        'x-nanosync-ciphertext-sha256': object.reference.ciphertextChecksum,
+        'idempotency-key': `large-read-opaque-${index}`,
+      }, body: Uint8Array.from(object.frame).buffer,
+    });
+    assert.equal(upload.status, 201);
+    assert.deepEqual(await upload.json(), { protocolVersion: 1, status: 'stored' });
+  }
   assert.equal(await remote.upload(control, saved.vaultId, 'large-read-control'), 'stored');
-  for (const object of [large, control]) {
-    const { objectType, objectId } = object.reference;
-    const path = join(directory, 'objects', 'objects', 'v1', objectType, objectId.slice(0, 2), objectId);
-    const stats = lstatSync(path);
+  for (const object of [large, control, ...boundaries]) {
+    const stats = lstatSync(objectPath(object));
     assert(stats.isFile() && stats.uid === process.geteuid!());
     assert.equal(stats.mode & 0o7777, 0o600);
     assert.equal(stats.nlink, 1);
@@ -154,6 +190,10 @@ try {
   await compare(legacy.url, saved.token, saved.vaultId, large, false);
   stage = 'legacy control';
   await compare(legacy.url, saved.token, saved.vaultId, control, false);
+  for (const object of boundaries) {
+    stage = `legacy boundary ${object.frame.length}`;
+    await compare(legacy.url, saved.token, saved.vaultId, object, false);
+  }
   await legacy.stop(); legacy = undefined;
   assert(!existsSync(join(directory, '.sync-owner')));
   stage = 'Blood startup';
@@ -164,9 +204,29 @@ try {
     ...caps, limits: { ...caps.limits, maximumObjectCiphertextBytes: 8_388_608 },
   });
   stage = 'Blood large';
-  await compare(preview.url, saved.token, saved.vaultId, large, true);
+  await compare(preview.url, saved.token, saved.vaultId, large, false);
   stage = 'Blood control';
   await compare(preview.url, saved.token, saved.vaultId, control, false);
+  for (const object of boundaries) {
+    stage = `Blood boundary ${object.frame.length}`;
+    await compare(preview.url, saved.token, saved.vaultId, object, object.frame.length > 67_108_864);
+  }
+  await preview.stop(); preview = undefined;
+  assert(!existsSync(join(directory, '.sync-owner')));
+  stage = 'offline benign missing/corrupt fixture';
+  const release = acquireServerStorage(directory);
+  try {
+    unlinkSync(objectPath(boundaries[1]!));
+    const file = openSync(objectPath(large), 'r+');
+    try { assert.equal(writeSync(file, new Uint8Array([1]), 0, 1, large.frame.length - 1), 1); }
+    finally { closeSync(file); }
+  } finally { release(); }
+  preview = await startPreview(true);
+  stage = 'Blood missing';
+  await compare(preview.url, saved.token, saved.vaultId, boundaries[1]!, true);
+  stage = 'Blood corrupt';
+  await compare(preview.url, saved.token, saved.vaultId, large, true);
+  await healthy(preview.url);
   await preview.stop(); preview = undefined;
   assert(!existsSync(join(directory, '.sync-owner')));
   console.log('healthy legacy/Blood handoff; ordinary legacy uploads; ' +

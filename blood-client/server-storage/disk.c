@@ -435,8 +435,7 @@ int64_t nanosync_server_read(void *handle, const char *key, unsigned char *out, 
     return result ? result : (int64_t)used;
 }
 
-int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected, unsigned char *out, uint64_t capacity) {
-    if (capacity != 112) return -EINVAL;
+static int object_open(void *handle, const char *key) {
     struct server_disk *disk = handle;
     char leaf[256];
     int parent = object_parent(disk, key, leaf, 0);
@@ -445,17 +444,21 @@ int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected
     int result = file < 0 ? -errno : private_stat(file, 0);
     close(parent);
     if (file < 0) return result;
+    if (result) { close(file); return result; }
+    return file;
+}
+
+static int64_t inspect_file(int file, uint64_t expected, unsigned char *out) {
     struct stat info;
-    if (!result && fstat(file, &info)) result = -errno;
-    if (result || info.st_size < 0 || (uint64_t)info.st_size != expected) {
-        close(file);
-        return result ? result : (info.st_size < 0 ? -EIO : info.st_size);
-    }
+    if (fstat(file, &info)) return -errno;
+    if (info.st_size < 0 || (uint64_t)info.st_size != expected)
+        return info.st_size < 0 ? -EIO : info.st_size;
+    int result = 0;
     EVP_MD_CTX *hash = EVP_MD_CTX_new();
     if (!hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1) result = -EIO;
     uint64_t used = 0;
     unsigned char buffer[65536];
-    memset(out, 0, capacity);
+    memset(out, 0, 112);
     while (!result) {
         size_t take_bytes = expected - used + 1;
         if (take_bytes > sizeof(buffer)) take_bytes = sizeof(buffer);
@@ -471,10 +474,40 @@ int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected
         if (used > expected) break;
     }
     unsigned int digest_length = 0;
-    if (!result && (EVP_DigestFinal_ex(hash, out + 80, &digest_length) != 1 || digest_length != 32)) result = -EIO;
+    if (!result && (EVP_DigestFinal_ex(hash, out + 80, &digest_length) != 1 || digest_length != 32))
+        result = -EIO;
     EVP_MD_CTX_free(hash);
-    close(file);
+    struct stat after;
+    if (!result && (private_stat(file, 0) || fstat(file, &after))) result = -EIO;
+    if (!result && (info.st_dev != after.st_dev || info.st_ino != after.st_ino ||
+        info.st_size != after.st_size || info.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        info.st_mtim.tv_nsec != after.st_mtim.tv_nsec || info.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        info.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) result = -EBADMSG;
     return result ? result : (int64_t)used;
+}
+
+int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected,
+    unsigned char *out, uint64_t capacity) {
+    if (capacity != 112) return -EINVAL;
+    int file = object_open(handle, key);
+    if (file < 0) return file;
+    int64_t result = inspect_file(file, expected, out);
+    close(file);
+    return result;
+}
+
+int64_t nanosync_server_read_open(void *handle, const char *key, uint64_t expected,
+    unsigned char *out, uint64_t capacity) {
+    if (capacity != 112 || expected <= 8388608 || expected > 67108864) return -EINVAL;
+    int file = object_open(handle, key);
+    if (file < 0) return file;
+    int64_t result = inspect_file(file, expected, out);
+    if (result != (int64_t)expected) {
+        close(file);
+        return result < 0 ? result : -EBADMSG;
+    }
+    // The caller owns this exact verified descriptor, including on digest mismatch.
+    return file;
 }
 
 static int delete_tree_files(int directory, unsigned depth) {

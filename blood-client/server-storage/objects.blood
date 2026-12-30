@@ -112,7 +112,10 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
     let checksum = text(row, 0)?
     let length = integer(row, 1)?
     let version = integer(row, 2)?
-    if length > OBJECT_LIMIT.to_i64() { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
+    if length > EXISTING_READ_LIMIT.to_i64() { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
+    if length > OBJECT_LIMIT.to_i64() {
+        return download_existing(database, disk, identity, request, kind, id, checksum, length.to_u64(), version)?
+    }
     let bytes = disk.read(object_key(identity.legacy, identity.vault, kind, id))?
     let .Some(body) = bytes else {
         mark_unavailable(database, identity, id, "missing")?
@@ -130,6 +133,42 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
     let range_header = if partial { "Content-Range: bytes $start-${end - 1}/${body.len()}\r\n" } else { "" }
     Reply { status: if partial { 206 } else { 200 }, body: body.slice(start, end),
         headers: "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nX-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: $version\r\nX-Nanosync-Object-Type: ${kind_text(kind)}\r\nX-Nanosync-Ciphertext-Sha256: $checksum\r\n$range_header" }
+}
+
+priv fn download_existing(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request,
+    kind: nanosync_protocol.ObjectKind, id: str, checksum: str, length: u64, version: i64) -> Reply
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let out: [u8; 112] = [0; 112]
+    let file = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(object_key(identity.legacy, identity.vault, kind, id)) catch { _ => fail Error.Unsafe }
+        Native.read_open(disk.handle, name, length, mut out)
+    }
+    if file < 0 {
+        let state = if file == -2 { "missing" } else { "corrupt" }
+        if file != -2 && file != -1 && file != -20 && file != -22 && file != -40 && file != -74 { fail Error.Storage }
+        mark_unavailable(database, identity, id, state)?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    let reply = Reply { file: file.to_i32(), file_length: length, body: [] }
+    errdefer reply.close()
+    if std.enc.hex_str(out[80..112]) != checksum {
+        mark_unavailable(database, identity, id, "corrupt")?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    let (start, end) = byte_range(request.range, length) catch {
+        Error.Api { status, code } => {
+            reply.close()
+            return error_reply(status, code, "Content-Range: bytes */$length\r\n")
+        },
+        _ => ?,
+    }
+    reply.start = start
+    reply.end = end
+    let partial = !request.range.is_empty()
+    reply.status = if partial { 206 } else { 200 }
+    let range_header = if partial { "Content-Range: bytes $start-${end - 1}/$length\r\n" } else { "" }
+    reply.headers = "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nX-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: $version\r\nX-Nanosync-Object-Type: ${kind_text(kind)}\r\nX-Nanosync-Ciphertext-Sha256: $checksum\r\n$range_header"
+    reply
 }
 
 priv fn mark_unavailable(database: nanosync_sqlite.Database, identity: Identity, id: str, state: str)

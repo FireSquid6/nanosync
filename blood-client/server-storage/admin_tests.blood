@@ -6,6 +6,7 @@ priv fn job_request(action: str, body: str) -> Request { Request { method: "POST
 priv fn run_job(mut groups: Vec<JobGroup>, action: str, body: str, time: i64, identity: Identity = JOB_IDENTITY) -> str needs { Native } fails { Error } {
     let request = job_request(action, body)
     let reply = job_route(mut groups, identity, request, request.path, time)?
+    defer reply.close()
     std.text.from_utf8_slice(reply.body) catch { _ => fail Error.Storage }
 }
 
@@ -103,34 +104,38 @@ test "browser routes fail closed on host origin CSRF authorization idle expiry a
         defer database.close() ?? ()
         let state = AuthState {}
         let request = Request { method: "GET", path: "/admin/api/session", host: "127.0.0.1:1234", cookie: "nanosync_admin=id" }
-        assert((try browser_route(database, disk, mut state, request, request.path, 0)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, request, request.path, 0)))
         state.browser.origin = "http://127.0.0.1:1234"
         state.browser.sessions.push(BrowserSession { id: "id", csrf: "csrf", created: 0, touched: 0 })
-        assert(browser_route(database, disk, mut state, request, request.path, 1)?.status == 200)
+        let session = browser_route(database, disk, mut state, request, request.path, 1)?
+        defer session.close()
+        assert(session.status == 200)
         let invalid = request.clone()
         invalid.host = "public.invalid"
-        assert((try browser_route(database, disk, mut state, invalid, request.path, 2)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, invalid, request.path, 2)))
         invalid = request.clone()
         invalid.authorization = "Bearer device-token"
-        assert((try browser_route(database, disk, mut state, invalid, request.path, 2)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, invalid, request.path, 2)))
         invalid = request.clone()
         invalid.origin = "null"
-        assert((try browser_route(database, disk, mut state, invalid, request.path, 2)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, invalid, request.path, 2)))
         invalid = request.clone()
         invalid.method = "DELETE"
         invalid.origin = state.browser.origin.clone()
         invalid.csrf = "wrong"
-        assert((try browser_route(database, disk, mut state, invalid, request.path, 2)).is_err())
-        assert((try browser_route(database, disk, mut state, request, request.path, 1_800_001)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, invalid, request.path, 2)))
+        assert(reply_failed(try browser_route(database, disk, mut state, request, request.path, 1_800_001)))
         let record = hash_password("fixture password")?
         execute_blobs(database, "UPDATE accounts SET password_salt=?,password_hash=?,password_updated_at_ms=password_updated_at_ms+1", [], [record.salt.clone(), record.hash.clone()])?
         for index in 0..1000 { state.browser.sessions.push(BrowserSession { id: "$index", csrf: "csrf", created: 2_000_000, touched: 2_000_000 }) }
         let login = Request { method: "POST", path: "/admin/api/session", host: "127.0.0.1:1234", origin: state.browser.origin.clone(), csrf: "login", content_type: "application/json", body: std.bytes.of_str("{\"password\":\"fixture password\"}") }
-        assert((try browser_route(database, disk, mut state, login, login.path, 2_000_000)).is_err())
+        assert(reply_failed(try browser_route(database, disk, mut state, login, login.path, 2_000_000)))
         assert(state.browser.sessions.len() == 1000)
         assert(scalar(database, "SELECT count(*) FROM password_sessions")? == 0)
         state.browser.sessions.clear()
-        assert(browser_route(database, disk, mut state, login, login.path, 2_000_001)?.status == 200)
+        let logged_in = browser_route(database, disk, mut state, login, login.path, 2_000_001)?
+        defer logged_in.close()
+        assert(logged_in.status == 200)
         assert(scalar(database, "SELECT count(*) FROM password_sessions")? == 0)
         let root = std.json.Cursor.new("{\"password\":\"fixture password\"}")
         for _ in 0..3 { browser_password(database, mut state, root, 2_000_001)? }

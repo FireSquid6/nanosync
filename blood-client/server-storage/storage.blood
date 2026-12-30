@@ -3,6 +3,8 @@ namespace nanosync_server_storage
 pub enum Error { Api { status: u64, code: str }, Limited { milliseconds: i64 }, Storage, Unsafe }
 
 pub const OBJECT_LIMIT: u64 = 8_388_608
+// shortcut: serial preverification blocks serving, revisit before raising this read-only ceiling.
+pub const EXISTING_READ_LIMIT: u64 = 67_108_864
 
 pub extern service Native {
     fn close_fd(fd: i32) -> i32 = "close"
@@ -22,6 +24,8 @@ pub extern service Native {
     fn field(handle: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "nanosync_server_field"
     fn body(handle: std.ffi.Ptr<u8>, mut out: [u8]) -> i64 = "nanosync_server_body"
     fn reply(fd: i32, data: [u8]) -> i32 = "nanosync_server_reply"
+    fn file_reply(fd: i32, file: i32, length: u64, start: u64, end: u64, header: [u8]) -> i32 = "nanosync_server_file_reply"
+    fn read_open(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, expected: u64, mut out: [u8]) -> i64 = "nanosync_server_read_open"
     fn connection_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_connection_close"
     fn now() -> i64 = "nanosync_server_now"
     fn random(mut out: [u8]) -> i32 = "nanosync_server_random"

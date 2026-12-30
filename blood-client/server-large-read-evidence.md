@@ -1,4 +1,98 @@
-# Server large-object read gap at 2cc91e1
+# Bounded existing-object GET slice from 9614658
+
+## Current implementation and verification (t41 review pending)
+
+Started clean at `96146589e7fe258f7f98b976a5ba06c940b57722`, matching the locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. Read Blood/Ponytail/codehygiene, the historical evidence below, Reply/write/serve/download/scanner call sites and oversized `server-admin.ts` assertion. No agents, goals, staging, commit/push, dependency/pin/default/toolchain/host/service/mobile/public-network changes. **t41 independently rebuilt the preview and C self-check, reran the isolated comparisons, and ran all 23 native tests in the read, server, maintenance, vault, admin and enrollment files.** All broad parity boxes remain open.
+
+### Narrow production change
+
+Only catalog-authorized **existing-object GET**, strictly above **8,388,608** through **67,108,864 bytes inclusive**, takes the file-backed path. Above that temporary 64 MiB read ceiling, 503 occurs before opening/scanning/range parsing, without marking the object unavailable merely for its size. Upload, framing, request/body/JSON limits, capability advertisement and the small buffered GET path are unchanged. This is not 64 GiB support or a negotiated client download-cap change.
+
+`disk.c` factors its existing private descriptor-relative inspector into `object_open`/`inspect_file`. Parent directories retain the existing private no-follow validation; the leaf uses `openat(O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)`, owned regular 0600/nlink-1 checks, exact initial stat size, bounded **65,536-byte** reads through EOF and OpenSSL SHA-256. The inspector checks descriptor dev/inode/size/mtime/ctime stability and private stat again after hashing. The new bounded opener closes on every preflight error; otherwise it returns ownership of **that descriptor**, not a key to reopen. Blood compares the complete digest against the authorized catalog checksum **before range parsing or successful headers**. No additional frame-header validation is claimed for GET; the scanner still does that, as before. Hashing here is functional integrity verification only, not cryptanalysis.
+
+`Reply` is now linear, with a private optional fd represented by -1 or an owned nonnegative descriptor, total length and selected `[start,end)`. The existing small body representation and wire headers remain. `download_existing` installs error cleanup immediately after acquiring the descriptor, closes explicitly on 416, and transfers ownership on success. `write_reply` consumes the reply and defers `Reply.close` for success, failed header/body writes, cancellation and structured errors. The serial serve loop retains its connection-close cleanup; after a failed partial transfer it never appends an error JSON. Existing tests that used to discard Reply now explicitly close it; a test-only `reply_failed` consumes unexpected successful replies too. No route/authentication/catalog rewrite was needed.
+
+The transport borrows the retained fd, rechecks private regular identity/length before sending headers and uses bounded positioned `pread` from the same fd. Offsets are ordered/bounded by the selected total and native ceiling; the native build asserts 64-bit `off_t`. The old send loop is factored into `send_before`; existing buffered calls retain their previous deadline behavior. **One 10-second write deadline spans file-response headers and every chunk**, using the existing poll/nonblocking partial-send/EINTR/EAGAIN/MSG_NOSIGNAL and shutdown cancellation. The native borrowing function does not close the file; the linear Blood owner always does. No whole-object allocation/fallback occurs in the new production read path.
+
+Missing and detected length/digest corruption retain 503/UNAVAILABLE and missing/corrupt catalog marking. Unexpected disk failures still fail visibly (Storage/500); no new success or repair marking is introduced. Existing authorization, selected-vault lookup, checksum/type/version headers, closed/open/suffix range rules and 416 Content-Range remain. Sound GET does not itself repair an earlier integrity mark, as before.
+
+**Limits:** serial full-file preverification can block serving, even for a tiny range; the 64 MiB ceiling bounds bytes, not disk latency. Write deadlines/cancellation do not make synchronous regular-file verification cancellable or deadline-bounded. The private immutable/cooperative-writer contract remains necessary. Same-fd identity/stat checks do not promise safety against arbitrary concurrent same-UID in-place modification. No load/concurrency, hostile mutation, power-loss, transport security, portable release or installed-service claim.
+
+### Executed checks and observations
+
+The updated isolated `interop/server-large-read.ts` still bootstraps/logs in/enrolls normally and uploads only through the ordinary legacy HTTP route. No direct catalog/credential writes. Large frames retain the explicitly labelled **opaque framing/checksum, not AEAD/decryption** provenance below. It adds independently generated opaque objects at exact byte boundaries. Full bodies and every selected byte are compared to the source, not merely checksums or counts. The fixture itself holds/copies reference buffers; that is not a server whole-buffer fallback.
+
+| Object bytes | Legacy full / range | Blood full / range | Result |
+| ---: | --- | --- | --- |
+| 99 control | 200 / 206 | 200 / 206 | every byte equal |
+| 8,388,608 | 200 / 206 | 200 / 206 | buffered boundary, every byte equal |
+| 8,388,609 | 200 / 206 | 200 / 206 | first file-backed byte, every byte equal |
+| 9,437,292 | 200 / 206 | 200 / 206 | original 9 MiB opaque frame, every byte equal |
+| 67,108,864 | 200 / 206 | 200 / 206 | inclusive read ceiling, every byte equal |
+| 67,108,865 | 200 / 206 | 503 / 503 | exact 69-byte UNAVAILABLE JSON |
+
+Each readable object additionally checks `bytes=80-95`, final-byte open range, final-byte suffix, a 20-byte span crossing 65,536 (where applicable), and an unsatisfiable range returning 416 with `Content-Range: bytes */length`. Blood wire Content-Length equals full/selected bytes (9,437,292 and 16 for the original case); legacy Bun omits it, as historically documented. Accept-Ranges, checksum and content-range checks remain. Capability comparison still differs only in the advertised 8 MiB maximum.
+
+After normal preview shutdown, the fixture acquires the normal legacy ownership lease, removes its own 8 MiB+1 fixture file and changes the last byte of its own 9 MiB fixture file without changing its length, then releases before restarting Blood. No live file mutation or owner bypass. Full and all valid ranges for both return exact 503 JSON with no success/range headers. Startup reports only the expected aggregate missing=1/corrupt=1 warning. Normal and warning-path stops return SIGTERM exit 0, URL-only stdout and expected/empty stderr; ownership is released. Finally all fixture runtimes are awaited/drained and owned scratch is removed/asserted absent.
+
+Focused Blood/default and explicit native runs: **12/12 passed** (`read_tests`, `server_tests`, `maintenance_tests`, `vault_tests`). New read tests cover digest verification even before an invalid range, missing/corrupt marks, ceiling refusal without mark change, file-backed empty body/span, 416 reply, explicit fd closure and failed-write closure. Failed write uses a regular descriptor (immediate send failure, no real-time wait). Existing auth/admin/enrollment tests changed only for linear cleanup; they were statically checked, and t41 additionally included admin and enrollment in the 23-test native rerun. The standalone auth file was not rerun. `server-admin.ts` old oversized 503 assertion now checks 200 and exact large bytes; strict TypeScript passes for both fixtures, but the broad browser/admin fixture was not run.
+
+`interop/server-read-test.c` is a standalone native self-check on private synthetic sparse zero files at 8 MiB+1, 9,437,292 and 64 MiB. Known full SHA-256 values are compared; positioned full/cross-chunk/final-byte reads pass even though verification left the fd at EOF. It checks small/over-ceiling refusal, missing and size mismatch, unchanged descriptor count on opener failures, span rejection before any bytes, an already-expired deadline, explicit cancellation and a closed socket peer. Reader children synchronize through sockets/EOF and are waited; no sleeps/wall-clock correctness bounds. Transport is verified to borrow, and explicit owner closure restores descriptor counts. These are benign functional failures, not an offensive/security fixture. Its scratch directory is removed/asserted by successful rmdir.
+
+Warning gates, check/lint and both preview/CLI builds pass. Scoped codehygiene ran offline; meaningful changes only wrap long lines and separate test phases. Remaining touched-fixture duplicate-block warnings concern adjacent distinct setup/encryption operations, not duplicate logic; untouched legacy-file warnings are out of scope. Codehygiene 0.5.0 advertises 0.8.0; no install/update.
+
+### Exact commands, ABI and teardown
+
+Repository root; actual owned output root `/tmp/ns-server-read-impl.m4nFjF`. Pinned cached offline tools, no target/CPU override. For reruns create a fresh OUT; never reuse the evidence directory as deployment state. The sandbox hides home, makes host/checkout read-only, clears environment, supplies private network/PID namespaces and `/tmp`, and exposes only owned OUT writable. Real HTTP stays on namespace loopback. Timeout is a safety guard, not a correctness assertion.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-server-read-impl.XXXXXX)
+mkdir -m 700 "$OUT/home"
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test --engine native server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main nanosync_cli.main server-storage/admin_tests.blood server-storage/enrollment_tests.blood server-storage/vault_tests.blood server-storage/read_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/objects.blood server-storage/storage.blood server-storage/request.blood server-storage/read_tests.blood server-storage/server_tests.blood server-storage/admin_tests.blood server-storage/enrollment_tests.blood server-storage/vault_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview")
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c server-storage/transport.c)
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument interop/server-read-test.c -lcrypto -lllhttp -o "$OUT/read-test")
+# Execute separately with each suffix (both executed successfully):
+/usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+  --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+  --chdir "$PWD" /usr/bin/timeout --signal=TERM --kill-after=10s 120s \
+  "$OUT/read-test"
+# Same bwrap prefix, replacing its final executable/arguments with:
+# "$BUN" blood-client/interop/server-large-read.ts "$OUT/server-preview"
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-large-read.ts blood-client/interop/server-admin.ts
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/server-storage/disk.c" "$PWD/server-storage/transport.c" "$PWD/interop/server-read-test.c" "$PWD/interop/server-large-read.ts" "$PWD/interop/server-admin.ts" --json)
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/nanosync"; readelf -l "$OUT/server-preview" | grep interpreter; ldd "$OUT/server-preview"; sha256sum "$OUT/server-preview" "$OUT/nanosync"; }
+(cd blood-client && nix develop --offline path:. --command clang --version)
+git diff --exit-code -- blood-client/flake.nix blood-client/flake.lock packages
+git diff --cached --exit-code
+git diff --check
+rm -rf -- "$OUT"
+test ! -e "$OUT"
+rm -f -- /tmp/ns-server-read-impl-current
+```
+
+Actual commands redirected fixed-label logs inside OUT. During development the first ownership run correctly refused undeclared native symbols until the two-symbol allowlist was updated; subsequent static checks exposed old Reply-discarding tests, now cleaned up. An initial synthetic test tried updating immutable catalog columns; it now deletes/inserts isolated test rows instead, without weakening schema/triggers. The standalone include-based C self-check needed an explicit feature-macro undef before including transport; production compilation is unchanged. Strict TS required ArrayBuffer body materialization and an explicit Response annotation in the boundary upload loop. These were development failures, not passing results; final runs above pass.
+
+New internal ABI allowlist entries only: `int64_t nanosync_server_read_open(void*, const char*, uint64_t expected, unsigned char*, uint64_t capacity)` returns negative errno or an **owned fd**, with capacity exactly 112 (80 header + 32 digest); `int32_t nanosync_server_file_reply(int32_t socket, int32_t borrowed_file, uint64_t total, uint64_t start, uint64_t end, const unsigned char* header, uint64_t header_length)` borrows the fd. Blood slices expand to pointer/length. Existing inspector/read/reply ABIs are unchanged; scanner inspection still closes its own fd.
+
+ABI: Linux x86_64, Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix Clang **21.1.8**, unchanged nixpkgs pin. Preview and CLI are stripped dynamic ELF64 PIE, GNU/Linux 3.10.0 ABI note, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`; preview links glibc **2.44-25**, OpenSSL **3.5.8**, SQLite **3.53.3**, llhttp **9.4.3**, libunistring **1.4.2**, zlib **1.3.2**. SHA-256: preview `dd004d5ef6511b3035d69aebd874cb48410bc710369a11c1c7ac6d26a17d3b72`; CLI `36f3a6d44fc61ea917d1c250a9a43a30e921c22321fc1486d7b14d242248e6ec`. No support-floor/portable ABI claim.
+
+No Blood upload, 64 GiB read, actual large legacy decryptability, concurrency/load, installed/release parity, broad browser/admin runtime, mobile or public-network claim. No checklist gate is closed.
+
+---
+
+# Historical server large-object read gap at 2cc91e1
+
+The following records the pre-implementation comparison; current behavior is above.
 
 ## Scope and provenance
 
