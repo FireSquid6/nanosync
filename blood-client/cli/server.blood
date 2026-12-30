@@ -107,6 +107,7 @@ pub fn server_command(input: Invocation) -> str
     }
     if input.words[1] == "run" {
         let (port, options) = listen_options(input)?
+        progress("Starting server…", input.machine)?
         nanosync_server_storage.serve(directory, port, input.flags.contains("--web-ui"), options) catch {
             _ => fail Failure { code: "OPERATION_FAILED", message: "Server startup refused unsafe, busy or unavailable storage." },
         }

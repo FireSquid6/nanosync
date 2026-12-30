@@ -1,6 +1,7 @@
 import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import select
 import sqlite3
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,8 +23,9 @@ binary, bun = map(Path, sys.argv[1:3])
 server_selection = sys.argv[3:] == ["--server-selection"]
 password_file = sys.argv[3:] == ["--password-file"]
 vault_create = sys.argv[3:] == ["--vault-create"]
+server_run = sys.argv[3:] == ["--server-run"]
 prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
-    server_selection or password_file or vault_create
+    server_selection or password_file or vault_create or server_run
 ) else None
 repository = Path(__file__).resolve().parents[2]
 
@@ -97,6 +100,90 @@ def require_private(condition, message):
 def no_file_disclosure(outputs, value):
     require_private(all(value not in output for output in outputs),
                     "secret disclosure detected; captured streams discarded")
+
+
+def verify_server_run(commands, environment, work, root):
+    for implementation, command in zip(["bun", "native"], commands):
+        for machine in [False, True]:
+            server = root / f"{implementation}-run-{machine}"
+            server.mkdir(mode=0o700)
+            source = root / "synthetic-password"
+            value = secrets.token_hex(32).encode()
+            with source.open("xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(value + b"\n")
+            local = ["--server-dir", str(server), "--non-interactive"]
+            try:
+                initialized = run(command, ["server", "init", *local,
+                                  "--password-file", str(source), "--json"], environment, work)
+                no_file_disclosure([initialized.stdout, initialized.stderr], value)
+                require_private(initialized.returncode == 0 and initialized.stderr == b"",
+                                "server-run fixture initialization failed")
+                require_private(json.loads(initialized.stdout) == {
+                    "ok": True, "code": "OK", "data": {
+                        "initialized": True, "serverDirectory": str(server)}}, "init result differs")
+            finally:
+                source.unlink()
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            # Bun returns URL.href (trailing slash); Blood keeps its existing bare origin.
+            suffix = "/" if implementation == "bun" else ""
+            ready = f"Server listening at http://127.0.0.1:{port}{suffix}\n".encode()
+            process = subprocess.Popen(
+                command + ["server", "run", *local, "--host", "127.0.0.1", "--port", str(port)]
+                + (["--json"] if machine else []), cwd=work, env=environment,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            streams = {process.stdout.fileno(): "stdout", process.stderr.fileno(): "stderr"}
+            captured = {"stdout": b"", "stderr": b""}
+            stopped = False
+            try:
+                while streams:
+                    readable, _, _ = select.select(list(streams), [], [], 60)
+                    require_private(bool(readable), "server-run stream hang guard")
+                    for descriptor in readable:
+                        block = os.read(descriptor, 65536)
+                        if not block:
+                            del streams[descriptor]
+                            continue
+                        captured[streams[descriptor]] += block
+                    if not stopped and ready in captured["stderr" if machine else "stdout"]:
+                        # The JS fetch callback runs after the caller's synchronous signal registration.
+                        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                        try:
+                            connection.request("GET", "/v1/capabilities")
+                            response = connection.getresponse()
+                            require_private(response.status == 200, "capabilities barrier refused")
+                            response.read()
+                        finally:
+                            connection.close()
+                        process.send_signal(signal.SIGTERM)
+                        stopped = True
+                status = process.wait(timeout=60)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdout.close()
+                process.stderr.close()
+            no_file_disclosure(list(captured.values()), value)
+            result = (b'{"ok":true,"code":"OK","data":{"stopped":true}}\n' if machine
+                      else b"Server stopped.\nStopped: true\n")
+            expected_out = result if machine else b"Starting server\xe2\x80\xa6\n" + ready + result
+            require_private(stopped and status == 0, "readiness/SIGTERM exit differs")
+            require_private(captured == {"stdout": expected_out, "stderr": ready if machine else b""},
+                            "exact server-run streams differ")
+            # A completed HTTP connection may leave TIME_WAIT; test listener absence, not rebinding.
+            with socket.socket() as released:
+                released.settimeout(60)
+                require_private(released.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED,
+                                "owned listener still reachable after exit")
+            shutil.rmtree(server)
+            require_private(not server.exists(), "owned server state teardown failed")
+            print(json.dumps({"implementation": implementation, "json": machine, "exit": status,
+                              "stdout": expected_out.decode(), "stderr": ready.decode() if machine else "",
+                              "capabilitiesStatus": 200, "listenerReleased": True, "stateRemoved": True}))
 
 
 def verify_password_files(commands, environment, work, root):
@@ -347,6 +434,16 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         "NANOSYNC_LEGACY_CLI": "/absent/legacy-nanosync", "NO_COLOR": "1",
     }
     commands = [[str(bun.resolve()), str(repository / "packages/cli/src/main.ts")], [str(cli)]]
+    if server_run:
+        try:
+            verify_server_run(commands, environment, work, root)
+        except AssertionError as error:
+            raise SystemExit(f"Server-run verification failed: {error}; captured output discarded.") from None
+        except Exception:
+            raise SystemExit("Server-run verification failed; captured output discarded.") from None
+        print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
+        print("Owned server/input/HOME/XDG/prefix scratch removed on exit; children reaped.")
+        sys.exit(0)
     if vault_create:
         try:
             verify_vault_create(commands, environment, work, root)
