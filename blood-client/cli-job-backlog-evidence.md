@@ -1,5 +1,195 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
+## Blood-only ordinary manual-job compatibility smoke at `b8e15d2`
+
+**PASS for this one bounded observation: one fresh owned TCG `qemu64-v1`,
+`-nic none` guest; native CLI enrollment/binding, one approved manually triggered
+job, then clean SIGTERM/EOF/reaping. Independent t41 verification is pending.**
+No Bun invocation, paired comparison, cron/file-trigger, release or CPU-floor
+claim. The preceding Bun SIGILL is unchanged negative prerequisite evidence,
+not bypassed or reinterpreted as a Blood failure or a paired pass.
+
+Started clean at **`b8e15d2a917c513d1c10fd9031a99ec0ba02cc99`**. Actual
+`git fetch origin blood-rewrite` succeeded; `git merge --ff-only
+origin/blood-rewrite` returned Already up to date. HEAD and freshly fetched ref
+were identical. Read the captured qemu64 installer/local-vault workflow,
+preceding Bun prerequisite failure, standard `interop/cli-server.ts` setup,
+`interop/job-fixture.c`, native CLI enrollment/binding/daemon paths and existing
+VM/controller/probe helpers. This evidence document is the **only tracked
+change**; all tracked source hashes passed before this insertion. No agents,
+goals, staging, commit or push.
+
+### Fresh optimized build, captured inputs and exact ABI
+
+Private **0700 OUT `/tmp/ns-cli-blood-guest.7tn0VS0X`**; locator
+`/tmp/ns-cli-blood-guest-current`. Pinned Blood **0.0.23 #304e45c1**, store
+vintage **#ce5d0f30**, cached project Nix shell, Clang **21.1.8**. Fresh private
+Blood store and copied cached packages; private HOME/all XDG/TMPDIR. Build runs
+behind network-disabled bwrap with read-only host filesystem except OUT,
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0`. One ordinary optimized `nanosync_cli.main`
+build, per-command **`BLOOD_CPU=generic`**, no `--dev`, target or optimization
+override. No SDK/dependency download or tool/default/runtime/host change.
+
+The CLI built successfully in `build.sh`. That wrapper subsequently exited 1
+because its helper source filename was mistyped `interop/cli-job-fixture.c`.
+Before any guest boot, `helper.sh` compiled the correct unchanged
+`interop/job-fixture.c` with ordinary `-Wall -Wextra -Werror -O2`, exit 0;
+**no second CLI build**. Both actual scripts/logs are retained, not represented
+as one wholly successful build wrapper.
+
+| Fresh artifact | SHA-256 |
+| --- | --- |
+| Generic optimized CLI | `8839ec4633a2522c0a39933b7346003f9c1cfb4c362426fd09663288ef94a836` |
+| Ordinary harmless job helper | `b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8` |
+
+Fresh `readelf -aW` inventories in `build.log` / `helper.log`: ELF64
+little-endian x86-64 dynamic PIE, GNU/Linux ABI note **3.10.0**, GNU ISA property
+**x86-64-baseline**. CLI direct GLIBC requirements reach **2.42**; NEEDED libm,
+llhttp, pthread, crypto, sqlite3, curl, unistring and libc. PT_INTERP:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Unchanged checkout/Nix RUNPATH is retained in full. `ldd` and explicit
+interpreter `--list` resolve without missing libraries; fresh CLI dependencies
+are covered by the captured **21-path application closure** from
+`/tmp/ns-cli-generic-installer.jM6cJX22`. Matching the preceding generic CLI
+hash does not make this a paired run. `BLOOD_CPU` does not rebuild every
+precompiled component, tool or independent static regexp input; ELF notes do
+not establish a CPU floor or portable ABI.
+
+Actual outer commands from checkout root (scripts preserve full inner argv/env):
+
+```sh
+OUT=/tmp/ns-cli-blood-guest.7tn0VS0X
+# OUT/private directories and copied cached packages were created with umask 077.
+/usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev --setenv OUT "$OUT" \
+  -- /bin/bash "$OUT/build.sh" > "$OUT/build.log" 2>&1
+# Corrected helper-only compilation, not a CLI rebuild:
+/usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev --setenv OUT "$OUT" \
+  -- /bin/bash "$OUT/helper.sh" > "$OUT/helper.log" 2>&1
+python3 "$OUT/setup.py" > "$OUT/setup.log" 2>&1
+NIX=/nix/var/nix/profiles/default/bin/nix
+"$NIX" build --offline --impure --dry-run --file "$OUT/guest.nix" \
+  --arg first null --arg second null --arg runtimePaths '[]' \
+  --arg closureManifest null --out-link "$OUT/result" > "$OUT/vm-dry-run.log" 2>&1
+# Same command without --dry-run, once, output in vm-build.log.
+python3 "$OUT/preflight.py" > "$OUT/preflight.log" 2>&1
+python3 "$OUT/probe.py" "$OUT" > "$OUT/host-refusal.log" 2>&1 # expected 2; no CLI
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+python3 "$OUT/verify-results.py" > "$OUT/verification.log" 2>&1
+(cd "$OUT" && sha256sum -c hashes.txt)
+```
+
+### Exactly one owned guest and eleven ordinary CLI calls
+
+Reused the existing installed-VM definition and qemu64 controller/shim; a small
+private Python entry replaces the installer entry, not a new public fixture
+architecture. Reused standard owner init/create, pending → owner approve →
+resume, approval/config/helper/manual-trigger sequence, but **did not invoke the
+standard paired TypeScript fixture**, its synthetic binding writer or its
+recovery/DB inspections. Binding instead uses normal native CLI
+`client vaults connect --recovery-file`. No synthetic authenticated protocol,
+hand-written registration/token/binding, authority bypass or custom server.
+
+GitHub-pinned nixpkgs **`c59305bab2065cfecc4944690d9eedbb56f3a9fa`**;
+offline dry run listed ten harness/configuration derivations and no fetch.
+Final VM `/nix/store/3lz02lq82snrf9lm8dm6zln4z38xxgbj-nixos-vm`, payload
+`/nix/store/qr6vyilygdhvhh8qi18x7bah0fh2gn21-nanosync-blood-only-smoke`.
+All **447 guest store paths**, VM and QEMU passed `nix-store --verify-path`;
+actual immutable guest probe/payload bytes match OUT. **No Bun in guest closure.**
+The preflight's directory-only store-path assumption was corrected to existence
+before boot (store paths can be files); no runtime assertion was relaxed.
+
+Actual full exec argv: OUT `qemu-argv.json` / `actual-argv.sh.txt`. QEMU **11.1.1**,
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`,
+**`-machine accel=tcg -cpu qemu64-v1 -nic none -m 2048 -smp 2`**. Exactly
+one CPU/NIC option, no masks, KVM, fallback or shares; additional unchanged
+`-machine memory-backend=mem0` and `-machine q35,smm=on`. Memfd `share=on` is
+not a host-directory share. Kernel **6.18.54** and initrd resolve to the prior
+qemu64 inputs. Controller uses bwrap `--unshare-net --die-with-parent
+--new-session`, stdin EOF, owned runtime CWD/TMPDIR and
+`QEMU_OPTS='-monitor none'`. Guest UID **1000**, only loopback, no host home,
+no 9p/virtiofs, read-only EROFS `/dev/vda` store. Both guest CPU flag lists
+exactly match the prior qemu64 installer observation: **no AVX/AVX2/SSSE3/
+SSE4.1/SSE4.2**. No CPU/instruction-fault attribution is attempted.
+
+Guest root **`/tmp/ns-blood-pos1uzn1`**, umask 077, private HOME/all XDG/TMPDIR,
+CWD `work` outside checkout; only copied `bin` prefix on PATH, absent legacy
+fallback and disabled core dumps. Full exact argv for every CLI call is in
+`guest-records.json`; all add `--json --non-interactive`:
+
+| Calls, in order | Observed result |
+| --- | --- |
+| `server init --password-file`, `server vaults create --recovery-output` | Both exit 0; generated guest-only owner password, one `blood-guest-smoke` vault |
+| `server run --host 127.0.0.1 --port 37003`, `client daemon` | Explicit readiness diagnostics; server has no web UI |
+| `client connections add --password-file --wait-ms 0` | Exit 3, exact success/PENDING_APPROVAL envelope and pending device |
+| `server devices approve --device-id`, resumed `client connections add --wait-ms 0` | Both exit 0; native registration approved |
+| `client vaults connect --server owned --vault ... --path ... --recovery-file ...` | Exit 0, real native binding; recovery file then unlinked |
+| Daemon SIGTERM | Exit 0, exact stopped envelope, stdout/stderr EOF, PID 722 reaped |
+| `job approve --yes`, `job trigger check --group smoke`, `job run --group smoke` | Exact approved map `{smoke:[check]}`; **one trigger, one job** |
+
+Config has only one unscheduled job: `check`, command `[copied fixture-job,
+"completion"]`, group `smoke`. The unchanged helper atomically creates/fsyncs
+its harmless output under the bound root. Probe waits for exact
+`Started job check (manual)\nJob check exited with code 0\n`, then reads only
+the harmless completion marker, **exact bytes `check:manual:` (no LF)**.
+Runner PID **760** and server PID **721** each receive SIGTERM, exit **0** and
+produce exactly `{"ok":true,"code":"OK","data":{"stopped":true}}` plus LF;
+both diagnostic pipes reach EOF, both are waited/reaped. This is normal
+unblocked stop observation, not the historical held-poll cancellation boundary.
+
+### Privacy, teardown and verification boundaries
+
+Raw child stdout/stderr remain only in guest memory, never console/log artifacts;
+records publish argv with **paths/IDs only**, exit/byte counts, validated public
+assertions and the harmless marker. Password is freshly random, regular 0600,
+not in argv/env/logs; removed after pending enrollment. Recovery metadata only
+is inspected (owned regular 0600, one link); **probe never opens, reads, dumps
+or hashes recovery/DB/private registration/receipt bytes**. Normal application
+secret-file consumption is unchanged. No user credentials/state or public
+runtime networking. No verification-code/token/recovery stdout artifact is
+retained. Guest image is ephemeral and not retained.
+
+Initial TCP/TCP6/UDP/UDP6 tables were empty. After ordinary stop and again after
+cleanup: no TCP/UDP listeners; TCP TIME_WAIT is not treated as a listener.
+Daemon socket/owner absence asserted, all direct children reaped, **zero other
+guest UID-1000 processes**, all scratch/state removed with absence assertion.
+QEMU/controller child **1727721** exited **0**, no timeout, waited/reaped,
+`/proc/1727721` absent; entire **`runtime-pnacoszc`** including store image removed.
+Private build store/copied cache/HOME/XDG/TMPDIR and result symlink removed;
+`build-cleanup.json` confirms absence. Inert ELFs, sources and nonsecret records
+remain only for t41 collection; prior evidence/inputs untouched.
+
+Collector initially assumed one `-machine` option and matched the non-directory
+`runtime-paths.json` as a runtime directory. Corrected **collector only** to assert
+the three exact machine values and directory-only absence, then verified the
+same retained run. No second guest or changed guest probe. Final verifier,
+Python AST checks, host refusal and retained/source hashes pass. Safety caps
+are hang guards, not timing assertions; no sleep-based test. Offline codehygiene
+**0.5.0** exits 1 for scratch density/layout/nesting findings, retained in
+`hygiene-final.log`; **not a clean-hygiene claim**. It advertises 0.8.0; no update
+installed. Executed guest source is kept byte-identical for review, not restyled
+post-run. No product code edits or new Blood test/check/lint gate claims.
+
+| Retained evidence | SHA-256 |
+| --- | --- |
+| `probe.py` | `d6f94daa422e7b294d23eb506630b00bacf5312587e3ee584cd87d738507b35d` |
+| `console.log` | `114e646f4294d5e46f29e7acf51d5191dc1a017e9742dd452803cf6b54a00430` |
+| `qemu-argv.json` | `48bccbdc520cf9ca00d9f168189800ab273b9a3359f69ceb4b6da89db2485d3f` |
+| `guest-records.json` | `bada063e1e5a3251ff8c51a0328b4486ecfa4cdb5189db7d800cef0dc2f322ca` |
+| `final-verification.json` | `5285b9a4b855128957924c2b3aa30866a81cb0adc870d219f9211af0cff19f7d` |
+| `hashes.txt` | `0f4ec27566af9ffc091031e8c667748cb597d2682b794da60bba37783b22c83e` |
+
+**t41 independently verifies commands, ABI, privacy and cleanup before acceptance.**
+No paired/Bun, cron/file-trigger, installer rerun, held-I/O, portability, actual
+hardware, release, CPU-floor or broader milestone claim. After collection remove
+only the inactive OUT and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-blood-guest.7tn0VS0X
+rm -- /tmp/ns-cli-blood-guest-current
+```
+
 ## Generic CLI / paired oracle guest prerequisite at `a9fb7a8` — blocked
 
 **BLOCKED before the default fixture: pinned Bun 1.4.2 `--version` terminated
