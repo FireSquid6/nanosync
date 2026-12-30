@@ -1,6 +1,6 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [periodic curl heartbeat ownership blocker at `7440c32`](#periodic-curl-heartbeat-ownership-blocker-at-7440c32--t41).
+Current continuation: [concrete worker-local Curl probe at `c0285ab`](#concrete-worker-local-curl-probe-at-c0285ab--t41-bounded-continuation).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
 and the prior heartbeat feasibility blocker are preserved separately.
 
@@ -574,3 +574,135 @@ The ordinary CLI periodic heartbeat remains **serial**, with its existing owner
 timer-service stall risk. Curl capture/restore remains available but unwired to
 this path. No new runtime parity is claimed; other platforms, full workspace,
 installed/release/PTY matrices and host-network behavior were not checked.
+
+## Concrete worker-local Curl probe at `c0285ab` — t41 bounded continuation
+
+Started clean in isolated `parity-cli` at pushed
+`c0285ab`. Initial `git pull --ff-only` refused because this local branch has no
+tracking branch; no worktree change resulted. Explicit `git fetch origin
+blood-rewrite` succeeded and `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date.` Read the rejected-worker section above, CLI instructions,
+Blood/ponytail skills, pinned concurrency/effects guides and actual worker,
+entrypoint, job request, generic callers and cancellation helper/tests.
+Blood remains **0.0.23**, compiler **304e45c1**, store **ce5d0f30**; existing pinned
+offline Nix shell, Linux x86-64. No tools, pins or dependencies changed.
+
+### Result: mechanism builds, clean integration not delivered
+
+This materially different probe used an **ordinary direct owner call** to
+`spawn_curl_heartbeat`, not `JobHeartbeat.send` or another owner dispatch service.
+Its argument owned cloned remote/group/lease data plus the typed borrowed Curl
+cancellation capture. The worker entry `execute_curl_heartbeat` installed
+`provide { nanosync_http_curl.Curl }` **inside that helper**, captured previous
+worker TLS, deferred its restoration, restored the incoming context, and called
+the unchanged `job_request`. Response, `Failure` (including exit code) and exact
+`std.Malformed.at` were transported as an explicit result enum. No service was
+marked shareable and no capability check was suppressed.
+
+**The actual full CLI build succeeded** (`build-8-concrete-authority.log`, exit 0).
+The earlier owner-effect `worker_violation` is therefore **not** a universal
+blocker for worker-local concrete Curl. However, that successful exploratory
+patch required concrete `Curl` authority on the common owner and propagated it
+through `run_jobs` and `job_command`. It **does not preserve generic callers**:
+a runtime `Option<CancellationContext>` selecting the serial branch does not
+remove the function's static service requirements. This narrowed API was only a
+build probe, never accepted or left in production.
+
+Pinned compiler observations, not an impossibility claim:
+
+- Providing Curl in a non-entry helper with no corresponding authority is refused.
+  Adding the diagnostic's suggested `needs { nanosync_http.Native }` propagated
+  Native authority through spawn/owner, but still produced this diagnostic in
+  both the actual build (`build-7.log`) and a tiny independent worker probe
+  (`minimal-probe-2.log`, 0 executed, 1 refused):
+
+  ```text
+  [check] rejected service_wiring: cannot provide layer `nanosync_http_curl.Live`
+  in a non-entry function without holding its service: declare
+  `needs { nanosync_http.Native }` on this function ...
+  ```
+
+  That suggested declaration **was already present**. The mismatch is isolated;
+  no compiler cause is inferred.
+- Declaring the full `needs { nanosync_http_curl.Curl }` bundle resolves the tiny
+  probe and the actual build. The tiny native test genuinely spawns/joins an OS
+  worker that installs Curl locally and captures TLS; **1 passed**, 0 failed,
+  skipped or refused (`minimal-probe-curl-bundle.log`). It makes no request,
+  starts no jobs and uses no wall-clock timing. This demonstrates real reachability
+  of worker-local provision/capture, **not** the full heartbeat request or wait loop.
+- The actual build was compile/link only; neither CLI binary was executed. The
+  probe immediately joined the heartbeat before poll, solely as a compile gate.
+  No heartbeat timer/reap/backlog wait-loop integration or new runner was written.
+
+Stopped/restored rather than keep narrowed generic contracts, duplicate the
+whole owner, or claim the immediate-join probe preserves responsive timer service.
+The required production proofs (one in-flight lane, owner-only admission,
+stop/stale/no-poll, join before cleanup, exact request/timeout/cancellation
+semantics) are **not established** for a new heartbeat path. Existing serial
+heartbeat and snapshot ownership remain unchanged. A borrowed capture still
+requires descriptor lifetime through join; no drain deadline is introduced.
+
+### Smallest useful repro and possible next designs
+
+Retained OUT: `/tmp/ns-parity-cli-t41-concrete.mbj1sS`.
+`minimal-probe.blood` is a 24-line no-request test/helper reproducing the suggested
+Native-authority diagnostic. `minimal-probe-curl-bundle.blood` changes only that
+helper's `needs` to `Curl` and passes. To reproduce, copy **one** into a disposable
+`c0285ab` checkout as `blood-client/cli/jobs_heartbeat_probe_tests.blood`, then run
+from `blood-client` (fresh private OUT/store):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_heartbeat_probe_tests.blood --engine native
+```
+
+`attempt.patch` contains the complete successful compile probe (three modified
+CLI files and two new CLI helper/test files). `git apply --check` passed against
+the restored checkout. Apply only in a disposable checkout; this is intentionally
+**not production-ready** and narrows generic service requirements. Build with:
+
+```sh
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync-probe"
+```
+
+Potential alternatives, **not implemented or validated**: first isolate why the
+Native-only declaration is refused when the full Curl bundle passes; or design
+separate serial/concrete outer dispatch with small shared owner transitions, so
+only the concrete route holds Curl authority. Any callable/effect-polymorphic
+sharing would need a tiny pinned-compiler proof before touching the owner; the
+previous generic-service `not_built_yet` evidence still cautions against assuming
+it works. A concrete route must also leave public generic `job_command` and
+`run_jobs` serial. None requires a new toolchain/pin, owner shareability annotation,
+transport change or large simulated runner. This continuation does not establish
+that a further small design cannot work.
+
+### Exact restored-baseline checks and cleanup
+
+All commands used the existing offline project Nix shell and private
+`--db "$OUT/store"`. These final gates validate **restoration**, not heartbeat
+integration; exact commands are the preceding helper slice's reproduction.
+
+| Gate | Exact result | OUT log |
+| --- | --- | --- |
+| C local-pipe cancellation matrix | Strict Clang C11/pthread build, 5 executions exit 0 | `final-c-native.log` |
+| Curl cancellation/rejection tests, native | 3 passed, 0 failed/skipped/refused | `final-curl-native.log` |
+| All CLI tests, default engine | 78 passed, 0 failed/skipped/refused | `final-cli-test.log` |
+| Owner/backlog/timer tests, native | 38 passed, 0 failed/skipped/refused | `final-cli-native.log` |
+| Curl + CLI check | Exit 0 | `final-check.log` |
+| Curl + CLI lint | Exit 0, 0 findings | `final-lint.log` |
+| Full ordinary CLI build, unexecuted | Exit 0 | `final-build.log` |
+
+All attempted CLI edits restored byte-for-byte to HEAD; both temporary CLI files
+removed. Only this evidence file remains changed, index unchanged. Retained inert
+patch/probe text and logs; removed private Blood store, both unexecuted CLI
+binaries, C test executable and temporary OUT pointer. Native test threads joined;
+existing cancellation fixtures closed their pipes. No checkout `.blood`, listener,
+installation or owned background process remains. Parent may remove the entire
+OUT after collecting/verifying it.
+
+No other agents, staging, commit, push, goals, actual network requests or actual
+jobs. No C/network/auth/service implementation/default or non-CLI source changes.
+Not checked: full workspace, live HTTP/CLI runtime, installed/release/PTY matrix,
+Linux arm64 or macOS. Periodic heartbeat remains serial and can stall timer
+service. Parent **t41 independently verifies**; no parity gate closure claimed.
