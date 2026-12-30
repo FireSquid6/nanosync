@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
 
 // Only called by the disposable large-read fixture with its own generated credentials/object.
 export async function queuedHealth(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject, guard: string,
+  observer = false,
 ) {
   const child = spawn(binary, ['--disposable-existing', root, '--port', '0'], {
     env: { ...process.env, LD_PRELOAD: guard }, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
-    child.once('exit', resolve);
+    child.once('close', resolve);
   });
   const ready = Promise.withResolvers<string>();
   let stdout = '', stderr = '';
@@ -23,36 +25,95 @@ export async function queuedHealth(
   });
   child.stderr!.on('data', bytes => { stderr += bytes.toString(); });
   const barrier = Promise.withResolvers<void>();
-  (child.stdio[3] as Readable).once('data', bytes => {
-    assert.equal(bytes.toString(), 'H');
-    barrier.resolve();
+  const pendingHealth = Promise.withResolvers<void>();
+  (child.stdio[3] as Readable).on('data', bytes => {
+    for (const event of bytes.toString()) {
+      if (observer && event === 'P') pendingHealth.resolve();
+      else {
+        assert.equal(event, observer ? 'B' : 'H');
+        barrier.resolve();
+      }
+    }
   });
   const earlyExit = exited.then(() => { throw Error('queued fixture exited before barrier'); });
   let peer: ReturnType<typeof connect> | undefined;
+  let reader: ReturnType<typeof spawn> | undefined;
+  let readerExited: Promise<number | null> | undefined;
   try {
     const url = await Promise.race([ready.promise, earlyExit]);
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    if (observer) console.log('observer preview ready on isolated loopback');
     const address = new URL(url);
     const body = Promise.withResolvers<Buffer>();
     const parts: Buffer[] = [];
     let fileDone = false;
-    peer = connect({ host: '127.0.0.1', port: Number(address.port) });
-    peer.on('error', body.reject);
-    peer.on('data', bytes => { assert(Buffer.isBuffer(bytes)); parts.push(bytes); });
-    peer.once('end', () => { fileDone = true; body.resolve(Buffer.concat(parts)); });
-    peer.once('connect', () => {
-      peer!.write(`GET /v1/objects/manifest/${object.reference.objectId} HTTP/1.1\r\n` +
-        `Host: localhost\r\nAuthorization: Bearer ${token}\r\nX-Nanosync-Vault-Id: ${vault}\r\n\r\n`);
+    const request = `GET /v1/objects/manifest/${object.reference.objectId} HTTP/1.1\r\n` +
+      `Host: localhost\r\nAuthorization: Bearer ${token}\r\nX-Nanosync-Vault-Id: ${vault}\r\n\r\n`;
+    if (observer) {
+      assert(process.env.NS_TEST_EGRESS_PYTHON, 'observer requires the pinned offline Python');
+      reader = spawn(process.env.NS_TEST_EGRESS_PYTHON,
+        [fileURLToPath(new URL('./server-paused-reader.py', import.meta.url))],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+      readerExited = new Promise((resolve, reject) => {
+        reader!.once('error', reject);
+        reader!.once('close', resolve);
+      });
+      reader.stderr!.resume();
+      reader.stdin!.write(JSON.stringify({ host: '127.0.0.1',
+        port: Number(address.port), request }) + '\n');
+    } else {
+      peer = connect({ host: '127.0.0.1', port: Number(address.port) });
+      peer.once('connect', () => { peer!.write(request); });
+    }
+    const input = observer ? reader!.stdout! : peer!;
+    input.on('error', body.reject);
+    let paused = false;
+    let received = 0;
+    input.on('data', bytes => {
+      assert(Buffer.isBuffer(bytes));
+      parts.push(bytes);
+      received += bytes.length;
+      if (!observer || paused) return;
+      const prefix = Buffer.concat(parts);
+      const split = prefix.indexOf('\r\n\r\n');
+      if (split < 0 || prefix.length <= split + 4) return;
+      const header = prefix.subarray(0, split).toString();
+      assert(header.startsWith('HTTP/1.1 200 Response\r\n'));
+      assert(header.includes(`Content-Length: ${object.frame.length}\r\n`));
+      assert(header.includes('Accept-Ranges: bytes\r\n'));
+      assert(header.includes(`X-Nanosync-Ciphertext-Sha256: ${object.reference.ciphertextChecksum}`));
+      assert.deepEqual(prefix.subarray(split + 4),
+        Buffer.from(object.frame.subarray(0, prefix.length - split - 4)));
+      input.pause();
+      paused = true;
+      (child.stdio[4] as Writable).write('A');
+      console.log('observer client received normal header/body prefix; reader paused; observer armed');
     });
+    input.once('end', () => { fileDone = true; body.resolve(Buffer.concat(parts)); });
 
     await Promise.race([barrier.promise, earlyExit]);
+    if (observer) assert(paused && input.isPaused() && !fileDone,
+      'real nonwritable observation must follow client pause after verified header/body prefix');
+    if (observer) console.log('observer reported real file-socket nonwritable poll');
+    const pausedBytes = received;
     const health = await fetch(new URL('/v1/health', url));
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { protocolVersion: 1, status: 'ok' });
-    assert(!fileDone, 'file must remain pending until explicit readiness release');
+    assert(!fileDone, 'file must remain pending until explicit reader/readiness release');
 
-    (child.stdio[4] as Writable).write('R');
+    if (observer) {
+      await Promise.race([pendingHealth.promise, earlyExit]);
+      assert(input.isPaused());
+      assert.equal(received, pausedBytes);
+      reader!.stdin!.end('R\n');
+      input.resume();
+    } else (child.stdio[4] as Writable).write('R');
+    if (observer) console.log('health 200 complete while reader paused/pending; reader resumed');
     const bytes = await Promise.race([body.promise, earlyExit]);
+    if (observer) {
+      assert.equal(await readerExited, 0);
+      console.log('resumed reader reached EOF; owned Python reader reaped');
+    }
 
     const split = bytes.indexOf('\r\n\r\n');
     assert(split > 0);
@@ -66,13 +127,28 @@ export async function queuedHealth(
     assert.equal(normal.status, 200);
     await normal.arrayBuffer();
     child.kill('SIGTERM');
+    if (observer) console.log('capabilities barrier complete; SIGTERM sent');
     assert.equal(await exited, 0);
     assert.equal(stdout, `${url}\n`);
     assert.equal(stderr, '');
-    console.log('guarded real loopback: file header sent -> Blood health 200 while file pending -> ' +
-      'readiness released -> exact normal 9 MiB file/EOF -> SIGTERM 0');
+    await new Promise<void>((resolve, reject) => {
+      const probe = connect({ host: '127.0.0.1', port: Number(address.port) });
+      probe.once('connect', () => { probe.destroy(); reject(Error('listener still reachable')); });
+      probe.once('error', error => {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') resolve();
+        else reject(Error('unexpected listener probe failure'));
+      });
+    });
+    console.log(observer
+      ? 'observer loopback: normal header/body prefix -> owned reader paused -> real poll nonwritable -> ' +
+        'Blood health 200 while paused/pending -> reader resumed -> exact 9 MiB file/EOF -> ' +
+        'capabilities 200 -> SIGTERM 0/reaped/listener refused'
+      : 'guarded real loopback: file header sent -> Blood health 200 while file pending -> ' +
+        'readiness released -> exact normal 9 MiB file/EOF -> SIGTERM 0');
   } finally {
     peer?.destroy();
+    if (reader && reader.exitCode === null && reader.signalCode === null) reader.kill('SIGKILL');
+    await readerExited;
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await exited;
     child.stdio[3]?.destroy();

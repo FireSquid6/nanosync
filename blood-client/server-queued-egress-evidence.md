@@ -1,5 +1,7 @@
 # One queued verified file response from c98e684
 
+**Separate follow-up:** [one actual socket-backpressure download from `5144cee`](server-egress-backpressure-evidence.md) uses a passive observer, not this controlled readiness barrier. The historical checks/limits below remain distinct; follow-up independent t41 verification is pending.
+
 Started clean at `c98e6849728bc26a6eb2cc79e9e01fdbc82f7948`. HEAD and the locally recorded `origin/blood-rewrite` matched; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch or remote-freshness claim. This implements the explicitly narrower follow-up to the [historical authority stop](server-queued-egress-blocker.md), not its stronger global exclusion. **t41 independently rebuilt the preview and ASan/fixture helpers, and reran the cursor-ownership and guarded loopback checks.**
 
 ## Scope and authority

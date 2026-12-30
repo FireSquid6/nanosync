@@ -22,6 +22,8 @@ assert(process.argv[2], 'usage: bun server-large-read.ts BINARY [--cli-server-ru
 assert(process.argv.length === 3 ||
   (process.argv.length === 4 && process.argv[3] === '--cli-server-run'));
 const cliServerRun = process.argv[3] === '--cli-server-run';
+const observer = process.env.NS_TEST_EGRESS_OBSERVER;
+assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD));
 const binary = resolve(process.argv[2]!);
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-large-read-'));
 const directory = join(scratch, 'server');
@@ -220,6 +222,7 @@ function objectPath(object: EncryptedObject) {
   return join(directory, 'objects', 'objects', 'v1', objectType, objectId.slice(0, 2), objectId);
 }
 
+async function main() {
 try {
   mkdirSync(directory, { mode: 0o700 });
   provisionSecret(join(directory, 'pepper.hex'));
@@ -261,7 +264,7 @@ try {
   const master = Buffer.from(saved.masterKey, 'hex');
   const large = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
   const boundaries: EncryptedObject[] = [];
-  for (const length of [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
+  for (const length of observer ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
     boundaries.push(await opaque(length, master, saved.vaultId));
   }
   const control = await encryptChunk(new Uint8Array([1, 2, 3]), master, saved.vaultId);
@@ -292,6 +295,15 @@ try {
     assert.equal(stats.mode & 0o7777, 0o600);
     assert.equal(stats.nlink, 1);
     assert.equal(stats.size, object.frame.length);
+  }
+  if (observer) {
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'observed real socket backpressure + health + full drain';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, large, observer, true);
+    assert(!existsSync(join(directory, '.sync-owner')));
+    console.log('observer ownership lease released');
+    return;
   }
   stage = 'legacy large';
   await compare(legacy.url, saved.token, saved.vaultId, large, false);
@@ -357,3 +369,5 @@ try {
     }
   }
 }
+}
+await main();
