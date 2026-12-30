@@ -387,7 +387,9 @@ async function ordinaryFixture() {
         registration.deviceId, false);
       const source = join(fileRoot, 'owned-source.txt');
       const created = join(fileRoot, 'owned-created.txt');
+      const unmatched = join(fileRoot, 'unmatched.txt');
       writeFileSync(source, 'before\n');
+      writeFileSync(unmatched, 'unmatched before\n');
       const events = ['update', 'create', 'delete'] as const;
       const pattern = '^owned-(source|created)\\.txt$';
       const fileConfig = JSON.stringify({ jobs: {
@@ -433,9 +435,12 @@ async function ordinaryFixture() {
       await Promise.race([completions.get('ready')!.promise, unexpectedExit]);
       assert.equal(readFileSync(join(fileRoot, 'file-ready'), 'utf8'), 'ready:manual:');
       for (const event of events) assert(!existsSync(join(fileRoot, `file-${event}`)));
+      assert.equal(readFileSync(unmatched, 'utf8'), 'unmatched before\n');
+      writeFileSync(unmatched, 'unmatched after: one size-changing update\n');
       const observed = [];
       for (const event of events) {
-        // Each completion proves the triggering snapshot saw the preceding state; outputs cannot match.
+        // Create follows update's completed snapshot; delete then proves another full scan.
+        // Both must see the earlier unmatched mutation and the now-unchanged matching source.
         if (event === 'update') writeFileSync(source, 'after: owned matching file changed\n');
         else if (event === 'create') writeFileSync(created, 'new owned file\n');
         else rmSync(created);
@@ -451,16 +456,25 @@ async function ordinaryFixture() {
       const output = await fileOutput;
       const diagnostics = await fileErrors;
       assert(!existsSync(join(fileRoot, 'wrong')));
-      assert(!diagnostics.includes('Started job wrong ('));
-      for (const name of completions.keys()) {
-        assert.equal(diagnostics.split(`Job ${name} exited with code 0\n`).length - 1, 1);
-      }
-      for (const event of events) {
-        assert.equal(diagnostics.split(`Started job watch-${event} (${event})\n`).length - 1, 1);
+      const expectedDiagnostics = [
+        'Started job ready (manual)', 'Job ready exited with code 0',
+        ...events.flatMap(event => [
+          `Started job watch-${event} (${event})`, `Job watch-${event} exited with code 0`,
+        ]),
+      ];
+      assert.deepEqual(diagnostics.trimEnd().split('\n').sort(), expectedDiagnostics.sort());
+      assert.equal(readFileSync(source, 'utf8'), 'after: owned matching file changed\n');
+      assert.equal(readFileSync(unmatched, 'utf8'), 'unmatched after: one size-changing update\n');
+      assert(!existsSync(created));
+      for (const [index, event] of events.entries()) {
+        assert.equal(readFileSync(join(fileRoot, `file-${event}`), 'utf8'), observed[index]);
       }
       const stopped = { exit, out: output.trim(), diagnosticTail: diagnostics.trim().split('\n').at(-1) };
       console.log(JSON.stringify({ t41: 'paired file triggers', implementation, runner: watching.pid,
-        group: 'dev', observed, otherGroupAbsent: true, stopped }));
+        group: 'dev', observed, diagnosticLines: expectedDiagnostics.length,
+        unmatched: { path: 'unmatched.txt', mutations: 1, starts: 0 },
+        unchanged: { path: 'owned-source.txt', laterScanGates: ['create', 'delete'], repeatStarts: 0 },
+        otherGroupAbsent: true, stopped }));
       pairedResults.push(observed);
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });

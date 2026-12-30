@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Latest bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
+Latest bounded regression: [paired unmatched/unchanged file scans at `0a32b04`](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41).
+Previous bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
 
 Current continuation: [destructive poll characterization at `832aeda`](#destructive-poll-characterization-at-832aeda--t41-no-production-change).
 Previous continuation: [ordinary live admission regression at `4553dca`](#ordinary-live-admission-regression-at-4553dca--t41).
@@ -2903,3 +2904,170 @@ dependency/lock/installer change, host service, agents, goals, staging, commit o
 push. Not checked: ordinary fixture regression, full unit/native/workspace/PTY
 matrix, other platforms, installed releases, crash/interruption recovery,
 long-running queues, sync/journal compatibility or any broader upgrade gate.
+
+## Paired unmatched/unchanged file scans at `0a32b04` — t41
+
+### Baseline and bounded guarantee
+
+Started clean at `0a32b04dfb1ddb25b4adf91b56c7831cb3645607`.
+`git fetch origin && git merge --ff-only origin/blood-rewrite` succeeded,
+`Already up to date.`; HEAD and fetched origin both matched that revision.
+Only `interop/cli-server.ts` and this evidence changed. No other agents, staging,
+commit, push or goals; **t41/parent independently verifies**. No gate is closed.
+
+This extends the existing ordinary paired scenario, not a new opt-in or held
+probe. The previous [paired evidence](#paired-production-file-triggers-at-cf1ae73--t41)
+and [262edaa ledger](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change)
+explicitly did not establish live unmatched/unchanged negatives. Historical
+limitations there remain correct for those runs; this finite slice supplies new
+current evidence, not sustained/exhaustive watcher certification.
+
+Both real runners use `dev`, pattern `^owned-(source|created)\.txt$`, separate
+private clients/roots, and the existing synthetic executable. The owned unmatched
+regular file `unmatched.txt` exists before startup's initial snapshot. After the
+manual `ready` completion, the fixture changes it **once**, from
+`unmatched before\n` to `unmatched after: one size-changing update\n`, before
+writing the matching source update. Different sizes avoid reliance on mtime
+resolution. Existing update → create → delete completion gates remain:
+
+1. `owned-source.txt` changes from `before\n` to
+   `after: owned matching file changed\n`; await `watch-update` successful exit.
+2. Only then create `owned-created.txt`; await `watch-create` successful exit.
+3. Only then delete that file; await `watch-delete` successful exit, then stop.
+
+**Why this is not absence before a scan:** both implementations finish a whole
+snapshot before admitting its file changes (`cli/jobs_run.blood:21-48,372-385`;
+`packages/cli/src/jobs.ts:81-105,191-198`). The update snapshot may race the
+unmatched write's individual stat, so update completion alone is deliberately
+not the negative proof. But any snapshot seeing the subsequently created file
+must be later than the finished update snapshot: create did not exist until
+its job completed. It therefore necessarily stats the already-mutated unmatched
+file and unchanged source. Deletion is issued only after create completion;
+its sentinel requires another later full snapshot, necessarily including the
+same stable unmatched/source states. The create/delete snapshots are confirmed
+successive observable gates (intervening unobserved scans are allowed), not an
+assumption about directory enumeration order, worker latency or an exact scan
+count. File-diff iteration order is irrelevant. There are no fixture sleeps or
+wall-clock/timeout latency assertions.
+
+After diagnostic EOF and runner reaping, the **entire diagnostic multiset** must
+be exactly eight lines per implementation: one start and one code-0 exit each
+for `ready`/manual and `watch-update`/update, `watch-create`/create,
+`watch-delete`/delete. Sorting permits unrelated reap/start ordering, not extra
+lines: another start, failed repeat, wrong-group job, timeout or warning fails.
+Three exact result strings/relative paths are asserted at each gate and reread
+at stop:
+
+```text
+watch-update:update:owned-source.txt
+watch-create:create:owned-created.txt
+watch-delete:delete:owned-created.txt
+```
+
+The ready result is exactly `ready:manual:`. Final source/unmatched bytes are
+exact, the created file and `wrong` output absent. There is exactly one update
+start total, hence zero additional starts for the unmatched mutation and zero
+repeat starts for the unchanged matching source through the two later gates.
+This does not rely on helper output as a negative counter: full diagnostics
+catch false-positive runs even if outputs could hide them. The current unchanged
+helper also uses `O_EXCL`, so a repeated output attempt cannot overwrite success;
+its nonzero exit would fail the exact diagnostic check. No helper/C changes were
+needed. Existing manual, cron, group exclusion, changed-approval refusal and all
+held/timeout/handoff opt-ins are preserved; only ordinary mode was executed.
+
+### Observations, ABI and exact commands
+
+Private OUT **`/tmp/ns-cli-file-negatives.2LQXbk`**, mode 0700. A fresh private-store
+pinned offline build, helper build, **one ordinary fixture execution**, strict TS
+check and whitespace/protected-source/index checks passed (exit 0). Blood runner
+**1429595**, Bun runner **1429658**: each reported the three results above,
+**8 diagnostic lines**, unmatched update starts **0**, unchanged repeat starts
+**0**, other group absent, exit **0**, and exactly stopped-true OK JSON.
+`fixture.stdout` preserves both summaries and ordinary fixture success; existing
+nondisclosure assertions passed. `fixture.stderr` has only synthetic enrollment
+diagnostics with verification codes redacted in memory before persistence.
+
+One post-run collector assertion initially rejected `socket(AF_INET6, SOCK_DGRAM,
+IPPROTO_IP)` feature probes. Fixture itself had already exited 0; the collector
+was corrected to check actual bind/connect endpoints, then `--analyze` rechecked
+that same trace without rerunning the fixture. No IPv6 endpoint or non-loopback
+INET endpoint was bound/connected. All actual INET endpoints were IPv4
+**127.0.0.1**: job server **42681** and later existing ordinary server checks
+**44457, 43605, 36673**, inside the disposable namespace. External example domains
+are validation/header values, not network destinations.
+
+Native Linux **x86-64**, pinned Blood **0.0.23 #304e45c1**, store vintage
+**#ce5d0f30**, Bun **1.4.2**; locked Nix shell, no target/CPU override.
+CLI/helper: dynamic ELF PIE, GNU/Linux ABI note **3.10.0**, CLI stripped/helper
+unstripped. Bun: dynamic ELF EXEC, ABI note **3.2.0**, unstripped. Interpreter
+for all: `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` records file/readelf/ldd with no missing libraries; not portable release
+or generic-x64 certification. SHA-256 (`sha256.log`):
+
+- CLI: `79a38b4945f2814fb54a2e068ff76435eb4b6778eab2d9d0266c395c3bea8b17`
+- Helper: `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`
+- Bun: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`
+
+Commands from checkout root (fresh OUT on repeat; retained `run.py` derives OUT
+from its own location and `runtime-command.json` records expanded runtime argv):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-file-negatives.XXXXXX)
+mkdir "$OUT"/{home,config,cache,data,state,runtime}
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -e
+  OUT=$1
+  BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+  nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts > "$OUT/install.log" 2>&1
+  cd blood-client
+  nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture" > "$OUT/helper.log" 2>&1
+' bash "$OUT"
+# Copy retained run.py into fresh OUT before a repeat:
+python3 "$OUT/run.py"
+# Same original trace was reanalyzed after fixing the endpoint collector:
+python3 "$OUT/run.py" --analyze
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+# For CLI, helper and pinned Bun: file EXE; readelf -l EXE; ldd EXE
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock
+git diff --exit-code HEAD -- blood-client/cli blood-client/http-curl blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock bun.lock build packages
+git diff --cached --exit-code
+git diff --check
+```
+
+Runtime under payload-free `strace -ff` uses `nix develop --offline` →
+`bwrap --unshare-net --ro-bind / / --bind OUT OUT --tmpfs /tmp --bind OUT OUT
+--proc /proc --dev /dev` → `env -i` with private HOME/all XDG, PATH `/absent`,
+TERM dumb, TZ UTC → pinned Bun `blood-client/interop/cli-server.ts OUT/nanosync
+OUT/job-fixture` **without a fourth option**. Native jobs receive the existing
+fixture-bin-only PATH. Build network is namespaced off too. No real credentials,
+personal state, host services, runtime/defaults, dependencies or locks changed.
+The ordinary fixture's existing guarded deletion uses only its synthetic vault.
+
+Codehygiene JSON exits 0 but reports existing completion-wait/stop duplicate
+shapes at lines 435/455 and older fixture findings; no warning-free claim or
+unrelated abstraction/refactor. No new-line hygiene findings. Installed 0.5.0
+advertises 0.8.0; nothing updated.
+
+### Cleanup and limits
+
+`lifecycle.json` asserts all **334** trace-observed tasks absent from `/proc`
+after exit, and all bound/connected INET endpoints IPv4 loopback. Fixture finally
+awaited tracked children and removed its complete private scratch
+`/tmp/ns-cli-server-MV8XNe` with an absence assertion; namespace destruction
+removed private tmp and loopback listeners. No held descendant/probe ran.
+`cleanup.json` records removal of this OUT's private Blood store and HOME/XDG
+directories plus temporary pointer. Existing project-local ignored dependency
+trees remain available for parent verification. Inactive ELFs, sanitized logs,
+payload-free traces and collector remain in OUT for t41; remove only that exact
+owned OUT after review (`rm -rf -- /tmp/ns-cli-file-negatives.2LQXbk`).
+
+Not run: held/timeout/state-handoff opt-ins, full Blood/native/workspace/CLI/PTY
+matrices, installed-release or other-platform checks. No sustained watcher,
+intermediate-transition delivery, blocked-I/O/backlog/concurrency or other
+milestone closure; existing stuck-I/O join/stop limits remain. Parent verifies.
