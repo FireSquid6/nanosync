@@ -1528,3 +1528,123 @@ Not rerun: 2,551-case command matrix, PTYs/prompts, full workspace, installed/se
 or release workflows, other targets, deadline injection or actual blocked-I/O
 behavior. Coordinator/admission remain serial; a stuck filesystem may delay the
 worker join/shutdown. No checkbox or broader parity/release closure is claimed.
+
+## Bounded real server selection/deletion refusal at `955a49b` (t41)
+
+Clean isolated `parity-cli` began at `955a49bdbf0c89b41dff3c49cfa020a7eacc78ae`,
+matching the existing `origin/blood-rewrite` ref. `git merge --ff-only
+origin/blood-rewrite` reported already up to date; no network fetch was performed.
+Read the full checklist, Linux evidence, both server prompt callers, baseline
+`prompts.ts`, and the existing `cli-offline.py` PTY and `cli-server.ts` live fixture.
+Only the offline fixture and this Linux evidence changed. No production/default,
+selection-default, terminal-mode, dependency/lock, oracle, checklist, goal, agent,
+staging, commit or push change. Parent independently verifies.
+
+### Actual safeguard and result
+
+**Vault deletion has no Yes/No confirmation in either implementation.** Both
+`packages/cli/src/main.ts` and `blood-client/cli/server.blood` require
+`Type exact vault name: <name>` after selection and the permanent-deletion warning.
+Enter and literal `No` therefore fail the exact-name safeguard, rather than
+returning `CANCELLED` or exercising a default-No boolean prompt. No confirmation
+was weakened to manufacture that requested UI; no real deletion was performed.
+
+New opt-in `cli-offline.py ... --server-selection` uses the existing real
+controlling-PTY harness and ordinary uninstrumented CLI executables, **not**
+`cli-prompts.ts` or a public-helper simulation. Each executable initializes its
+own owned disposable server through `server init`, then creates two real encrypted
+synthetic vaults via `server vaults create --recovery-output`. It never starts
+`server run`, HTTP, a daemon, a host service or any listener. Native invocation is
+a copied-prefix ELF outside the checkout with only nanosync on PATH; Bun is used
+separately by absolute path for the unchanged baseline CLI.
+
+| Check | Result |
+| --- | --- |
+| Separate server state | One Bun-created and one native-created server, two distinguishable vaults each; all four vault UUIDs distinct |
+| Explicit intended selection | `t41-beta-decline`, second after `t41-alpha-keep`; Bun Down-arrow + Enter (`ESC [ B LF`), native `2 LF`; selected name **and UUID** asserted in the exact warning |
+| Real delete refusal PTYs | **8 passed**: 2 executables × human/JSON × Enter/literal `No` |
+| Status and streams | Every refusal exits **2**; human error on terminal stdout with piped stderr empty; JSON error on terminal stderr with piped stdout empty |
+| Error bytes | Human suffix exactly `Error [INVALID_INPUT]: vault name confirmation mismatch\r\n`; JSON suffix exactly `{"ok":false,"code":"INVALID_INPUT","message":"vault name confirmation mismatch","exitCode":2}\r\n` |
+| Preservation after every refusal | Exact pre/post `vaults view` data equality (identities, names, sequence); same paths and SHA-256 content for **every** server file, including metadata SQLite, pepper, both encrypted manifests and both creation receipts; no file exclusion |
+| Existing offline harness regression | **28** exact oracle comparisons, **2** installed help checks, **12** text-prompt cancellations, **36** suppressed-prompt checks passed |
+| Hygiene / whitespace / oracle | `git diff --check` passed; all `packages/cli` byte-identical to `fe20891`; codehygiene ran, remaining two new snapshot-comprehension layout warnings plus two existing nesting warnings, not a clean claim |
+
+Readiness uses PTY output markers before sending each input; no sleeps or latency
+assertions. Existing 60-second waits are hang safety caps only. Human presentation
+still differs (Inquirer/cursor versus numbered/plain labels); entire transcripts
+are not claimed byte-identical. JSON envelope/error suffix and stream placement
+are exact, and warnings include each implementation's own selected UUID/directory.
+Passwords/recovery secrets are synthetic private mode-0600 files, never printed;
+transcripts assert their absence. Evidence retains only synthetic names/UUIDs and
+file paths, not credentials, credential hashes, wraps or receipt contents. HOME,
+all XDG locations, CWD, client directory and installed prefix are disposable; child
+environment is constructed from scratch and disables legacy fallback.
+
+### Exact commands and ABI
+
+From repository root, using existing cached pinned tools only. All Nix/dependency
+operations were offline; the checkout initially had **no** node_modules directories.
+The ordinary CLI build used a fresh private Blood store, no target/CPU overrides,
+no test hooks or production edits:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Actual retained directory; choose a fresh mktemp directory for a repeat.
+OUT=/tmp/ns-parity-cli-t41-selection.BHU9ma
+# Created by: OUT=$(mktemp -d /tmp/ns-parity-cli-t41-selection.XXXXXX)
+git merge --ff-only origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --server-selection
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN"
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py --json
+file "$OUT/nanosync"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync"
+uname -sm
+blood --version
+"$BUN" --version
+git diff --quiet fe20891 -- packages/cli
+git diff --cached --exit-code
+git diff --check
+```
+
+Linux x86-64, Blood **0.0.23** (`#304e45c1`, store vintage `#ce5d0f30`), Bun
+**1.4.2**. ELF64 PIE, stripped, SYSV, GNU/Linux 3.10.0 annotation; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`ldd` resolves pinned Nix glibc, llhttp, OpenSSL, SQLite, curl, libunistring and
+transitives (`abi.txt`). SHA-256:
+`082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`.
+This is a Nix-backed host preview, not portable-release or generic-CPU certification;
+the extracted ELF is not a Nix GC root. Codehygiene installed 0.5.0 advertised 0.8.0;
+no update was made.
+
+### Cleanup and limits
+
+Every PTY child is waited/reaped (kill/wait on exceptional exit); the enclosing
+`TemporaryDirectory` removes both servers, credentials, recovery outputs, HOME/XDG,
+client, CWD and copied prefix even when the mode exits via `sys.exit`. Post-run
+`cleanup.log` independently confirms the final eight-case scratch path is absent.
+No synthetic credentials/server state remain in retained OUT. Removed only this
+run's 14 generated dependency directories (recorded in `generated-dependencies.log`),
+private Blood store and temporary OUT pointer; preexisting unrelated artifacts
+were untouched. Exact cleanup from this initially dependency-free checkout:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+rm -- /tmp/ns-parity-cli-selection-path
+find . -name node_modules -prune -print  # empty
+```
+
+Retained inactive `nanosync`, `install.log`, `build.log`, final `selection.log`,
+`offline-regression.log`, `hygiene.json`, `abi.txt`, dependency inventory and
+`cleanup.log` under OUT for t41/parent inspection; remove OUT after review.
+Not rerun: optional delete-prompt Ctrl-C/noninteractive refusal, full 2,551-case
+matrix, helper-probe modes, broader live fixture (which performs real deletion),
+release installer/services, other platforms or any other milestone. This proves
+only real selected-vault **refusal and preservation**, not successful deletion,
+boolean default-No deletion UI, or broader CLI/checklist closure.

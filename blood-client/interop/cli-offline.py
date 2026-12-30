@@ -15,7 +15,8 @@ import termios
 
 
 binary, bun = map(Path, sys.argv[1:3])
-prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+server_selection = sys.argv[3:] == ["--server-selection"]
+prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not server_selection else None
 repository = Path(__file__).resolve().parents[2]
 
 
@@ -81,6 +82,77 @@ def terminal(command, arguments, environment, work, label=None, redirected=False
     return process.returncode, stdout or b"", stderr or b"", transcript
 
 
+def verify_server_selection(commands, environment, work, root):
+    password = root / "password"
+    password.write_text("disposable synthetic selection fixture password\n")
+    password.chmod(0o600)
+    secrets = [password.read_bytes().strip()]
+    error = (b'{"ok":false,"code":"INVALID_INPUT",'
+             b'"message":"vault name confirmation mismatch","exitCode":2}')
+    checked = 0
+    identities = set()
+    for implementation, command in zip(["bun", "native"], commands):
+        server = root / (implementation + "-server")
+        server.mkdir(mode=0o700)
+        local = ["server", "--server-dir", str(server)]
+
+        def success(arguments):
+            result = run(command, local + arguments + ["--json", "--non-interactive"], environment, work)
+            assert result.returncode == 0, (arguments, result.returncode, result.stderr)
+            envelope = json.loads(result.stdout)
+            assert envelope["ok"] is True and envelope["code"] == "OK"
+            return envelope["data"]
+
+        success(["init", "--password-file", str(password)])
+        for name in ["t41-alpha-keep", "t41-beta-decline"]:
+            recovery = root / (implementation + "-" + name + "-recovery")
+            success(["vaults", "create", "--name", name, "--recovery-output", str(recovery)])
+            secrets.append(recovery.read_bytes().strip())
+        before = success(["vaults", "view"])
+        vaults = before["vaults"]
+        assert [item["name"] for item in vaults] == ["t41-alpha-keep", "t41-beta-decline"]
+        server_ids = {item["vaultId"] for item in vaults}
+        assert len(server_ids) == 2 and identities.isdisjoint(server_ids)
+        identities.update(server_ids)
+        target = vaults[1]
+        # Hash only: evidence must not contain password hashes, wraps, or recovery material.
+        state = {str(path.relative_to(server)): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in server.rglob("*") if path.is_file()}
+        refusals = [([], b"\n"), (["--json"], b"\n"), ([], b"No\n"), (["--json"], b"No\n")]
+        for flags, answer in refusals:
+            selection = b"\x1b[B\n" if implementation == "bun" else b"2\n"
+            marker = b"Choose a vault (--vault)"
+            if implementation == "native":
+                marker += b" (number): "
+            status, stdout, stderr, transcript = terminal(
+                command, local + ["vaults", "delete"] + flags,
+                {**environment, "TERM": "xterm-256color"}, work,
+                actions=[(marker, selection), (b"Type exact vault name: t41-beta-decline", answer)],
+            )
+            assert status == 2 and stdout == stderr == b"", (status, stdout, stderr, transcript)
+            warning = (f"PERMANENT deletion: {server} / {target['name']} / {target['vaultId']}. "
+                       "History, encrypted objects and recovery wraps are destroyed. "
+                       "Recovery keys cannot restore data without a server backup. "
+                       "Offline clients may have unsynced work. Client files are preserved.").encode()
+            assert warning in transcript, transcript
+            assert b"Type exact vault name: t41-alpha-keep" not in transcript
+            suffix = error if flags else b"Error [INVALID_INPUT]: vault name confirmation mismatch"
+            assert transcript.endswith(suffix + b"\r\n"), transcript
+            assert all(secret not in transcript for secret in secrets)
+
+            assert success(["vaults", "view"]) == before
+            after = {str(path.relative_to(server)): hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in server.rglob("*") if path.is_file()}
+            assert after == state, (implementation, state, after)
+            print(json.dumps({"implementation": implementation, "json": bool(flags),
+                              "answer": answer.decode().strip() or "Enter", "status": status,
+                              "stdout": "", "stderr": "", "selectedVault": target,
+                              "stateFilesUnchanged": sorted(state), "transcript": transcript.decode()}))
+            checked += 1
+    print(f"Real server selection/deletion refusals: {checked}; "
+          "exact name safeguard, not Yes/No; state byte-identical.")
+
+
 with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
     root = Path(scratch)
     prefix = root / "installed prefix with spaces"
@@ -98,9 +170,15 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         "HOME": str(home), "PATH": str(prefix / "bin"), "TERM": "dumb",
         "XDG_CONFIG_HOME": str(home / "config"), "XDG_STATE_HOME": str(home / "state"),
         "XDG_CACHE_HOME": str(home / "cache"), "XDG_RUNTIME_DIR": str(home / "runtime"),
+        "XDG_DATA_HOME": str(home / "data"),
         "NANOSYNC_LEGACY_CLI": "/absent/legacy-nanosync", "NO_COLOR": "1",
     }
     commands = [[str(bun.resolve()), str(repository / "packages/cli/src/main.ts")], [str(cli)]]
+    if server_selection:
+        verify_server_selection(commands, environment, work, root)
+        print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
+        print("Owned server/HOME/XDG/prefix scratch removed on exit; no listener or deletion invoked.")
+        sys.exit(0)
     cases = [
         (["server", "devices", "view"], "INPUT_REQUIRED"),
         (["server", "vaults", "delete"], "INPUT_REQUIRED"),
