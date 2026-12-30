@@ -3325,3 +3325,157 @@ state, services, dependencies/defaults/other milestones, agents, staging, commit
 push or goals. Not checked: full workspace, live runner/server/process/PTY gates,
 other platforms, exhaustive YAML conformance or arbitrary tag/type/merge semantics.
 No safety guard or broader parity blocker is waived. Parent verifies independently.
+
+## Bounded plain vault-create progress parity (base e3fa11f)
+
+Started clean at `e3fa11f`; fetched origin and `git merge --ff-only
+origin/blood-rewrite` reported already up to date. `origin/parity-cli` does not
+exist (the initial same-name tracking attempt refused without changes).
+Read `98d825b`'s plain-init design, unchanged `fe20891` create caller and output,
+Blood provisioning and the real CLI tests/helpers. No agents,
+staging, commit, push or goals; t41 independently verifies.
+
+### Change and safety boundary
+
+`output.blood` generalizes the existing `init_progress(machine)` into
+`progress(message, machine)` for its two actual callers. `server.blood` passes
+the unchanged init text; `provision.blood` adds `Creating vault…` immediately after
+the existing required-name and required-recovery-output guards, inside its
+existing error boundary and before owner provisioning. Messages use the existing
+human sanitizer. JSON and capable-TTY early returns remain identical; no spinner
+was added. This is one static stdout line on the existing nonanimated path.
+No recovery delivery, authentication, crypto, owner storage, receipt, lock or
+publication code/order changed. No default, installer, dependency, native ABI,
+server runtime or other milestone change.
+
+The small existing `interop/cli-offline.py --vault-create` mode uses both ordinary
+CLIs (no fixture entry point), disposable private server/HOME/XDG/client/prefix
+state, outside-checkout CWD, stdin `/dev/null`, explicit noninteractive flags and
+fresh explicit recovery-output paths. It only stats recovery files: existence,
+regular-file type and exact **0600** mode. It never opens, reads, hashes, prints
+or inspects recovery contents, receipts, encrypted objects or owner storage.
+Captured child output is never interpolated into failure diagnostics. Only exact
+safe public result/error output is accepted; no raw output is retained in logs.
+No listener, daemon or service is started and no real credentials/state are used.
+Missing-name tests still supply the fresh explicit recovery-output path;
+missing-recovery tests deliberately omit it to exercise refusal before creation.
+Refusals require no recovery file and unchanged server path inventory (not a
+claim that all state bytes were hashed). No broader unsafe-path/retry fixture.
+
+### Results and oracle differences
+
+| Gate | Result |
+| --- | --- |
+| Paired ordinary vault-create matrix | **16 passed**: Bun/native × human/JSON × redirected TERM=dumb success, redirected TERM=xterm-256color success, missing name, missing recovery-output |
+| Plain success streams | Exactly `Creating vault…\nVault created.\nVault ID: <public UUID>\nName: <synthetic name>\n` on stdout, empty stderr, status 0 |
+| JSON success streams | Exactly one compact `{ok:true,code:"OK",data:{vaultId,name}}` envelope plus newline on stdout, empty stderr; no progress |
+| Preconditions | Status 2, no progress; human error on stdout, JSON error envelope on stderr; no recovery file or added server paths |
+| Existing init password-file checks | **18 passed**, including disclosure-diagnostic self-check and redirected xterm cases, outer umask 077 |
+| Existing hidden-init PTY checks | **12 passed**, native capable-TTY progress absence, hidden prompts/no disclosure, exact safe result suffixes, cancellation and terminal restoration preserved |
+| Existing ordinary offline helper | **28** exact oracle comparisons, **2** installed help checks, **12** PTY cancellations, **36** suppressed prompts |
+| Blood server tests | **4/4 passed** |
+| Blood client/output and argument tests | **9/9 passed**, including existing sanitizer/human-output assertions |
+| Pinned offline CLI check / lint / ordinary build | Pass / **0 lint findings** / pass |
+| Python syntax / whitespace / empty index / oracle and pin invariance | Pass |
+
+Bun is the unchanged `fe20891` oracle: `git diff --quiet fe20891 -- packages
+bun.lock` passes, including create/output/provision and dependencies. Each fresh
+creation has a nondeterministic public vault UUID; each implementation validates
+its own canonical UUID and exact whole stream around it, rather than pretending
+two separately generated identities match. Synthetic names are unique per case
+to respect existing case-insensitive vault-name uniqueness. An initial same-name
+fixture run refused its second creation; no child output or recovery contents
+were exposed, scratch was removed, and only the fixture names were corrected.
+Final create/guard formatting and stream placement have no other observed
+cross-implementation difference. This does **not** erase the previously documented
+password-file refusal-message differences or capable-TTY spinner/UI difference.
+No create capable-TTY interaction was added/tested here.
+
+### Exact reproduction, ABI and cleanup
+
+Retained private OUT: `/tmp/ns-parity-cli-e3fa11f-vault-progress.DILBef` (0700).
+From checkout root, choose a fresh OUT when reproducing:
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+git fetch origin
+git merge --ff-only origin/blood-rewrite
+OUT=$(mktemp -d /tmp/ns-parity-cli-e3fa11f-vault-progress.XXXXXX)
+mkdir -m 700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+export OUT BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$OUT/pkg-cache"
+(cd blood-client && "$NIX" develop --offline path:. --command env HOME="$OUT/home" \
+  XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" XDG_DATA_HOME="$OUT/data" \
+  XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" bash -c '
+set -eu
+BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood
+"$BLOOD" --db "$OUT/store" test cli/server_tests.blood > "$OUT/tests.log" 2>&1
+"$BLOOD" --db "$OUT/store" check cli > "$OUT/check.log" 2>&1
+"$BLOOD" --db "$OUT/store" lint cli > "$OUT/lint.log" 2>&1
+"$BLOOD" --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+') > "$OUT/shell.log" 2>&1
+(umask 077; env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --vault-create) > "$OUT/vault-create.log" 2>&1
+(umask 077; env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --password-file) > "$OUT/password-file.log" 2>&1
+env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" > "$OUT/hidden-pty.log" 2>&1
+env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" > "$OUT/offline.log" 2>&1
+(cd blood-client && "$NIX" develop --offline path:. --command env HOME="$OUT/home" \
+  XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" XDG_DATA_HOME="$OUT/data" \
+  XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" "$BLOOD" --db "$OUT/store" \
+  test cli/client_tests.blood cli/args_tests.blood) > "$OUT/output-args-tests.log" 2>&1
+/usr/bin/python3 -c 'from pathlib import Path; compile(Path("blood-client/interop/cli-offline.py").read_bytes(), "blood-client/interop/cli-offline.py", "exec")'
+"$NIX" develop --offline path:./blood-client --command python3 \
+  /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py --json \
+  > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+{
+ file "$OUT/nanosync"
+ readelf -h -l -d "$OUT/nanosync"
+ ldd "$OUT/nanosync"
+ sha256sum "$OUT/nanosync" blood-client/{flake.nix,flake.lock,package.lock} bun.lock
+ "$BLOOD" --version; "$BUN" --version; "$NIX" --version; uname -sm
+} > "$OUT/abi.log" 2>&1
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet e3fa11f -- blood-client/cli/native.c blood-client/cli/package.blood \
+  blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+ABI: Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**,
+Nix **2.35.6**, Linux x86-64. Ordinary `nanosync_cli.main`, no hooks/target/CPU
+override. Stripped ELF64 little-endian x86-64 SYSV PIE, GNU/Linux 3.10.0 tag;
+interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+ELF SHA-256 `ca20f04f045cd3916fea85aa52cec49141dbe01f78521430222026f432df2415`.
+All dynamic dependencies resolve to Nix store libraries; absent checkout output-lib
+RUNPATH entry remains unused. Full headers/linkage/pin hashes are in `abi.log`.
+This remains a Nix-backed host preview, not portable/generic-x64, installer,
+non-Linux or GC-rooted runtime evidence. No native/public/provider ABI changed.
+
+Hygiene ran offline; the existing explicit matrix style retains nesting/dense-line
+warnings in the small new fixture rather than adding abstraction for the checker.
+The informational 0.5.0 → 0.8.0 notice caused no update or dependency change.
+
+Helpers awaited/reaped all children and removed their owned fixture directories,
+including recovery files, server state, HOME/XDG and copied CLI prefix. Cleanup
+inspection found no matching fixture directories or helper/fixture children.
+Only this run's copied build state was deleted (no user cache/store cleanup):
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" \
+  "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+test ! -e "$OUT/store" && test ! -e "$OUT/pkg-cache" && test ! -e "$OUT/home"
+find /tmp -maxdepth 1 -type d \( -name 'ns-cli-offline-*' -o -name 'ns-cli-hidden-*' \) -print
+ps -eo pid,args | grep -E '[/]tmp/ns-cli-(offline|hidden)-|[/]usr/bin/python3 blood-client/interop/cli-(offline|hidden-pty).py' || true
+```
+
+`cleanup.log` records teardown. No bytecode generated. Inactive ELF and sanitized
+logs remain in the identified OUT for t41; remove that owned OUT after review.
+Not checked: full workspace, create capable-TTY/spinner UI, installed runtime,
+other platforms, recovery delivery/retry/auth/crypto/storage correctness beyond
+ordinary success and the two preconditions. No broader parity blocker waived.

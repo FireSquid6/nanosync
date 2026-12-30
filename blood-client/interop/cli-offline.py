@@ -14,13 +14,15 @@ import subprocess
 import sys
 import tempfile
 import termios
+import uuid
 
 
 binary, bun = map(Path, sys.argv[1:3])
 server_selection = sys.argv[3:] == ["--server-selection"]
 password_file = sys.argv[3:] == ["--password-file"]
+vault_create = sys.argv[3:] == ["--vault-create"]
 prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
-    server_selection or password_file
+    server_selection or password_file or vault_create
 ) else None
 repository = Path(__file__).resolve().parents[2]
 
@@ -187,6 +189,72 @@ def verify_password_files(commands, environment, work, root):
     print(f"Password-file checks: {checked}; disclosure diagnostic self-check passed.")
 
 
+def verify_vault_create(commands, environment, work, root):
+    # Never read recovery files or interpolate unverified child output, even on failure.
+    password = root / "synthetic-password"
+    password.write_text("disposable vault presentation fixture password\n")
+    password.chmod(0o600)
+    checked = 0
+    for implementation, command in zip(["bun", "native"], commands):
+        server = root / (implementation + "-server")
+        server.mkdir(mode=0o700)
+        local = ["server", "--server-dir", str(server), "--non-interactive"]
+        initialized = run(command, local + ["init", "--password-file", str(password), "--json"],
+                          environment, work)
+        envelope = {"ok": True, "code": "OK", "data": {
+            "initialized": True, "serverDirectory": str(server)}}
+        require_private((initialized.returncode, initialized.stdout, initialized.stderr) ==
+                        (0, (json.dumps(envelope, separators=(",", ":")) + "\n").encode(), b""),
+                        "vault fixture initialization differs")
+        for machine in [False, True]:
+            for case, term in [("create", "dumb"), ("create", "xterm-256color"),
+                               ("missing-name", "dumb"), ("missing-recovery", "dumb")]:
+                name = f"presentation-{machine}-{case}-{term}"
+                recovery = root / f"{implementation}-{machine}-{case}-{term}-recovery"
+                require_private(not recovery.exists(), "recovery path is not fresh")
+                arguments = local + ["vaults", "create"]
+                if case != "missing-name":
+                    arguments += ["--name", name]
+                if case != "missing-recovery":
+                    arguments += ["--recovery-output", str(recovery)]
+                if machine:
+                    arguments.append("--json")
+                before = set(server.rglob("*")) if case != "create" else set()
+                result = run(command, arguments, {**environment, "TERM": term}, work)
+                if case == "create":
+                    metadata = recovery.lstat()
+                    require_private(metadata.st_mode & 0o177777 == 0o100600,
+                                    "recovery is not a private regular file")
+                    if machine:
+                        data = json.loads(result.stdout)["data"]
+                        identity = data["vaultId"]
+                    else:
+                        identity = result.stdout.decode().split("Vault ID: ", 1)[1].split("\n", 1)[0]
+                    require_private(str(uuid.UUID(identity)) == identity, "public vault ID differs")
+                    envelope = {"ok": True, "code": "OK", "data": {
+                        "vaultId": identity, "name": name}}
+                    human = f"Creating vault…\nVault created.\nVault ID: {identity}\nName: {name}\n"
+                    status = 0
+                else:
+                    message = ("Vault name (--name) is required; supply its flag in scripts" if case == "missing-name" else
+                               "--recovery-output is required in scripts")
+                    envelope = {"ok": False, "code": "INPUT_REQUIRED", "message": message, "exitCode": 2}
+                    human = f"Error [INPUT_REQUIRED]: {message}\n"
+                    status = 2
+                    require_private(not recovery.exists(), "precondition refusal delivered recovery")
+                    require_private(set(server.rglob("*")) == before,
+                                    "precondition refusal changed server file inventory")
+                expected = ((json.dumps(envelope, separators=(",", ":")) + "\n") if machine else human).encode()
+                streams = (b"", expected) if machine and status else (expected, b"")
+                require_private((result.returncode, result.stdout, result.stderr) ==
+                                (status, *streams), "vault create exact streams/status differ")
+                print(json.dumps({"implementation": implementation, "json": machine,
+                                  "case": case, "term": term, "status": status,
+                                  "exactStreams": True, "recoveryRead": False}))
+                checked += 1
+    print(f"Vault-create checks: {checked}; recovery contents never read; no listener/services.")
+
+
 def verify_server_selection(commands, environment, work, root):
     password = root / "password"
     password.write_text("disposable synthetic selection fixture password\n")
@@ -279,6 +347,14 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         "NANOSYNC_LEGACY_CLI": "/absent/legacy-nanosync", "NO_COLOR": "1",
     }
     commands = [[str(bun.resolve()), str(repository / "packages/cli/src/main.ts")], [str(cli)]]
+    if vault_create:
+        try:
+            verify_vault_create(commands, environment, work, root)
+        except Exception:
+            raise SystemExit("Vault-create verification failed; captured output discarded.") from None
+        print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
+        print("Private server/recovery/HOME/XDG/prefix scratch removed on exit.")
+        sys.exit(0)
     if password_file:
         try:
             verify_password_files(commands, environment, work, root)

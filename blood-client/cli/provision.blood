@@ -53,6 +53,7 @@ pub fn provision(directory: str, input: Invocation) -> str
     let name = need(input, "--name", "Vault name (--name)")?
     if !input.values.contains("--recovery-output") && !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "--recovery-output is required in scripts" } }
     try {
+        progress("Creating vault…", input.machine)?
         nanosync_daemon.with_daemon_owner(directory, { => provision_owned(directory, name, input)? })?
     } catch {
         Failure { code, message, exit_code } => fail Failure { code: code.clone(), message: message.clone(), exit_code },
