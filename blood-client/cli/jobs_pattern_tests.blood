@@ -85,7 +85,7 @@ test "job single ASCII alphanumeric search stays literal within input bounds" { 
         assert(!match_job_pattern(pattern, "é😀\0λ")?)
         assert(!match_job_pattern(pattern, "")?)
     }
-    for source in ["", ".", "^", "$", "/", ":", "@", "[", "\\", "_", "`", "{", "é", "😀", "zz", "[z]"] {
+    for source in ["", ".", "^", "$", "/", ":", "@", "[", "\\", "_", "`", "{", "é", "😀", "zzzzzzzzzzzzzzzzz", "[z]"] {
         if (try compile_job_pattern(source)) is .Ok(pattern) {
             assert(pattern.code is .Bytecode(_))
         }
@@ -96,6 +96,46 @@ test "job single ASCII alphanumeric search stays literal within input bounds" { 
     assert(job_pattern_test("z", "${path}z")?)
     assert(job_pattern_test("z", "z${path}")?)
     assert(!job_pattern_test("z", "${path}Z")?)
+} }
+
+test "job fixed width ASCII search covers every accepted length and first fallback" { provide { Native } {
+    let full = "aB3dE6gH9jK2mN5q"
+    let path = ""
+    for _ in 0..65_536 { path.push("a") }
+    for length in 1..=16 {
+        for source in [full[0..length].clone(), path[0..length].clone()] {
+            let pattern = compile_job_pattern(source)?
+            assert(pattern.code is .Literal(_))
+            assert(!match_job_pattern(pattern, source[0..length - 1])?)
+            assert(match_job_pattern(pattern, "é😀\0\n${source}λ")?)
+            for position in 0..length {
+                assert(!match_job_pattern(pattern, "${source[0..position]}x${source[position + 1..length]}")?)
+                assert(compile_job_pattern("${source[0..position]}_${source[position + 1..length]}")?.code is .Bytecode(_))
+            }
+            for offset in [0u64, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 12_000] {
+                let prefix = ""
+                for _ in 0..offset { prefix.push("x") }
+                assert(!match_job_pattern(pattern, prefix)?)
+                assert(match_job_pattern(pattern, "${prefix}${source}")?)
+            }
+            assert(match_job_pattern(pattern, "${path[0..65_536 - length]}${source}")?)
+            assert(match_job_pattern(pattern, "${source}${path[0..65_536 - length]}")?)
+            assert((try match_job_pattern(pattern, "${source}${path}")).is_err())
+        }
+        let source = "${path[0..length - 1]}z"
+        assert(!job_pattern_test(source, path)?)
+        assert(job_pattern_test(source, "${path[0..65_536 - length]}${source}")?)
+        assert(!job_pattern_test(source, "${path[0..65_535]}Z")?)
+        for excluded in ["_", ".", "é", "😀"] {
+            let pattern = compile_job_pattern("${path[0..length - 1]}${excluded}")?
+            assert(pattern.code is .Bytecode(_))
+        }
+    }
+    let fallback = compile_job_pattern("zzzzzzzzzzzzzzzzz")?
+    assert(fallback.code is .Bytecode(_))
+    assert(match_job_pattern(fallback, "zzzzzzzzzzzzzzzzz")?)
+    assert(!match_job_pattern(fallback, "zzzzzzzzzzzzzzzz")?)
+    assert((try match_job_pattern(fallback, path[0..12_000])).is_err())
 } }
 
 test "job regex execution budget exhaustion is an error with deterministic injection" { provide { Native } {

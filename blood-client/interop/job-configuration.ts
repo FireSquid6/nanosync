@@ -351,15 +351,42 @@ if (process.argv[2] === '--oracle') {
   for (const expression of ['', '.', '^', '$', '/', ':', '@', '_', '`', '{', 'é', '😀', 'zz', '[z]', '\\z']) {
     regex(expression, ['', 'z', 'Z', 'zz', 'é😀z', 'é😀', '_', '\n']);
   }
+  for (let length = 1; length <= 16; length++) {
+    for (const expression of ['aB3dE6gH9jK2mN5q'.slice(0, length), 'a'.repeat(length),
+      'a'.repeat(length - 1) + 'z']) {
+      regex(expression, ['', expression.slice(0, -1), expression, `é😀\0\n${expression}λ`,
+        expression.toUpperCase(), expression.toLowerCase(), 'a'.repeat(length - 1) + 'Z']);
+      regex(expression, Array.from({ length }, (_, position) =>
+        expression.slice(0, position) + 'x' + expression.slice(position + 1)));
+      regex(expression, ['ab'.repeat(6000), 'ab'.repeat(6000) + expression]);
+      for (const offset of [15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 12_000]) {
+        regex(expression, ['x'.repeat(offset), 'x'.repeat(offset) + expression]);
+      }
+      regex(expression, ['a'.repeat(12_000), expression + 'a'.repeat(12_000),
+        'a'.repeat(12_000) + expression]);
+    }
+    for (const excluded of ['_', '.', 'é', '😀']) {
+      regex('a'.repeat(length - 1) + excluded, ['', 'a'.repeat(length),
+        'a'.repeat(length - 1) + excluded, `é😀\0${'a'.repeat(length - 1) + excluded}λ`]);
+    }
+  }
+  regex('z'.repeat(17), ['', 'z'.repeat(16), 'z'.repeat(17), 'z'.repeat(18),
+    'z'.repeat(17) + 'a'.repeat(12_000)]);
+  cases.push({ label: 'RegExp first width above fixed verification retains engine work refusal',
+    gap: 'refused',
+    request: { mode: 'regex', expression: 'z'.repeat(17), paths: ['a'.repeat(12_000)] } });
   cases.push({ label: 'RegExp bounded benign nonliteral search work', gap: 'refused',
     request: { mode: 'regex', expression: '[z]', paths: ['a'.repeat(12_000)] } });
 
   // The probe's 65536-byte JSON transport cannot carry a full-size path; paired native tests cover its cap.
   for (const length of [65_536, 65_537]) {
-    const boundary = oracle({ mode: 'regex', expression: 'z', paths: ['a'.repeat(length),
-      'a'.repeat(length - 1) + 'z'] });
-    assert(boundary.accepted);
-    assert.deepEqual(boundary.matches, [false, true]);
+    for (let width = 1; width <= 16; width++) {
+      const expression = 'a'.repeat(width - 1) + 'z';
+      const boundary = oracle({ mode: 'regex', expression, paths: ['a'.repeat(length),
+        'a'.repeat(length - width) + expression] });
+      assert(boundary.accepted);
+      assert.deepEqual(boundary.matches, [false, true]);
+    }
   }
 
   const configs = [

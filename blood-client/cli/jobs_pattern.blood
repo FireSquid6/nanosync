@@ -5,11 +5,15 @@ pub struct JobPattern { priv code: JobPatternCode }
 
 pub fn compile_job_pattern(source: str) -> JobPattern needs { Native } fails { Failure } {
     if source.len() > 4096 { fail invalid_jobs("File trigger regular expression exceeds the 4096-byte budget") }
-    if source.len() == 1 {
-        let byte = source.byte(0)
-        if (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') {
-            return JobPattern { code: .Literal(source.clone()) }
-        }
+    // Pinned std.bytes.find verifies at most 16 bytes with fixed-width operations; above that it loops over needle words.
+    if source.len() > 0 && source.len() <= 16 {
+        let literal = for i in 0..source.len() {
+            let byte = source.byte(i)
+            if !((byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')) {
+                break false
+            }
+        } else { true }
+        if literal { return JobPattern { code: .Literal(source.clone()) } }
     }
     let output: Vec<u8> = Vec.filled(65_536, 0)
     let count = Native.pattern_compile(job_utf16(source), mut output)

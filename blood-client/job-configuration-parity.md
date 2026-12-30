@@ -112,8 +112,8 @@ direct dependency/lock entry was removed; `yaml` and `schedule` pins did not mov
 
 The C boundary enforces 4,096 source UTF-16 units, 65,536 bytecode bytes and 65,536 input
 UTF-16 units; Blood additionally bounds original UTF-8 source/input to 4,096/65,536 bytes
-before conversion/allocation. Except for the bounded single-ASCII-alphanumeric literal path
-[below](#bounded-single-ascii-alphanumeric-search-after-69a1d44), every compile/match has a fresh context with at most 1 MiB
+before conversion/allocation. Except for the bounded 1–16-byte ASCII-alphanumeric literal path
+[below](#fixed-width-ascii-alphanumeric-follow-up-at-f20e766), every compile/match has a fresh context with at most 1 MiB
 live engine allocation payload and 4 MiB cumulative allocation requests (plus allocator
 headers). Compilation's stack callback refuses displacement above 64 KiB, requested stack
 space beyond that remainder, or more than 4,096 callback checks. Bounded source, buffers,
@@ -144,7 +144,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
-| RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. Exactly one ASCII alphanumeric source character now uses bounded byte search, so `z` in 12,000 `a` characters returns false. All other sources retain the engine limits: even `[z]` on that input exceeds the deterministic execution allowance. Exhaustion reports an error, not false, and the runner stops/releases through existing cleanup. |
+| RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. ASCII alphanumeric sources of 1–16 bytes now use bounded fixed-width byte search, so `z` in 12,000 `a` characters returns false. All other sources retain the engine limits: even `[z]` on that input exceeds the deterministic execution allowance. Exhaustion reports an error, not false, and the runner stops/releases through existing cleanup. |
 | RegExp certification scope | All 98 in-budget regexp syntax/semantics cases agree with Bun; no known accepted semantic difference remains in this matrix. This is not exhaustive ECMAScript/Test262 certification, nor a promise that every baseline-valid pattern fits the budgets. Blood strings are valid Unicode scalar UTF-8; literal unpaired-surrogate configuration values/paths and ill-formed filesystem bytes are not certified. ASCII regexp source escapes such as `\uD800` are supported; no flags option was added. |
 | YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Scalar group keys explicitly resolving to `tag:yaml.org,2002:str` now retain decoded string text, including `!!str 01` → `01`, literal `true`/`null`, quoted forms, verbatim spelling and standard-URI handles (see the t41 slice below). The later bool/null slice adds only three lowercase plain spellings under their exact standard URIs; other typed spellings, other tag identities and collection keys remain refused, even where Bun accepts them. Tags elsewhere, merge keys, unpaired surrogates and general YAML value coercion remain unchanged/uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
 
@@ -721,3 +721,118 @@ Private retained OUT: `/tmp/ns-parity-cli-tags.gLsvje`; private build store remo
 pre-existing dependencies retained. No jobs/network/credentials/host/default/
 dependency/other milestone changes, agents, staging, commit, push or goals.
 Parent verifies independently; no full YAML or cross-platform parity claim.
+
+## Fixed-width ASCII alphanumeric follow-up at f20e766
+
+Started clean at `f20e766321d5e9e4bda92b9214c2cbadbbef1f10`, equal to local
+`origin/blood-rewrite`; ff-only merge reported already up to date. No fetch/network
+or live-remote freshness claim. This explicitly authorizes a fixed-width subset,
+not the previous rejected variable-length extension through 4,096 bytes. Only
+`cli/jobs_pattern.blood`, its native tests, the existing configuration matrix and
+this evidence changed. Callers remain `parse_job`, the runner and the probe;
+no caller, public/native ABI, C/FFI, dependency, pin or budget change.
+
+### Executable-library gate: exact natural boundary is 16 bytes
+
+Re-inspected bundled executable definitions with `blood show`, including private
+helpers, not just complexity comments or timing. Blood **0.0.23**, `304e45c1`,
+store vintage `ce5d0f30`; bundled `sysroot.k2` SHA-256 remains
+`a03bbe161e9e86bcfdc99735ba41288688cd59157e6ce8d5674aa0b778cb42c4`.
+Retained bodies: `library.txt`, `helpers.txt`, `byte-helpers-final.txt` in OUT below.
+`str.contains` → `std.text.find_sub_in` → `std.bytes.find` over the same UTF-8 bytes.
+For **every** accepted length, with `n <= 65,536`:
+
+| Length | Candidate enumeration and exact verification |
+| --- | --- |
+| 1 | Existing `find_byte_one` → `find_byte`: scalar increments or fixed 16/32/64/256-byte SIMD blocks and bounded overlapping tail loads. No substring verification loop. Re-inspected near/mid/far/tail bodies. |
+| 2–3 | `find_pair_offsets` visits at most two further needle bytes. The two offsets are distinct: on an all-equal needle they are 0 and m−1; otherwise their byte values differ. For m=2 the pair itself verifies both bytes (`holds_at` returns true); m=3 additionally checks all three bytes. |
+| 4–8 | `find_pair_u32` compares two overlapping u32 words covering `[0,4)` and `[m−4,m)`, together the entire needle. Its only outer restart is a pair rotation, capped by executable `PAIR_SWAP_MAX = 2`; `cur = cand + 1` strictly advances. Rotation extracts a needle byte with fixed shifts; it cannot exclude an actual match. |
+| 9–16 | `find_pair_slice` → `holds_at`: two overlapping u64 loads/comparisons covering `[0,8)` and `[m−8,m)`, together the entire needle. No needle-word loop is reached. |
+
+For all multi-byte lengths, pair setup scans at most 16 bytes. `scan_pair128`
+uses four fixed 32-lane pair operations per block, advancing by 128 until a hit
+or the bounded tail. Hit masks clear their lowest bit; the high half is transferred
+once, so at most 128 candidate visits per block. The remaining loops advance by
+32 and 1. Pair rotations permit at most three scan phases in the 4–8-byte path;
+no rotation revisits a previously verified start. Even conservatively counting
+three complete passes gives O(n) fixed-width work, not an unbounded scan/retry.
+At each candidate, verification uses at most three scalar byte checks or two
+fixed-width word comparisons. Word loads are pinned u32/u64 intrinsics; pair
+operations use fixed SIMD loads, comparisons and masks. Loads remain within the
+input: `starts = n−m+1`, offsets < m, candidate < starts, and block/tail bounds.
+Inputs shorter than the needle return no match before those loads. All arithmetic
+is far below u64 wrap at these existing caps.
+
+Pair filtering is necessary, not approximate matching: full verification covers
+every byte (or the two-byte pair already does). False pairs cannot produce true;
+skipped non-pairs cannot contain the needle. **At 17 bytes `holds_at` enters its
+word loop.** Therefore 16 is the natural fixed-width cutoff; no length above it
+is admitted, and the previous general O(nm) stop is not waived. No new algorithm,
+comparison allowance, engine retry or wall-clock performance promise is added.
+
+All source bytes must be ASCII `0..9`, `A..Z` or `a..z`. These characters are
+literal in unchanged no-flags JS RegExp, and ASCII bytes cannot occur inside a
+non-ASCII UTF-8 encoding. Exact unanchored, case-sensitive byte containment thus
+has the same boolean result as the unchanged Bun oracle, including Unicode,
+NUL and line-break surroundings. Empty, punctuation (including `_`), metachar,
+escape, Unicode and >16-byte sources still use the unchanged engine. The original
+4,096-byte source guard precedes selection and the 65,536-byte path guard precedes
+both representations, even immediate hits. Engine code/UTF-16/heap/stack/poll
+limits and exhaustion propagation through existing runner cleanup are untouched.
+
+### Deterministic verification and t41 review artifacts
+
+Private OUT: **`/tmp/ns-parity-cli-fixedwidth.W1q9wL`** (0700).
+
+| Gate | Result / retained log |
+| --- | --- |
+| Unedited complete matrix on baseline probe | **1,695: 1,253 equality, 441 refusals, one range difference**; `matrix-before.log` |
+| Final native job/config/cron/pattern/timing suites | **47/47**, no failures/skips/refusals; `tests.log` |
+| Extended complete matrix | **2,481: 2,038 equality, 442 explicit refusals, one range difference**; `matrix.log` |
+| CLI/probe check, lint and builds | Passed, **0 lint findings**; `check.log`, `lint.log`, `build-{cli,probe}.log` |
+| Unchanged native regexp boundary fixture | Strict Clang build and execution passed; `build-native-pattern.log`, `native-pattern.log` |
+| Strict TS/noUncheckedIndexedAccess | Passed; `tscheck.log` |
+| Codehygiene | Changed-line finding at 362 is a false positive on `Array.from({ length }, (_, position) => ...)`: `_` is the unused value slot, not a cryptic domain name. Other findings are unchanged lines 60/280–285. Long added label split; Blood unsupported. Installed 0.5.0 advertises 0.8.0, no update. |
+
+Native and matrix coverage includes **every length 1–16** (thus 1/2/3/4/8/16),
+first fallback 17, mixed-case/digit and repeated-byte needles, all single eligible
+bytes, empty/too-short paths, case/Unicode/NUL/line controls, each needle position
+mutated, and hits/misses around SIMD block boundaries and 12k benign inputs.
+Native representation assertions exclude punctuation/Unicode at all widths and
+underscore at each position. Alternating-byte long matrix paths exercise pair
+candidates without relying on runtime-speed assertions. The 17-byte benign 12k
+miss is an **existing engine refusal**, not a newly accepted general regex case;
+short misses/hits and an immediate long hit still agree. `[z]`/12k remains refused.
+All original cases remain; the sole extra gap is the new 17-byte fallback control.
+
+As before, full-size paths cannot fit the probe's JSON envelope. Separate paired
+Bun boundary checks cover widths 1–16 at 65,536/65,537 characters; native assertions
+cover exact 65,536-byte hits/misses and rejection above the byte cap, including
+immediate hits. This is not an end-to-end differential at those envelope sizes.
+No sleeps, real jobs, network, credentials or host-clock changes were used.
+
+Exact final commands are retained in **`$OUT/verify.sh`** (executed with `bash`):
+offline project `nix develop --offline path:.`, `BLOOD_OFFLINE=1`,
+`BLOOD_DAEMON=0`, pinned Blood PATH and Bun 1.4.2; `blood --db "$OUT/store" test
+cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood
+cli/jobs_timing_tests.blood --engine native`; fixture/CLI builds, scoped CLI/probe
+check/lint, existing matrix, strict Clang native regexp fixture, strict TS and
+hygiene checks. The unchanged oracle still imports actual `parseJobs` and asserts
+Bun **1.4.2** / Croner **11.0.1**. `packages/cli/src/jobs.ts` SHA-256 remains
+`73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`.
+Inspection used `blood --db "$OUT/store" show` with the symbols listed above.
+Two exploratory commands also requested nonexistent `find_first256` and an initially
+mislocated sysroot path; corrected inspection/hash commands succeeded. Initial new
+native test type errors (`str.to_str`, untyped integer list) were corrected; final
+gates passed. Final `abi.txt` contains tool versions, ELF/interpreter/linkage and
+binary/pin/oracle hashes: Linux x86-64 ELF64 PIE/SYSV, existing Nix glibc loader,
+no CPU/target override. **No portability or live-runner cleanup certification.**
+
+All owned oracle/probe subprocesses exited and were awaited; probe children retain
+absent PATH/legacy helper and configured argv stayed data. `git diff --check`,
+empty index check, unchanged packages/pins/C/callers/fixture check and dependency
+directory comparison passed. Removed only owned `$OUT/store` and the temporary
+OUT pointer; inactive binaries/logs/verification script remain for t41 review.
+No agents, staging, commit, push, goals, services, defaults or other milestones.
+Full workspace/live runner/other-platform and exhaustive ECMAScript checks were
+not run; all other documented resource/semantic gaps remain.
