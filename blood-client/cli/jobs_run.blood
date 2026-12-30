@@ -53,18 +53,19 @@ priv fn require_job_approval(directory: str, binding: nanosync_daemon.Binding, a
     if read_jobs(binding.root)? != approved { fail invalid_jobs("Job configuration changed; review it and run nanosync job approve again") }
 }
 
-// Synchronous I/O boundaries only; the owner loop and admission checks remain serial.
+// Coordinator and admission stay on the owner; only snapshot reads may cross threads.
 priv service JobRunnerIo {
     fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure }
     fn snapshot(root: str) -> Map<str, str> fails { Failure }
     fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed }
     fn interrupted() -> i32
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration)
     fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32
     fn kill(pid: i32) -> i32
     fn reap(pid: i32, wait: i32) -> i32
 }
 
-priv layer JobRunnerIo.Live: JobRunnerIo needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs } {
+priv layer JobRunnerIo.Live: JobRunnerIo needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs, std.sys.Clock } {
     fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure } {
         require_job_approval(directory, binding, approved)?
     }
@@ -73,6 +74,10 @@ priv layer JobRunnerIo.Live: JobRunnerIo needs { Native, nanosync_http.Native, s
         job_request(remote, group, action, fields)?
     }
     fn interrupted() -> i32 { Native.interrupted() }
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
+        let _ = thread
+        std.time.sleep(duration)
+    }
     fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 {
         Native.job_start(root, name, event, path, arguments, machine, timeout_ms)
     }
@@ -132,14 +137,114 @@ priv fn start_job(directory: str, binding: nanosync_daemon.Binding, remote: nano
     diagnostic("Started job ${job.name} ($event)", machine)?
 }
 
-pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
-    needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
-    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
-    provide { JobRunnerIo.Live } { run_jobs_serial(directory, binding, remote, group, approved, machine)? }
+// Owner-side factory: only the root and read-only libc calls cross the thread boundary.
+priv service JobSnapshotWorker {
+    fn start(root: str) -> std.sys.Thread<Result<Map<str, str>, Failure>> fails { Failure }
 }
 
-priv fn run_jobs_serial(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
-    needs { Native, JobRunnerIo, std.sys.Stdio, std.sys.Clock }
+priv layer LiveJobSnapshotWorker: JobSnapshotWorker needs { std.sys.Threads, std.os.Libc } {
+    fn start(root: str) -> std.sys.Thread<Result<Map<str, str>, Failure>> fails { Failure } {
+        match std.sys.Thread.spawn(root.clone(), { move path => try file_snapshot(path) }) {
+            .Ok(thread) => move thread,
+            .Err(_) => fail invalid_jobs("Could not start job snapshot worker"),
+        }
+    }
+}
+
+priv service JobRunnerSnapshot {
+    fn read(root: str, mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>,
+        mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool) -> Option<Map<str, str>>
+        fails { Failure, std.sys.IoError }
+}
+
+priv layer LiveJobRunnerSnapshot: JobRunnerSnapshot
+    needs { JobSnapshotWorker, JobRunnerIo, std.sys.Clock, std.sys.Stdio } {
+    fn read(root: str, mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>,
+        mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool) -> Option<Map<str, str>>
+        fails { Failure, std.sys.IoError } {
+        read_job_snapshot(root, mut schedules, mut backlogs, mut children, timer, machine)?
+    }
+}
+
+priv fn read_job_snapshot(root: str, mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>,
+    mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool) -> Option<Map<str, str>>
+    needs { JobSnapshotWorker, JobRunnerIo, std.sys.Clock, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let thread = JobSnapshotWorker.start(root)?
+    // Catch owner failures so the worker is always joined before child/lease cleanup.
+    let failure: Option<Failure> = .None
+    let output_failure: Option<std.sys.IoError> = .None
+    let active = try { await_job_snapshot(thread, mut schedules, mut backlogs, mut children, timer, machine)? } catch {
+        Failure { code, message, exit_code } => {
+            failure = .Some(Failure { code: code.clone(), message: message.clone(), exit_code })
+            false
+        },
+        std.sys.IoError { path, kind } => {
+            output_failure = .Some(std.sys.IoError { path: path.clone(), kind })
+            false
+        },
+    }
+    let result = std.sys.Thread.join(move thread)
+    if failure is .Some(error) { fail error }
+    if output_failure is .Some(error) { fail error }
+    if !active { return .None }
+    if JobRunnerIo.interrupted() != 0 { return .None }
+    .Some(result?)
+}
+
+priv fn observe_job_cron(mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, timer: std.time.Timer)
+    needs { std.sys.Clock } fails { Failure } {
+    for schedule in mut schedules {
+        if take_job_cron(mut schedule, std.time.wall_ns(), timer.elapsed_ns())? {
+            queue_job_cron(mut backlogs[schedule.index])
+        }
+    }
+}
+
+priv fn await_job_snapshot(thread: std.sys.Thread<Result<Map<str, str>, Failure>>,
+    mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, mut children: Vec<RunningJob>,
+    timer: std.time.Timer, machine: bool) -> bool
+    needs { JobRunnerIo, std.sys.Clock, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    while !std.sys.Thread.is_finished(thread) {
+        if JobRunnerIo.interrupted() != 0 { return false }
+        reap_jobs(mut children, timer.elapsed_ms(), machine)?
+        observe_job_cron(mut schedules, mut backlogs, timer)?
+        JobRunnerIo.snapshot_wait(thread, job_wait(schedules, std.time.wall_ns(), timer.elapsed_ns(), timer.elapsed_ms() + 25)?)
+    }
+    true
+}
+
+priv fn job_cron_report(name: str, batch: JobCronBatch, canceled: bool) -> str {
+    let count = if batch.saturated { "at least ${batch.skipped}" } else { "${batch.skipped}" }
+    let reason = if canceled { " (including 1 canceled pending callback)" } else { "" }
+    "Job $name skipped $count observed scheduled callbacks$reason"
+}
+
+priv fn report_job_cron(name: str, batch: JobCronBatch, canceled: bool, machine: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if batch.skipped != 0 { diagnostic(job_cron_report(name, batch, canceled), machine)? }
+}
+
+priv fn cancel_job_backlogs(jobs: Vec<Job>, mut backlogs: Vec<JobCronBacklog>, machine: bool) needs { std.sys.Stdio } {
+    for index in 0..backlogs.len() {
+        let canceled = backlogs[index].pending
+        stop_job_cron_backlog(mut backlogs[index])
+        let batch = take_job_cron_batch(mut backlogs[index])
+        // Output failure must not prevent stopping children or releasing the lease.
+        report_job_cron(jobs[index].name, batch, canceled, machine) ?? ()
+    }
+}
+
+pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
+    needs { Native, nanosync_http.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { JobRunnerIo.Live, LiveJobSnapshotWorker, LiveJobRunnerSnapshot } {
+        run_jobs_owner(directory, binding, remote, group, approved, machine)?
+    }
+}
+
+priv fn run_jobs_owner(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
+    needs { Native, JobRunnerIo, JobRunnerSnapshot, std.sys.Stdio, std.sys.Clock }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let groups = parse_jobs(approved)?
     let .Some(jobs) = groups.lookup(group) else { fail invalid_jobs("Unknown job group: $group") }
@@ -162,14 +267,22 @@ priv fn run_jobs_serial(directory: str, binding: nanosync_daemon.Binding, remote
     let timer = std.time.Timer.start()
     let next_poll: u64 = 0
     let schedules: Vec<JobCronTimer> = []
+    let backlogs: Vec<JobCronBacklog> = []
+    defer { cancel_job_backlogs(jobs, mut backlogs, machine) }
     for index in 0..jobs.len() {
+        backlogs.push(JobCronBacklog {})
         if jobs[index].cron is .Some(cron) { schedules.push(job_cron_timer(index, cron, std.time.wall_ns(), timer.elapsed_ns())?) }
     }
     while JobRunnerIo.interrupted() == 0 {
         reap_jobs(mut children, timer.elapsed_ms(), machine)?
-        for pending in mut schedules {
-            if take_job_cron(mut pending, std.time.wall_ns(), timer.elapsed_ns())? {
-                start_job(directory, binding, remote, group, lease, approved, jobs[pending.index], "cron", "", mut children, timer, machine)?
+        for schedule in mut schedules {
+            if take_job_cron(mut schedule, std.time.wall_ns(), timer.elapsed_ns())? {
+                queue_job_cron(mut backlogs[schedule.index])
+            }
+            let batch = take_job_cron_batch(mut backlogs[schedule.index])
+            report_job_cron(jobs[schedule.index].name, batch, false, machine)?
+            if batch.pending {
+                start_job(directory, binding, remote, group, lease, approved, jobs[schedule.index], "cron", "", mut children, timer, machine)?
             }
         }
         let now_ms = timer.elapsed_ms()
@@ -187,7 +300,7 @@ priv fn run_jobs_serial(directory: str, binding: nanosync_daemon.Binding, remote
                 if job.name == name { start_job(directory, binding, remote, group, lease, approved, job, "manual", "", mut children, timer, machine)? }
             }
         }
-        let next = JobRunnerIo.snapshot(binding.root)?
+        let .Some(next) = JobRunnerSnapshot.read(binding.root, mut schedules, mut backlogs, mut children, timer, machine)? else { break }
         for change in file_changes(snapshot, next) {
             for job in jobs {
                 if !job.events.contains(change.event) { continue }

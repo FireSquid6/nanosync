@@ -1,6 +1,6 @@
 namespace nanosync_cli
 
-// shortcut: owner-only policy, integrate only after asynchronous admission and drain are verified.
+// Owner-only policy; only observed callbacks are queued while the snapshot worker is held.
 @derive(Copy)
 priv struct JobCronBacklog {
     priv pending: bool = false

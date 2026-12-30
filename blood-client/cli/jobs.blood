@@ -54,7 +54,7 @@ pub fn job_request(remote: nanosync_http.Remote, group: str, action: str, fields
 }
 
 pub fn job_command(directory: str, input: Invocation) -> str
-    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc }
+    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Threads }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
     let action = input.words[1]
     if action == "trigger" && input.words.len() != 3 {

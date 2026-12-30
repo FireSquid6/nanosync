@@ -1,5 +1,8 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
+Current continuation: [first real snapshot integration from `4307122`](#runtime-snapshot-integration-from-4307122).
+The policy-only results below remain historical; the new section describes runtime wiring.
+
 ## Disposition
 
 Production-independent first implementation slice; **ordinary serial runner unchanged**.
@@ -121,3 +124,157 @@ Not rerun: full workspace, TS differentials, command/PTY/installed-prefix matrix
 live I/O/jobs, native process/deadline tests, release/installers or other platforms.
 Linux arm64 build **and** installed runtime remain blocked as linked in the handoff;
 macOS remains separate. This slice is not evidence of live blocked-I/O behavior.
+
+## Runtime snapshot integration from `4307122`
+
+### Disposition and ownership
+
+First **real production integration** of the approved backlog, limited to one
+read-only main-loop filesystem snapshot. Isolated branch `parity-cli` started clean
+at pushed `4307122`. `git fetch origin` succeeded; there is no remote `parity-cli`
+branch, so that initial merge target was rejected without changes. The correct
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date.`
+No staging, commit, push, goal, delegation or unrelated runtime changes.
+Parent `t41` reviews/verifies/integrates; no parity checklist closure is claimed.
+
+`jobs_run.blood` now wires `LiveJobSnapshotWorker` and `LiveJobRunnerSnapshot`
+into the actual `run_jobs_owner` loop. Startup approval/snapshot/claim stay serial
+and still precede schedule arming. Only the later snapshot runs on a dedicated
+`std.sys.Thread`. Its input is an owned root string; its output is exactly one
+`Result<Map<str, str>, Failure>`, transferred by consuming the linear join handle.
+There is no external completion queue, reusable ticket, cached permit, detached
+work or second snapshot slot. Snapshot traversal/security and native code are unchanged.
+
+While the worker is held, the owner only checks interruption, reaps existing
+children, offers actual `take_job_cron` callbacks to per-job backlogs, and waits
+using the existing timer-aware 25 ms cap. It cannot request HTTP, poll, approve,
+heartbeat, admit or start from this wait transition. A failed spawn stops rather
+than silently falling back to an owner-blocking read. Caller thread authority is
+forwarded; the runner does not override a denied thread provider. `jobs.blood`
+only forwards the added `Threads` requirement; `main` already holds it.
+
+Every ordinary failure/stop path joins the owned thread **before** backlog
+cancellation diagnostics and existing child stop/reap/lease release. Owner errors
+are retained across join; worker failures are not successful empty snapshots.
+Interruption is checked again after join before exposing the result. With no
+external result-delivery API, stale/duplicate delivery is structurally unavailable.
+The owner consumes/publishes the exact map once, performs existing file dispatch,
+and then drains at most one cron candidate per job using unchanged `start_job`
+checks: exact approval/binding, interruption, current-lease heartbeat, approval
+again, interruption, native start. Manual-before-file ordering and the one-second
+**post-work** poll cadence remain intact; coordinator/admission waits remain serial.
+
+Skipped **observed callbacks** now use established `diagnostic` output, once per
+batch/job. Exact counts, `at least MAX` saturation, and `including 1 canceled
+pending callback` are distinct. Stop reports even without an admission candidate.
+No missed civil ticks are inferred, persisted or replayed. Reporting failure cannot
+prevent existing cleanup; as before, failed output cannot guarantee delivery.
+
+### Pinned compiler/service verification
+
+Blood **0.0.23**, compiler `304e45c1`, store `ce5d0f30`, existing offline pinned
+Nix shell, Linux x86-64. Retained evidence OUT:
+`/tmp/ns-parity-cli-t41-snapshot.Rdh1Yd`.
+
+- `services.log`, `snapshot-mechanism.log`, `threads.log`, `thread-map.log`:
+  inspected pinned declarations/implementations, not newer online API assumptions.
+  `std.os.Libc`/`FdAtSys` are explicitly shareable thread-safe services; snapshot
+  descriptor methods require only libc, open their own descriptors/cursors, and
+  close them on structured exit. No owner descriptors/maps cross threads.
+- `std.sys.Thread.spawn` promises a dedicated OS thread or a returned failure,
+  with no pool-style inline fallback; `Thread.join` consumes/reaps its linear
+  handle and returns the owned result. `PoolTasks` can run inline under resource
+  exhaustion, so it was not used for this boundary.
+- A temporary read-only native probe passed (`probe-check.log`, `probe-native.log`),
+  then was removed. The compiler correctly refused a stateful provider forwarded
+  into a dedicated thread (`thread-tests-6.log`, `worker_violation`). Final design
+  instead keeps the factory owner-side; test state is explicitly moved through
+  `HeldSnapshotRequest`/`Shared`, and released inside the worker. The production
+  worker reaches only the existing read-only snapshot and stateless libc provider.
+  No unsafe cast, FFI shim, runtime-internal thread API or suppression was added.
+
+### Actual production transition tests
+
+Nine additional deterministic tests exercise the real owner/snapshot/timer/backlog
+transitions, not another copied runner. Dedicated native workers are genuinely
+held by explicit shared-state barriers; only the owner advances `Clock.Test`.
+There are no wall-clock sleeps, host clock changes, elapsed-time correctness
+assertions, sockets/listeners, real job starts or native signal/process tests.
+
+- Three actually serviced recurring callbacks retain one and report exactly two
+  skips. Manual start precedes the held snapshot; no admission occurs inside it;
+  one file create precedes one checked cron start after consumption.
+- The next destructive poll occurs exactly at fake 4000 ms, one second after
+  snapshot/file work completed at 3000 ms. A second separately joined snapshot
+  with the same exact files produces **no second diff/file start**. Captured stderr
+  checks all start/skip messages and single-report ordering exactly.
+- A recurring timer and an independently exhausted one-shot retain separate
+  pending candidates and counts during the real held worker. A later exact
+  identical result yields no changes and no duplicate candidate.
+- Stop before completion joins/discards without admission. The callback at the
+  final advanced-but-unserviced tick is **not** counted. Stop immediately after
+  completion also discards without file/cron admission and reports cancellation.
+  Captured output distinguishes two versus three observed/canceled counts.
+- Held read failure, owner reap failure, and thread denial fail closed, with
+  existing child stop/reap/release order after drain. Fresh file admission rejects
+  either approval check, heartbeat failure, and both interruption checks after
+  the actual held result; accepted starts retain existing fake child ownership.
+- Exact diagnostic text covers saturation and cancellation. Broken-pipe reporting
+  cannot prevent child cleanup/release. Existing startup, serial trace/admission,
+  output-after-accepted-start, historical barrier and timer tests still pass.
+
+Historical `HeldRunnerSnapshot` tests remain labeled simulations. Their old capacity
+fixture is not the production policy. The old synchronous-trace tests use a small
+synchronous snapshot adapter; new held-worker tests use the **actual live snapshot
+owner adapter** with only read-worker creation replaced by an explicit-barrier factory.
+Native worker tests were repeated three additional times, without timing sleeps.
+
+### Exact final gates and reproduction
+
+| Gate | Final result | OUT log |
+| --- | --- | --- |
+| All CLI tests, default engine | **78 passed**, 0 failed/skipped/refused | `final-test.log` |
+| Owner/backlog/timer tests, native | **38 passed**, 0 failed/skipped/refused | `final-native.log` |
+| Owner tests, native, three repeats | **24 passed each**, 0 failed/skipped/refused | `repeat-native-{1,2,3}.log` |
+| CLI check | Exit **0** | `final-check.log` |
+| CLI lint | Exit **0**, **0 findings** | `final-lint.log` |
+| CLI build | Exit **0**, binary not executed/installed | `final-build.log` |
+| Whitespace/index/scope/cleanup | Passed | `scope.log`, `cleanup.log` |
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-snapshot.XXXXXX)
+cd blood-client
+nix develop --offline path:. --command blood --db "$OUT/store" test cli
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+```
+
+Blood lint/manual small-diff review used; codehygiene's skill was read but its
+supported languages do not include Blood. Compiler-guided iteration corrected
+service authority, companion privacy, explicit Vec types, multi-error retention
+and one redundant scalar copy; no lint suppressions or dependency changes.
+
+### Limits and cleanup
+
+A blocked kernel filesystem call is not forcibly canceled: stop deliberately waits
+for the snapshot to return and joins it. Thus a stuck filesystem can delay shutdown;
+this slice does not promise a bounded drain timeout or make filesystem enumeration
+an atomic point-in-time view. Snapshot identity/fresh approval checks are unchanged.
+Timer service can still stall during serial coordinator/admission/file-dispatch
+work; no broader async admission, HTTP/poll/lease/approval overlap is claimed.
+
+Only CLI runner/caller/backlog comments/tests and evidence/handoff changed. No native
+process/signal/security, dependency, pin, default, transport, server/daemon/mobile,
+installer, host clock or other-platform changes. No real CLI job/runtime/listener
+was launched; only owned compiler/test subprocesses and joined read-only test workers.
+Removed the private Blood store, unexecuted binary and temporary OUT pointer;
+retained logs only. No checkout `.blood` or installed prefix was created. Parent
+may remove `/tmp/ns-parity-cli-t41-snapshot.Rdh1Yd` after review.
+
+Not rerun: full workspace, TS differential/live I/O or jobs, native process/deadline,
+command/PTY/installed-prefix/release matrix, Linux arm64 or macOS. Their existing
+gates remain separate; this is not broader platform or full CLI parity closure.
