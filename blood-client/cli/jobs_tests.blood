@@ -55,7 +55,6 @@ test "job YAML scalar group keys coerce before duplicate replacement and integer
     let groups = parse_jobs("jobs: {dev: [], 10: [], 2: invalid, '2': [], 01: invalid, '1': [], true: invalid, 'true': [], '01': [], 4294967295: [], -0: [], 1.5: [], 1e-6: [], .nan: []}")?
     assert(groups.keys_view() == ["0", "1", "2", "10", "dev", "true", "01", "4294967295", "1.5", "0.000001", "NaN"])
     assert((try parse_jobs("jobs: {9007199254740993: []}")).is_err())
-    assert((try parse_jobs("jobs: {!!str 1: []}")).is_err())
     let repeated = "jobs: {"
     for index in 0..101 {
         if index != 0 { repeated.push(",") }
@@ -63,6 +62,63 @@ test "job YAML scalar group keys coerce before duplicate replacement and integer
     }
     repeated.push("}")
     assert(parse_jobs(repeated)?.keys_view() == ["1"])
+} }
+
+test "job YAML standard string group tags retain decoded text and tag identity" { provide { Native } {
+    for source in [
+        "jobs: {!!str 01: [], !!str true: [], !!str null: [], !!str '01': [], !!str \"tr\\u0075e\": []}",
+        "jobs: {!<tag:yaml.org,2002:str> 01: [], !!%73tr true: [], !<tag:yaml.org,2002:%73tr> null: []}",
+        "%TAG !s! tag:yaml.org,2002:\n---\njobs: {!s!str 01: [], !s!str true: [], !s!str null: []}",
+    ] { assert(parse_jobs(source)?.keys_view() == ["01", "true", "null"]) }
+    let doc = yaml.parse("!!str 01")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(tag) = doc.tag(root) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:str"))
+    assert(doc.as_str(root) == .Some("01") && doc.as_f64(root).is_none())
+    for key in ["!str 01", "!!int 01", "!!bool true", "!!null null", "!<tag:example.org,2002:str> 01", "!!str []", "!!str {}", "!!str ''", "!!str 'bad/group'"] {
+        assert((try parse_jobs("jobs: {$key: []}")).is_err())
+    }
+    assert((try parse_jobs("%TAG !! tag:example.org,2002:\n---\njobs: {!!str 01: []}")).is_err())
+} }
+
+test "job YAML standard string keys share duplicate replacement aliases and enumeration" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!str 10: [], !!str 2: invalid, '2': [], !!str 01: invalid, other: [], '01': [{name: kept, command: [never-executed]}], 01: []}")?
+    assert(groups.keys_view() == ["1", "2", "10", "dev", "01", "other"])
+    let .Some(jobs) = groups.lookup("01") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    let aliases = parse_jobs("jobs:\n  &key !!str 01: invalid\n  other: []\n  *key : []\n")?
+    assert(aliases.keys_view() == ["01", "other"])
+    assert(parse_jobs("jobs: {!!str true: invalid, true: [], !!str null: invalid, null: []}")?.keys_view() == ["true", "null"])
+    for source in [
+        "jobs: {!!str dev: [{name: x, command: []}]}",
+        "jobs: {!!str dev: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!str dev: [{name: x, command: [false]}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML string tags retain group size depth and alias behavior" { provide { Native } {
+    let repeated = "jobs: {"
+    let distinct = "jobs: {"
+    for index in 0..101 {
+        repeated.push("!!str dev: [],")
+        distinct.push("!!str g$index: [],")
+    }
+    repeated.push("}")
+    distinct.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["dev"])
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!str dev: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!str dev: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!str dev: []}")
+    assert((try parse_jobs(deep)).is_err())
+    let aliases = "jobs:\n  &key !!str dev: []\n"
+    for _ in 0..1001 { aliases.push("  *key : []\n") }
+    assert(parse_jobs(aliases)?.keys_view() == ["dev"])
+    assert((try parse_jobs("jobs: {!!str dev: [*missing]}")).is_err())
 } }
 
 test "job identifiers and timeout boundaries are explicit" { provide { Native } {

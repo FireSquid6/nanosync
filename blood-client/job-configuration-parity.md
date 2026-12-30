@@ -71,6 +71,9 @@ lease heartbeat, binding/approved bytes again, interruption, then the exact appr
   Annex B grammar now match Bun. No pattern rewriting, PCRE substitution, byte/scalar
   fallback or retry with relaxed limits is used. Invalid syntax and resource refusal fail
   explicitly; matching exhaustion is never interpreted as match or nonmatch.
+- Explicit standard YAML string tags on scalar group keys retain decoded text before
+  the same duplicate replacement and property ordering. Only the exact parser-resolved
+  URI `tag:yaml.org,2002:str` is allowed; no arbitrary/local tag or typed-key allowlist.
 - YAML mappings now use Bun-style last-decoded-key-wins lookup, including root `jobs`,
   groups, job fields and file-trigger fields. Only effective group values are validated;
   shadowed invalid argv/timeout/pattern/cron values do not become jobs. Duplicate job names
@@ -139,7 +142,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
 | RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. Even the benign search `z` in 12,000 `a` characters exceeds the deterministic execution allowance. It reports an error, not false, and the runner stops/releases through existing cleanup. |
 | RegExp certification scope | All 98 in-budget regexp syntax/semantics cases agree with Bun; no known accepted semantic difference remains in this matrix. This is not exhaustive ECMAScript/Test262 certification, nor a promise that every baseline-valid pattern fits the budgets. Blood strings are valid Unicode scalar UTF-8; literal unpaired-surrogate configuration values/paths and ill-formed filesystem bytes are not certified. ASCII regexp source escapes such as `\uD800` are supported; no flags option was added. |
-| YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Tagged group key `!!str 1` is also explicitly refused. Tags/merge/complex keys, unpaired surrogates and general YAML value coercion remain uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
+| YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Scalar group keys explicitly resolving to `tag:yaml.org,2002:str` now retain decoded string text, including `!!str 01` → `01`, literal `true`/`null`, quoted forms, verbatim spelling and standard-URI handles (see the t41 slice below). Other tag identities and collection keys remain refused, even where Bun accepts them. Tags elsewhere, merge keys, unpaired surrogates and general YAML value coercion remain unchanged/uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
 
 The [blocked-I/O slice after b0e9276](cli-linux-parity-evidence.md#sixth-slice-blocked-io-characterization-after-b0e9276)
 adds six deterministic actual-scheduler service traces: available service during an
@@ -296,3 +299,43 @@ that Bun accepts is one intentional refusal, not an equality claim. Scoped Blood
 tests pass 31/31; CLI/probe builds, scoped check/lint and TypeScript checking pass.
 Code hygiene reports no findings on changed TypeScript lines (Blood is unsupported).
 No configured job is executed; no timer policy, dependencies or native code change.
+
+## t41 standard string group-key slice after 2572df6
+
+`yaml_group_key` now accepts only scalar keys whose resolved tag bytes equal
+`tag:yaml.org,2002:str`, then reuses `yaml_string`. The pinned YAML API resolves
+verbatim tags, URI escapes and declared handles and disables numeric/null/bool
+accessors for this string tag. It does not confuse local `!str`, arbitrary tags,
+nonstring standard tags or a remapped `!!` handle with that URI. Source inspection
+and native assertions establish this capability; no source-text tag detection,
+parser modification, tag stripping or dependency change was needed.
+
+Bun 1.4.2's unchanged `parseJobs` preserves `!!str 01` as `01` (not `1`),
+`!!str True` as `True` (not `true`), `!!str NULL` as `NULL`, and quoted/escaped
+scalar text after decoding. Canonical integer names still enumerate numerically;
+`01` remains an insertion-ordered string. Equivalent tagged/quoted/plain keys
+replace only the final group value without moving its first non-index position;
+plain numeric `01` still produces a separate `1`. Anchors/aliases retain the tag.
+
+The existing differential matrix now has **552 cases: 526 equality, 25 explicit
+refusals and one range difference**, not 552 parity successes. It tests seven
+standard-URI representations against 16 scalar/collection/invalid-name forms,
+replacement/order/aliases, effective job validation and distinct group bounds.
+The former `!!str 1` refusal is now equality; eight added refusal cases explicitly
+retain unknown/nonstring tags and a tagged collection boundary. Native focused
+job suites pass **41/41**. An additional retained 236-case before/after corpus
+requires 117 standard-tag equality cases and 119 unchanged boundary results.
+
+This is not general tag/merge/type support. For example, Bun accepts local `!str`
+and an explicitly tagged `[dev]` collection key, but Blood still refuses them.
+Other-field behavior is deliberately unchanged, including existing differences
+such as Blood accepting `command: [!!int 1]` as text where Bun rejects it. No
+broader tag rejection or acceptance was introduced. Parser options remain exactly
+64 KiB / 65,536 nodes / depth 32 / 1,000 alias-resolution steps; the latter is a
+per-`Doc.resolve` chain budget, **not** a global count of alias references. A
+benign 1,001-reference repeated-key fixture still succeeds; undefined aliases
+still fail. The previous documentation's “alias expansions” wording must not be
+read as a total-reference cap.
+
+Exact commands, ABI, offline artifacts and cleanup:
+[CLI t41 evidence](cli-linux-parity-evidence.md#bounded-standard-string-yaml-group-keys-after-2572df6-t41).

@@ -369,7 +369,43 @@ if (process.argv[2] === '--oracle') {
   cases.push({ label: 'YAML coerced duplicates and integer enumeration', request: { mode: 'config',
     source: 'jobs: {dev: [], 10: [], 2: invalid, "2": [], 01: invalid, "1": [], '
       + 'true: invalid, "true": [], "01": [], 4294967295: [], 0: []}' } });
-  for (const key of ['9007199254740993', '1e20', '0x10000000000000000', '!!str 1']) {
+  for (const [prefix, tag] of [
+    ['', '!!str'], ['', '!<tag:yaml.org,2002:str>'], ['', '!!%73tr'],
+    ['', '!<tag:yaml.org,2002:%73tr>'],
+    ['%TAG !s! tag:yaml.org,2002:\n---\n', '!s!str'],
+    ['%TAG !! tag:yaml.org,2002:\n---\n', '!!str'],
+    ['%TAG ! tag:yaml.org,2002:\n---\n', '!str'],
+  ] as const) {
+    for (const key of ['01', '1', 'true', 'True', 'null', 'NULL', 'false', '0x10',
+      '9007199254740993', "'01'", '"01"', '"tr\\u0075e"', "''", '"bad/group"', '[]', '{}']) {
+      cases.push({ label: `YAML standard string group key ${prefix}${tag} ${key}`,
+        request: { mode: 'config', source: `${prefix}jobs: {${tag} ${key}: []}` } });
+    }
+  }
+  for (const source of [
+    'jobs: {dev: [], !!str 10: [], !!str 2: invalid, "2": [], !!str 01: invalid, other: [], '
+      + '"01": [{name: kept, command: [never-executed]}], 01: []}',
+    'jobs:\n  &key !!str 01: invalid\n  other: []\n  *key : [{name: kept, command: [never-executed]}]\n',
+    'jobs: {!!str true: invalid, true: [], !!str null: invalid, null: []}',
+    'jobs: {!!str dev: [{name: x, command: []}]}',
+    'jobs: {!!str dev: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}',
+    'jobs: {!!str dev: [{name: x, command: [false]}]}',
+    'jobs: {!!str {dev: x}: []}',
+    'jobs: {dev: !!str []}',
+    'jobs: {dev: [{name: !!str true, command: [!!str 01]}]}',
+    'jobs: {dev: [{name: x, command: [never-executed], timeoutMs: !!str 1}]}',
+    `jobs: {${Array.from({ length: 101 }, () => '!!str dev: []').join(',')}}`,
+    `jobs: {${Array.from({ length: 101 }, (_, index) => `!!str g${index}: []`).join(',')}}`,
+  ]) cases.push({ label: `YAML string tag replacement/validation ${source}`,
+    request: { mode: 'config', source } });
+  for (const source of [
+    'jobs: {!!str [dev]: []}',
+    '%TAG !! tag:example.org,2002:\n---\njobs: {!!str 01: []}',
+    '%TAG !s! tag:example.org,2002:\n---\njobs: {!s!str 01: []}',
+  ]) cases.push({ label: `YAML unsupported tag identity/collection ${source}`, gap: 'refused',
+    request: { mode: 'config', source } });
+  for (const key of ['9007199254740993', '1e20', '0x10000000000000000', '!str 01',
+    '!!int 01', '!!bool true', '!!null null', '!<tag:example.org,2002:str> 01']) {
     cases.push({ label: `YAML unsupported numeric/tagged group key ${key}`, gap: 'refused',
       request: { mode: 'config', source: `jobs: {${key}: []}` } });
   }

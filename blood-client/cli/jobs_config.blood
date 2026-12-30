@@ -69,7 +69,10 @@ priv fn yaml_number_key(number: f64) -> str fails { Failure } {
 priv fn yaml_group_key(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure } {
     let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias key") }
     if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a scalar group key") }
-    if doc.tag(resolved).is_some() { fail invalid_jobs("Tagged group keys are not supported") }
+    if doc.tag(resolved) is .Some(tag) {
+        if !std.bytes.eq(tag, "tag:yaml.org,2002:str") { fail invalid_jobs("Tagged group keys are not supported") }
+        return yaml_string(doc, resolved)?
+    }
     if doc.scalar_style(resolved) != .Plain { return yaml_string(doc, resolved)? }
     if doc.is_null(resolved) { return "null" }
     if doc.as_bool(resolved) is .Some(value) { return if value { "true" } else { "false" } }

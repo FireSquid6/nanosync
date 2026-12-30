@@ -2014,3 +2014,147 @@ jobs, process/deadline fixture, live server/daemon, non-Linux runtime, broader
 Date.parse grammar or exhaustive calendar/timezone certification was rerun.
 Codehygiene was not run: no repository code changed. No existing intentional gap
 is approved, and no checklist or production-default gate is closed.
+
+## Bounded standard string YAML group keys after 2572df6 (t41)
+
+Clean `parity-cli` HEAD and existing `origin/blood-rewrite` both resolved to
+`2572df644a9e9bc27452da6683b631e9bc68eba6`; `git merge --ff-only
+origin/blood-rewrite` returned “Already up to date.” No remote fetch was performed
+because this slice forbids real network access; remote freshness beyond the
+provided/tracking revision is not claimed. All `packages` remain byte-identical
+to `fe20891`. Read Blood/ponytail/codehygiene skills, CLI instructions, the YAML
+gaps, parser/tag/core-schema source, `parse_jobs` callers, existing native/interop
+and baseline job tests, protected `parseJobs` and `docs/jobs.md`.
+
+### Capability and exact oracle boundary
+
+The unchanged upstream YAML pin is `anomalyco/blood` at
+`f3fc22cb0beab5bef698feaf274a7d472deb61af`. Cached `doc.blood`,
+`doc/core_schema.blood` and `parse_cold.blood` Git blob IDs match that revision
+(`parser-pin.txt`). `Doc.tag` returns resolved URI bytes; `parse_single_tag`
+resolves verbatim tags, percent escapes and declared handles. `scalar_allows_core`
+only permits the requested standard type: explicit `str` disables numeric,
+boolean and null accessors. Native assertions confirm the URI and string value.
+Thus the implementation needs only an exact byte equality allowlist followed by
+the existing `yaml_string`, after the existing scalar/alias check. No raw-source
+heuristic, YAML dependency edit or bypass is used.
+
+Concrete outputs from unchanged Bun **1.4.2** `parseJobs`:
+
+| Input group key | Accepted property |
+| --- | --- |
+| `!!str 01`, `!!str '01'`, `!!str "01"` | `01`, not numeric `1` |
+| `!!str true`, `!!str null`, `!!str True`, `!!str NULL` | literal `true`, `null`, `True`, `NULL` respectively |
+| `!!str "tr\u0075e"` | decoded `true` |
+| `!!str 9007199254740993` | literal `9007199254740993`; no unsafe-number conversion |
+| `!<tag:yaml.org,2002:str> 01` | `01` |
+| `!!%73tr 01`, `!<tag:yaml.org,2002:%73tr> 01` | `01`; parser resolves the same exact URI |
+| `%TAG !s! tag:yaml.org,2002:` then `!s!str 01` | `01`; also confirmed primary/secondary handle declarations resolving to the same URI |
+| `!!str ''`, `!!str "bad/group"`, `!!str []`, `!!str {}` | rejected by both |
+
+Mixed insertion `dev`, tagged `10`, tagged `2` then quoted replacement, tagged
+`01` then quoted replacement, `other`, plain numeric `01` enumerates exactly
+`["1","2","10","dev","01","other"]`. Only `01` contains the replacement job
+`kept` with literal argv `["never-executed"]`. Anchored tagged `01` and its alias
+collide; first insertion position remains. Tagged/plain `true` and `null` collide
+after their respective decoding. Invalid shadowed values are not job-validated;
+invalid effective argv/duplicate job names still fail.
+
+Bun also accepts local `!str`, arbitrary URI/nonstring tags and `!!str [dev]` in
+some configurations. Those are **not** allowed by this change. A declared `!!`
+handle remapped to `tag:example.org,2002:` still fails Blood's exact URI check,
+even when Bun accepts it as text. Tagged collections and other fields keep their
+previous behavior, not a new blanket tag ban: retained before/after evidence
+includes the existing Blood-only acceptance of `command: [!!int 1]`. Merge/value
+types, numeric coercion, job validation, full-byte approval and parser options
+are untouched. The 1,000 alias-expansion setting is a per-resolution chain budget,
+not a global reference counter; native regression preserves successful 1,001
+references to a benign tagged scalar key and rejection of an undefined alias.
+
+### Results and exact commands
+
+Private owned OUT: `/tmp/ns-parity-cli-t41-str-tag.0lNr5X` (0700).
+
+| Gate | Result |
+| --- | --- |
+| Native regression before allowlist | Three new tests failed; eight old tests passed (`red.log`) |
+| Focused native job/config/cron/pattern/timing suites | **41 passed**, zero failed/skipped/refused (`tests.log`) |
+| Original 2572df6 matrix on pre-edit probe | **421** cases, existing gaps retained (`original-matrix.log`); scratch copy changes only import locations |
+| Extended existing configuration matrix | **552** cases: **526 equality, 25 explicit refusals, one range difference** (`matrix.log`) |
+| Independent retained before/after corpus | **236** cases: 117 standard-tag equality, 119 unchanged boundary outputs, including existing differences (`before.json`, `after.json`) |
+| Scoped CLI/probe check/lint and builds | Passed; **0 lint findings** |
+| Existing TS fixture strict/noUncheckedIndexedAccess check | Passed |
+| Baseline config-only tests | **3 passed**, nine process/other tests filtered out; no job execution |
+| Codehygiene | No findings on changed TS lines; existing lines 60, 281–286 flagged. Blood unsupported. System Python lacked NumPy; reran successfully using existing project Nix shell. Installed 0.5.0 advertises 0.8.0; no update |
+| Scope | `git diff --check`, unstaged-only check, protected oracle/dependency comparisons passed |
+
+Commands from checkout root (OUT retains `characterize.ts` and the import-relocated
+`original-matrix.ts`; use a fresh OUT/store when replaying builds):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Created with mktemp -d /tmp/ns-parity-cli-t41-str-tag.XXXXXX
+OUT=/tmp/ns-parity-cli-t41-str-tag.0lNr5X
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+# Before editing jobs_config (build baseline, characterize, then red native test):
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/probe-before")
+"$BUN" "$OUT/characterize.ts"
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_tests.blood --engine native)
+# After allowlist:
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+"$BUN" "$OUT/characterize.ts" "$OUT/job-probe"
+"$BUN" "$OUT/original-matrix.ts" "$OUT/probe-before"
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood --engine native)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" lint nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts)
+"$BUN" test packages/cli/tests/jobs.test.ts -t 'validates YAML|job names are unique|validates optional per-job'
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/job-configuration.ts --json
+uname -sm
+blood --version
+"$BUN" --version
+file "$OUT/nanosync" "$OUT/job-probe"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" "$OUT/job-probe" blood-client/{flake.nix,flake.lock,package.lock}
+git diff --quiet fe20891 -- packages
+git diff --quiet 2572df6 -- blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --check
+git diff --cached --exit-code
+```
+
+### ABI, teardown and limits
+
+Linux x86-64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun
+**1.4.2**, Croner **11.0.1** (oracle version assertions unchanged). Both binaries
+are stripped host ELF64 x86-64 PIE/SYSV with GNU/Linux 3.10.0 annotation,
+interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.txt` retains full Nix glibc/llhttp/OpenSSL/SQLite/curl/libunistring and
+transitive linkage. No target/CPU override, portability or installed-runtime claim.
+CLI SHA-256 `8768429d759907dccbe9e7641566bd131b324a270486d934faf7d94939afc36e`;
+probe `e17530ad4e94fdd706829e6bd6b5aa9bc954865e9313fce0b5037e98570bd728`.
+
+All oracle/probe children exited and were awaited. Probe runtime has
+`PATH=/absent` and absent legacy CLI; every configured argv is data only. No
+configured job/process runner, server, listener, real network/credential, host
+application state, agents, goals, staging, commit, push, production default or
+other platform/surface was used/changed. Only fresh offline generated dependency
+directories and the private Blood store are removed after verification:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+find . -name node_modules -prune -print  # empty
+```
+
+Inactive binaries, scratch characterization sources/JSON, logs and ABI remain in
+OUT for independent t41/parent verification; after review remove only that owned
+directory. No full workspace, process/deadline/live server/PTY gates, exhaustive
+YAML conformance, other platforms or broader tag/type/merge semantics were tested.
+Existing gaps are not approved; no production/checklist gate is closed.
