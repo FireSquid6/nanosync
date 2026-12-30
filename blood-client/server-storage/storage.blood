@@ -22,6 +22,8 @@ pub extern service Native {
     fn ingress_open(listener: i32) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_ingress_open"
     fn ingress_next(handle: std.ffi.Ptr<u8>, mut result: [i64]) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_ingress_next"
     fn ingress_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_ingress_close"
+    fn ingress_writing(handle: std.ffi.Ptr<u8>) -> i32 = "nanosync_server_ingress_writing"
+    fn ingress_file(handle: std.ffi.Ptr<u8>, fd: i32, file: i32, length: u64, start: u64, end: u64, header: [u8]) -> i32 = "nanosync_server_ingress_file"
     fn accept(listener: i32) -> i32 = "nanosync_server_accept"
     fn request(fd: i32, mut error: [u32]) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_request"
     fn field(handle: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "nanosync_server_field"

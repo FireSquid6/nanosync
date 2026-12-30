@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { queuedHealth } from './server-queued-health.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
@@ -319,6 +320,12 @@ try {
   }
   await preview.stop(); preview = undefined;
   assert(!existsSync(join(directory, '.sync-owner')));
+  if (!cliServerRun && process.env.NS_TEST_EGRESS_GUARD) {
+    stage = 'synchronized queued file + health';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
+      process.env.NS_TEST_EGRESS_GUARD);
+    assert(!existsSync(join(directory, '.sync-owner')));
+  }
   stage = 'offline benign missing/corrupt fixture';
   const release = acquireServerStorage(directory);
   try {

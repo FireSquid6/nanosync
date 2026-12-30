@@ -144,12 +144,12 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
     let next_cleanup: i64 = 0
     loop {
         let time = now()?
-        if time >= next_cleanup {
+        if Native.ingress_writing(ingress) == 0 && time >= next_cleanup {
             let failed = cleanup_deleted(database, disk) catch { Error.Storage | Error.Unsafe => 1, _ => ? }
             if failed > 0 { std.sys.Stdio.eprintln("Vault deletion cleanup failed; will retry") }
             next_cleanup = time + 1000
         }
-        if time >= next_scan {
+        if Native.ingress_writing(ingress) == 0 && time >= next_scan {
             let batch = scan_batch(database, disk, time, periodic_cursor) catch {
                 _ => { std.sys.Stdio.eprintln("Integrity scan failed; investigate storage"); next_scan = time + 60_000; continue },
             }
@@ -163,18 +163,19 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
         if fd == -11 { continue }
         if fd == -125 { break }
         if fd < 0 { fail Error.Storage }
-        defer { let _ = Native.close_fd(fd) }
+        let socket_owned = true
+        defer { if socket_owned { let _ = Native.close_fd(fd) } }
         if received is .Some(connection) {
             defer Native.connection_close(connection)
             let reply = decode_request(connection) catch {
-                Error.Api { status, code } => { write_reply(fd, error_reply(status, code)) ?? (); continue },
+                Error.Api { status, code } => { let _ = write_reply(fd, error_reply(status, code)) ?? false; continue },
                 Error.Storage | Error.Unsafe | Error.Limited { .. } => fail Error.Storage,
             }
             defer { let bytes = reply.body.items.slice_mut(0, reply.body.len()); std.mem.volatile_zero(mut bytes) }
-            write_reply(fd, handle(database, disk, pepper, mut state, reply)) ?? ()
+            if write_reply(fd, handle(database, disk, pepper, mut state, reply), .Some(ingress)) ?? false { socket_owned = false }
         } else {
             let code = match result[1] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
-            write_reply(fd, error_reply(if result[1] == 0 { 400 } else { 413 }, code)) ?? ()
+            let _ = write_reply(fd, error_reply(if result[1] == 0 { 400 } else { 413 }, code)) ?? false
         }
     }
 }

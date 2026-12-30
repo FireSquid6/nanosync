@@ -79,14 +79,21 @@ priv fn request_field(handle: std.ffi.Ptr<u8>, index: u32) -> str needs { Native
     std.text.from_utf8_slice(bytes[0..size.to_u64()]) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
 }
 
-pub fn write_reply(fd: i32, move reply: Reply) needs { Native } fails { Error } {
+// A true result transfers the socket to ingress; failures retain caller ownership.
+pub fn write_reply(fd: i32, move reply: Reply, ingress: Option<std.ffi.Ptr<u8>> = .None) -> bool needs { Native } fails { Error } {
     defer reply.close()
     let length = if reply.file >= 0 { reply.end - reply.start } else { reply.body.len() }
     let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
     let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: $length\r\nConnection: close\r\n$cache\r\n"
     if reply.file >= 0 {
+        if ingress is .Some(owner) {
+            if Native.ingress_file(owner, fd, reply.file, reply.file_length, reply.start, reply.end, header) != 0 { fail Error.Storage }
+            reply.file = -1
+            return true
+        }
         if Native.file_reply(fd, reply.file, reply.file_length, reply.start, reply.end, header) != 0 { fail Error.Storage }
-        return
+        return false
     }
     if Native.reply(fd, header) != 0 || Native.reply(fd, reply.body) != 0 { fail Error.Storage }
+    false
 }

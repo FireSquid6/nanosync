@@ -1,4 +1,6 @@
-# Queued file egress: stopped at authority ordering
+# Queued file egress: historical authority-ordering stop
+
+**Scope clarification after `c98e684`:** the follow-up explicitly preserves independent local metadata transactions and the existing future-request revocation contract. It prohibits only new in-process handler/maintenance interleaving during a queued file response. The stronger global exclusion evaluated below is **not** a requirement for that follow-up. See [the implementation and its bounded evidence](server-queued-egress-evidence.md); this historical stop is not an outstanding blocker for the narrower slice.
 
 ## Baseline and result
 

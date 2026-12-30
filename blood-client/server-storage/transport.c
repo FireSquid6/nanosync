@@ -359,6 +359,7 @@ void nanosync_server_connection_close(void *handle) {
 }
 
 #define RECEIVE_SLOTS 2
+#define FILE_HEADER_LIMIT 4096
 // Explicit aggregate heap ceiling, excluding allocator overhead; no per-feed allocations.
 #define RECEIVE_HEAP_LIMIT \
     (sizeof(struct ingress) + RECEIVE_SLOTS * (BODY_LIMIT + sizeof(struct server_connection)))
@@ -366,22 +367,68 @@ struct receive_slot {
     struct server_connection *conn;
     struct request_parse parse;
     int64_t deadline;
+    enum request_parse_result terminal;
+    int failed_fd; // Allocation failure still owns a deferred malformed completion.
 };
 struct ingress {
-    int listener; // Borrowed; pending descriptors alone belong to this context.
+    int listener; // Borrowed; accepted slots and an admitted file reply are owned.
     unsigned cursor;
     int64_t tick;
     struct receive_slot slots[RECEIVE_SLOTS];
+    int writing;
+    struct file_write write;
+    unsigned char header[FILE_HEADER_LIMIT];
 };
 _Static_assert(RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024, "receive aggregate cap");
 
+static void ingress_file_close(struct ingress *owner) {
+    if (owner->writing) {
+        close(owner->write.fd);
+        close(owner->write.file);
+    }
+    owner->writing = 0;
+    OPENSSL_cleanse(&owner->write, sizeof(owner->write));
+    OPENSSL_cleanse(owner->header, sizeof(owner->header));
+}
+
+// Success alone transfers both exact descriptors; no bytes are written during admission.
+int32_t nanosync_server_ingress_file(void *handle, int32_t fd, int32_t file, uint64_t length,
+    uint64_t start, uint64_t end, const unsigned char *header, uint64_t header_length) {
+    struct ingress *owner = handle;
+    if (owner->writing) return -EBUSY;
+    if (fd < 0 || file < 0 || fd == file || fd == owner->listener ||
+        !header || !header_length || header_length > sizeof(owner->header)) return -EINVAL;
+    for (unsigned index = 0; index < RECEIVE_SLOTS; index++) {
+        struct receive_slot *slot = &owner->slots[index];
+        int pending = slot->conn ? slot->conn->fd : slot->failed_fd;
+        if ((slot->conn || slot->terminal == REQUEST_REFUSED) &&
+            (pending == fd || pending == file)) return -EINVAL;
+    }
+    int type;
+    socklen_t type_length = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_length)) return -errno;
+    if (type != SOCK_STREAM) return -EINVAL;
+    int64_t now = monotonic_ms();
+    if (stopping || now < 0) return stopping ? -ECANCELED : -EIO;
+    int result = file_write_init(&owner->write, fd, file, length, start, end,
+        owner->header, header_length);
+    if (result) return result;
+    memcpy(owner->header, header, header_length);
+    owner->writing = 1;
+    return 0;
+}
+int32_t nanosync_server_ingress_writing(void *handle) {
+    return ((struct ingress *)handle)->writing;
+}
+
 static void ingress_clear(struct ingress *owner) {
+    ingress_file_close(owner);
     for (unsigned index = 0; index < RECEIVE_SLOTS; index++) {
         struct receive_slot *slot = &owner->slots[index];
         if (slot->conn) {
             close(slot->conn->fd);
             nanosync_server_connection_close(slot->conn);
-        }
+        } else if (slot->terminal == REQUEST_REFUSED) close(slot->failed_fd);
         OPENSSL_cleanse(slot, sizeof(*slot));
     }
 }
@@ -406,13 +453,30 @@ void nanosync_server_ingress_close(void *handle) {
 static void *ingress_take(struct ingress *owner, unsigned index, int complete, int64_t *out) {
     struct receive_slot *slot = &owner->slots[index];
     struct server_connection *conn = slot->conn;
-    out[0] = conn->fd;
-    out[1] = conn->error;
+    out[0] = conn ? conn->fd : slot->failed_fd;
+    out[1] = conn ? conn->error : 0;
     OPENSSL_cleanse(slot, sizeof(*slot));
     owner->cursor = (index + 1) % RECEIVE_SLOTS;
     if (complete) return conn;
-    nanosync_server_connection_close(conn);
+    if (conn) nanosync_server_connection_close(conn);
     return NULL;
+}
+
+// Only this exact parsed, bodyless ordinary request may bypass a pending file.
+static int ingress_health(const struct receive_slot *slot) {
+    const struct server_connection *conn = slot->conn;
+    if (slot->terminal != REQUEST_COMPLETE || strcmp(conn->fields[METHOD], "GET") ||
+        strcmp(conn->fields[PATH], "/v1/health") || conn->body_length) return 0;
+    for (unsigned index = AUTHORIZATION; index < PEER; index++) {
+        if (index == HOST) continue;
+        if (index == CONTENT_LENGTH && !strcmp(conn->fields[index], "0")) continue;
+        if (conn->lengths[index]) return 0;
+    }
+    // Keep Blood UTF-8 decode errors deferred too; ordinary numeric peer/Host text is ASCII.
+    for (unsigned index = HOST; index <= PEER; index++)
+        for (size_t offset = 0; offset < conn->lengths[index]; offset++)
+            if ((unsigned char)conn->fields[index][offset] >= 128) return 0;
+    return 1;
 }
 
 void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) {
@@ -434,17 +498,35 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             return NULL;
         }
         int64_t wake = owner->tick;
-        struct pollfd polls[RECEIVE_SLOTS + 1];
+        if (owner->writing) {
+            if (now >= owner->write.deadline) {
+                ingress_file_close(owner);
+                out[0] = -EAGAIN;
+                return NULL;
+            }
+            if (owner->write.deadline < wake) wake = owner->write.deadline;
+        }
+        struct pollfd polls[RECEIVE_SLOTS + 2];
         int vacant = -1;
-        for (unsigned index = 0; index < RECEIVE_SLOTS; index++) {
+        for (unsigned offset = 0; offset < RECEIVE_SLOTS; offset++) {
+            unsigned index = (owner->cursor + offset) % RECEIVE_SLOTS;
             struct receive_slot *slot = &owner->slots[index];
-            polls[index] = (struct pollfd){ .fd = slot->conn ? slot->conn->fd : -1, .events = POLLIN };
-            if (!slot->conn) { vacant = (int)index; continue; }
-            if (now >= slot->deadline) return ingress_take(owner, index, 0, out);
+            polls[index] = (struct pollfd){ .fd = -1, .events = POLLIN };
+            if (!slot->conn && slot->terminal == REQUEST_NEEDS_INPUT) { vacant = (int)index; continue; }
+            if (slot->terminal == REQUEST_NEEDS_INPUT && now >= slot->deadline)
+                slot->terminal = REQUEST_REFUSED;
+            if (slot->terminal != REQUEST_NEEDS_INPUT) {
+                if (!owner->writing || ingress_health(slot))
+                    return ingress_take(owner, index, slot->terminal == REQUEST_COMPLETE, out);
+                continue;
+            }
+            polls[index].fd = slot->conn->fd;
             if (slot->deadline < wake) wake = slot->deadline;
         }
         polls[RECEIVE_SLOTS] = (struct pollfd){ .fd = vacant < 0 ? -1 : owner->listener, .events = POLLIN };
-        int ready = poll(polls, RECEIVE_SLOTS + 1, (int)(wake - now));
+        polls[RECEIVE_SLOTS + 1] = (struct pollfd){
+            .fd = owner->writing ? owner->write.fd : -1, .events = POLLOUT };
+        int ready = poll(polls, RECEIVE_SLOTS + 2, (int)(wake - now));
         if (ready < 0) {
             if (errno == EINTR) continue;
             out[0] = -errno;
@@ -452,6 +534,14 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             return NULL;
         }
         if (!ready) continue;
+        if (polls[RECEIVE_SLOTS + 1].revents) {
+            int result = file_write_step(&owner->write);
+            if (result != FILE_WRITE_MORE) {
+                ingress_file_close(owner);
+                out[0] = -EAGAIN;
+                return NULL;
+            }
+        }
         // One bounded read per slot per round; rotate priority after every terminal handoff.
         for (unsigned offset = 0; offset < RECEIVE_SLOTS; offset++) {
             unsigned index = (owner->cursor + offset) % RECEIVE_SLOTS;
@@ -459,16 +549,25 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             if (!polls[index].revents) continue;
             now = monotonic_ms();
             if (stopping || now < 0 || now >= owner->tick) break;
-            if (now >= slot->deadline) return ingress_take(owner, index, 0, out);
+            if (now >= slot->deadline) {
+                if (!owner->writing) return ingress_take(owner, index, 0, out);
+                slot->terminal = REQUEST_REFUSED;
+                continue;
+            }
             char input[16384];
             ssize_t size = recv(slot->conn->fd, input, sizeof(input), MSG_DONTWAIT);
             if (size < 0 && errno == EINTR) continue;
             if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
                 !(polls[index].revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
-            if (size <= 0) return ingress_take(owner, index, 0, out);
+            if (size <= 0) {
+                if (!owner->writing) return ingress_take(owner, index, 0, out);
+                slot->terminal = REQUEST_REFUSED;
+                continue;
+            }
             enum request_parse_result result = request_parse_feed(&slot->parse, input, (size_t)size);
             OPENSSL_cleanse(input, sizeof(input));
-            if (result != REQUEST_NEEDS_INPUT)
+            slot->terminal = result;
+            if (result != REQUEST_NEEDS_INPUT && (!owner->writing || ingress_health(slot)))
                 return ingress_take(owner, index, result == REQUEST_COMPLETE, out);
         }
         if (stopping) continue;
@@ -495,6 +594,11 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             struct receive_slot *slot = &owner->slots[vacant];
             slot->conn = request_new(fd);
             if (!slot->conn) {
+                if (owner->writing) {
+                    slot->failed_fd = fd;
+                    slot->terminal = REQUEST_REFUSED;
+                    continue;
+                }
                 // Allocation/peer capture failures retain the old malformed classification.
                 out[0] = fd;
                 owner->cursor = ((unsigned)vacant + 1) % RECEIVE_SLOTS;
