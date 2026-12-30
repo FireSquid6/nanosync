@@ -1,5 +1,29 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Bounded CLI state handoff at `4621f69` — not installer/release verification
+
+The [opt-in first-party CLI handoff](cli-job-backlog-evidence.md#cli-state-handoff-at-4621f69--independent-t41-verification-pending)
+passed on a fresh pinned offline native build: ordinary legacy CLI wrote one exact
+approval, copied-prefix Blood used it for one benign manual result, then unchanged
+legacy CLI resumed the same client/root/binding and approval for a distinct result,
+without reapproval. Exact nonsecret state bytes/identities/modes, clean SIGTERM,
+stdout/stderr EOF and owned scratch/process cleanup are asserted. Implementing
+agent evidence only; **t41 independently verifies**.
+
+This bypasses neither packaging constraints nor installed-release gates. No
+installer ran or changed; no portable artifact, dependency provisioning, GC root,
+real installed migration/rollback, credential/journal preservation, representative
+sync, daemon/server/mobile upgrade or public release is certified. The new mode
+skips the unrelated server-migration and direct credential-reading fixture probes.
+Normal first-party synthetic authentication remains internal to CLI/enrollment.
+
+Private evidence/artifacts: `/tmp/ns-cli-state-handoff.ToGq8z`. CLI SHA-256
+`99643098a8221dea9e3eea25db6b9a081f71e305fe81b3ad789e0f4664c00d91`, the same
+optimized artifact hash as the packaging observation below. Its Nix interpreter
+and linked closure are still required. Exact commands, ABI, final observed IDs,
+checks, cleanup and explicit limits are in the linked job evidence. No checklist
+gate or existing installer/portable support claim changed.
+
 ## t41 packaging feasibility — a4181b8, not a portable release
 
 **Conclusion:** the current pinned Blood CLI builds offline, but its unchanged

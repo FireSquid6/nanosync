@@ -1,5 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
+Latest bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
+
 Current continuation: [destructive poll characterization at `832aeda`](#destructive-poll-characterization-at-832aeda--t41-no-production-change).
 Previous continuation: [ordinary live admission regression at `4553dca`](#ordinary-live-admission-regression-at-4553dca--t41).
 Previous continuation: [standalone Curl admission heartbeat at `903224c`](#standalone-curl-admission-heartbeat-at-903224c--t41).
@@ -2722,3 +2724,182 @@ logs, summaries and the collector remain in OUT for **t41 verification**.
 Not rerun: held probes, full unit/native/workspace/PTY/release/install matrices.
 No runtime/C/default changes or other milestones. The scheduler readiness limit
 and observed start/readiness stderr-order difference remain explicit.
+
+## CLI state handoff at `4621f69` — independent t41 verification pending
+
+**PASS for this first-party, synthetic CLI state handoff only.** This is the
+implementing agent's evidence, not t41's independent verification or closure of
+any checklist gate. No portable installed release, general migration/rollback,
+server/daemon/mobile upgrade or representative synchronization claim.
+
+Started clean on `parity-cli` at `4621f694386a6e630514aa36a0427082a0c980a8`.
+`git ls-remote origin refs/heads/blood-rewrite` returned that same revision;
+`git fetch origin blood-rewrite && git merge --ff-only origin/blood-rewrite`
+reported **Already up to date**. There is no remote `parity-cli` branch. Read the
+CLI checklist, preceding paired/timeout and latest installer/packaging evidence,
+fixture/helper, and unchanged baseline job/storage callers. Git comparison with
+`fe20891` confirms `packages/cli/src/{main,jobs,connections,security,vault-client}.ts`
+are byte-identical. No baseline code or production format was changed.
+
+### Reuse and assertions
+
+Added mutually exclusive **`--state-handoff`** to `interop/cli-server.ts`. Reuses
+its invocation/collection, disposable loopback server, enrollment and production
+binding helpers, copied-prefix Blood CLI and unchanged native O_EXCL result
+helper. A separate opt-in branch avoids the ordinary fixture's direct synthetic
+recovery/credential reads, held-proxy credential rewriting, server-migration,
+desktop and unrelated manual/cron/file probes. The ordinary fixture body is only
+wrapped in a function; its existing assertions/probe bodies are unchanged.
+
+One synthetic enrollment is approved, then `createConnection` writes ordinary
+`connections/<id>.json` and root `.nanosync`. The helper creates no journal.
+No evidence collector reads, copies or hashes credential/token/key/journal files;
+normal first-party CLI/enrollment authentication necessarily uses its own freshly
+created synthetic credentials. Recovery delivery is created by the ordinary
+vault command but never opened by this branch; all synthetic state is destroyed.
+
+Exactly one ordinary **legacy** `job approve --yes` writes exact config bytes to
+`job-approvals/<connectionId>.yaml`. The config advertises `dev.forward` and
+`dev.rollback`, each argv `[fixture-job, <name>-result]`, plus untriggered
+`other.wrong`. There is no second approval, config rewrite, binding repair,
+re-enrollment, fallback or executable replacement during either runner:
+
+1. Ordinary Blood `job trigger forward --group dev`, then copied native CLI
+   `job run --group dev`, both with explicit same `--client-dir`/`--path`.
+2. Wait for observable `Job forward exited with code 0`, assert result bytes
+   **`forward:manual:`** (manual event, empty path), then SIGTERM; await exit and
+   both stream EOFs before starting the legacy step.
+3. Unchanged Bun CLI triggers/runs `rollback` on that same client/root, approval
+   and binding. Observe exit diagnostic, assert **`rollback:manual:`**, then
+   SIGTERM and await exit/EOF. `forward-result` remains intact; `wrong` is absent.
+
+For **both** runners exit is **0**, stdout is exactly
+`{"ok":true,"code":"OK","data":{"stopped":true}}\n`. Stderr is exactly two lines:
+`Started job <name> (manual)\nJob <name> exited with code 0\n`. No extra starts,
+failures, release warnings or replay diagnostics are accepted. The helper's
+O_EXCL output and exact stderr distinguish duplicate executions of these names;
+this is not a long-duration exactly-once/durable queue claim. No sleeps, retries,
+wall-clock acceptance tests or injected timers. Waiting uses actual completion
+promises, then process exit/EOF.
+
+Release is **source-correlated**, not a captured wire trace: Blood's normal
+`jobs_run.blood` cleanup awaits release and diagnoses failure before returning;
+baseline `jobs.ts` does likewise. Exact clean diagnostics/stopped envelopes and
+the subsequent normal legacy claim/run passed. No proxy, secret inspection or
+server instrumentation was added to claim direct wire-level observation.
+
+Allowlisted snapshots before, between and after runs compare exact nonsecret
+bytes, inode/device/uid and mode of approval, binding, marker, config and source.
+All are owned single-link regular files, **0600**; client/root/connections/approval
+directories are owned **0700**. Binding JSON exactly equals the created binding;
+marker is exactly `{version:1,connectionId}`; approval equals source YAML exactly.
+The benign source remains `owned handoff source\n`. These assertions do not claim
+credential or journal byte preservation: those files were intentionally not read.
+
+### Observed evidence and build ABI
+
+Private retained OUT: **`/tmp/ns-cli-state-handoff.ToGq8z`** (0700).
+`fixture.stdout` contains only allowlisted nonsecret bytes/identities and results;
+`fixture.stderr` contains synthetic enrollment diagnostics, no passwords/tokens.
+Final binding **`5ec801e7-be27-4705-9b40-55278ed6f262`**, root
+`/tmp/ns-cli-server-ckotFE/handoff-root`, Blood runner **1419125**, legacy runner
+**1419152**, server **1419107** on **127.0.0.1:43905**. Approval/binding/marker
+inodes **49/43/44**, device **60**, uid **1000** remained equal at all checkpoints.
+
+Fresh pinned offline install/build/helper build and strict TypeScript check all
+exit **0**. Final fixture exits **0**. One initial successful development execution
+is preserved in `initial/`; final verification ran after adding output/server
+metadata, directory assertions and isolating the ordinary body. This was not a
+retry-until-pass series. Ordinary/held/timeout probes were not run in either call.
+Codehygiene JSON invocation exits 0 but reports layout warnings in the new setup
+and preexisting fixture findings; **not** a warning-free hygiene claim. Installed
+0.5.0 advertises 0.8.0; no tool update or broad fixture refactor.
+
+Native **Linux x86-64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Bun **1.4.2**, locked Nix shell, no cross-target/CPU override. CLI/helper are
+dynamic ELF PIEs, Linux ABI note **3.10.0**, CLI stripped/helper unstripped;
+Bun dynamic ELF EXEC, ABI note **3.2.0**. All use interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` records full file/readelf/ldd, no missing libraries. This retained Nix
+closure is required; copying the executable did not make it portable.
+
+SHA-256 (`sha256.log`):
+- CLI: `99643098a8221dea9e3eea25db6b9a081f71e305fe81b3ad789e0f4664c00d91`
+- Helper: `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`
+- Bun: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`
+
+### Exact reproduction and cleanup
+
+From checkout root; tools already cached. Build network is namespaced off. Runtime
+gets a fresh network namespace (only owned loopback), read-only host root, private
+`/tmp`, explicit disposable HOME/all XDG and cleared environment. Blood runner
+PATH contains only copied CLI/helper; legacy uses the explicit pinned Bun/source
+oracle, **not a Blood fallback**. No public runtime networking or host services.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-state-handoff.XXXXXX)
+mkdir "$OUT"/{home,config,cache,data,state,runtime}
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -e
+  OUT=$1
+  BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+  nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts > "$OUT/install.log" 2>&1
+  cd blood-client
+  nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture" > "$OUT/helper.log" 2>&1
+' bash "$OUT"
+nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --ro-bind / / --bind "$OUT" "$OUT" --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev -- /usr/bin/env -i \
+  HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-server.ts \
+  "$OUT/nanosync" "$OUT/job-fixture" --state-handoff \
+  > "$OUT/fixture.stdout" 2> "$OUT/fixture.stderr"
+printf '%s\n' "$?" > "$OUT/fixture.exit"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+# Each executable: file EXE; readelf -l EXE; ldd EXE
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock
+git diff --exit-code fe20891 -- packages/cli/src/{main,jobs,connections,security,vault-client}.ts
+git diff --exit-code HEAD -- blood-client/cli blood-client/http-curl blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock bun.lock build
+git diff --cached --exit-code
+git diff --check
+```
+
+Fixture `finally` awaits all tracked processes and deletes its entire scratch
+with an absence assertion, including unread recovery and normal synthetic auth
+state. `cleanup.json` separately confirms recorded server/runner PIDs absent and
+scratch absent after namespace exit; namespace destruction removes its loopback
+listener/private tmp. No holding descendants/launcher were started by this mode.
+Private build store and HOME/XDG are removed after checks. The cleanup check
+uses only the nonsecret summary and process existence, never saved auth state:
+
+```sh
+python3 - "$OUT" <<'PY'
+import json, pathlib, shutil, sys
+out = pathlib.Path(sys.argv[1])
+result = json.loads((out / 'fixture.stdout').read_text())
+pids = [result['server']['pid']] + [r['runner'] for r in result['results']]
+assert all(not pathlib.Path(f'/proc/{pid}').exists() for pid in pids)
+assert not pathlib.Path(result['binding']['root']).parent.exists()
+for name in ['store', 'home', 'config', 'cache', 'data', 'state', 'runtime']:
+    shutil.rmtree(out / name)
+    assert not (out / name).exists()
+PY
+```
+
+Inactive ELFs and logs remain in OUT for t41; project-local ignored offline
+dependency trees remain for verification. The final check also compared the old
+try-body and new `ordinaryFixture` body byte-for-byte: equal. `git diff --check`
+and the unstaged baseline/protected comparisons pass; index remains empty. No personal state was accessed, migrated or copied into evidence.
+
+Only fixture and CLI job/install evidence changed. No C, runtime/default,
+dependency/lock/installer change, host service, agents, goals, staging, commit or
+push. Not checked: ordinary fixture regression, full unit/native/workspace/PTY
+matrix, other platforms, installed releases, crash/interruption recovery,
+long-running queues, sync/journal compatibility or any broader upgrade gate.

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, rmSync, writeFileSync, writeSync,
+  openSync, readFileSync, rmSync, lstatSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { enrollServer, server } from '../../packages/cli/src/vault-client.ts';
@@ -15,9 +15,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
-  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe]]');
+  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe|--state-handoff]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
-  '--timeout-probe'].includes(process.argv[4]));
+  '--timeout-probe', '--state-handoff'].includes(process.argv[4]));
+assert(process.argv[4] !== '--state-handoff' || process.argv[3], 'handoff requires native helper');
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -100,13 +101,118 @@ async function startServer(externalOrigin?: string, trustedProxy?: string, direc
     ready.promise,
     child.exited.then(async code => { throw new Error(`server exited ${code}: ${await errors}`); }),
   ]);
-  return { url, async stop() {
+  return { url, pid: child.pid, async stop() {
     child.kill('SIGTERM');
     assert.equal(await child.exited, 0, await errors);
     assert.deepEqual(JSON.parse(await output), { ok: true, code: 'OK', data: { stopped: true } });
   } };
 }
-try {
+async function stateHandoff() {
+  await success(local(['init', '--password-file', passwordFile]));
+  const vault = await success(local(['vaults', 'create', '--name', 'handoff',
+    '--recovery-output', join(scratch, 'unread-recovery')]));
+  const running = await startServer();
+  const pending = await enrollServer(client, running.url, password, 'Handoff fixture', 0,
+    { alias: 'home' });
+  assert.equal(pending.status, 'pending');
+  assert(typeof pending.deviceId === 'string');
+  await success(local(['devices', 'approve', '--device-id', pending.deviceId]));
+  const registered = await enrollServer(client, running.url, undefined, 'Handoff fixture', 0,
+    { alias: 'home' });
+  assert.equal(registered.status, 'approved');
+  assert(typeof registered.serverId === 'string' && typeof registered.deviceId === 'string');
+  const files = join(scratch, 'handoff-root');
+  mkdirSync(files, { mode: 0o700 });
+  const binding = createConnection(client, files, registered.serverId, vault.vaultId,
+    registered.deviceId, false);
+  const job = join(bin, 'fixture-job');
+  copyFileSync(resolve(process.argv[3]!), job);
+  chmodSync(job, 0o700);
+  const config = JSON.stringify({ jobs: {
+    dev: ['forward', 'rollback'].map(name => ({ name, command: [job, `${name}-result`] })),
+    other: [{ name: 'wrong', command: [job, 'wrong'] }],
+  } });
+  const configPath = join(files, 'nanosync-jobs.yaml');
+  const source = join(files, 'owned-source.txt');
+  writeFileSync(configPath, config, { mode: 0o600 });
+  writeFileSync(source, 'owned handoff source\n', { mode: 0o600 });
+  const args = (action: string[]) => ['job', ...action, '--client-dir', client, '--path', files];
+  assert.deepEqual(await success(args(['approve', '--yes']), true), {
+    approved: { dev: ['forward', 'rollback'], other: ['wrong'] },
+  });
+  const approval = join(client, 'job-approvals', `${binding.connectionId}.yaml`);
+  const record = join(client, 'connections', `${binding.connectionId}.json`);
+  const marker = join(files, '.nanosync');
+  assert.equal(readFileSync(approval, 'utf8'), config);
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), binding);
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')),
+    { version: 1, connectionId: binding.connectionId });
+  const snapshot = () => [approval, record, marker, configPath, source].map(path => {
+    const stat = lstatSync(path);
+    assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid!());
+    assert.equal(stat.mode & 0o777, 0o600);
+    return { path, bytes: readFileSync(path, 'utf8'), mode: stat.mode & 0o777,
+      inode: stat.ino, device: stat.dev, uid: stat.uid };
+  });
+  for (const directory of [client, files, join(client, 'connections'),
+    join(client, 'job-approvals')]) {
+    const stat = lstatSync(directory);
+    assert(stat.isDirectory() && stat.uid === process.getuid!());
+    assert.equal(stat.mode & 0o777, 0o700);
+  }
+  assert.equal(readFileSync(source, 'utf8'), 'owned handoff source\n');
+  assert.equal(readFileSync(configPath, 'utf8'), config);
+  const before = snapshot();
+  const results = [];
+  for (const [name, baseline] of [['forward', false], ['rollback', true]] as const) {
+    assert.deepEqual(snapshot(), before);
+    assert(!existsSync(join(files, `${name}-result`)));
+    assert.deepEqual(await success(args(['trigger', name, '--group', 'dev']), baseline),
+      { group: 'dev', triggered: name });
+    const executable = baseline
+      ? [process.execPath, join(repository, 'packages/cli/src/main.ts')] : [cli];
+    const child = Bun.spawn([...executable, ...args(['run', '--group', 'dev']),
+      '--json', '--non-interactive'], {
+      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(child);
+    const completed = Promise.withResolvers<void>();
+    const errors = (async () => {
+      let text = '';
+      for await (const bytes of child.stderr) {
+        text += new TextDecoder().decode(bytes);
+        if (text.includes(`Job ${name} exited with code 0\n`)) completed.resolve();
+      }
+      return text;
+    })();
+    const output = new Response(child.stdout).text();
+    try {
+      await Promise.race([completed.promise, child.exited.then(async code => {
+        throw new Error(`handoff ${name} exited ${code}: ${await errors}`);
+      })]);
+      assert.equal(readFileSync(join(files, `${name}-result`), 'utf8'), `${name}:manual:`);
+    } finally {
+      if (child.exitCode === null) child.kill('SIGTERM');
+      await child.exited;
+    }
+    assert.equal(child.exitCode, 0, await errors);
+    assert.equal(await output, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+    assert.equal(await errors,
+      `Started job ${name} (manual)\nJob ${name} exited with code 0\n`);
+    assert.deepEqual(snapshot(), before);
+    assert(!existsSync(join(files, 'wrong')));
+    results.push({ implementation: baseline ? 'bun' : 'blood', runner: child.pid,
+      group: 'dev', result: readFileSync(join(files, `${name}-result`), 'utf8'),
+      exit: child.exitCode, out: await output, err: await errors });
+  }
+  assert.equal(readFileSync(join(files, 'forward-result'), 'utf8'), 'forward:manual:');
+  assert.equal(readFileSync(join(files, 'rollback-result'), 'utf8'), 'rollback:manual:');
+  await running.stop();
+  console.log(JSON.stringify({ rehearsal: 'CLI state handoff', binding, before, results,
+    server: { pid: running.pid, url: running.url, stopped: true },
+    unchanged: true, streamsEOF: true }));
+}
+async function ordinaryFixture() {
   await failure(['server', 'devices', 'view'], 'INPUT_REQUIRED');
   await failure(local(['init']), 'INPUT_REQUIRED');
   assert(!existsSync(join(root, 'metadata.sqlite')));
@@ -702,10 +808,15 @@ try {
   }
   console.log('CLI server: helper-free init/run/admin; encrypted receipt interoperability; '
     + 'live owner decisions; guarded deletion; locally approved group argv jobs; clean stop');
+}
+try {
+  if (process.argv[4] === '--state-handoff') await stateHandoff();
+  else await ordinaryFixture();
 } finally {
   for (const child of children) {
     if (child.exitCode === null) child.kill('SIGKILL');
     await child.exited;
   }
   rmSync(scratch, { recursive: true, force: true });
+  assert(!existsSync(scratch));
 }
