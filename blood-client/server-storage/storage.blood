@@ -8,6 +8,7 @@ pub extern service Native {
     fn close_fd(fd: i32) -> i32 = "close"
     fn disk_open(path: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_disk_open"
     fn disk_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_disk_close"
+    fn reclaim_staging(path: std.ffi.CStr) -> i32 = "nanosync_server_reclaim_staging"
     fn pepper(root: std.ffi.CStr, mut out: [u8]) -> i32 = "nanosync_server_pepper"
     fn private_file(root: std.ffi.CStr, name: std.ffi.CStr, optional: i32) -> i32 = "nanosync_server_private_file"
     fn size(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> i64 = "nanosync_server_size"

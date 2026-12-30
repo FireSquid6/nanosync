@@ -1,4 +1,101 @@
-# Bounded server staging recovery comparison at d58a37c
+# Startup-only single-link staging recovery based on 127058c
+
+## Changelog and boundary
+
+Implemented the narrow follow-up at clean `127058c34b784371d5065ad7bc2f457a5e0c6fe4`. `git fetch --dry-run origin` reported no update; `HEAD` and locally recorded `origin/blood-rewrite` both matched that revision and `git merge --ff-only origin/blood-rewrite` reported already up to date. A dry-run fetch does not update local refs. No staging/commit/push, dependency/pin/default/toolchain/host change, service/public deployment, mobile work, extra agent or persistent goal. **t41 independently verifies; this document does not claim that verification has completed.** Every broad parity/recovery gate remains open.
+
+- Added one native `nanosync_server_reclaim_staging` operation, its FFI declaration/allowlist, and its sole call in private `serve_owned`. No disk/wire format, permissions or ownership policy changes.
+- `serve` still acquires `with_daemon_owner` before entering `serve_owned`. Private file checks, exact schema/ledger/integrity validation, pepper and bootstrap proof validation precede recovery. Disk opens and listener/readiness follow it. Metadata and secrets unwind on recovery failure; ownership releases through the existing error path. Successful ownership lasts through listener/disk/database teardown.
+- C opens canonical private root, objects and `.nanosync-tmp` through validated no-follow directory descriptors. It inventories only lowercase `8-4-4-4-12` hexadecimal UUID-shaped names, statted without following links, with owned regular mode-0600 and **exactly one link**. Allocation/enumeration/stat/validation errors stop before any deletion. It stores the validated names and device/inode identities, rechecks the whole inventory, then consumes only those stored names with another no-follow stat/identity check before descriptor-relative `unlinkat(..., 0)`. No pathname reconstruction or published-object deletion.
+- A hardlink, PID-prefixed name, unknown name, unsafe mode/type/owner or any other out-of-scope entry refuses the batch before the unlink phase. Successful consumption fsyncs the staging directory before returning, even when empty. Unlink, revalidation, fsync and directory-stream close errors propagate as nonzero native status and startup refusal. If an I/O failure occurs **during** consumption, already removed validated names are not rolled back; directory fsync is still attempted, startup stays refused and ownership unwinds. This is not transactional deletion or power-loss certification.
+- Generic `Disk.open` still refuses occupied staging and never deletes. Offline report/create-vault paths keep that behavior; metadata-only setup/init/upgrade paths remain unchanged and do not call recovery. No new public recovery command or option.
+
+### Why cooperating legacy writers are excluded
+
+Read `packages/cli/src/server.ts`, `server-ownership.ts`, `sync-lock.ts`, `packages/server-object-storage/src/index.ts`, Blood `daemon/ownership.blood`, `server-storage/{server,storage,open,setup}.blood`, preview main and CLI server callers. Both ordinary serving runtimes atomically publish the same `.sync-owner` gate with Linux PID/start-time records. A live matching record refuses acquisition; Blood never enters `serve_owned` in that case. Legacy holds ownership while its `LocalFilesystem` writers run, and releases only after stop drains its server/cleanup/scanner/database. Offline cooperating storage operations use the same gate. The fixture checks both an actual running legacy server and an acquired legacy storage lease; Blood exits 3 with no URL and leaves staging unchanged. No live lock is removed or bypassed.
+
+This guarantee is limited to cooperating runtimes using this compatible gate and the existing private-directory authority model. Direct library users that ignore ownership, lockless older software, same-UID hostile mutations or external filesystem replacement are **not** made safe by this operation; no concurrent-writer/race claim or test is added. No PID liveness inference authorizes stage deletion. Extra publication links remain refused even if normally recoverable by legacy.
+
+## Isolated runtime evidence
+
+Updated existing `interop/server-staging.ts`; each case uses a separate owned synthetic private deployment, normal legacy initialization, normal owned `LocalFilesystem.putIfAbsent` of unrelated `chunks/published`, and a clean Blood startup control. No enrollment/password/client/vault-key material is supplied. Bootstrap/pepper state created internally remains private namespace scratch and is deleted, not printed or retained. No real deployment, object dump or external target.
+
+| Constructed stopped-state inventory | Offline `storage` / generic disk open | Ordinary Blood startup | Preservation |
+| --- | --- | --- | --- |
+| Two normal legacy UUID, owned regular 0600 single-link stages | Exit 2, no stdout, refused; both retained | Ready URL + HTTP 200; staging empty **while running** | Unrelated published device/inode, bytes, 0600 and nlink 1 retained |
+| Normal publication-stage hardlink (nlink 2) plus safe UUID stage | Exit 2; both retained | Exit 2, no URL; entire batch retained | Published device/inode/bytes/mode retained, still nlink 2 |
+| Safe UUID stage plus owned regular 0600 single-link PID-prefixed stage | Exit 2; both retained | Exit 2, no URL; entire batch retained | Published inode/bytes/mode/nlink 1 retained |
+
+Each inventory also survives a Blood startup attempt under the legacy storage lease (exit 3). Every initial live legacy server excludes a Blood start (exit 3). For the two refused residue cases, ordinary legacy startup subsequently reclaims what it supports and serves health; for the PID case the fixture removes only its own synthetic PID-prefixed file first, without exercising PID recovery. Final Blood startup serves health in every case. The regular case also starts legacy successfully after Blood recovery. No production lock is manually removed.
+
+Three cases: **7 healthy Blood starts, 2 residue refusals, 6 ownership-contention refusals, 3 offline refusals, 6 healthy legacy starts**. Healthy Blood stdout is exactly one URL, health is 200, SIGTERM exits 0 and stderr is empty. All refused startup paths print no URL. Stopped/refused operations release their own ownership; contenders leave the legacy lease intact. Retained stages are checked for device/inode/mode/link count/UID/GID/size/mtime/ctime and exact bytes; access time is deliberately excluded because fixture reads may change it. Full directory name inventories must match on refusal, regardless of iteration order.
+
+Final runtime output:
+
+```text
+regular: offline open refused/preserved; legacy ownership excluded Blood; Blood reclaimed both UUID stages/healthy; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+publication-link: offline open refused/preserved; legacy ownership excluded Blood; Blood refused/full batch preserved; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+mixed-pid: offline open refused/preserved; legacy ownership excluded Blood; Blood refused/full batch preserved; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+owned state removed; all awaited runtimes stopped
+```
+
+Focused Blood tests: **11 executed/passed**, none refused/skipped. Existing legacy restart unit: **1 pass, 4 expectations**, 21 filtered. C `-Wall -Wextra -Werror`, strict TypeScript, Blood check, scoped lint, fresh preview and CLI builds all passed. Offline codehygiene has no findings in touched C lines or the fixture; only pre-existing C diagnostics remain. One readability pass added phase spacing and wrapped a fixture summary. Codehygiene 0.5.0 notes 0.8.0 available; no update/install.
+
+Execution corrections, not hidden passes: the first warning command without `-Wno-unused-command-line-argument` rejected Nix-injected linker flags unused by `-fsyntax-only`, before source diagnostics. The corrected command below retains all source warnings as errors; no native implementation blocker occurred. Two early fixture runs failed because the fixture's own reads changed atime. Stable-field checks fixed that test issue; final native builds/checks/tests and isolated runtime were rerun successfully.
+
+## Exact commands, ABI and cleanup
+
+From repository root, cached pinned tools only; retained output `/tmp/ns-server-recovery.wJLhkA` contains logs and built ELFs, **no deployment state**. The same cleared network/PID sandbox as the comparison below is used. The only legacy listener is private-namespace port 7337; Blood requests port 0. No sleeps, elapsed-time assertions, actual writer interruption, power loss, race injection or exploit reproduction.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-server-recovery.XXXXXX)
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+mkdir -m 700 "$OUT/home"
+git status --short
+git fetch --dry-run origin
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+(cd blood-client && nix develop --offline path:. --command bash -c 'command -v blood clang python3; python3 -c "import numpy"; blood --version; clang --version') > "$OUT/tools.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c) > "$OUT/c-warnings.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood) > "$OUT/blood-test.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main nanosync_cli.main) > "$OUT/blood-check.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/server.blood server-storage/storage.blood server-preview/main.blood cli/server.blood) > "$OUT/blood-lint.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview") > "$OUT/build-preview.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build-cli.log" 2>&1
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+    --chdir "$PWD" "$@"
+}
+sandbox "$BUN" blood-client/interop/server-staging.ts "$OUT/server-preview" > "$OUT/runtime.log" 2>&1
+sandbox "$BUN" test packages/server-object-storage/tests/local-filesystem.test.ts -t 'restart reclaims legacy staging and an interrupted publication hard link' > "$OUT/unit.log" 2>&1
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-staging.ts > "$OUT/tscheck.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/server-storage/disk.c" "$PWD/interop/server-staging.ts" --json) > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/nanosync"; readelf -l "$OUT/server-preview"; readelf -l "$OUT/nanosync"; ldd "$OUT/server-preview"; ldd "$OUT/nanosync"; sha256sum "$OUT/server-preview" "$OUT/nanosync" blood-client/server-storage/disk.c; } > "$OUT/abi.txt" 2>&1
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store" "$OUT/home"
+```
+
+ABI: Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix Clang **21.1.8**. Existing flake/lock unchanged (nixpkgs `c59305bab2065cfecc4944690d9eedbb56f3a9fa`, QuickJS `f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a`). No CPU/target override. Both binaries are stripped dynamic ELF64 PIE, SYSV x86-64, GNU/Linux 3.10.0 ABI note, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Preview linkage includes glibc 2.44-25, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3, libunistring 1.4.2 and zlib 1.3.2; CLI also links pinned curl 8.22.0 and its dependencies (full `ldd` in `abi.txt`). This is development ABI evidence, not portable/support-floor certification or installed CLI runtime evidence.
+
+SHA-256:
+
+- Preview: `84cf59ffd3592ea0d7929b5848889c0c1f1af3bb68a8effc2dc01b5321dfc14e`
+- CLI: `9d596953fa62c8cf01f87323906a43f900ea10d29d010351a50ff9c4ea5337bc`
+- `server-storage/disk.c`: `7dccabfc807b9dd67ba2b30f4359af87c9e6bff022f55be949299fc6f6c2ddc2`
+
+Every child is awaited and output drained; healthy Blood is SIGTERM-stopped; legacy stop is awaited in `finally`. Owned scratch removal and absence are asserted. The sandbox exits with its private listeners/processes; no host listener or credentials are used. Build store and scratch HOME are removed; only nonsecret logs and development ELFs remain for independent verification.
+
+Limitations: no PID-prefixed or hardlink recovery; no lockless/concurrent writers, hostile mutation, filesystem failure injection, actual interrupted publication/upload, power loss, installed service/CLI runtime, cross-platform ABI, mobile, import/upgrade preservation or general parity closure. Unsupported batches are unchanged before consumption; I/O failures during consumption are not rollback-atomic. Generic/offline behavior intentionally differs from legacy's implicit recovery. The historical evidence below records the pre-implementation result, not current behavior.
+
+---
+
+# Historical bounded server staging recovery comparison at d58a37c
 
 Independent pre-mobile evidence slice; **t41 independently reran both startup cases**. Server restart-recovery and every CLI gate remain open. No server/production patch, default/pin/install/host change, release claim, mobile work, agent, Git staging/commit/push or persistent goal.
 

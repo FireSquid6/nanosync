@@ -56,7 +56,7 @@ void *nanosync_server_disk_open(const char *path) {
     if (disk->objects < 0) goto failed;
     disk->temporary = directory_at(disk->objects, ".nanosync-tmp", 1);
     if (disk->temporary < 0) goto failed;
-    // Recovery belongs to the legacy lifecycle; never guess whether staging is abandoned.
+    // Generic/offline opens never reclaim staging; only owned serving startup may do so.
     int scan = dup(disk->temporary);
     if (scan < 0) goto failed;
     DIR *entries = fdopendir(scan);
@@ -77,6 +77,93 @@ failed:
     if (disk->root >= 0) close(disk->root);
     free(disk);
     return NULL;
+}
+
+struct abandoned_stage {
+    char name[37];
+    struct stat identity;
+    struct abandoned_stage *next;
+};
+
+static int legacy_stage_name(const char *name) {
+    if (strlen(name) != 36) return 0;
+    for (size_t index = 0; index < 36; index++) {
+        unsigned char byte = name[index];
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+            if (byte != '-') return 0;
+        } else if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int stage_stat(int directory, const char *name, struct stat *info) {
+    if (fstatat(directory, name, info, AT_SYMLINK_NOFOLLOW)) return -errno;
+    if (!S_ISREG(info->st_mode) || info->st_uid != geteuid() ||
+        (info->st_mode & 07777) != 0600 || info->st_nlink != 1) return -EPERM;
+    return 0;
+}
+
+static int stage_unchanged(int directory, const struct abandoned_stage *stage) {
+    struct stat current;
+    int result = stage_stat(directory, stage->name, &current);
+    if (result) return result;
+    if (current.st_dev != stage->identity.st_dev || current.st_ino != stage->identity.st_ino)
+        return -EPERM;
+    return 0;
+}
+
+// Caller must hold compatible exclusive storage ownership until serving has stopped.
+int32_t nanosync_server_reclaim_staging(const char *path) {
+    int root = root_open(path);
+    if (root < 0) return root;
+
+    int objects = directory_at(root, "objects", 0);
+    close(root);
+    if (objects < 0) return objects;
+
+    int temporary = directory_at(objects, ".nanosync-tmp", 1);
+    close(objects);
+    if (temporary < 0) return temporary;
+
+    DIR *entries = fdopendir(temporary);
+    if (!entries) { int error = errno; close(temporary); return -error; }
+
+    struct abandoned_stage *inventory = NULL;
+    int result = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(entries);
+        if (!entry) { result = -errno; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!legacy_stage_name(entry->d_name)) { result = -EPERM; break; }
+
+        struct abandoned_stage *stage = calloc(1, sizeof(*stage));
+        if (!stage) { result = -ENOMEM; break; }
+        strcpy(stage->name, entry->d_name);
+        stage->next = inventory;
+        inventory = stage;
+        result = stage_stat(temporary, stage->name, &stage->identity);
+        if (result) break;
+    }
+
+    // No unlink until the entire inventory and its identities pass validation.
+    for (struct abandoned_stage *stage = inventory; !result && stage; stage = stage->next)
+        result = stage_unchanged(temporary, stage);
+    if (!result) {
+        for (struct abandoned_stage *stage = inventory; !result && stage; stage = stage->next) {
+            result = stage_unchanged(temporary, stage);
+            if (!result && unlinkat(temporary, stage->name, 0)) result = -errno;
+        }
+        if (fsync(temporary) && !result) result = -errno;
+    }
+
+    while (inventory) {
+        struct abandoned_stage *next = inventory->next;
+        free(inventory);
+        inventory = next;
+    }
+    if (closedir(entries) && !result) result = -errno;
+    return result;
 }
 
 void nanosync_server_disk_close(void *handle) {

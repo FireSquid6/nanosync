@@ -98,8 +98,6 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
     check_private_files(root)?
     let database = open_metadata(root, options.upgrade)?
     defer database.close() ?? ()
-    let disk = Disk.open(root)?
-    defer disk.close()
     let pepper = read_pepper(root)?
     defer {
         let bytes = pepper.items.slice_mut(0, pepper.len())
@@ -115,6 +113,13 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
     }
     let state = AuthState { bootstrap_proof: move proof }
     defer { let bytes = state.bootstrap_proof.items.slice_mut(0, state.bootstrap_proof.len()); std.mem.volatile_zero(mut bytes) }
+    // Only ordinary serving owns the full writer lifetime; offline Disk.open stays non-destructive.
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        if Native.reclaim_staging(path) != 0 { fail Error.Unsafe }
+    }
+    let disk = Disk.open(root)?
+    defer disk.close()
     let packed = provide { std.mem.Arena } {
         let host = std.ffi.CStr.from_str(options.host) catch { _ => fail Error.Unsafe }
         Native.listen_at(host, port)

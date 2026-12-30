@@ -73,9 +73,9 @@ Sources: [CLI baseline](parity-baseline.md#cli), [CLI client evidence](cli-clien
 - [ ] Match restart recovery for abandoned storage staging and verify import/upgrade of disposable copies of existing deployments, retaining credentials, registrations, vaults, objects, and audit state.
 - [ ] Exercise the deployed server through the normal CLI and administration frontend, with old and new clients. Cover provisioning, enrollment decisions, vault sync, maintenance reports, and jobs. Verify supported proxy/TLS configuration, service lifecycle, and sustained operation before replacing the default server.
 
-Bounded [server staging comparison at d58a37c](server-staging-evidence.md) (independently rerun): ordinary legacy startup reclaims one conforming UUID stage and a separately constructed normal-publication hardlink residue, retaining the published inode; Blood preview refuses/preserves both, then starts after legacy recovery. This is not an actual interrupted-writer/power-loss test or deployment migration proof; the recovery gate remains open.
+Bounded [startup-only staging recovery based on 127058c](server-staging-evidence.md): ordinary Blood serving now reclaims only validated lowercase legacy UUID, owned regular mode-0600 single-link stages under compatible exclusive ownership, after private/schema/secret validation and before listening. Isolated fixture verifies healthy startup, offline occupied-open refusal, legacy owner exclusion, and unchanged mixed batches containing a publication hardlink or PID-prefixed stage. The earlier comparison was independently rerun; independent t41 verification of this implementation is pending. PID-prefixed/hardlink recovery, actual interruption/power loss and deployment migration remain unverified; the recovery gate stays open.
 
-Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md), [staging recovery evidence and startup-only next seam](server-staging-evidence.md).
+Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md), [staging recovery evidence, startup-only implementation and limits](server-staging-evidence.md).
 
 ## Client daemon
 

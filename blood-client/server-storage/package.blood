@@ -2,7 +2,7 @@ Package {
     name: "nanosync_server_storage"
     caps: [.Fs, .Random, .Env, .Stdio, .Clock]
     ffi: Ffi {
-        symbols: ["nanosync_server_disk_open", "nanosync_server_disk_close", "nanosync_server_private_file", "nanosync_server_pepper",
+        symbols: ["nanosync_server_disk_open", "nanosync_server_disk_close", "nanosync_server_reclaim_staging", "nanosync_server_private_file", "nanosync_server_pepper",
             "nanosync_server_read", "nanosync_server_size", "nanosync_server_put", "nanosync_server_listen", "nanosync_server_listen_at", "nanosync_server_ip", "nanosync_server_accept",
             "nanosync_server_request", "nanosync_server_field", "nanosync_server_body", "nanosync_server_reply",
             "nanosync_server_connection_close", "nanosync_server_now", "nanosync_server_argon2", "nanosync_server_random",
