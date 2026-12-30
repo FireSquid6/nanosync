@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #define BODY_LIMIT 8388608
+_Static_assert(BODY_LIMIT <= UINT32_MAX, "body capacity fits");
 enum request_field {
     METHOD, PATH, AUTHORIZATION, VAULT, CONTENT_TYPE, CONTENT_LENGTH, PROTOCOL_VERSION,
     OBJECT_VERSION, CHECKSUM, IDEMPOTENCY_KEY, RANGE, TRANSFER_ENCODING, EXPECT,
@@ -35,6 +36,7 @@ struct server_connection {
     unsigned char *body;
     size_t body_length;
     uint32_t error;
+    uint32_t body_capacity;
 };
 struct request_parse {
     llhttp_settings_t settings;
@@ -163,6 +165,7 @@ static int headers_end(llhttp_t *parser) {
         conn->error = object ? 1 : 2;
         return HPE_USER;
     }
+    conn->body_capacity = (uint32_t)parser->content_length;
     const char *method = llhttp_method_name(llhttp_get_method(parser));
     conn->lengths[METHOD] = strlen(method);
     memcpy(conn->fields[METHOD], method, conn->lengths[METHOD]);
@@ -170,7 +173,13 @@ static int headers_end(llhttp_t *parser) {
 }
 static int body_part(llhttp_t *parser, const char *text, size_t size) {
     struct server_connection *conn = parser->data;
-    if (size > BODY_LIMIT - conn->body_length) return HPE_USER;
+    if (conn->body_length > conn->body_capacity ||
+        size > conn->body_capacity - conn->body_length) return HPE_USER;
+    if (!size) return 0;
+    if (!conn->body) {
+        conn->body = malloc(conn->body_capacity);
+        if (!conn->body) return HPE_USER;
+    }
     memcpy(conn->body + conn->body_length, text, size);
     conn->body_length += size;
     return 0;
@@ -217,8 +226,6 @@ static struct server_connection *request_new(int fd) {
         return NULL;
     }
     conn->lengths[PEER] = strlen(conn->fields[PEER]);
-    conn->body = malloc(BODY_LIMIT);
-    if (!conn->body) { OPENSSL_cleanse(conn, sizeof(*conn)); free(conn); return NULL; }
     return conn;
 }
 
@@ -242,7 +249,7 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
         if (result == REQUEST_REFUSED) break;
     }
     *error = conn->error;
-    OPENSSL_cleanse(conn->body, conn->body_length);
+    if (conn->body) OPENSSL_cleanse(conn->body, conn->body_length);
     free(conn->body);
     OPENSSL_cleanse(conn, sizeof(*conn));
     free(conn);
@@ -251,7 +258,7 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
 int32_t nanosync_server_field(void *handle, uint32_t index, char *out, uint64_t capacity) {
     struct server_connection *conn = handle;
     if (index >= FIELD_COUNT || conn->lengths[index] > capacity) return -EINVAL;
-    memcpy(out, conn->fields[index], conn->lengths[index]);
+    if (conn->lengths[index]) memcpy(out, conn->fields[index], conn->lengths[index]);
     return conn->lengths[index];
 }
 // Borrows a completed accumulator; reports parsed bytes, never a claimed header length.
@@ -357,7 +364,7 @@ int32_t nanosync_server_file_reply(int32_t fd, int32_t file, uint64_t length,
 
 void nanosync_server_connection_close(void *handle) {
     struct server_connection *conn = handle;
-    OPENSSL_cleanse(conn->body, conn->body_length);
+    if (conn->body) OPENSSL_cleanse(conn->body, conn->body_length);
     free(conn->body);
     OPENSSL_cleanse(conn, sizeof(*conn));
     free(conn);
@@ -365,7 +372,7 @@ void nanosync_server_connection_close(void *handle) {
 
 #define RECEIVE_SLOTS 2
 #define FILE_HEADER_LIMIT 4096
-// Explicit aggregate heap ceiling, excluding allocator overhead; no per-feed allocations.
+// Explicit worst-case heap ceiling, excluding allocator overhead; one body allocation per request.
 #define RECEIVE_HEAP_LIMIT \
     (sizeof(struct ingress) + RECEIVE_SLOTS * (BODY_LIMIT + sizeof(struct server_connection)))
 struct receive_slot {

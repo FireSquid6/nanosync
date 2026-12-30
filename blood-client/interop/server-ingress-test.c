@@ -46,7 +46,8 @@ int main(void) {
     assert(held->parse.total > 0 && held->parse.total <= strlen(fragment));
     assert(held->parse.parser.data == held->conn);
     assert(held->parse.parser.settings == &held->parse.settings);
-    assert(held->conn->body_length == 0);
+    assert(!held->conn->body && !held->conn->body_capacity && !held->conn->body_length);
+    assert(!done->body && !done->body_capacity && !done->body_length);
     int held_fd = held->conn->fd;
     int64_t admitted_deadline = held->deadline;
     assert(fcntl(held_fd, F_GETFL) & O_NONBLOCK);

@@ -1,17 +1,41 @@
 // Benign incremental parsing and controlled peer EOF; no timing assertions.
+#define _POSIX_C_SOURCE 200809L
+#include <stdlib.h>
+#include <openssl/crypto.h>
+static void *checked_malloc(size_t size);
+static void checked_cleanse(void *pointer, size_t size);
+#define malloc checked_malloc
+#define OPENSSL_cleanse checked_cleanse
 #include "../server-storage/transport.c"
+#undef malloc
+#undef OPENSSL_cleanse
 #include <assert.h>
 #include <fcntl.h>
+
+static size_t allocations, allocation_capacity, cleansed_bytes;
+static int fail_allocation;
+static void *checked_malloc(size_t size) {
+    allocations++;
+    allocation_capacity = size;
+    if (fail_allocation) { fail_allocation = 0; return NULL; }
+    return malloc(size);
+}
+static void checked_cleanse(void *pointer, size_t size) {
+    assert(pointer);
+    OPENSSL_cleanse(pointer, size);
+    const unsigned char *bytes = pointer;
+    for (size_t index = 0; index < size; index++) assert(bytes[index] == 0);
+    cleansed_bytes += size;
+}
 
 static struct server_connection *connection(void) {
     struct server_connection *conn = calloc(1, sizeof(*conn));
     assert(conn);
-    conn->body = malloc(BODY_LIMIT);
-    assert(conn->body);
     return conn;
 }
 
-static void early_close(const char *input, size_t size) {
+static void early_close(const char *input, size_t size, size_t stored) {
+    size_t before = cleansed_bytes, allocated = allocations;
     int64_t packed = nanosync_server_listen(0);
     assert(packed >= 0);
     int listener = (int)(packed >> 16);
@@ -30,6 +54,8 @@ static void early_close(const char *input, size_t size) {
     uint32_t error = 99;
     assert(nanosync_server_request(accepted, &error, 1) == NULL);
     assert(error == 0);
+    assert(allocations == allocated + (stored != 0));
+    assert(cleansed_bytes == before + stored + sizeof(struct server_connection));
     // Request cleanup owns memory, not the caller's socket.
     assert(fcntl(accepted, F_GETFD) >= 0);
     assert(close(accepted) == 0);
@@ -38,6 +64,7 @@ static void early_close(const char *input, size_t size) {
 }
 
 static void completed_body(size_t size) {
+    size_t allocated = allocations, before = cleansed_bytes;
     struct server_connection *conn = connection();
     struct request_parse state;
     request_parse_init(&state, conn);
@@ -45,8 +72,16 @@ static void completed_body(size_t size) {
     int length = snprintf(header, sizeof(header),
         "POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n", size);
     assert(length > 0 && (size_t)length < sizeof(header));
-    assert(request_parse_feed(&state, header, (size_t)length) ==
-        (size ? REQUEST_NEEDS_INPUT : REQUEST_COMPLETE));
+
+    for (int index = 0; index < length; index++)
+        assert(request_parse_feed(&state, header + index, 1) ==
+            (index + 1 == length && !size ? REQUEST_COMPLETE : REQUEST_NEEDS_INPUT));
+
+    assert(!conn->body && !conn->body_length && conn->body_capacity == size);
+    assert(allocations == allocated);
+    assert(body_part(&state.parser, NULL, 0) == 0 && !conn->body);
+    assert(nanosync_server_field(conn, AUTHORIZATION, NULL, 0) == 0);
+
     char fragment[4096];
     for (size_t offset = 0; offset < size;) {
         size_t take = size - offset;
@@ -57,16 +92,37 @@ static void completed_body(size_t size) {
         assert(request_parse_feed(&state, fragment, take) ==
             (offset == size ? REQUEST_COMPLETE : REQUEST_NEEDS_INPUT));
     }
+    assert(allocations == allocated + (size != 0));
+    if (size) assert(allocation_capacity == size);
+    assert(conn->body_capacity == size);
     assert(nanosync_server_body_length(conn) == (int64_t)size);
     unsigned char *copy = malloc(size + 2);
     assert(copy);
     memset(copy, 0xff, size + 2);
+    if (size) {
+        assert(nanosync_server_body(conn, copy + 1, size - 1) == -EINVAL);
+        for (size_t index = 0; index < size + 2; index++) assert(copy[index] == 0xff);
+    }
     assert(nanosync_server_body(conn, copy + 1, size) == (int64_t)size);
     assert(copy[0] == 0xff && copy[size + 1] == 0xff);
     for (size_t index = 0; index < size; index++) assert(copy[index + 1] == index % 251);
     if (!size) assert(nanosync_server_body(conn, NULL, 0) == 0);
     OPENSSL_cleanse(copy, size + 2);
     free(copy);
+    nanosync_server_connection_close(conn);
+    assert(cleansed_bytes == before + size + sizeof(*conn));
+}
+
+static void allocation_failure(void) {
+    struct server_connection *conn = connection();
+    struct request_parse state;
+    request_parse_init(&state, conn);
+    const char *header = "POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n";
+    assert(request_parse_feed(&state, header, strlen(header)) == REQUEST_NEEDS_INPUT);
+    assert(!conn->body && conn->body_capacity == 11);
+    fail_allocation = 1;
+    assert(request_parse_feed(&state, "hello", 5) == REQUEST_REFUSED);
+    assert(!fail_allocation && !conn->body && !conn->body_length && !conn->error);
     nanosync_server_connection_close(conn);
 }
 
@@ -112,6 +168,8 @@ int main(void) {
         assert(parts->lengths[index] == whole->lengths[index]);
         assert(memcmp(parts->fields[index], whole->fields[index], whole->lengths[index]) == 0);
     }
+    assert(allocations == 2 && allocation_capacity == 11);
+    assert(whole->body_capacity == 11 && parts->body_capacity == 11);
     assert(whole->body_length == 11 && parts->body_length == whole->body_length);
     assert(memcmp(whole->body, "hello world", 11) == 0);
     assert(memcmp(parts->body, whole->body, whole->body_length) == 0);
@@ -122,7 +180,12 @@ int main(void) {
     const size_t sizes[] = {0, 11, 4097, BODY_LIMIT};
     for (size_t index = 0; index < sizeof(sizes) / sizeof(*sizes); index++)
         completed_body(sizes[index]);
-    early_close(input, length - strlen("world"));
-    puts("incremental exact fields/body; completed 0/11/4097/limit length and copy; peer EOF cleaned up");
+    early_close(input, length - strlen("world"), 6);
+    early_close(input, length - strlen("hello world"), 0);
+    early_close(input, strlen("POST /fixture HTTP/1.1\r\nHost: localhost\r\n"), 0);
+    allocation_failure();
+    assert(RECEIVE_HEAP_LIMIT == 16889240 && RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024);
+    puts("incremental exact fields/body; deferred single 0/11/4097/limit capacity and exact copy; "
+        "allocation refusal and header/partial-body EOF cleansing; unchanged heap cap");
     return 0;
 }

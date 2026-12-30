@@ -6,20 +6,20 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-static void *checked_malloc(size_t size);
+static void *checked_calloc(size_t count, size_t size);
 static int checked_clock(clockid_t clock, struct timespec *out);
 static int checked_poll(struct pollfd *fds, nfds_t count, int timeout);
 static int checked_close(int fd);
 static ssize_t checked_send(int fd, const void *data, size_t size, int flags);
 static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
-#define malloc checked_malloc
+#define calloc checked_calloc
 #define clock_gettime checked_clock
 #define poll checked_poll
 #define close checked_close
 #define send checked_send
 #define pread checked_pread
 #include "../server-storage/transport.c"
-#undef malloc
+#undef calloc
 #undef clock_gettime
 #undef poll
 #undef close
@@ -31,9 +31,9 @@ static int polls, sends, reads, fail_poll, fail_send, fail_read, fail_allocation
 static int tracked_socket = -1, tracked_file = -1, socket_closes, file_closes;
 static struct ingress *observed;
 
-static void *checked_malloc(size_t size) {
+static void *checked_calloc(size_t count, size_t size) {
     if (fail_allocation) { fail_allocation = 0; return NULL; }
-    return malloc(size);
+    return calloc(count, size);
 }
 static int checked_clock(clockid_t clock, struct timespec *out) {
     if (clock != CLOCK_MONOTONIC) return clock_gettime(clock, out);
@@ -86,8 +86,6 @@ static void seed(struct receive_slot *slot, int fd, const char *request) {
     slot->conn = calloc(1, sizeof(*slot->conn));
     assert(slot->conn);
     slot->conn->fd = fd;
-    slot->conn->body = malloc(BODY_LIMIT);
-    assert(slot->conn->body);
     request_parse_init(&slot->parse, slot->conn);
     slot->deadline = clock_ms + 10000;
     slot->terminal = request_parse_feed(&slot->parse, request, strlen(request));
