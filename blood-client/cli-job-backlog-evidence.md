@@ -4943,3 +4943,230 @@ characterization**, not a substitute live pass. No unit/native/workspace/held/
 release/install/PTY/platform matrix rerun. Production poll stays serial and
 best-effort cleanup/5000 ms limits remain. **t41 independently verifies the
 limited failed observation; this is not milestone closure.**
+
+## Held-poll SIGTERM diagnostic continuation at `0182d29` — t41 parent verifies
+
+Started clean at **`0182d2912ad16f3a341dfe2d2d3137bba18be0a6`**. Explicit
+`git fetch --no-tags origin blood-rewrite` succeeded; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` Read the incomplete section
+above, retained `/tmp/ns-cli-poll-stop-t41.76aMK3` attempted patch/source/collector
+and safe evidence, actual serial poll/deferred cleanup, `job_request`, HttpError,
+Curl wrapper/C implementation, and CLI signal handler. **Only this evidence file
+changes durably.** No production/provider/source, timeout, policy, dependency,
+default, staging, commit, push, agent or goal changes.
+
+### Scratch-only observer and collection changes
+
+Private **0700** OUT: **`/tmp/ns-cli-poll-stop-cont-t41.nRGAs4`**. Reused the same
+ordinary fixture, owned loopback forwarding listener, real authenticated server,
+approved candidate-only configuration and completely buffered real **200** poll
+with exactly `[fresh-approval-candidate]`. No cron/file source, replay/sentinel,
+real credentials or user job. Scratch TypeScript is mounted read-only over the
+original harness path **inside the namespace only**, preserving imports and the
+existing workflow; checkout harness remains byte-identical to HEAD.
+
+- Verify exactly one tracer child and its `/proc/PID/exe` against the owned CLI;
+  send SIGTERM only to that owner. Require actual SIGTERM from fixture `si_pid`
+  followed by completed `rt_sigreturn` in the trace, not kill success alone.
+- Race handler observation with **nonthrowing** runner exit, then inspect the
+  accumulated trace. Runner exit/release may precede observer scheduling. Remove
+  the old assertion that the sequence must still end at poll after observation.
+- Record request arrival, actual authenticated upstream status/body-buffering
+  completion, fixture reply handoff, signal send, observer completion and runner
+  exit/stream EOF as metadata-only events. Never record request/response bodies,
+  headers, argv, environment or enrollment data. Candidate names/configuration
+  are checked in memory only. A handoff means returning a Response from the
+  fixture handler, **not proof of client receipt**.
+- Always drain runner exit, both streams and held handler handoff before terminal
+  assertions. Persist only exact allowlisted terminal strings; otherwise retain
+  byte counts, not arbitrary terminal content. Finally restores registration,
+  stops forwarding, joins tracked fixture processes and removes private scratch.
+  Python subreaper cleanup runs even when the fixture fails, unlike the old
+  collector's success-only cleanup gate.
+- No native status instrumentation was used: both binaries are **uninstrumented**.
+  Owner-only strace **6.19**, no `-f`, no read/write/send/recv/exec tracing:
+
+  ```text
+  /usr/bin/strace --kill-on-exit -ttt -T -o <private-scratch>/poll-stop.trace \
+    -e trace=rt_sigreturn,clone,clone3,fork,vfork,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait \
+    -e signal=SIGTERM -- <owned-cli> <existing job-run arguments>
+  ```
+
+  Only fd/readiness/wait durations, signal metadata, thread creation and exit are
+  captured. Trace is copied to OUT before scratch deletion. No payload logging,
+  syscall fault injection or cancellation descriptor changes. Timing is
+  **diagnostic**, never a wall-clock pass/fail threshold or a changed timeout.
+
+### Exact observations — two complete diagnostics, not a universal stop claim
+
+Three bounded fixture invocations total. **Attempt 1** exited **1** before this
+probe: only the Blood paired-file prerequisite summary was emitted, no held-poll
+trace/summary. Raw diagnostics were discarded; its precise prerequisite failure
+is unknown. Collector nevertheless proved ECHILD, no remaining children/listeners
+or scratch and no forced cleanup kills. Do not classify it as a poll result.
+
+**Attempt 2**, retained in `attempt-2/`, used
+`probe-handoff-after-handler.ts`: release the buffered poll after observing handler
+return. Fixture/collector exit **0**; owner **308**, tracer **305**:
+
+- Request arrival **trigger → claim → heartbeat → poll → release**. All five
+  requests were forwarded with the original authentication to the real fixture;
+  all five upstream statuses **200**, fully buffered, and handed off.
+- SIGTERM send at relative **111.957 ms**, observer completion **1113.294 ms**,
+  poll handoff **1113.382 ms**, release arrival **1118.775 ms**. Observer timestamps
+  are not handler-execution timestamps. `releaseBeforeHandoff=false`.
+- Trace: interrupted poll, SIGTERM/handler return, a subsequent **1000 ms** poll
+  returning timeout, then socket readiness. Owner exit **0**. Successful terminal
+  path plus the unchanged source mapping establishes an accepted poll on this
+  execution: a failed request would propagate exit 2, not normal stopped output.
+  Native Curl numeric status was not separately observed.
+- Exact stdout **`{"ok":true,"code":"OK","data":{"stopped":true}}\n`**;
+  exact stderr **empty**, both EOF. This is a proved successful stop for **this
+  execution only**, not a general shutdown or delivery guarantee.
+
+**Attempt 3**, top-level `verification.json` / `wait.trace`, used `probe.ts`:
+explicitly keep the reply buffered until runner exit, then allow fixture handoff.
+This is a controlled event gate, not an elapsed-time sleep or an assertion that
+release must naturally follow handoff. Fixture/collector exit **0**; owner
+**299**, tracer **296** (safe summary is authoritative):
+
+- Same arrival sequence and five real upstream **200** statuses. The actual
+  poll 200/candidate was buffered at relative **83.486 ms**, SIGTERM sent
+  **83.706 ms**, handler observer finished **1085.753 ms** with response still held.
+- Release arrived **5085.740 ms**, upstream release **200** buffered
+  **5087.828 ms** and handed off **5087.870 ms**. Owner exit observed while poll
+  still held **5094.449 ms**, then poll handler handoff **5094.501 ms**.
+  **`releaseBeforeHandoff=true`**. Full collection continued through EOF/teardown.
+- Exact owner **exit 2**, stdout **empty**, stderr exactly:
+
+  ```text
+  {"ok":false,"code":"OPERATION_FAILED","message":"Job coordinator request failed","exitCode":2}
+  ```
+
+  followed by exactly one newline. **Not stopped JSON and not a clean stop.**
+- Trace timestamps: interrupted poll at **1798639857.521133**, actual SIGTERM
+  **1798639857.522756**, `rt_sigreturn = -1 EINTR` **1798639857.522865**;
+  subsequent poll waits **1000, 1000, 1000, 1000, 992 ms**, each returning
+  timeout. Release's next request starts at **1798639862.522913**, owner exits
+  **1798639862.531965**. This is a **5000 ms expiry-shaped wait**, not an observed
+  immediate/early transport termination: the owner continued waiting after EINTR
+  until the configured deadline interval. The exact underlying HttpError/Curl
+  number was **not collected**; do not label it `CURLE_OPERATION_TIMEDOUT (28)`
+  as an observed fact or infer cause solely from EINTR/result order.
+
+Both complete probes: handler return from the correct sender observed while
+reply held; exact config/approval bytes unchanged; candidate/sentinel results
+absent, no start diagnostic, no extra heartbeat/poll. Owner trace has only the
+existing **CLONE_THREAD** creation, no process fork/vfork/nonthread clone. Owner
+and tracer `/proc` entries absent after reap; exit and both stream EOF awaited.
+Collector reached **ECHILD**, no live/adopted children, no listeners, no fixture
+scratch and **zero forced cleanup kills**. Adopted fixture children were reaped
+with raw statuses **9, 0** in each complete run; do not call every fixture child
+an exit-0 child. These are whole-fixture teardown facts, not state durability.
+
+**Precise unresolved limit:** no early transport error was reproduced in these
+complete runs. The old `0182d29` attempt has neither wait timing nor native status,
+so its exit 2/release-before-handoff cannot retrospectively distinguish an early
+transport failure from expiry delayed by observer scheduling. The broad catch in
+`job_request` collapses HttpError/UTF-8/response validation into the same constant
+failure. New metadata narrows this run's wait behavior, not the old run's cause.
+No queue redelivery, state persistence, restart recovery or lease durability was
+read back or proved; a successful release HTTP 200 is not such proof.
+
+Source cross-check: `jobs_run.blood` still executes destructive poll synchronously
+on the owner after the joined heartbeat, propagates request failure before trigger
+parsing/admission, and defers child cleanup then one release attempt. `jobs.blood`
+passes **5000 ms** unchanged and catches the HTTP error family broadly. The Curl
+wrapper maps native **-2/-3/-4** to Input/Limit/UnexpectedResponse and other nonzero
+codes to **HttpError.Transport { code }**; that numeric code does not survive
+`job_request`. C still sets CURLOPT_TIMEOUT_MS, NOSIGNAL, existing TLS cancellation
+slots/progress policy and calls `curl_easy_perform`; no signal-aware CLI transport
+cancellation or new handler behavior was added. Thus neither observed EINTR nor
+an upstream buffered 200 alone establishes which native result the owner received.
+
+### Commands, ABI, gates and cleanup
+
+Pinned offline Nix shell; Linux **x86_64**, Blood **0.0.23 #304e45c1**, store
+**#ce5d0f30**, Clang **21.1.8**, Bun **1.4.2**, strace **6.19**, no target/CPU
+changes. CLI/helper: dynamic ELF64 **PIE**, GNU/Linux **3.10.0**, CLI stripped,
+helper unstripped. Bun: dynamic ELF64 **EXEC**, GNU/Linux **3.2.0**, unstripped.
+All interpreters:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+ldd has no missing libraries. Nix-host preview, **not portable release ABI**.
+CLI SHA256 **`9a11287ac3e413620f1a87e71350df5aa73de7ff1f28e9edfa695a0cbe2babe3`**;
+helper **`b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`**,
+both identical to the preceding attempt. All source/tool/probe hashes retained
+in `sha256.log`; ABI in `abi.log`. `probe.patch` dry-run applies to clean HEAD;
+**do not apply it to production**, use only the namespace scratch-file mount.
+
+| Gate | Exact result |
+| --- | --- |
+| Fresh standalone build; strict unchanged native helper compile | Both exit **0** (`build.log`, `helper.log`) |
+| Strict TS preflight, immediate-handoff and final held-to-exit variants | Both exit **0** (`typecheck.log`, `typecheck-final.log`) |
+| Python collector syntax | Exit **0** (`python-syntax.log`) |
+| Complete diagnostic invocations | Two fixture/collector exits **0**, not two runner stop successes |
+| ABI; codehygiene JSON | Exit **0**; hygiene findings retained/reviewed, not zero findings |
+| Source/index scope; patch applicability; whitespace | Passed; only this evidence changes |
+
+Reproduction from checkout root, fresh private OUT. Existing tools only; no
+installation. Copy retained `run.py` and **one** retained probe variant into the
+fresh OUT as `run.py` / `probe.ts` first (collector derives OUT from its own path):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-poll-stop-cont-t41.XXXXXX)
+# Copy retained collector and chosen probe variant here before continuing.
+/usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -eu; cd blood-client
+  nix develop --offline path:. --command blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync" > "$1/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$1/job-fixture" > "$1/helper.log" 2>&1
+' bash "$OUT"
+/usr/bin/bwrap --unshare-net --bind / / \
+  --ro-bind "$OUT/probe.ts" "$PWD/blood-client/interop/cli-server.ts" --proc /proc --dev /dev -- \
+  nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --ro-bind "$OUT/probe.ts" "$PWD/blood-client/interop/cli-server.ts" \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev -- \
+  /usr/bin/python3 "$OUT/run.py"
+# Gate inspection (also ran network-disabled):
+# nix develop --offline path:./blood-client --command bash -c '
+#   uname -sm; blood --version; clang --version; "$1" --version; /usr/bin/strace --version
+#   for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done
+# ' bash "$BUN" "$OUT"
+# nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$OUT/probe.ts" "$OUT/run.py" --json
+
+git diff --quiet HEAD -- blood-client/cli blood-client/http blood-client/http-curl blood-client/interop packages bun.lock blood-client/flake.nix blood-client/flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+All application runtime invocations confined to owned PID/network namespaces,
+read-only host filesystem, private /tmp, only OUT writable; cleared environment,
+private HOME/XDG, PATH=/absent for Bun and existing owned-bin-only CLI child PATH.
+Loopback IFF_UP was asserted, no host interface/settings changed. No public app
+network, host credentials, external targets or new dependencies. Each namespace
+was destroyed after collector return. Guards did not expire. No argv/env/header
+or arbitrary payload logging; raw fixture stderr discarded in memory.
+
+After gates, verified no host `/proc/*/exe` under OUT; removed private store,
+CLI/helper executables and HOME/XDG. `artifact-cleanup.json` records completion.
+Only inert probes/patch, collector, safe summaries/wait traces and gate logs remain;
+original `76aMK3` evidence untouched. Parent t41 can remove new OUT after review:
+`rm -rf -- /tmp/ns-cli-poll-stop-cont-t41.nRGAs4`.
+Hygiene **0.5.0** advertises **0.8.0**; no update. Existing harness nesting/layout
+and scratch metadata-line findings were reviewed, not refactored for this probe.
+
+**Narrow next test/fix recommendation:** retain the collector's nonthrowing exit
+race and full drain/cleanup; do not restore the poll-only post-handler assertion.
+If exact native attribution is required, separately review a tiny disposable-only
+numeric Curl-result probe (request ordinal + code, no payload) paired with this
+wait trace; no production/provider logging or timeout/policy change. Do not change
+runner error/stop semantics based on the old result order. Broader unit/native,
+workspace, held-mode regression, install/release/PTY, arm64/macOS and durability
+matrices were **not rerun**. **Parent t41 independently verifies; no parity or
+milestone closure is claimed.**
