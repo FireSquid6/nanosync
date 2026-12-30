@@ -346,6 +346,74 @@ read as a total-reference cap.
 Exact commands, ABI, offline artifacts and cleanup:
 [CLI t41 evidence](cli-linux-parity-evidence.md#bounded-standard-string-yaml-group-keys-after-2572df6-t41).
 
+## Multi-byte literal eligibility audit at e168cdb — stopped, docs only
+
+Started clean at `e168cdbdfe2cc0df74ca9c623cf81312554416f1`, equal to local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already
+up to date. No fetch/network or live-remote freshness claim. Read `5a2f074`'s
+one-byte implementation/evidence, current pattern code/tests and configuration
+matrix, and the unchanged Bun oracle. `packages/cli/src/jobs.ts` remains identical
+to `5a2f074`: configuration calls `new RegExp(pattern)` and file dispatch calls
+its no-flag `.test(path)`. The interop oracle still uses that parser and RegExp,
+with Bun 1.4.2/Croner 11.0.1 assertions; neither oracle nor matrix was edited.
+
+**The required algorithm gate fails.** Inspected executable standard-library
+bodies from the pinned Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`),
+not a benchmark or documentation-only complexity claim. The workspace toolchain
+pin selects this bundled std store; `package.lock`'s upstream package commits
+are not a separate std implementation. Bundled `sysroot.k2` SHA-256:
+`a03bbe161e9e86bcfdc99735ba41288688cd59157e6ce8d5674aa0b778cb42c4`.
+
+- `std.text.contains` and `std.text.find`/`find_from` reach `find_sub_in`, then
+  `std.bytes.find` (`std/text.blood`, `std/text/ops.blood`, `std/bytes/ops.blood`).
+- One-byte needles select `find_byte_one` → `std.bytes.find_byte`, preserving
+  the prior one-byte fast path. Lengths 4–8 select `find_pair_u32`; other
+  multi-byte lengths select `find_pair_slice`.
+- `find_pair_slice` chooses two needle offsets via `find_pair_offsets`, scans
+  candidate masks in 128/32-byte blocks, and calls `holds_at` at each candidate
+  (shown lines 28, 44 and 50). No linear-time fallback or shared comparison
+  allowance limits repeated verification.
+- `holds_at` uses fixed-width comparisons for short needles, but above 16 bytes
+  checks a tail word then loops over needle words (shown lines 15–22). Thus
+  candidate verification can cost O(m) at each of O(n) starts: O(nm), not O(n+m).
+  SIMD filtering does not supply a worst-case-linear guarantee. The actual
+  `std.bytes.find` comment explicitly acknowledges up to `needle.len`
+  comparisons per offset. The existing 4,096/65,536 caps alone do not establish
+  the requested equivalently small work allowance for that product.
+
+**Missing prerequisite:** a maintained pinned exact-byte substring search with
+an auditable O(n+m) worst-case algorithm (for example Two-Way or KMP), or a
+separately authorized explicit comparison-budget design. No such fallback exists
+in the inspected call chain. Choosing a new dependency, custom engine, short-
+needle-only cap or new work budget is outside this slice; none was introduced.
+
+### Exact offline inspection and cleanup (t41)
+
+Retained private OUT: `/tmp/ns-parity-cli-multiliteral.w0HkqW` (0700). From root:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-parity-cli-multiliteral.w0HkqW # mktemp -d /tmp/ns-parity-cli-multiliteral.XXXXXX
+git merge --ff-only origin/blood-rewrite
+(cd blood-client && blood --db "$OUT/store" show std.text.find_sub_in std.text.contains std.text.find std.bytes.find std.bytes.find_byte_one) > "$OUT/library-show.txt" 2>&1
+# First show exits 2 only because the private helper is std.find_byte_one, not std.bytes.find_byte_one.
+(cd blood-client && blood --db "$OUT/store" show std.text.find_from find_pair_slice find_pair_offsets find_byte_one find_pair_u32) > "$OUT/library-helpers.txt" 2>&1
+(cd blood-client && blood --db "$OUT/store" show holds_at std.bytes.find_byte) > "$OUT/library-comparison.txt" 2>&1
+rm -rf -- "$OUT/store"
+git diff --check
+git diff --cached --exit-code
+```
+
+Both corrected inspection commands exited 0. No binaries were built, so no new
+CLI/native ABI or parity certification is claimed. Per the stop condition,
+native/oracle tests, current matrix and CLI check/lint/build were **not run**.
+All source/input caps, ASCII case/literal semantics, UTF-8 handling, compiled
+nonliteral behavior and general regex/resource/security limits remain unchanged.
+Only this evidence document changed. No C/FFI/dependencies/defaults, actual jobs,
+credentials, host settings, agents, staging/commit/push/goals or other milestones.
+Removed only the owned scratch Blood store; retained text evidence for t41 review.
+
 ## Bounded single ASCII alphanumeric search after 69a1d44
 
 Clean baseline and fetched `origin/blood-rewrite` both resolved to `69a1d44`;
