@@ -25,11 +25,12 @@ password_file = sys.argv[3:] == ["--password-file"]
 vault_create = sys.argv[3:] == ["--vault-create"]
 legacy_state = sys.argv[3:] == ["--legacy-state"]
 forward_vault = sys.argv[3:] == ["--forward-vault"]
+server_audit = sys.argv[3:] == ["--server-audit"]
 server_run = sys.argv[3:] == ["--server-run"]
 server_reports = sys.argv[3:] == ["--server-reports"]
 prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
     server_selection or password_file or vault_create or legacy_state or forward_vault or
-    server_run or server_reports
+    server_run or server_reports or server_audit
 ) else None
 repository = Path(__file__).resolve().parents[2]
 
@@ -401,11 +402,73 @@ def verify_legacy_views(commands, environment, work, server, root, created):
           "No database bytes/journal preservation or migration claim; no repairs invoked.")
 
 
-def verify_vault_create(commands, environment, work, root, handoff=False, forward=False):
+def public_activity(server):
+    # Match OwnerMetadataOperations.recentActivity; never select audit details or secret tables.
+    metadata = server / "metadata.sqlite"
+    private_file_metadata(metadata)
+    with sqlite3.connect(metadata.as_uri() + "?mode=ro", uri=True) as database:
+        database.execute("PRAGMA query_only=ON")
+        database.row_factory = sqlite3.Row
+        rows = database.execute(
+            "SELECT sequence,event_type AS action,occurred_at_ms AS occurredAtMs,origin,"
+            "actor_id AS actorId,target_id AS targetId FROM audit_events WHERE event_type IN "
+            "('enrollment.approved','enrollment.denied','device.revoked','vault.created',"
+            "'vault.renamed','vault.deleted') ORDER BY sequence DESC LIMIT 100"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def verify_server_audit(commands, environment, work, server, root, created):
+    vault = created[0]
+    before = public_activity(server)
+    require_private(len(before) == 1, "expected exactly one public creation event")
+    creation = before[0]
+    require_private(type(creation["occurredAtMs"]) is int and
+                    0 <= creation["occurredAtMs"] <= 9007199254740991,
+                    "creation timestamp is not a baseline timestamp")
+    require_private(creation == {"sequence": 1, "action": "vault.created",
+                    "occurredAtMs": creation["occurredAtMs"], "origin": "server-local",
+                    "actorId": None, "targetId": vault["vaultId"]},
+                    "creation public audit projection differs")
+    verify_legacy_views(commands, environment, work, server, root, created)
+    protected = [server / "metadata.sqlite", server / "pepper.hex",
+                 root / "synthetic-password", *root.glob("*-recovery")]
+    metadata = {path: private_file_metadata(path) for path in protected}
+    name = "audit-renamed-synthetic"
+    arguments = ["server", "--server-dir", str(server), "--non-interactive", "vaults",
+                 "rename", "--vault", vault["vaultId"], "--name", name, "--json"]
+    result = run(commands[1], arguments, environment, work)
+    expected = (json.dumps({"ok": True, "code": "OK", "data": {
+        "vaultId": vault["vaultId"], "name": name}}, separators=(",", ":")) + "\n").encode()
+    require_private((result.returncode, result.stdout, result.stderr) == (0, expected, b""),
+                    "rename exact status/streams differ; output discarded")
+    require_private({path: private_file_metadata(path) for path in protected} == metadata,
+                    "rename changed protected file identity/permissions")
+    after = public_activity(server)
+    require_private(len(after) == 2 and after[1:] == before,
+                    "previous public audit fields/order differ or unexpected row count")
+    renamed = after[0]
+    require_private(type(renamed["occurredAtMs"]) is int and
+                    0 <= renamed["occurredAtMs"] <= 9007199254740991,
+                    "rename timestamp is not a baseline timestamp")
+    require_private(renamed == {"sequence": creation["sequence"] + 1, "action": "vault.renamed",
+                    "occurredAtMs": renamed["occurredAtMs"], "origin": "server-local",
+                    "actorId": None, "targetId": vault["vaultId"]},
+                    "rename public audit projection differs")
+    verify_legacy_views(commands, environment, work, server, root, [{**vault, "name": name}])
+    require_private(public_activity(server) == after, "views changed public audit projection")
+    print(json.dumps({"mutation": "blood-rename", "exit": 0,
+                      "stdout": expected.decode(), "stderr": "", "before": before, "after": after}))
+    print("One compatible rename; previous public audit fields preserved, one expected new row. "
+          "No full audit retention, release migration, DB/journal or rollback claim.")
+
+
+def verify_vault_create(commands, environment, work, root, handoff=False, forward=False, audit=False):
     # Never read recovery files or interpolate unverified child output, even on failure.
     password = root / "synthetic-password"
-    password.write_text("disposable vault presentation fixture password\n")
-    password.chmod(0o600)
+    with password.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(b"disposable vault presentation fixture password\n")
     checked = 0
     implementations = list(zip(["bun", "native"], commands))
     for implementation, command in implementations[:1] if handoff else implementations:
@@ -420,9 +483,12 @@ def verify_vault_create(commands, environment, work, root, handoff=False, forwar
         require_private((initialized.returncode, initialized.stdout, initialized.stderr) ==
                         (0, (json.dumps(envelope, separators=(",", ":")) + "\n").encode(), b""),
                         "vault fixture initialization differs")
+        if audit:
+            private_file_metadata(password)
+            require_private(public_activity(server) == [], "fresh init has unexpected public activity")
         cases = [("create", "dumb"), ("create", "xterm-256color"),
                  ("missing-name", "dumb"), ("missing-recovery", "dumb")]
-        for machine in [False, True]:
+        for machine in [False] if audit else [False, True]:
             for case, term in cases[:1] if handoff else cases:
                 name = f"presentation-{machine}-{case}-{term}"
                 recovery = root / f"{implementation}-{machine}-{case}-{term}-recovery"
@@ -487,7 +553,9 @@ def verify_vault_create(commands, environment, work, root, handoff=False, forwar
                     print("Public views: " + ("after Blood create" if machine else "before Blood create"))
                     verify_legacy_views(commands, environment, work, server, root, created)
                 checked += 1
-        if handoff:
+        if audit:
+            verify_server_audit(commands, environment, work, server, root, created)
+        elif handoff:
             require_private(len({vault["vaultId"] for vault in created}) == 2,
                             "legacy-state requires two distinct fresh vaults")
             if not forward:
@@ -605,10 +673,11 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
         print("Owned server/input/HOME/XDG/prefix scratch removed on exit; children reaped.")
         sys.exit(0)
-    if vault_create or legacy_state or forward_vault:
+    if vault_create or legacy_state or forward_vault or server_audit:
         try:
             verify_vault_create(commands, environment, work, root,
-                                handoff=legacy_state or forward_vault, forward=forward_vault)
+                                handoff=legacy_state or forward_vault or server_audit,
+                                forward=forward_vault, audit=server_audit)
         except Exception:
             raise SystemExit("Vault-create/legacy-state verification failed; captured output discarded.") from None
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
