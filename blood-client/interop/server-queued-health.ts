@@ -78,6 +78,16 @@ export async function queuedHealth(
       assert(Object.keys(result).sort().join(',') === 'authenticated,csrfToken,protocolVersion');
       assert(result.protocolVersion === 1 && result.authenticated === true && result.csrfToken === csrf);
     };
+    const readActivity = async (includeHeaders: boolean) => {
+      const response = await fetch(new URL('/admin/api/activity', url), { headers: {
+        cookie, ...(includeHeaders ? { origin: url, 'x-nanosync-csrf': csrf } : {}),
+      } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+      return response.text();
+    };
+    let activity = '';
     if (sessionPassword) {
       const login = await fetch(new URL('/admin/api/session', url), {
         method: 'POST', headers: { origin: url, 'content-type': 'application/json',
@@ -92,6 +102,9 @@ export async function queuedHealth(
       assert(cookie.startsWith('nanosync_admin=') && cookie.length > 15);
       await checkSession(false);
       await checkSession(true);
+      activity = await readActivity(false);
+      assert(activity === '{"protocolVersion":1,"activity":[]}', 'expected empty bootstrap activity');
+      assert(await readActivity(true) === activity, 'baseline activity variants differ; suppressed');
     }
     if (expectedHead) {
       assert.deepEqual(await publicHead(url, token), expectedHead);
@@ -178,6 +191,10 @@ export async function queuedHealth(
       await checkSession(true);
       assert(!fileDone, 'session must complete before explicit file release');
       console.log('normal owner login before pause; exact session result/no-store before and pending file');
+      assert(await readActivity(false) === activity, 'pending activity differs; suppressed');
+      assert(await readActivity(true) === activity, 'pending activity variants differ; suppressed');
+      assert(!fileDone, 'activity must complete before explicit file release');
+      console.log('exact empty activity/no-store before and pending file; cookie and Origin/CSRF variants');
     }
 
     if (observer) {

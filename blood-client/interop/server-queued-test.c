@@ -176,16 +176,18 @@ int main(void) {
     nanosync_server_connection_close(done);
     close(health[0]); close(health[1]);
 
-    const char *read_paths[] = { "/v1/head", "/admin/api/session" };
+    const char *read_paths[] = { "/v1/head", "/admin/api/session", "/admin/api/activity" };
     const char *authority_headers[] = {
         "Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n",
+        "Cookie: nanosync_admin=fixture\r\n",
         "Cookie: nanosync_admin=fixture\r\n"
     };
     const char *optional_headers[] = {
         "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n",
+        "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n",
         "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n"
     };
-    for (unsigned path = 0; path < 2; path++) {
+    for (size_t path = 0; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
         for (unsigned variant = 0; variant < 2; variant++) {
             char request[512];
             int length = snprintf(request, sizeof(request),
@@ -292,23 +294,33 @@ int main(void) {
         "X-Nanosync-Bootstrap-Authorization: fixture\r\n",
         "Origin: http://loc\xc3\xa4l\r\n", "X-Nanosync-CSRF: fixt\xc3\xbcre\r\n"
     };
-    for (size_t index = 0; index < sizeof(session_variants) / sizeof(*session_variants); index++) {
-        char request[512];
-        int length = snprintf(request, sizeof(request),
-            "GET /admin/api/session HTTP/1.1\r\nHost: local\r\n"
-            "Cookie: nanosync_admin=fixture\r\n%s\r\n", session_variants[index]);
-        assert(length > 0 && (size_t)length < sizeof(request));
-        pair(health);
-        seed(&owner->slots[0], health[0], request);
-        assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
-        ingress_clear(owner);
-        close(health[1]);
+    for (size_t path = 1; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
+        for (size_t index = 0; index < sizeof(session_variants) / sizeof(*session_variants); index++) {
+            char request[512];
+            int length = snprintf(request, sizeof(request),
+                "GET %s HTTP/1.1\r\nHost: local\r\n"
+                "Cookie: nanosync_admin=fixture\r\n%s\r\n", read_paths[path], session_variants[index]);
+            assert(length > 0 && (size_t)length < sizeof(request));
+            pair(health);
+            seed(&owner->slots[0], health[0], request);
+            assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
+            ingress_clear(owner);
+            close(health[1]);
+        }
     }
     const char *deferred_sessions[] = {
         "GET /admin/api/session HTTP/1.1\r\nHost: local\r\n\r\n",
         "GET /admin/api/session?view=1 HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
         "GET /admin/api/session/ HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
         "GET /admin/api/devices HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/vaults HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/activity? HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/activity?limit=1 HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/activity/ HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/activity HTTP/1.1\r\nHost: local\r\n\r\n",
+        "POST /admin/api/activity HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        ("GET /admin/api/activity HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n"
+            "Content-Length: 1\r\n\r\nx"),
         "POST /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
         "DELETE /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
         "HEAD /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
@@ -401,6 +413,6 @@ int main(void) {
     close(writer); close(listener);
     assert(!unlink(name) && !rmdir(directory));
     puts("one owned file: copied header, exact fd/socket transfer, "
-        "partial progress + health/capabilities/head/session, "
+        "partial progress + health/capabilities/head/session/activity, "
         "deferred completion/error, deadline/stop/I/O/poll/ABI/close cleanup and cleansing passed");
 }
