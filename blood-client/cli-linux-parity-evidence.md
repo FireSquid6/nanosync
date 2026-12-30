@@ -1648,3 +1648,203 @@ matrix, helper-probe modes, broader live fixture (which performs real deletion),
 release installer/services, other platforms or any other milestone. This proves
 only real selected-vault **refusal and preservation**, not successful deletion,
 boolean default-No deletion UI, or broader CLI/checklist closure.
+
+## Bounded real hidden owner initialization at `b02c582` (t41)
+
+### Scope and disposition
+
+Started clean in isolated `parity-cli` at
+`b02c58295fffb6c3c80f4e1b23ee7cd24f2dc67b`, equal to the locally recorded
+`origin/blood-rewrite`. `git merge --ff-only origin/blood-rewrite` reported already
+up to date; no fetch or remote-freshness claim. Read the Linux evidence, current
+`interop/cli-offline.py`, both prompt helpers and real server-init callers, terminal
+input implementation, human/JSON result formatting and the owner-row existence
+contract. All `packages` remain byte-identical to `fe20891`.
+
+**No product mismatch observed in this bounded proof.** Initially only this Markdown
+file changed and the standalone proof lived privately in OUT. At t41's request it
+is now preserved as opt-in `interop/cli-hidden-pty.py`, inferring the repository from
+its script path and accepting explicit CLI/Bun argv, followed by a separate fresh
+12-case rerun below. The existing PTY harness and tests remain unchanged. No prompt,
+hidden-input implementation, auth implementation, runtime/default/pin, recovery or
+enrollment change. No agents, goal changes, staging, commit or push. No server run,
+daemon, listener, service, actual networking, personal state or real secret was used.
+Parent t41 independently verifies; no checklist gate is closed.
+
+### Real commands and exact outcomes
+
+The proof, now `interop/cli-hidden-pty.py`, invokes ordinary, uninstrumented
+`server --server-dir <owned-dir> init`, both human and `--json`, separately through
+pinned Bun's unchanged CLI and a
+copied-prefix native ELF outside the checkout. Native PATH contains only that ELF;
+legacy CLI is absent. Each case has a fresh owned empty mode-0700 server directory.
+HOME, all XDG locations, CWD and prefix are disposable and the child environment is
+constructed from scratch without credential variables.
+
+Each case generates two distinct synthetic random values **in memory**, never argv,
+environment or input files. Answers go only to the controlling PTY. Before each
+answer the proof observes both the corresponding `Owner password` / `Confirm owner
+password` label and terminal `ECHO | ECHONL` disabled. There are no sleeps, inferred
+readiness delays or latency assertions; 60-second bounds are hang guards only.
+Full terminal attributes equal their original values after every exit. The proof
+asserts both generated values absent from all captured streams; **raw transcripts
+are never logged, including on assertion failure**. A deliberate disclosure-check
+self-test verifies that its exception text contains no supplied bytes.
+
+| Case | Fresh checks | Exact result / state |
+| --- | --- | --- |
+| Distinct password and confirmation | 4: Bun/native × human/JSON | Exit **2**, `INVALID_INPUT`, `password confirmation mismatch`; server directory still completely empty, no metadata/owner |
+| Matching password and confirmation | 4 | Exit **0**, `initialized:true`, own `serverDirectory`; read-only boolean owner-row existence **true** |
+| Ctrl-C at second hidden prompt, after first answer accepted | 4 | Real PTY byte `03`, exit **130**, `INTERRUPTED`, `User force closed the prompt with SIGINT`; server directory still completely empty, no owner |
+| Existing unchanged offline fixture | Passed | **28** exact comparisons, **2** installed help checks, **12** text-prompt cancellations, **36** suppressed-prompt checks |
+
+Human refusal suffix is exactly:
+`Error [INVALID_INPUT]: password confirmation mismatch\r\n`.
+JSON refusal suffix on the stderr PTY is exactly:
+`{"ok":false,"code":"INVALID_INPUT","message":"password confirmation mismatch","exitCode":2}\r\n`.
+Both piped streams are empty for refusals/interruption; human prompts/errors/results
+use terminal stdout, JSON prompts/errors use terminal stderr. JSON success alone
+uses piped stdout, exactly
+`{"ok":true,"code":"OK","data":{"initialized":true,"serverDirectory":"<own-directory>"}}\n`;
+no success envelope appears in the prompt stream. Human success suffix is exactly
+`Server initialized.\r\nInitialized: true\r\nServer directory: <own-directory>\r\n`.
+The same exact error/envelope assertions apply independently to both implementations;
+full decorated prompt transcripts remain deliberately un-compared. Bun masks with
+asterisks/Inquirer decorations; native suppresses echo with plain labels. This does
+not accept those presentation differences as identical.
+
+Owner state evidence is narrowly read-only: if metadata is absent, false; otherwise
+Python SQLite opens its URI with `mode=ro`, sets `PRAGMA query_only=ON`, and executes
+only `SELECT EXISTS(SELECT 1 FROM accounts WHERE singleton=1)`. Only the boolean is
+retained. No credential columns, verifier/salt/hash/pepper values, database dump,
+database copy or database-content hash is read or retained. No authentication,
+password-verification or credential-decoding experiment was performed. Refusals
+also assert the entire server directory remains empty, not merely a false result.
+
+### Exact commands, artifacts and preliminary proof corrections
+
+Retained private OUT: `/tmp/ns-parity-cli-t41-hidden.ST3IxM` (0700).
+From checkout root; on reproduction use a fresh OUT. The durable proof needs only
+its explicit CLI/Bun paths and this checkout's frozen offline dependencies; no
+script or other source from `/tmp` is required. The original scratch run used
+`python3 "$OUT/hidden-proof.py"`; the durable replacement command is shown below.
+Original redirects were to `install.log`, `build.log`, `hidden-proof.log`,
+`offline-regression.log`, `hygiene.json` / `hygiene.stderr`, and `abi.txt` respectively.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Actual OUT was created with mktemp -d /tmp/ns-parity-cli-t41-hidden.XXXXXX
+OUT=/tmp/ns-parity-cli-t41-hidden.ST3IxM
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN"
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN"
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-hidden-pty.py --json
+file "$OUT/nanosync"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync"
+uname -sm
+blood --version
+"$BUN" --version
+git diff --quiet fe20891 -- packages
+git diff --quiet b02c582 -- packages blood-client/cli blood-client/interop blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Linux x86-64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**.
+Built ordinary `nanosync_cli.main` with a fresh private Blood store, no test hooks or
+CPU/target overrides. SHA-256:
+`082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`.
+Stripped ELF64 x86-64 PIE, SYSV, GNU/Linux 3.10.0 annotation; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.txt` records full Nix glibc/llhttp/OpenSSL/SQLite/curl/libunistring/transitive
+resolution. This is a Nix-backed host preview, not portable-release/generic-CPU
+certification, and the copied ELF is not a Nix GC root.
+
+Two preliminary proof attempts failed their **test expectations**, not the product:
+`initial-format-expectation.log` expected JSON-like human success instead of the
+existing human formatter; `initial-json-stream-expectation.log` incorrectly expected
+empty piped stdout for JSON success. Read existing formatters and corrected only
+those assertions. The final run passes all **12** checks. All attempts discard raw
+streams/transcripts and clean their owned state even on failure; sanitized earlier
+logs are retained, not counted as passing runs. Codehygiene ran on the scratch proof;
+layout/nesting warnings remain in its explicit test matrix, not a clean claim. Kept
+the already-executed disposable proof rather than adding abstractions for the
+preview checker. Installed 0.5.0 advertises 0.8.0; no update performed.
+
+### Cleanup and boundaries for t41
+
+All proof children communicate/wait, or kill/wait in `finally`. TemporaryDirectory
+removes every server (including successful credential state), HOME/XDG, CWD and
+copied prefix on success or failure. `cleanup.log` independently confirms all three
+attempts' scratch directories absent and no matching proof/runtime process remains.
+No input secret file or raw transcript was created; retained proof/logs contain no
+passwords, credential values or database contents. Existing offline fixture also
+completed and removed its own scratch. No unrelated process or temporary directory
+was touched.
+
+The checkout initially had no node_modules. Removed only this run's 14 generated
+dependency directories (inventory in `generated-dependencies.log`), private Blood
+store and temporary OUT pointer:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+rm -- /tmp/ns-parity-cli-hidden-path
+find . -name node_modules -prune -print  # empty
+```
+
+Only inactive ELF, original disposable proof and sanitized logs remain privately in
+OUT for parent review; after collection remove only
+`/tmp/ns-parity-cli-t41-hidden.ST3IxM`. The new durable opt-in proof is in the checkout;
+existing tests/fixtures, implementation, dependencies/pins/defaults and index remain
+unchanged. Not rerun: full 2,551-case matrix/workspace, helper probe, broader live
+server workflows, other hidden input cases, partial-input flushing/EOF/SIGTERM,
+authentication, recovery/enrollment, actual networking, services/installer or other
+platforms. The bounded matching/refusal/Ctrl-C evidence is not wider CLI closure.
+
+### Durable proof follow-up and distinct rerun
+
+At t41's explicit request, preserved the already-passing proof as
+`blood-client/interop/cli-hidden-pty.py`. Only source location/argument plumbing
+changed: repository inferred via `Path(__file__).resolve().parents[2]`, CLI and Bun
+resolved from two explicit argv paths, and the copied-prefix source uses that CLI
+argument. Wrong argument count fails with a sanitized usage diagnostic. All 12
+cases, assertions, PTY readiness, exception sanitization and cleanup are unchanged;
+no extra helper refactor or expanded scope. No secret values are present in source.
+
+A **separate fresh durable-file run passed all 12 cases**, exit **0**, in
+`durable-hidden-pty.log`, using the exact durable invocation above and the same
+unchanged ELF SHA-256 `082519cb…4a04b09`. No second CLI build or second offline
+regression is claimed. Restored the frozen cached dependencies offline for this
+rerun (`durable-install.log`), then removed only those generated directories again.
+The durable proof's disclosure self-check, empty refusal directories, read-only
+owner boolean, exact streams/envelopes, restored terminal attributes, scratch removal
+and child reaping all passed again. Codehygiene was rerun on the durable file;
+`durable-hygiene.json` retains the same explicit-matrix layout/nesting warnings,
+not a clean claim; 0.5.0's 0.8.0 update notice remains informational, not installed.
+
+Exact follow-up commands from checkout root (same OUT/BUN as above):
+
+```sh
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN"
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-hidden-pty.py --json
+find . -name node_modules -prune -print > "$OUT/durable-generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+find . -name node_modules -prune -print  # empty
+# durable-cleanup.log independently checks the logged scratch path is absent.
+git diff --check
+git diff --cached --exit-code
+```
+
+No staged changes, commit, push, goal change or agent contact/launch. Final checkout
+scope is the durable opt-in proof plus this evidence only; existing harness and
+runtime remain untouched. Parent independently verifies before integration.
