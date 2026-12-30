@@ -1,6 +1,6 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [concrete worker-local Curl probe at `c0285ab`](#concrete-worker-local-curl-probe-at-c0285ab--t41-bounded-continuation).
+Current continuation: [typed-callback heartbeat integration at `00ef835`](#typed-callback-heartbeat-integration-at-00ef835--t41).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
 and the prior heartbeat feasibility blocker are preserved separately.
 
@@ -706,3 +706,148 @@ jobs. No C/network/auth/service implementation/default or non-CLI source changes
 Not checked: full workspace, live HTTP/CLI runtime, installed/release/PTY matrix,
 Linux arm64 or macOS. Periodic heartbeat remains serial and can stall timer
 service. Parent **t41 independently verifies**; no parity gate closure claimed.
+
+## Typed-callback heartbeat integration at `00ef835` — t41
+
+Started clean in isolated `parity-cli` at
+`00ef8359e2648afd52e7b3afe96efffb27a4c275`. `git fetch origin blood-rewrite`
+succeeded; fetched upstream matched HEAD, and `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` Read the previous two
+attempts and retained inert concrete patch/probes in
+`/tmp/ns-parity-cli-t41-concrete.mbj1sS`; those artifacts were not applied or
+changed. Parent **t41 independently verifies** this slice. No staging, commits,
+pushes, goals, delegation or parity checklist closure.
+
+### Bounded compiler proof and production boundary
+
+Pinned Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30**, existing offline
+project Nix shell, Linux x86-64. Fresh OUT:
+`/tmp/ns-parity-cli-t41-callback.fUNm0A`.
+
+Before changing the owner, a tiny native proof passed with an inline typed
+callback forwarded through two ordinary owner functions. The generic route used
+only a nonshareable fake owner service; the concrete route alone held Curl and
+Threads, spawning/joining a worker that locally provided Curl and captured/restored
+TLS without making a request. A second proof added `fails E` forwarding alongside
+ordinary failures and passed too. Retained `typed-callback-probe.blood` matches
+`probe-2.log` (**1 passed**, no refusals); `probe-1.log` is the earlier no-failure
+variant. The temporary probe was removed from the CLI after use. This is a new
+callback boundary, not a repeat of the rejected owner service or runtime Option
+selection with common Curl authority.
+
+The **full CLI build passes** with this separation:
+
+- Public `job_command` and `run_jobs` signatures, service requirements and serial
+  coordinator behavior are unchanged. Private typed callbacks share the existing
+  command body and runner, not a duplicate runner. Only `main`'s standalone job
+  route selects `curl_job_command` / `run_curl_jobs` with concrete Curl authority.
+- Only the periodic heartbeat is offloaded. Approval remains immediately before
+  it; claim, destructive poll, admission heartbeat, approval, process admission
+  and release remain on the owner. Existing `job_request` is unchanged: same URL,
+  group/lease JSON, auth/vault arguments, 5000 ms timeout, response/failure mapping.
+- `jobs_heartbeat.blood` owns cloned remote/group/lease data and an opaque borrowed
+  cancellation capture. The worker entry installs Curl locally, captures its
+  previous TLS, defers restoration, restores the owner capture, then requests.
+  Its entry reaches only Curl/HTTP and pure helpers, **no owner dispatch/service**.
+  `Failure` code/message/exit status and `Malformed.at` cross in a typed result.
+- Snapshot and heartbeat share the existing owner wait/join code, now parameterized
+  by result type and an inline wait callback. No generic service operation, new
+  worker service, shareability annotation, suppression or authority bypass. The
+  generic result is discardable, so stop may discard it after consuming its
+  linear thread handle. One operation completes and joins before poll/snapshot or
+  admission; no second in-flight slot or external completion-delivery interface.
+- While held, the owner checks interruption, reaps children, offers actual timer
+  callbacks to the existing independent per-job backlog, and uses the existing
+  timer-aware 25 ms wait cap. No request/admission/start is reachable from that
+  wait. Owner failures are retained across unconditional join. Stop before or
+  after completion discards the result; any failure exits before poll. Shutdown
+  cancellation reporting, child stop/reap, then lease release retain their order.
+  No deferred poll is scheduled after a stopped/failed heartbeat.
+
+Compiler iteration corrected file-private companion placement, a generic result's
+`Discard` constraint, explicit test Vec typing and enum Eq. Tests corrected an
+expected transport failure exit code to the existing **2**, not a runtime change.
+No compiler boundary was weakened. Blood lint reports zero findings; codehygiene
+was read but does not support Blood, so manual small-diff review was used too.
+
+### Deterministic actual-transition checks
+
+Seven new tests use the real shared owner, heartbeat result handling, wait/join,
+cron/backlog and `job_request` code. Dedicated native test workers are held by
+explicit Shared/mutex barriers. Their local fake HTTP provider checks the exact
+heartbeat URL, empty fake auth/vault, JSON body, 5000 ms timeout and response limit;
+it returns scripted data only. The test factory and wait callback replace only
+worker creation/parking, not the runner or its transitions. Worker-local Curl
+installation/TLS transfer itself is covered by the tiny no-request compiler proof
+and the unchanged native cancellation regression fixtures, not a live request.
+
+- Three serviced callbacks retain one pending and report exactly two skips.
+  Joined completion precedes poll/manual start, snapshot/file start and fresh
+  cron admission, in exact trace/output order. Admission heartbeats stay serial.
+- Fake clock checks first poll at 3000 ms, second at exactly 4000 ms (one second
+  post-work), a second genuinely joined heartbeat and identical second snapshot
+  with no duplicate file admission. Factory checks prohibit overlapping workers.
+- Stop while held or immediately after completion joins/discards, reports exactly
+  three observed/canceled skips and performs no poll/admission. Reporting through
+  BrokenPipe still releases the lease.
+- Stale-lease 409 preserves `STALE_LEASE`/exit 5; transport failure (fake timeout
+  code 28) preserves existing request failure/exit 2; invalid UTF-8 preserves
+  `Malformed.at == 0`. All fail before any poll; no delayed poll is possible in
+  the scripted trace.
+- All five fresh manual admission boundaries reject/stop after the actual held
+  heartbeat: first approval, interruption, current-lease heartbeat, second
+  approval, interruption. Existing file/cron admission tests still pass.
+- Real heartbeat wait with a fake owned child and owner reap failure joins before
+  kill/reap/release. Concrete production spawn denial fails closed without a
+  request, serial fallback or poll. Existing snapshot join/stop, independent
+  recurring/one-shot backlog, output-failure cleanup and serial traces all pass.
+
+These are actual joined-worker transitions, not a new copied/simulated runner.
+Only the test owner advances `Clock.Test`; no wall-clock sleeps or elapsed-time
+correctness assertions. No real HTTP requests, credentials, listeners, configured
+jobs, CLI runtime, signals or native child-process fixtures were used.
+
+### Exact final gates
+
+All Blood commands used `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`, the existing pinned Nix
+shell, and private `--db "$OUT/store"` from `blood-client`:
+
+| Gate | Exact result | OUT log |
+| --- | --- | --- |
+| `test cli` | **85 passed**, 0 failed/skipped/refused | `final-cli-test.log` |
+| `test cli/jobs_run_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native` | **45 passed**, 0 failed/skipped/refused | `final-cli-native.log` |
+| `test cli/jobs_run_tests.blood --engine native`, 3 repeats | **31 passed each**, 0 failed/skipped/refused | `repeat-native-{1,2,3}.log` |
+| `test http-curl/cancellation_tests.blood http-curl/http_tests.blood --engine native` | **3 passed**, 0 failed/skipped/refused | `final-curl-native.log` |
+| Existing C local-pipe/thread cancellation matrix | strict Clang C11/pthread build; all 5 runs exit **0** | `final-c-native.log` |
+| `check http-curl cli` | Exit **0** | `final-check.log` |
+| `lint http-curl cli` | Exit **0**, **0 findings** | `final-lint.log` |
+| `build nanosync_cli.main -o "$OUT/nanosync"` | Exit **0**, never executed/installed | `final-build.log` |
+
+Each command is prefixed with `nix develop --offline path:. --command blood
+--db "$OUT/store"`; PATH uses
+`/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin` and
+`/nix/var/nix/profiles/default/bin`. The unchanged C fixture was built in that
+shell with `"$BLOOD_CC" -std=c11 -Wall -Wextra -Werror -pthread
+http-curl/cancellation_tests.c -lcurl -lcrypto -o "$OUT/cancellation-tests"`.
+It uses disposable local pipes, joined threads and already-canceled empty-URL
+preflight, not network requests; all pipe fds close after join.
+
+### Scope, cleanup and limits
+
+Only CLI job command/owner/heartbeat helper/tests/entrypoint and this evidence
+changed. Generic providers, transport/C, process/net/crypto/host implementations,
+authentication, dependencies/pins, service defaults and all other tasks/platforms
+are unchanged. Whitespace, unchanged index, exact allowed-file scope and no
+checkout `.blood` creation were checked (`cleanup-scope.log`). Retained final
+source diff/proof/logs in OUT for parent verification. Removed its private Blood
+store, both unexecuted CLI binaries, C test executable and temporary OUT pointer.
+All test workers joined; no owned listener, background runtime or installation
+remains. Previous retained concrete probes are untouched. Parent may remove
+`/tmp/ns-parity-cli-t41-callback.fUNm0A` after collecting/verifying the evidence.
+
+Not checked: live HTTP/CLI behavior, full workspace, TS differential,
+installed/release/PTY/command matrices, Linux arm64 or macOS. No broader parity
+closure is claimed. Captured cancellation descriptors remain borrowed through
+join; blocked I/O can delay shutdown until it returns. This adds no forced cancel
+or drain deadline. Admission/poll/other serial operations can still stall timer
+service; only the periodic standalone Curl heartbeat is changed.

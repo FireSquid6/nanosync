@@ -553,6 +553,251 @@ test "serial runner interruption at either admission check suppresses start with
     }
 }
 
+@derive(Copy, Eq)
+priv enum HeartbeatReply { Success, Stale, Transport, Malformed }
+
+priv layer HeartbeatHttp(reply: HeartbeatReply): nanosync_http.Native {
+    fn cancel_fd(fd: i32) { let _ = fd; assert(false) }
+    fn peer_fd(fd: i32) { let _ = fd; assert(false) }
+    fn valid_base(url: nanosync_http.Endpoint) -> bool { let _ = url; assert(false); false }
+    fn canonical_base(url: nanosync_http.Endpoint) -> str { let _ = url; assert(false); "" }
+    fn request(input: nanosync_http.Request, payload: [u8]) -> nanosync_http.Response fails { nanosync_http.HttpError } {
+        assert(input.url() == "not-a-network-endpoint/v1/jobs/heartbeat")
+        assert(input.token().is_empty() && input.vault().is_empty())
+        assert(input.timeout_ms() == 5000 && input.response_limit() == 65_536)
+        assert(input.idempotency_key().is_empty() && input.object_kind().is_empty())
+        assert(payload == std.bytes.of_str("{\"group\":\"dev\",\"lease\":\"lease\"}"))
+        match reply {
+            .Success => nanosync_http.Response { status: 200, json: true, bytes: std.bytes.of_str("{}") },
+            .Stale => nanosync_http.Response { status: 409, json: true, bytes: std.bytes.of_str("{\"code\":\"STALE_LEASE\"}") },
+            .Transport => fail nanosync_http.HttpError.Transport { code: 28 },
+            .Malformed => nanosync_http.Response { status: 200, json: true, bytes: [255] },
+        }
+    }
+}
+
+priv linear struct HeldHeartbeatRequest {
+    priv work: CurlHeartbeatRequest
+    priv completed: Shared<std.sync.Mutex<SnapshotCompletion>>
+    priv reply: HeartbeatReply
+}
+
+priv fn held_heartbeat(move request: HeldHeartbeatRequest) -> CurlHeartbeatResult {
+    let HeldHeartbeatRequest { work, completed, reply } = move request
+    defer Shared.release_mutex(move completed)
+    Shared.with_mutex(completed) { mut state => state.started = true }
+    while !(Shared.with_mutex(completed) { mut state => state.released }) { let _ = std.u64.black_box(0) }
+    let result = provide { HeartbeatHttp(reply) } { request_job_heartbeat(work) }
+    Shared.with_mutex(completed) { mut state => state.finished = true }
+    result
+}
+
+priv fn start_held_heartbeat(move work: CurlHeartbeatRequest, completed: Shared<std.sync.Mutex<SnapshotCompletion>>, reply: HeartbeatReply)
+    -> std.sys.Thread<CurlHeartbeatResult> needs { std.sys.Threads, RunnerScript } fails { Failure } {
+    let _ = RunnerScript.take("heartbeat-start")
+    Shared.with_mutex(completed) { mut state =>
+        assert(!state.started || state.finished)
+        state.started = false
+        state.released = false
+        state.finished = false
+    }
+    let request = HeldHeartbeatRequest { work: move work, completed: completed.share(), reply }
+    match move std.sys.Thread.spawn(move request, { move input => held_heartbeat(move input) }) {
+        .Ok(thread) => move thread,
+        .Err(error) => {
+            let HeldHeartbeatRequest { completed: abandoned, .. } = move error.arg
+            Shared.release_mutex(move abandoned)
+            fail invalid_jobs("Could not start held heartbeat worker")
+        },
+    }
+}
+
+priv fn wait_held_heartbeat(thread: std.sys.Thread<CurlHeartbeatResult>, duration: std.time.Duration,
+    completed: Shared<std.sync.Mutex<SnapshotCompletion>>) needs { RunnerScript } {
+    assert(duration.ns > 0 && duration.ns <= 25_000_000)
+    while !(Shared.with_mutex(completed) { mut state => state.started }) { let _ = std.u64.black_box(0) }
+    let step = RunnerScript.take("heartbeat-wait")
+    if step.status == 1 {
+        Shared.with_mutex(completed) { mut state => state.released = true }
+        while !std.sys.Thread.is_finished(thread) { let _ = std.u64.black_box(0) }
+    }
+}
+
+priv fn heartbeat_runner(steps: Vec<RunnerStep>, failure: str = "", reply: HeartbeatReply = .Success, exit: u8 = 2)
+    needs { Native, nanosync_http_curl.Curl, std.sys.Threads, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio, std.r#test.Asserts } {
+    let completed = Shared.new_mutex(SnapshotCompletion {})
+    defer Shared.release_mutex(move completed)
+    provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+        let result = try {
+            run_jobs_with_heartbeat("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true,
+                { target, selected, lease, mut schedules, mut backlogs, mut children, timer, machine =>
+                    let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                        context: nanosync_http_curl.CancellationContext.capture() }
+                    curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, machine,
+                        { move input => start_held_heartbeat(move input, completed, reply)? },
+                        { held, duration => wait_held_heartbeat(held, duration, completed) })?
+                })?
+            ""
+        } catch {
+            Failure { message, exit_code, .. } => { assert(exit_code == exit); message.clone() },
+            std.json.Bad { .. } => "json",
+            std.sys.IoError { .. } => "io",
+            std.Malformed { at } => "malformed:$at",
+        }
+        std.r#test.assert_eq("heartbeat runner failure", result, failure)
+        RunnerScript.done()
+        Shared.with_mutex(completed) { mut state => assert(state.finished) }
+    }
+}
+
+priv fn heartbeat_startup() -> Vec<RunnerStep> {
+    let steps = runner_startup()
+    runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" }])
+    steps
+}
+
+priv fn hold_heartbeat_callbacks(mut steps: Vec<RunnerStep>, complete: bool) {
+    for index in 0..4 {
+        steps.push(RunnerStep { label: "interrupted" })
+        steps.push(RunnerStep { label: "heartbeat-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 },
+            status: if complete && index == 3 { 1 } else { 0 } })
+    }
+}
+
+test "production heartbeat callback joins before poll manual file cron and preserves post work cadence" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let steps = heartbeat_startup()
+        hold_heartbeat_callbacks(mut steps, true)
+        runner_append(mut steps, [RunnerStep { label: "interrupted" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}", at_ns: .Some(3_000_000_000) }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot", text: "changed" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "start:file:create:source.ts", status: 12 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }])
+        runner_append(mut steps, runner_start("cron", 13))
+        for index in 1..=40 {
+            runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(3_000_000_000 + index * 25_000_000) },
+                RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }, RunnerStep { label: "reap:13:0" }])
+        }
+        runner_append(mut steps, runner_start("cron", 14))
+        runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" },
+            RunnerStep { label: "reap:13:0" }, RunnerStep { label: "reap:14:0" }, RunnerStep { label: "heartbeat-wait", status: 1 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "poll", text: "{\"triggers\":[]}", at_ns: .Some(4_000_000_000) },
+            RunnerStep { label: "snapshot", text: "changed" }, RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "kill:12" }, RunnerStep { label: "kill:13" }, RunnerStep { label: "kill:14" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "reap:12:1" }, RunnerStep { label: "reap:13:1" }, RunnerStep { label: "reap:14:1" },
+            RunnerStep { label: "release" }])
+        heartbeat_runner(steps)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nStarted job file (create)\nJob tick skipped 2 observed scheduled callbacks\nStarted job tick (cron)\nStarted job tick (cron)\n")
+    }
+}
+
+test "production heartbeat stop before or after completion discards result without delayed poll" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for complete in [false, true] {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, complete)
+            runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+            heartbeat_runner(steps)
+        }
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Job tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\nJob tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\n")
+    }
+}
+
+test "production heartbeat stale lease transport and malformed replies fail before poll" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for reply in [HeartbeatReply.Stale, HeartbeatReply.Transport, HeartbeatReply.Malformed] {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, true)
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "release" }])
+            let message = match reply { .Stale => "server 409: STALE_LEASE", .Transport => "Job coordinator request failed", .Malformed => "malformed:0", .Success => "" }
+            heartbeat_runner(steps, message, reply, if reply == .Stale { 5 } else { 2 })
+        }
+    }
+}
+
+test "production held heartbeat retains every fresh manual admission boundary" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 0..5 {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, true)
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let checks = runner_start("manual", 11).slice(0, boundary + 1)
+            let canceled = boundary == 1 || boundary == 4
+            if canceled { checks[boundary].status = 1 } else { checks[boundary].failed = true }
+            let failure = if canceled { "" } else { "scripted ${checks[boundary].label}" }
+            runner_append(mut steps, checks)
+            if canceled {
+                runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", status: 1 }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            heartbeat_runner(steps, failure)
+        }
+    }
+}
+
+test "production stopped heartbeat reporting failure cannot prevent release" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let steps = heartbeat_startup()
+        hold_heartbeat_callbacks(mut steps, false)
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        heartbeat_runner(steps)
+    }
+}
+
+test "production heartbeat owner reap failure drains before child cleanup and release" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let completed = Shared.new_mutex(SnapshotCompletion {})
+        defer Shared.release_mutex(move completed)
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "heartbeat-start" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "reap:11:0", failed: true, status: -1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }]
+        provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted } {
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "tick", started_ms: 0, timeout_ms: .None }]
+            let schedules: Vec<JobCronTimer> = []
+            let backlogs: Vec<JobCronBacklog> = []
+            let work = CurlHeartbeatRequest { remote: runner_remote(), group: "dev", lease: "lease", context: nanosync_http_curl.CancellationContext.capture() }
+            let result = try {
+                curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                    { move input => start_held_heartbeat(move input, completed, .Success)? },
+                    { held, duration => wait_held_heartbeat(held, duration, completed) })?
+                ""
+            } catch { Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "malformed" }
+            assert(result == "Could not reap local job process")
+            stop_jobs(children)
+            let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "production concrete heartbeat spawn denial fails closed with no poll or serial fallback" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Denied, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "release" }])
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+            let result = try {
+                run_jobs_with_heartbeat("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true,
+                    { target, selected, lease, mut schedules, mut backlogs, mut children, timer, machine =>
+                        let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                            context: nanosync_http_curl.CancellationContext.capture() }
+                        curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, machine,
+                            { move input => spawn_curl_heartbeat(move input)? },
+                            { held, duration => let _ = held; let _ = duration; assert(false) })?
+                    })?
+                ""
+            } catch {
+                Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io",
+                std.json.Bad { .. } => "json", std.Malformed { .. } => "malformed",
+            }
+            assert(result == "Could not start job heartbeat worker")
+            RunnerScript.done()
+        }
+    }
+}
+
 @derive(Copy)
 priv struct SnapshotCompletion { priv started: bool = false, priv released: bool = false, priv finished: bool = false }
 

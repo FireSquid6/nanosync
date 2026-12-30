@@ -69,7 +69,7 @@ priv fn lifecycle(directory: str, input: Invocation) -> str
 }
 
 priv fn run(input: Invocation) -> u8
-    needs { Native, Rpc, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Poll,
+    needs { nanosync_http_curl.Curl, Native, Rpc, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Poll,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
@@ -119,7 +119,7 @@ priv fn run(input: Invocation) -> u8
     let directory = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw)) }
     let data = match rpc {
         "server" => server_command(input)?,
-        "job" => job_command(directory, input)?,
+        "job" => curl_job_command(directory, input)?,
         "desktop" => launch(directory)?,
         "daemon" => lifecycle(directory, input)?,
         "connections.enroll" => enroll(directory, input)?,

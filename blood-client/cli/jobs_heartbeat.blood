@@ -1,0 +1,55 @@
+namespace nanosync_cli
+
+priv struct CurlHeartbeatRequest {
+    priv remote: nanosync_http.Remote
+    priv group: str
+    priv lease: str
+    priv context: nanosync_http_curl.CancellationContext
+}
+
+priv enum CurlHeartbeatResult { Response(str), Failed(Failure), Malformed(std.Malformed) }
+
+priv fn execute_curl_heartbeat(move work: CurlHeartbeatRequest) -> CurlHeartbeatResult
+    needs { nanosync_http_curl.Curl } {
+    provide { nanosync_http_curl.Curl } {
+        let previous = nanosync_http_curl.CancellationContext.capture()
+        defer nanosync_http_curl.CancellationContext.restore(previous)
+        nanosync_http_curl.CancellationContext.restore(work.context)
+        request_job_heartbeat(work)
+    }
+}
+
+priv fn request_job_heartbeat(work: CurlHeartbeatRequest) -> CurlHeartbeatResult needs { nanosync_http.Native } {
+    try {
+        .Response(job_request(work.remote, work.group, "heartbeat", ",\"lease\":${std.json.encode(work.lease)}")?)
+    } catch {
+        Failure { code, message, exit_code } => .Failed(Failure { code: code.clone(), message: message.clone(), exit_code }),
+        std.Malformed { at } => .Malformed(std.Malformed { at }),
+    }
+}
+
+priv fn spawn_curl_heartbeat(move work: CurlHeartbeatRequest) -> std.sys.Thread<CurlHeartbeatResult>
+    needs { std.sys.Threads, nanosync_http_curl.Curl } fails { Failure } {
+    match move std.sys.Thread.spawn(move work, { move input => execute_curl_heartbeat(move input) }) {
+        .Ok(thread) => move thread,
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg: _, error: _ } = move error
+            fail invalid_jobs("Could not start job heartbeat worker")
+        },
+    }
+}
+
+priv fn curl_job_heartbeat(move work: CurlHeartbeatRequest,
+    mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, mut children: Vec<RunningJob>,
+    timer: std.time.Timer, machine: bool,
+    start: (move CurlHeartbeatRequest) -> std.sys.Thread<CurlHeartbeatResult> fails E,
+    wait: (std.sys.Thread<CurlHeartbeatResult>, std.time.Duration) -> ()) -> bool
+    needs { JobRunnerIo, std.sys.Clock, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, E } {
+    let thread = start(move work)?
+    let .Some(result) = join_job_worker(move thread, mut schedules, mut backlogs, mut children, timer, machine, wait)? else { return false }
+    match result {
+        .Response(_) => true,
+        .Failed(error) => fail error,
+        .Malformed(error) => fail error,
+    }
+}

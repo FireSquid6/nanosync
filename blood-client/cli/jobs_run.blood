@@ -53,7 +53,7 @@ priv fn require_job_approval(directory: str, binding: nanosync_daemon.Binding, a
     if read_jobs(binding.root)? != approved { fail invalid_jobs("Job configuration changed; review it and run nanosync job approve again") }
 }
 
-// Coordinator and admission stay on the owner; only snapshot reads may cross threads.
+// Coordinator and admission stay on the owner; standalone Curl heartbeats use a separate callback.
 priv service JobRunnerIo {
     fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure }
     fn snapshot(root: str) -> Map<str, str> fails { Failure }
@@ -171,10 +171,19 @@ priv fn read_job_snapshot(root: str, mut schedules: Vec<JobCronTimer>, mut backl
     needs { JobSnapshotWorker, JobRunnerIo, std.sys.Clock, std.sys.Stdio }
     fails { Failure, std.sys.IoError } {
     let thread = JobSnapshotWorker.start(root)?
+    let .Some(result) = join_job_worker(move thread, mut schedules, mut backlogs, mut children, timer, machine,
+        { held, duration => JobRunnerIo.snapshot_wait(held, duration) })? else { return .None }
+    .Some(result?)
+}
+
+priv fn join_job_worker<T: std.Portable>(move thread: std.sys.Thread<T>,
+    mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, mut children: Vec<RunningJob>,
+    timer: std.time.Timer, machine: bool, wait: (std.sys.Thread<T>, std.time.Duration) -> ()) -> Option<T>
+    needs { JobRunnerIo, std.sys.Clock, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     // Catch owner failures so the worker is always joined before child/lease cleanup.
     let failure: Option<Failure> = .None
     let output_failure: Option<std.sys.IoError> = .None
-    let active = try { await_job_snapshot(thread, mut schedules, mut backlogs, mut children, timer, machine)? } catch {
+    let active = try { await_job_worker(thread, mut schedules, mut backlogs, mut children, timer, machine, wait)? } catch {
         Failure { code, message, exit_code } => {
             failure = .Some(Failure { code: code.clone(), message: message.clone(), exit_code })
             false
@@ -189,7 +198,7 @@ priv fn read_job_snapshot(root: str, mut schedules: Vec<JobCronTimer>, mut backl
     if output_failure is .Some(error) { fail error }
     if !active { return .None }
     if JobRunnerIo.interrupted() != 0 { return .None }
-    .Some(result?)
+    .Some(move result)
 }
 
 priv fn observe_job_cron(mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, timer: std.time.Timer)
@@ -201,15 +210,15 @@ priv fn observe_job_cron(mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<Job
     }
 }
 
-priv fn await_job_snapshot(thread: std.sys.Thread<Result<Map<str, str>, Failure>>,
+priv fn await_job_worker<T: std.Portable>(thread: std.sys.Thread<T>,
     mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>, mut children: Vec<RunningJob>,
-    timer: std.time.Timer, machine: bool) -> bool
+    timer: std.time.Timer, machine: bool, wait: (std.sys.Thread<T>, std.time.Duration) -> ()) -> bool
     needs { JobRunnerIo, std.sys.Clock, std.sys.Stdio } fails { Failure, std.sys.IoError } {
     while !std.sys.Thread.is_finished(thread) {
         if JobRunnerIo.interrupted() != 0 { return false }
         reap_jobs(mut children, timer.elapsed_ms(), machine)?
         observe_job_cron(mut schedules, mut backlogs, timer)?
-        JobRunnerIo.snapshot_wait(thread, job_wait(schedules, std.time.wall_ns(), timer.elapsed_ns(), timer.elapsed_ms() + 25)?)
+        wait(thread, job_wait(schedules, std.time.wall_ns(), timer.elapsed_ns(), timer.elapsed_ms() + 25)?)
     }
     true
 }
@@ -243,9 +252,38 @@ pub fn run_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosy
     }
 }
 
+priv fn run_curl_jobs(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote,
+    group: str, approved: str, machine: bool)
+    needs { Native, nanosync_http_curl.Curl, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Threads }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { JobRunnerIo.Live, LiveJobSnapshotWorker, LiveJobRunnerSnapshot } {
+        run_jobs_with_heartbeat(directory, binding, remote, group, approved, machine,
+            { target, selected, lease, mut schedules, mut backlogs, mut children, timer, json =>
+                let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                    context: nanosync_http_curl.CancellationContext.capture() }
+                curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, json,
+                    { move input => spawn_curl_heartbeat(move input)? },
+                    { held, duration => let _ = held; std.time.sleep(duration) })?
+            })?
+    }
+}
+
 priv fn run_jobs_owner(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, approved: str, machine: bool)
     needs { Native, JobRunnerIo, JobRunnerSnapshot, std.sys.Stdio, std.sys.Clock }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    run_jobs_with_heartbeat(directory, binding, remote, group, approved, machine,
+        { target, selected, lease, mut schedules, mut backlogs, mut children, timer, json =>
+            let _ = schedules; let _ = backlogs; let _ = children; let _ = timer; let _ = json
+            let _ = JobRunnerIo.request(target, selected, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
+            true
+        })?
+}
+
+priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote,
+    group: str, approved: str, machine: bool,
+    heartbeat: (nanosync_http.Remote, str, str, mut Vec<JobCronTimer>, mut Vec<JobCronBacklog>, mut Vec<RunningJob>, std.time.Timer, bool) -> bool fails E)
+    needs { Native, JobRunnerIo, JobRunnerSnapshot, std.sys.Stdio, std.sys.Clock }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed, E } {
     let groups = parse_jobs(approved)?
     let .Some(jobs) = groups.lookup(group) else { fail invalid_jobs("Unknown job group: $group") }
     JobRunnerIo.approval(directory, binding, approved)?
@@ -291,7 +329,7 @@ priv fn run_jobs_owner(directory: str, binding: nanosync_daemon.Binding, remote:
             continue
         }
         JobRunnerIo.approval(directory, binding, approved)?
-        let _ = JobRunnerIo.request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
+        if !heartbeat(remote, group, lease, mut schedules, mut backlogs, mut children, timer, machine)? { break }
         let poll = JobRunnerIo.request(remote, group, "poll", ",\"lease\":${std.json.encode(lease)}")?
         let triggers = std.json.Cursor.new(poll).field("triggers")?
         while (triggers.next_elem()?) is .Some(trigger) {

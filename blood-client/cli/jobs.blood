@@ -56,6 +56,23 @@ pub fn job_request(remote: nanosync_http.Remote, group: str, action: str, fields
 pub fn job_command(directory: str, input: Invocation) -> str
     needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Threads }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    job_command_with_runner(directory, input, { state, binding, remote, group, approved, machine =>
+        run_jobs(state, binding, remote, group, approved, machine)?
+    })?
+}
+
+priv fn curl_job_command(directory: str, input: Invocation) -> str
+    needs { Native, nanosync_http_curl.Curl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Threads }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    job_command_with_runner(directory, input, { state, binding, remote, group, approved, machine =>
+        run_curl_jobs(state, binding, remote, group, approved, machine)?
+    })?
+}
+
+priv fn job_command_with_runner(directory: str, input: Invocation,
+    runner: (str, nanosync_daemon.Binding, nanosync_http.Remote, str, str, bool) -> () fails E) -> str
+    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed, E } {
     let action = input.words[1]
     if action == "trigger" && input.words.len() != 3 {
         fail Failure { code: "INVALID_INPUT", message: if input.words.len() < 3 { "error: missing required argument 'name'" } else { "error: too many arguments for 'trigger'. Expected 1 argument but got ${input.words.len() - 2}." } }
@@ -95,6 +112,6 @@ pub fn job_command(directory: str, input: Invocation) -> str
         return "{\"approved\":${std.json.encode(approved)}}"
     }
     let .Some(approved) = private_read(approvals, file, 65_536)? else { fail Failure { code: "INPUT_REQUIRED", message: "Review nanosync-jobs.yaml and run nanosync job approve first" } }
-    run_jobs(directory, binding, remote, group, approved, input.machine)?
+    runner(directory, binding, remote, group, approved, input.machine)?
     "{\"stopped\":true}"
 }
