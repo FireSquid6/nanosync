@@ -1,5 +1,288 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Private explicit-loader multi-file preview at `98d825b`
+
+**Bounded feasibility PASS, implementing-agent evidence; t41 verifies actual
+paths, hashes and cleanup independently. Not single-file installer parity or
+approval of a distribution option.** The unchanged fresh Blood ELF ran six exact
+help/error checks with its matched pinned loader/libc and actually resolved
+libraries copied to ordinary `/preview` paths. Bare exec still fails. No package,
+launcher product, installer change, ELF patch, dependency change or publication.
+Only this evidence file changed; no agents, staging, commit, push or goals.
+
+Started with clean worktree/index at
+`98d825be82b9a5c227f12c032ff895ccee770ac7`; local `origin/blood-rewrite` is identical,
+and `git merge --ff-only origin/blood-rewrite` said `Already up to date`. No fetch
+or other network operation: latest-origin identity here is the supplied/local ref,
+not an independently refreshed remote observation. Read the `4621f69` handoff,
+no-store negative/options and complete guest installer proof below. That guest
+PASS supplied a captured Nix closure; this narrower probe instead relocates only
+the actual link files without making their original interpreter path available.
+
+### Observed isolation and results
+
+Used existing `/usr/bin/bwrap` **0.11.1**, rootless `--unshare-all` (including network
+and PID namespaces), host Linux **7.0.0-48-generic**. Fresh optimized build used
+cached Blood **0.0.23** and unchanged pinned offline Nix shell, in a separate
+networkless build namespace. Build namespace sees build inputs; **runtime does
+not**. Runtime root is a private 0700-owned scratch tree bound read-only, with
+private proc/dev/tmp only. No host root, store, home, checkout, certificates or
+cache mount. CWD `/work`, empty environment except disposable HOME `/tmp/home`,
+PATH `/absent`, LC_ALL `C`; stdin `/dev/null`. No shell/interpreter/tool fallback
+inside the runtime root. Runtime mount targets exist before the read-only bind.
+
+The host-side pinned interpreter `--inhibit-cache --list` discovers **29 files
+including loader**, all resolved under `/nix/store`. Every file's NEEDED and SONAME
+was inspected; all needed names were accounted for and no conflicting SONAME or
+flattened filename was accepted. Loader and libc resolve to the same pinned glibc
+output. Only those files plus the CLI are byte-copied (no symlinks) to the root:
+**30 files, 28,734,488 bytes**, no distro library/loader mixing. Copies retain the
+original requested library names, including `libsqlite3.so`. The unchanged
+interpreter is still
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+all other Nix/checkout RUNPATH strings also remain unchanged and absent at runtime.
+
+| Actual runtime check | Result |
+| --- | --- |
+| `/preview/nanosync --help` | bwrap exit 1, `execvp /preview/nanosync: No such file or directory`; encoded interpreter absent, not a successful bare executable |
+| Copied pinned loader `--inhibit-cache --library-path /preview/lib --list /preview/nanosync` | Exit 0, empty stderr; exact same 29-file set, every resolved right-hand path under `/preview/lib`, per-file hashes match originals; kernel vDSO excepted |
+| Explicit loader, root `--help` and `client --help --json` | Exit 0, byte-exact checked-in text help, empty stderr |
+| Explicit loader, `--t41-invalid --non-interactive`, human/JSON | Exit 2, exact INVALID_INPUT and expected stdout/stderr routing |
+| Explicit loader, `client connections add --non-interactive`, human/JSON | Exit 2, exact missing-URL INPUT_REQUIRED; no prompt or enrollment |
+| Cleanup | Both attempt roots removed with absence assertions; all synchronous children waited/reaped, namespace mounts disappear with each invocation |
+
+The loader inventory prints the ELF's original `/nix/store/.../ld-linux...` as a
+**left-hand label**, but resolves it to `/preview/lib/ld-linux-x86-64.so.2` on the
+right. The script validates that distinction, not a substring-based claim that
+all Nix strings vanished. Cache is inhibited; no `/etc`, FHS library directories,
+`/nix`, `/home` or `/usr` exist in the supplied root. Absent search candidates
+cannot fall back to host paths. This proves the narrow link resolution/smoke,
+not arbitrary future dlopen or runtime resources.
+
+Initial harness attempt failed **before exec**: `bwrap: Can't mkdir /proc:
+Read-only file system`. It omitted empty proc/dev/tmp mountpoints. Its assertion
+correctly did not count that as the bare-exec control. Corrected only scratch-root
+directory creation, retained failed logs/cleanup, then reran the bounded probe.
+No library/tool was missing, no closure conflict occurred, and no artifact or
+expected CLI output was changed to obtain the pass.
+
+### Exact scratch reproduction
+
+From checkout root; no downloads, installation or package generation. All inputs
+must already be cached; stop rather than provision missing tools/libraries or
+resolve a collision. No target/CPU override, no live service/network/auth/TLS or
+crypto analysis. The script is embedded here rather than adding a durable fixture.
+
+```sh
+set -eu
+git status --porcelain=v1
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+/usr/bin/bwrap --unshare-all --die-with-parent --new-session --ro-bind / / --proc /proc --dev /dev -- /bin/true
+OUT=$(mktemp -d /tmp/ns-cli-private-closure.XXXXXX)
+# Actual OUT: /tmp/ns-cli-private-closure.IGNDll
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / --proc /proc --dev /dev -- /bin/bash -c '
+set -eu
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+blood --version
+cd blood-client
+nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync"
+' bash "$OUT" > "$OUT/build.log" 2>&1
+cat > "$OUT/probe.py" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+out = Path(sys.argv[1]).resolve()
+repo = Path.cwd()
+root = out / 'runtime-root'
+loader = Path('/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2')
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def run(argv):
+    result = subprocess.run(list(map(str, argv)), env={'LC_ALL': 'C'},
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    record = {'argv': list(map(str, argv)), 'exit': result.returncode,
+              'stdout': result.stdout.decode(), 'stderr': result.stderr.decode()}
+    with (out / 'commands.jsonl').open('a') as log:
+        log.write(json.dumps(record) + '\n')
+    return result
+
+def elf(path):
+    result = run(['/usr/bin/readelf', '-lWd', path])
+    assert result.returncode == 0, result.stderr
+    return result.stdout.decode()
+
+assert not root.exists()
+try:
+    metadata = elf(out / 'nanosync')
+    assert f'Requesting program interpreter: {loader}]' in metadata
+    inventory = run([loader, '--inhibit-cache', '--list', out / 'nanosync'])
+    assert inventory.returncode == 0 and not inventory.stderr
+    sources = {}
+    for line in inventory.stdout.decode().splitlines():
+        if 'linux-vdso.so.1' in line:
+            continue
+        match = re.fullmatch(r'\s*(?:(\S+) => )?(/nix/store/\S+) \(0x[0-9a-f]+\)', line)
+        assert match, line
+        requested, source = match.groups()
+        source = Path(source).resolve(strict=True)
+        assert str(source).startswith('/nix/store/') and source.is_file()
+        name = requested or loader.name
+        assert name not in sources or sources[name] == source, (name, source)
+        sources[name] = source
+    assert sources[loader.name] == loader.resolve(strict=True)
+    assert sources['libc.so.6'].parent == loader.resolve().parent
+    sonames = {}
+    needed = set(re.findall(r'\(NEEDED\).*\[([^]]+)\]', metadata))
+    for name, source in sources.items():
+        details = elf(source)
+        needed.update(re.findall(r'\(NEEDED\).*\[([^]]+)\]', details))
+        for soname in re.findall(r'\(SONAME\).*\[([^]]+)\]', details):
+            assert soname not in sonames or sonames[soname] == source, soname
+            sonames[soname] = source
+            assert sources.get(soname) == source, (soname, source)
+    assert needed <= sources.keys(), needed - sources.keys()
+    (root / 'preview/lib').mkdir(parents=True)
+    for directory in ['work', 'proc', 'dev', 'tmp']:
+        (root / directory).mkdir()
+    manifest = []
+    for name, source in [('nanosync', out / 'nanosync'), *sorted(sources.items())]:
+        target = root / ('preview/nanosync' if name == 'nanosync' else f'preview/lib/{name}')
+        shutil.copyfile(source, target)
+        target.chmod(0o755 if name == 'nanosync' else 0o555)
+        assert not target.is_symlink() and digest(source) == digest(target)
+        manifest.append({'source': str(source), 'target': '/' + str(target.relative_to(root)),
+                         'bytes': target.stat().st_size, 'sha256': digest(target)})
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    assert not any((root / name).exists() for name in ['nix', 'home', 'etc', 'lib', 'lib64', 'usr'])
+    base = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session',
+            '--ro-bind', str(root), '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+            '--clearenv', '--setenv', 'HOME', '/tmp/home', '--setenv', 'PATH', '/absent',
+            '--setenv', 'LC_ALL', 'C', '--chdir', '/work', '--']
+    explicit = ['/preview/lib/' + loader.name, '--inhibit-cache', '--library-path',
+                '/preview/lib', '/preview/nanosync']
+    bare = run(base + ['/preview/nanosync', '--help'])
+    assert bare.returncode == 1 and b'No such file or directory' in bare.stderr
+    listed = run(base + explicit[:-1] + ['--list', explicit[-1]])
+    assert listed.returncode == 0 and not listed.stderr
+    resolved = {}
+    for line in listed.stdout.decode().splitlines():
+        if 'linux-vdso.so.1' in line:
+            continue
+        match = re.fullmatch(r'\s*(\S+) => (/preview/lib/\S+) \(0x[0-9a-f]+\)', line)
+        assert match, line
+        name, target = match.groups()
+        # glibc displays the ELF's encoded interpreter as the left-hand label.
+        if name == str(loader):
+            name = loader.name
+        assert target == '/preview/lib/' + name and name in sources, line
+        assert digest(root / target.lstrip('/')) == digest(sources[name])
+        resolved[name] = target
+    assert resolved.keys() == sources.keys(), (resolved.keys(), sources.keys())
+    (out / 'resolved.json').write_text(json.dumps(resolved, indent=2) + '\n')
+    help_text = json.loads((repo / 'blood-client/interop/cli-help.json').read_text())
+    for key, arguments in [('', ['--help']), ('client', ['client', '--help', '--json'])]:
+        actual = run(base + explicit + arguments)
+        assert (actual.returncode, actual.stdout, actual.stderr) == (0, help_text[key].encode(), b'')
+    for arguments, code, message in [
+        (['--t41-invalid'], 'INVALID_INPUT', "error: unknown option '--t41-invalid'"),
+        (['client', 'connections', 'add'], 'INPUT_REQUIRED',
+         'Server URL (--url) is required; supply its flag in scripts'),
+    ]:
+        for machine in [False, True]:
+            actual = run(base + explicit + arguments + ['--non-interactive'] + (['--json'] if machine else []))
+            expected = f'Error [{code}]: {message}\n'.encode()
+            if code == 'INVALID_INPUT':
+                expected += b'Run nanosync --help to see available commands and flags.\n'
+            if machine:
+                expected = (json.dumps({'ok': False, 'code': code, 'message': message,
+                                        'exitCode': 2}, separators=(',', ':')) + '\n').encode()
+            streams = (b'', expected) if machine else (expected, b'')
+            assert (actual.returncode, actual.stdout, actual.stderr) == (2, *streams)
+    assert digest(out / 'nanosync') == manifest[0]['sha256']
+    print(json.dumps({'result': 'PASS explicit-loader multi-file preview',
+                      'runtime_files': len(manifest), 'libraries_including_loader': len(sources),
+                      'cli_checks': 6, 'bare_exec_failed': True}))
+finally:
+    if root.exists():
+        shutil.rmtree(root)
+    assert not root.exists()
+    (out / 'cleanup.json').write_text(json.dumps({'removed': str(root), 'absent': not root.exists(),
+                                                 'subprocesses': 'synchronous, waited/reaped'}) + '\n')
+PY
+python3 "$OUT/probe.py" "$OUT" > "$OUT/result.json" 2> "$OUT/probe.stderr"
+sha256sum "$OUT"/{nanosync,probe.py,manifest.json,resolved.json,commands.jsonl,cleanup.json,result.json} blood-client/{flake.nix,flake.lock,package.lock} build/install.sh blood-client/interop/cli-help.json > "$OUT/hashes.txt"
+git diff --check
+git diff --cached --exit-code
+```
+
+The successful probe has **39 recorded subprocesses**: 30 ELF inspections (main
+plus 29 library/loader files), one host-loader inventory, one failed bare exec,
+one isolated loader inventory and six CLI checks (exact argv/outputs in JSONL). Timeout 60 is only a hang safety cap, not a timing
+correctness assertion. No full Blood/CLI suite claim for this documentation-only
+change. The initial mountpoint failure's commands, stderr and cleanup are retained
+separately as `setup-failure-*`; do not count it as a CLI invocation or pass.
+
+### Retained identities and cleanup handoff
+
+Owned evidence **`/tmp/ns-cli-private-closure.IGNDll`**, mode 0700. Fresh ELF
+**5,380,448 bytes**, SHA-256
+`d2eea2d2872cceb2c651b7058e653c8fb0055451bb6f81b980ac00cc7c4279e8`.
+`manifest.json` records every exact resolved source path, copied ordinary target,
+size and hash; `resolved.json` records the runtime inventory. `commands.jsonl`
+retains all actual argv, exit/stdout/stderr; `build.log`, `result.json`,
+`probe.stderr`, `cleanup.json`, scratch script and `hashes.txt` remain for t41.
+`verification.log` confirms embedded-script identity/AST, all retained hashes,
+record counts, empty index and evidence-only diff; `owned-process-check.json`
+records no surviving owned bwrap/probe process (exact `/proc` comm/argv check).
+An earlier grep matched only its own inspection shell, retained separately in
+`owned-process-check.log`; it was not a surviving probe.
+
+| Retained record | SHA-256 |
+| --- | --- |
+| probe.py | `2b8e9de9e87230d2e45b87b11a147be291050206999d6cb578a7d7a9b9f4bec8` |
+| manifest.json | `24c59cde5dc2e3a08eb84ae92a3ff9048976c099a7f70dc119773aa7955e8541` |
+| resolved.json | `663a5e39b374bcf896199f54bf792fce4c3332134d6a08820b0ba8e5654bc9c1` |
+| commands.jsonl | `4c6076b2d5a8af7ae2de21750028355c34a4e5d0e57f2620fe2b7bdddcb180cf` |
+| cleanup.json | `5a5dfaf0564aeddb5fec84134e7cf96d0653b51747336b07704c4584d40af16c` |
+
+`runtime-root` was removed in `finally` after both attempts, then absence rechecked
+outside the script. Disposable `/tmp` state and process/mount namespaces ended
+with the synchronous bwrap invocations; inactive ELF/logs only remain. No retained
+runtime prefix, installed package, VM, live service or GC root. After independent
+collection, t41 may remove only the owned evidence directory:
+
+```sh
+rm -rf -- /tmp/ns-cli-private-closure.IGNDll
+```
+
+### Prerequisites remain undecided
+
+The options/license gate below still applies, with no tradeoff selected. Candidate
+private packaging must define loader/launcher and search policy, relocation,
+minimum kernel/CPU/distro/architectures, update/rollback and prefix ownership,
+installer/release identity and maintenance/GC retention. Inventory exact versions,
+notices, sources and replacement/relink obligations for glibc, libunistring,
+OpenSSL, SQLite, curl, embedded QuickJS regexp/compiler runtime and every transitive
+component; no licensing compliance claim. Static variants additionally need the
+already documented compatible pinned sysroot and complete static/relink inputs.
+
+CA trust data and its update owner, NSS/DNS configuration and modules/dlopen,
+timezone/locale data and other runtime resources still require deliberate
+packaging and tests; none are supplied or exercised by this help/error root.
+**Not established:** single-file/bare-exec installer parity, oldest distro/CPU
+support, complete runtime closure for real operations, service/server/UI, TLS,
+auth, network, live jobs, personal-state migration, signatures or release support.
+No checklist gate closed and no distribution option approved.
+
 ## Bounded CLI state handoff at `4621f69` — not installer/release verification
 
 The [opt-in first-party CLI handoff](cli-job-backlog-evidence.md#cli-state-handoff-at-4621f69--independent-t41-verification-pending)
