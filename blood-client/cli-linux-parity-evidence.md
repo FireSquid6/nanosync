@@ -2495,3 +2495,148 @@ No real credentials/personal state, live services, held probes, network tests,
 agents, staging, commit, push or goals. Existing full workspace tests beyond the
 101 CLI tests were not run; full workspace check/lint and requested CLI builds
 were run. Remove only the owned OUT directory after independent artifact review.
+
+## Real ordinary-prompt Ctrl-D, `0617307` (t41 verification handoff)
+
+Started clean at `06173077f107b3a65438a5a3a00104aeeb1eabe1`, equal to the locally
+recorded `origin/blood-rewrite`; ff-only merge reported already up to date. No
+fetch/network or remote-freshness claim. `packages` and `bun.lock` are unchanged
+from `fe20891c9c5551b153da3fdd904d50fd6e42a62d`. Only this append and the opt-in
+`interop/cli-hidden-pty.py --ctrl-d` proof changed; no runtime, signal, defaults,
+dependencies, pins, checklist, staging, commit, push, agents or goals changed.
+Independent t41 review remains separate.
+
+Read the current public/hidden/SIGTERM evidence, existing hidden PTY harness,
+`cli-offline.py` native-only EOF/SIGTERM helper control, both prompt implementations
+and ordinary server callers/main. The helper control is not paired Bun EOF proof:
+it sends `0x04` only to native and asserts interruption, not a SIGINT suffix.
+This run uses the **real commands**, not that helper:
+
+```text
+<BUN> <checkout>/packages/cli/src/main.ts server devices view [--json]
+<installed-prefix>/nanosync server devices view [--json]
+<BUN> <checkout>/packages/cli/src/main.ts server --server-dir <owned-empty-dir> init [--json]
+<installed-prefix>/nanosync server --server-dir <owned-empty-dir> init [--json]
+```
+
+The reusable mode is justified by the existing harness's completion-only contract:
+a raw Ctrl-D with no observable process exit needs a separately labeled clean
+abort, not an assertion of Bun termination. It reuses the existing isolated
+controlling PTY, copied ELF, empty server directory, constructed HOME/XDG/CWD/PATH,
+absent legacy fallback, secret-disclosure self-check and safe diagnostics. Public
+readiness is the actual label plus observed canonical/raw state; hidden readiness
+also requires ECHO/ECHONL off at the real confirmation. One random first password
+is supplied only in memory/via PTY; no confirmation answer or credential file is
+supplied. Both callers await confirmation before owner setup. No server run,
+network, service, daemon, held probe, real credentials or personal state is used.
+
+### Observation, not a raw-key EOF assumption
+
+Exactly **one byte `04`** is written to the open PTY master at readiness. No PTY
+close, newline, fallback answer or signal is used to induce a Ctrl-D completion.
+The native prompt keeps ICANON on with VEOF=`04`: at an empty canonical line the
+line discipline gives a zero-length read, not a literal input byte or permanent
+stream closure. Source maps this to existing EINTR/interruption handling; no
+SIGTERM source is latched and no SIGINT suffix is appropriate. This is source +
+termios/output evidence, not a syscall trace.
+
+Bun has ICANON/ECHO/ECHONL off at the key in all four cases: VEOF's stored value
+`04` does **not** make a raw byte kernel EOF. Inspected locked Inquirer core
+12.1.0 `create-prompt.js`: the initial render gates readiness; `rl`'s `close`
+listener calls `clearEffects`, not `rejectPrompt`/`resolvePrompt`. Password 5.3.0
+handles Enter as completion and otherwise updates from `rl.line` (Ctrl-T only
+toggles visibility). Neither supplies an external prompt-settlement event to this
+unmodified CLI harness. No preload, monkeypatch or speculative event protocol was
+added. Kernel pidfd readiness + `waitid(WEXITED|WNOWAIT)` observes actual exit;
+`communicate` then reaps it. No sleeps or latency assertions.
+
+A **5-second safety guard**, not a behavior deadline or pass/fail timing target,
+ends an observation with no process completion. It samples full termios **before**
+cleanup, then explicitly SIGKILLs only its owned direct child, records that
+separate kernel wait outcome, reaps it and only then closes the owned PTY.
+`postKeyBytes` covers key through reap, including separately labeled cleanup.
+A guard-aborted case is always **inconclusive/clean aborted**, never evidence of
+indefinite behavior, a Ctrl-D exit, or actual stream EOF.
+
+### Results: both human/JSON × public/hidden confirmation
+
+| Implementation | Direct Ctrl-D completion | Actual kernel wait / returncode | Streams | Full termios |
+| --- | --- | --- | --- | --- |
+| native, all 4 | observed | `CLD_EXITED=1`, status **130**, returncode **130** | exact interruption error; both pipes empty | restored before reap/PTY close |
+| unchanged Bun, all 4 | **inconclusive/clean aborted** | cleanup only: `CLD_KILLED=2`, status **9**, returncode **-9** (shell mapping 137) | prompt-only, no result/error; **0** observed post-key bytes; both pipes empty | already fully restored at pre-SIGKILL snapshot; still restored after reap |
+
+Native whole terminal streams are asserted, not just suffixes. Public prefix:
+`Server directory (--server-dir): `; hidden prefix:
+`Owner password: \r\nConfirm owner password: \r\n` (escaped notation).
+Human suffix: `Error [INTERRUPTED]: User force closed the prompt\r\n`.
+JSON suffix:
+`{"ok":false,"code":"INTERRUPTED","message":"User force closed the prompt","exitCode":130}\r\n`.
+Human uses terminal stdout; JSON uses terminal stderr; the other piped stream is
+empty. Native observed post-key counts are **51/53** human public/hidden and
+**91/93** JSON public/hidden. Bun's decorated transcript is not retained or claimed
+identical. Restoration alone is not prompt/process completion or a proved
+readline-close event.
+
+All eight owned server directories remain entirely empty, with no metadata,
+owner, credential copies or other server files; the public case additionally
+leaves its CWD empty. Synthetic values are absent from every captured stream.
+Final mode also asserts empty HOME/XDG/CWD and installed prefix containing only
+the copied ELF. Two preliminary runs stopped on an overly broad no-files check:
+Bun wrote disposable transpiler `.pile` cache files under owned XDG cache. No
+hidden password was sent in those failed public cases; both trees were removed.
+The final mode sets **test-child-only** `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` and
+observes no such files, without changing Bun source, installed dependencies or
+application/runtime defaults. No credential state was opened, hashed or copied.
+
+### Commands, artifacts and cleanup
+
+Private OUT **`/tmp/ns-parity-cli-eof.2jLdLU`** (0700). Linux x86-64, pinned Blood
+0.0.23 (`304e45c1`, store vintage `ce5d0f30`), Bun 1.4.2, Nix 2.35.6. Exact final
+commands from checkout root (fresh OUT to reproduce):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Created with: OUT=$(mktemp -d /tmp/ns-parity-cli-eof.XXXXXX)
+OUT=/tmp/ns-parity-cli-eof.2jLdLU
+git merge --ff-only origin/blood-rewrite
+git diff --quiet fe20891 -- packages bun.lock
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" --ctrl-d
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" --sigterm
+nix develop --offline path:./blood-client --command python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("blood-client/interop/cli-hidden-pty.py").read_text()); print("AST PASS")'
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-hidden-pty.py --json
+sha256sum "$OUT/nanosync"
+file "$OUT/nanosync"
+readelf -l "$OUT/nanosync" | grep interpreter
+git diff --exit-code -- blood-client/cli blood-client/flake.nix blood-client/flake.lock
+git diff --cached --exit-code
+git diff --check
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+find . -name node_modules -prune -print > "$OUT/dependencies-after.log"
+rm -- /tmp/ns-parity-cli-eof-path
+```
+
+Retained: `install.log`, `build.log`, `ctrl-d-final.log` (**8 observations**: 4
+native completions, 4 Bun clean aborts), `sigterm-regression.log` (**8 passed**,
+unchanged signal-death/restoration characterization), `syntax.log`, `gates.log`,
+`review-gates.log`, `hygiene-final.json`/`.stderr`, `cleanup.log`, generated/after dependency inventories,
+and inactive native ELF. ELF SHA-256:
+`99643098a8221dea9e3eea25db6b9a081f71e305fe81b3ad789e0f4664c00d91`, identical to the
+previous build. Earlier `ctrl-d.log`, `ctrl-d-inventory.log` and hygiene outputs
+are diagnostic attempts, not final proof; no raw transcripts or synthetic values
+were retained. Hygiene exited 0; wrapped touched dense lines, leaving pre-existing
+findings alone. Preview 0.5.0 advertises 0.8.0; no update performed.
+
+`cleanup.log` independently verifies every logged scratch path absent, including
+preliminary failures. All owned children were reaped. No node_modules existed at
+entry; removed only generated dependency directories, private Blood store and
+OUT pointer. Final dependency inventory is empty. OUT alone remains for t41
+review, not GC-rooted. Only two requested files differ; index is unchanged.
+Full offline/default initialization suites and Blood tests/check/lint were not
+rerun: they would broaden this test-only task (default match creates credential
+state). No portability, raw stream-EOF, indefinite Bun behavior or parity-closure
+claim. Remove only this owned OUT after independent review.

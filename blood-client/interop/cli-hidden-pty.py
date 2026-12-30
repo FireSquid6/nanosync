@@ -55,7 +55,10 @@ def terminal(command, arguments, environment, work, answers, *, hidden=True, obs
             while True:
                 require(time.monotonic() < deadline, 'prompt/readiness hang guard')
                 flags = termios.tcgetattr(slave)[3]
-                if marker in transcript[consumed:] and (not hidden or not flags & (termios.ECHO | termios.ECHONL)):
+                canonical_ready = (observation is None or 'expectedCanonical' not in observation or
+                                   bool(flags & termios.ICANON) == observation['expectedCanonical'])
+                if (marker in transcript[consumed:] and canonical_ready and
+                        (not hidden or not flags & (termios.ECHO | termios.ECHONL))):
                     break
                 # Once the label arrives, observe termios until echo is disabled.
                 # No timed sleeps or inferred delay before sending secret bytes.
@@ -73,12 +76,31 @@ def terminal(command, arguments, environment, work, answers, *, hidden=True, obs
                 observation['echonlAtSignal'] = bool(flags & termios.ECHONL)
                 process.send_signal(answer)
             else:
+                if answer == b'\x04' and observation is not None:
+                    attributes = termios.tcgetattr(slave)
+                    observation.update(bytesAtSignal=len(transcript),
+                                       canonicalAtKey=bool(attributes[3] & termios.ICANON),
+                                       echoAtKey=bool(attributes[3] & termios.ECHO),
+                                       echonlAtKey=bool(attributes[3] & termios.ECHONL),
+                                       veofAtKey=attributes[6][termios.VEOF].hex())
                 require(os.write(master, answer) == len(answer), 'incomplete PTY input')
         if observation is not None:
             # WNOWAIT preserves the real kernel outcome for Popen to reap normally.
             descriptor = os.pidfd_open(process.pid)
             try:
-                require(bool(select.select([descriptor], [], [], 60)[0]), 'SIGTERM exit hang guard')
+                ctrl_d = 'canonicalAtKey' in observation
+                finished = bool(select.select([descriptor], [], [], 5 if ctrl_d else 60)[0])
+                if ctrl_d:
+                    observation['safetyAborted'] = not finished
+                    before_cleanup = termios.tcgetattr(slave)
+                    observation['terminalRestoredBeforeCleanup'] = before_cleanup == saved
+                    observation['canonicalBeforeCleanup'] = bool(before_cleanup[3] & termios.ICANON)
+                    observation['echoBeforeCleanup'] = bool(before_cleanup[3] & termios.ECHO)
+                if not finished:
+                    require(ctrl_d, 'SIGTERM exit hang guard')
+                    # Separate cleanup action: never attribute its wait status to Ctrl-D.
+                    process.kill()
+                    require(bool(select.select([descriptor], [], [], 60)[0]), 'cleanup exit hang guard')
                 waited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
             finally:
                 os.close(descriptor)
@@ -166,10 +188,77 @@ def verify_sigterm(commands, environment, work, root):
     print(json.dumps({'sigtermChecks': checked}), flush=True)
 
 
+def verify_ctrl_d(commands, environment, work, root):
+    global phase
+    checked = 0
+    for implementation, command in commands:
+        native = implementation == 'native'
+        for machine in [False, True]:
+            for hidden in [False, True]:
+                phase = f'{implementation}/{machine}/ctrl-d/{hidden}'
+                server = root / (implementation + '-' + str(machine) + '-' + str(hidden))
+                server.mkdir(mode=0o700)
+                require(not list(server.iterdir()), 'nonempty initial state')
+                value = secrets.token_hex(24).encode()
+                arguments = (['server', '--server-dir', str(server), 'init'] if hidden else
+                             ['server', 'devices', 'view']) + (['--json'] if machine else [])
+                answers = ([(b'Owner password', value + b'\n'),
+                            (b'Confirm owner password', b'\x04')] if hidden else
+                           [(b'Server directory (--server-dir)', b'\x04')])
+                observation = {'expectedCanonical': native}
+                status, stdout, stderr, transcript, restored = terminal(
+                    command, arguments, environment, work, answers,
+                    hidden=hidden, observation=observation)
+                no_disclosure([stdout, stderr, transcript], [value])
+                require(stdout == stderr == b'', 'unexpected piped output')
+                require(not list(server.iterdir()), 'Ctrl-D mutated empty server directory')
+                created = [str(path.relative_to(root)) for directory in [work, Path(environment['HOME'])]
+                           for path in directory.rglob('*')]
+                require(not created, 'unexpected HOME/XDG/CWD paths: ' + json.dumps(created))
+                aborted = observation['safetyAborted']
+                if aborted:
+                    require(status == -signal.SIGKILL and observation['waitidCode'] == os.CLD_KILLED and
+                            observation['waitidStatus'] == signal.SIGKILL, 'cleanup wait mismatch')
+                    require(b'{"ok"' not in transcript and b'Error [' not in transcript,
+                            'unexpected result before clean abort')
+                    suffix = b''
+                else:
+                    require(observation['waitidCode'] == os.CLD_EXITED and
+                            observation['waitidStatus'] == status, 'Ctrl-D normal wait mismatch')
+                    require(status == 130 and restored, 'Ctrl-D completion/restoration mismatch')
+                    suffix = (b'{"ok":false,"code":"INTERRUPTED",'
+                              b'"message":"User force closed the prompt",'
+                              b'"exitCode":130}\r\n' if machine else
+                              b'Error [INTERRUPTED]: User force closed the prompt\r\n')
+                    require(transcript.endswith(suffix), 'Ctrl-D error suffix mismatch')
+                if native and not aborted:
+                    prompts = (b'Owner password: \r\nConfirm owner password: \r\n' if hidden else
+                               b'Server directory (--server-dir): ')
+                    require(transcript == prompts + suffix, 'exact native Ctrl-D stream mismatch')
+                    require(observation['veofAtKey'] == '04', 'canonical VEOF mismatch')
+                observation['postKeyBytes'] = observation.pop('postSignalBytes')
+                print(json.dumps({'implementation': implementation, 'json': machine,
+                                  'hiddenConfirmation': hidden, 'inputHex': '04',
+                                  'outcome': ('inconclusive/clean aborted' if aborted else
+                                              'Ctrl-D completion'),
+                                  'cleanupAction': 'SIGKILL' if aborted else None,
+                                  'returncode': status,
+                                  'shellMappedStatus': status if status >= 0 else 128 - status,
+                                  'pipedStdout': '', 'pipedStderr': '',
+                                  'terminalStream': 'stderr' if machine else 'stdout',
+                                  'resultSuffix': suffix.decode(), 'terminalRestoredAfterReap': restored,
+                                  'serverDirectoryEmpty': True, 'homeXdgCwdEmpty': True,
+                                  'secretAbsentAllStreams': True, **observation}), flush=True)
+                checked += 1
+    print(json.dumps({'ctrlDChecks': checked}), flush=True)
+
+
 def main():
     global phase
     sigterm = sys.argv[3:] == ['--sigterm']
-    require(len(sys.argv) == 3 or sigterm, 'usage: cli-hidden-pty.py CLI BUN [--sigterm]')
+    ctrl_d = sys.argv[3:] == ['--ctrl-d']
+    require(len(sys.argv) == 3 or sigterm or ctrl_d,
+            'usage: cli-hidden-pty.py CLI BUN [--sigterm|--ctrl-d]')
     binary, bun = (Path(argument).resolve() for argument in sys.argv[1:3])
     # Regression self-check: even a failing disclosure assertion carries no raw bytes.
     sentinel = b'fixture-disclosure-self-check'
@@ -198,7 +287,12 @@ def main():
         commands = [('bun', [str(bun), str(REPO / 'packages/cli/src/main.ts')]), ('native', [str(cli)])]
         if sigterm:
             verify_sigterm(commands, environment, work, root)
-        for implementation, command in [] if sigterm else commands:
+        if ctrl_d:
+            # Keep Bun's disposable transpiler cache out of the no-files observation.
+            environment['BUN_RUNTIME_TRANSPILER_CACHE_PATH'] = '0'
+            verify_ctrl_d(commands, environment, work, root)
+            require(list(prefix.iterdir()) == [cli], 'unexpected installed files')
+        for implementation, command in [] if sigterm or ctrl_d else commands:
             for machine in [False, True]:
                 for outcome in ['mismatch', 'match', 'interrupt']:
                     phase = f'{implementation}/{machine}/{outcome}'
