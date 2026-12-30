@@ -4760,3 +4760,186 @@ lint/native/full-workspace, release/install/PTY or non-Linux-x86-64 matrices.
 Default/rename/other opt-in source paths are preserved, not newly certified.
 No extra agents, staging, commit, push, goals, production/default/dependency or
 other milestone changes. **t41 independently verifies final fixture and OUT.**
+
+## Attempted held-poll SIGTERM boundary at `2f5585d` — not verified; t41 reviews
+
+### Scope and stop decision
+
+Started clean at **`2f5585d85844769c66f2508595a6841d220b6a14`**. `git fetch
+--no-tags origin` succeeded; fetched `origin/blood-rewrite` equals HEAD and
+`git merge --ff-only origin/blood-rewrite` was a no-op. `origin/main` is a different
+branch, not the CLI rewrite target. Read **`1894db3`** destructive-poll source
+characterization and its injected generic-path test, **`e168cdb`** held-poll
+probe, current shared interop harness and native signal/Curl/owner paths.
+
+**The requested successful stop-boundary verification was not obtained.** Two
+bounded executions of a small temporary `--held-poll-stop-probe` both failed;
+neither is a pass or a shutdown/delivery guarantee. The second added only
+failure metadata to diagnose the first. Stopped rather than widening tracing,
+changing production, duplicating a fixture, changing the real **5000 ms** timeout,
+or weakening the required request-order assertions. This does **not** establish
+that a reliable small barrier is impossible, nor that invasive instrumentation
+is necessary; the attempted file-watch barrier did not establish the required
+ordering on these runs. A different observer would need separate review.
+
+**Reverted the entire unverified harness change.** `interop/cli-server.ts` is
+byte-identical to HEAD, including existing held modes, default fixture and optional
+sentinel replay. Only this backlog entry remains changed. No runtime, helper,
+dependency, pin, default, other milestone, staging, commit, push, agent or goal
+change. Original held modes/sentinel replay were not rerun.
+
+### Exact attempted boundary and narrower observation
+
+The temporary flag reused the existing ordinary fixture and held-poll forwarding
+listener, enrollment, approval, candidate, runner and stream collection. It used
+only the candidate in its original approved config, with no cron/file source or
+sentinel enqueue/replay. The proxy forwarded the real owned loopback poll, asserted
+server **200**, buffered its entire body and asserted trigger names exactly
+`[fresh-approval-candidate]` before resolving `held`. Configuration and approval
+bytes stayed equal; no stale-approval refusal was substituted for stop.
+
+Only this one standalone Blood runner was launched under host **strace 6.19**:
+
+```text
+/usr/bin/strace --kill-on-exit -o <private-scratch>/poll-stop.trace \
+  -e trace=rt_sigreturn,clone,clone3,fork,vfork -e signal=SIGTERM \
+  -- <owned-bin>/nanosync <existing job run arguments>
+```
+
+No read/write/send/receive/exec arguments, payloads or credentials were traced;
+no `-f` tracing of unrelated processes. While its successful candidate response
+was withheld, read the tracer's `/proc/PID/task/PID/children`, require exactly one
+child and verify `/proc/OWNER/exe` is the owned copied CLI. Send SIGTERM to **that
+owner PID only**, not its process group, server, Bun collector or tracer.
+`--kill-on-exit` protected the tracee if failure cleanup terminated the tracer.
+
+The observer installed `fs.watch` on the private trace file before spawn, reading
+its cumulative contents on change. Its promise required consecutive complete
+SIGTERM and `rt_sigreturn` lines, not merely successful `kill()`. The fixture
+then required the signal's `si_pid` to equal its own PID and the response still
+to be withheld, candidate output absent and no start diagnostic.
+
+**Second execution, directly retained** in `verification.json`:
+
+- Promise resolved with actual SIGTERM delivery and `rt_sigreturn` in the
+  single-owner trace. Delivery identified the fixture sender (`si_pid=3` in its
+  private PID namespace). No claim based on kill success alone.
+- The subsequent `responseHeld && !started && !existsSync(candidateResult)`
+  assertion passed. However the **next** assertion, attempted source
+  **`cli-server.ts:1136:20`**, failed: observed request sequence was already
+  **trigger → claim → heartbeat → poll → release**, not the required prefix
+  ending at poll. The successful candidate response was still withheld.
+- The fixture had **not** reached its normal `release.resolve()` or appended
+  `SIGTERM-delivered-handler-returned` / `response-released` to its barrier
+  ledger. Failure metadata retained only `poll-200-candidate-buffered`.
+  Finally subsequently released the held proxy and awaited runner/stream cleanup.
+- Trace contains one `clone3` with **CLONE_THREAD** (the earlier worker), SIGTERM,
+  `rt_sigreturn({mask=[]}) = -1 EINTR (Interrupted system call)`, then owner
+  **exit 2**. No owner fork/vfork/non-thread clone or candidate start was observed.
+  No admission heartbeat or second poll appears in the captured sequence.
+- This proves only the narrower failed-path observation above. It does **not**
+  prove successful poll delivery to admission after the observed handler return,
+  exact final runner stdout/stderr, stopped JSON, successful release status, or
+  absence of later requests beyond the failure snapshot. Do not infer request
+  failure cause, timeout, or immediate cancellation from `rt_sigreturn`'s EINTR.
+  No syscall timing or transport-result trace was collected to distinguish them.
+
+Both **fixture exits were 1**, not guard expiry. First run retained its two
+ordinary paired-file summaries and failure count but discarded raw diagnostics;
+its exact failing assertion was not retained and is not independently identified.
+Second run retained the safe trace, sequence, barrier list and source location;
+raw stderr was again discarded. No failed trace was reclassified as success.
+The prerequisite ordinary paired-file summaries passed for Blood and Bun in both
+invocations; they do not certify this new stop case or unchanged held branches.
+
+### Build, commands, ABI and gates
+
+Private **0700** OUT: **`/tmp/ns-cli-poll-stop-t41.76aMK3`**. Fresh offline pinned
+standalone build and unchanged strict helper build exited **0**; existing
+project-local node_modules were reused without installation or lock changes.
+Strict TS preflight of the initial attempted harness exited **0**. The second
+attempt's added failure-only diagnostic catch was not separately typechecked.
+No sleeps or latency thresholds; each opt-in invocation used the external
+120-second guard below, with TERM/15-second/KILL escalation, never activated.
+Commands from checkout root (build/check commands used the network-disabled
+`bwrap` prefix shown here):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-poll-stop-t41.XXXXXX)
+/usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -eu; cd blood-client
+  nix develop --offline path:. --command blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync" > "$1/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$1/job-fixture" > "$1/helper.log" 2>&1
+' bash "$OUT"
+/usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- \
+  nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+# Historical failed experiment only, NOT a retained supported flag:
+# attempted-harness.patch / attempted-cli-server.ts retain the unverified source.
+# Retained run.py derives OUT from its own path. Both attempts used:
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+# Hygiene/ABI also ran behind the same network-disabled build/check prefix:
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$OUT/attempted-cli-server.ts" --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; /usr/bin/strace --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+sha256sum "$OUT/attempted-cli-server.ts" "$OUT/attempted-harness.patch" "$OUT/nanosync" "$OUT/job-fixture" "$BUN"
+git diff --exit-code -- blood-client/interop/cli-server.ts
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+ABI collection and hygiene exited **0**, not a live-test pass. Hygiene retained
+existing dense/nesting/layout findings; installed **0.5.0** advertises **0.8.0**,
+no update. Linux **x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Clang **21.1.8**, Bun **1.4.2**, no target/CPU override. CLI/helper dynamic ELF64
+PIE, GNU/Linux **3.10.0**, CLI stripped/helper unstripped; Bun dynamic ELF64 EXEC,
+GNU/Linux **3.2.0**, unstripped. All use interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+ldd reports no missing libraries. Nix-host preview, not portable-release ABI.
+Hashes in `attempted-sha256.log` / `source-sha256.log`; CLI:
+`9a11287ac3e413620f1a87e71350df5aa73de7ff1f28e9edfa695a0cbe2babe3`, helper:
+`b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`,
+final attempted source:
+`ea5868567028c3de89422aea3985640bbcd30ae9e7fb52a0a1b30f26231e8d74`.
+
+### Confinement, cleanup and remaining limits
+
+Both executions used private PID/network namespaces, read-only host filesystem,
+private /tmp and only OUT writable, cleared environment, private HOME/all XDG,
+PATH=/absent for Bun and the existing owned-bin PATH for CLI children. Collector
+asserted loopback IFF_UP without changing host interfaces. Only synthetic owned
+loopback fixture services, job helpers and enrollment state; no user jobs/state,
+secrets, host services, public application traffic, fault exploitation or external
+targets. Git fetch/ls-remote were source metadata operations before offline work.
+No broader process/network trace was taken; confinement is not a counted-connect
+trace claim.
+
+The temporary harness's finally released the proxy, awaited its runner and both
+stream collectors, stopped forwarding, restored registration, and outer finally
+joined tracked subprocesses and removed private scratch. Both collector
+`communicate()` calls returned, including outer stream EOF. However its explicit
+post-success ECHILD/listener/scratch assertions were **not reached** because the
+fixture failed; no completed teardown gate is claimed. Each bwrap invocation
+returned and its private PID/network/tmpfs namespaces were destroyed, disposing
+remaining namespace processes/sockets. Host `/proc/*/exe` check found no live OUT
+executables. `artifact-cleanup.json` records removal of private store, build
+binaries and HOME/XDG. Only inactive attempted source/patch, collector, safe
+summaries and build/ABI/check/hash logs remain for t41; no raw auth/verification
+codes or response payloads were retained. First-attempt logs are in `attempt-1/`.
+
+Not verified: requested successful post-handler held-response stop boundary,
+exact final stop streams/status/release/teardown gates, stalled shutdown before
+reply, redelivery after any failure, or any wider delivery/shutdown guarantee.
+No injected test was added or rerun; `1894db3` remains **historical injected/source
+characterization**, not a substitute live pass. No unit/native/workspace/held/
+release/install/PTY/platform matrix rerun. Production poll stays serial and
+best-effort cleanup/5000 ms limits remain. **t41 independently verifies the
+limited failed observation; this is not milestone closure.**
