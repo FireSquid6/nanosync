@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 #include <openssl/crypto.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +81,8 @@ failed:
 }
 
 struct abandoned_stage {
-    char name[37];
+    char name[NAME_MAX + 1];
+    pid_t writer;
     struct stat identity;
     struct abandoned_stage *next;
 };
@@ -94,6 +96,30 @@ static int legacy_stage_name(const char *name) {
         } else if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) return 0;
     }
     return 1;
+}
+
+static int stage_name(const char *name, pid_t *writer) {
+    *writer = 0;
+    if (legacy_stage_name(name)) return 1;
+    if (*name < '1' || *name > '9') return 0;
+    // Linux pid_t is a signed int; INT_MAX is also exactly representable in JS.
+    _Static_assert(sizeof(pid_t) == sizeof(int) && (pid_t)-1 < 0, "unsupported pid_t");
+    int value = 0;
+    while (*name >= '0' && *name <= '9') {
+        int digit = *name++ - '0';
+        if (value > (INT_MAX - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    if (*name != '-' || !legacy_stage_name(name + 1)) return 0;
+    *writer = (pid_t)value;
+    return 1;
+}
+
+static int stage_owner_absent(pid_t writer) {
+    if (!writer) return 0;
+    if (writer == getpid()) return -EPERM;
+    if (kill(writer, 0) == -1 && errno == ESRCH) return 0;
+    return -EPERM;
 }
 
 static int stage_valid(const struct stat *info) {
@@ -142,10 +168,11 @@ static int stage_unchanged(int directory, const struct abandoned_stage *stage) {
     if (current.st_dev != stage->identity.st_dev || current.st_ino != stage->identity.st_ino ||
         current.st_nlink != stage->identity.st_nlink)
         return -EPERM;
-    return 0;
+    return stage_owner_absent(stage->writer);
 }
 
-// Caller must hold compatible exclusive storage ownership until serving has stopped.
+// Caller must hold compatible exclusive storage ownership in the same PID namespace
+// until serving has stopped; numeric PIDs do not establish cross-namespace identity.
 int32_t nanosync_server_reclaim_staging(const char *path) {
     int root = root_open(path);
     if (root < 0) return root;
@@ -168,14 +195,17 @@ int32_t nanosync_server_reclaim_staging(const char *path) {
         struct dirent *entry = readdir(entries);
         if (!entry) { result = -errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (!legacy_stage_name(entry->d_name)) { result = -EPERM; break; }
+        pid_t writer;
+        if (!stage_name(entry->d_name, &writer)) { result = -EPERM; break; }
 
         struct abandoned_stage *stage = calloc(1, sizeof(*stage));
         if (!stage) { result = -ENOMEM; break; }
         strcpy(stage->name, entry->d_name);
+        stage->writer = writer;
         stage->next = inventory;
         inventory = stage;
         result = stage_stat(temporary, stage->name, &stage->identity);
+        if (!result) result = stage_owner_absent(stage->writer);
         if (result) break;
     }
 

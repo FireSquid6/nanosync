@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, rmSync, writeFileSync, type Stats,
+  readdirSync, readlinkSync, rmSync, writeFileSync, type Stats,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -92,8 +92,58 @@ async function offlineRefuses(directory: string) {
   assert(!existsSync(join(directory, '.sync-owner')));
 }
 
+async function writerChild() {
+  const child = Bun.spawn([process.execPath, '-e',
+    'console.log("ready"); await new Response(Bun.stdin).text();'], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
+  });
+  const errors = new Response(child.stderr).text();
+  const ready = Promise.withResolvers<void>();
+  const output = (async () => {
+    let text = '';
+    for await (const bytes of child.stdout) {
+      text += new TextDecoder().decode(bytes);
+      if (text.endsWith('\n')) ready.resolve();
+    }
+    return text;
+  })();
+  try {
+    await Promise.race([
+      ready.promise,
+      child.exited.then(() => { throw new Error('helper exited before readiness'); }),
+    ]);
+    assert.equal(readlinkSync(`/proc/${child.pid}/ns/pid`), readlinkSync('/proc/self/ns/pid'));
+    return { child, errors, output };
+  } catch (error) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+    await output;
+    await errors;
+    throw error;
+  }
+}
+
+async function stopWriter(helper: Awaited<ReturnType<typeof writerChild>>) {
+  helper.child.stdin.end();
+  const [status, output, errors] = await Promise.all([
+    helper.child.exited, helper.output, helper.errors,
+  ]);
+  assert.equal(status, 0);
+  assert.equal(output, 'ready\n');
+  assert.equal(errors, '');
+}
+
+function confirmedAbsent(pid: number) {
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+}
+
+let live: Awaited<ReturnType<typeof writerChild>> | undefined;
 try {
-  for (const kind of ['regular', 'publication-link', 'mixed-pid'] as const) {
+  live = await writerChild();
+  const dead = await writerChild();
+  await stopWriter(dead);
+  confirmedAbsent(dead.child.pid);
+  for (const kind of ['regular', 'publication-link', 'mixed-pid', 'dead-pid'] as const) {
     const directory = join(scratch, kind);
     mkdirSync(directory, { mode: 0o700 });
     provisionSecret(join(directory, 'pepper.hex'));
@@ -131,8 +181,10 @@ try {
     assert.equal(staged.nlink, linked ? 2 : 1);
     assert.equal(lstatSync(staging).mode & 0o7777, 0o700);
 
-    const second = join(staging, kind === 'mixed-pid'
-      ? '123-abcdef01-1234-4234-9234-123456789abc'
+    if (kind === 'mixed-pid') assert(live);
+    const writer = kind === 'mixed-pid' ? live!.child.pid : dead.child.pid;
+    const second = join(staging, kind === 'mixed-pid' || kind === 'dead-pid'
+      ? `${writer}-abcdef01-1234-4234-9234-123456789abc`
       : 'abcdef01-1234-4234-9234-123456789abc');
     writeFileSync(second, 'second owned synthetic stage', { mode: 0o600, flag: 'wx' });
     const secondBytes = readFileSync(second);
@@ -155,6 +207,8 @@ try {
     retained(second, secondStat, secondBytes);
     assert.deepEqual(readdirSync(staging).sort(), names);
 
+    if (kind === 'mixed-pid') process.kill(live!.child.pid, 0);
+    if (kind === 'dead-pid') confirmedAbsent(dead.child.pid);
     await bloodStart(directory, kind === 'mixed-pid' ? 2 : 0);
     if (kind !== 'mixed-pid') {
       assert.deepEqual(readdirSync(staging), []);
@@ -170,8 +224,16 @@ try {
     assert.equal(lstatSync(published).dev, before.dev);
     assert(!existsSync(join(directory, '.sync-owner')));
 
-    // PID-prefixed recovery is outside this slice: remove only our own synthetic fixture.
-    if (kind === 'mixed-pid') rmSync(second);
+    if (kind === 'mixed-pid') {
+      assert(live);
+      process.kill(live.child.pid, 0);
+      await stopWriter(live);
+      confirmedAbsent(live.child.pid);
+      live = undefined;
+      // The same retained batch is now recoverable, without fixture-file removal.
+      await bloodStart(directory);
+      assert.deepEqual(readdirSync(staging), []);
+    }
     const recovered = await legacyStart(directory);
     try {
       assert(existsSync(join(directory, '.sync-owner')));
@@ -188,12 +250,15 @@ try {
     await bloodStart(directory);
     console.log(`${kind}: offline open refused/preserved; legacy ownership excluded Blood;`,
       kind !== 'mixed-pid'
-        ? 'Blood reclaimed both UUID stages/healthy;'
-        : 'Blood refused/full batch preserved;',
+        ? 'Blood reclaimed supported stages/healthy;'
+        : 'Blood refused/full batch preserved; stopped/reaped helper; Blood recovered same batch;',
       'legacy healthy; published inode retained; Blood healthy after recovery; owners released');
   }
 } finally {
-  rmSync(scratch, { recursive: true, force: true });
-  assert(!existsSync(scratch));
-  console.log('owned state removed; all awaited runtimes stopped');
+  try { if (live) await stopWriter(live); }
+  finally {
+    rmSync(scratch, { recursive: true, force: true });
+    assert(!existsSync(scratch));
+  }
+  console.log('owned state removed; all awaited runtimes and helper children stopped/reaped');
 }

@@ -48,6 +48,22 @@ int main(void) {
     assert(!legacy_stage_name("123-12345678-1234-4234-9234-123456789abc"));
     assert(!legacy_stage_name("12345678-1234-4234-9234-123456789abC"));
 
+    pid_t writer = -1;
+    assert(stage_name("12345678-1234-4234-9234-123456789abc", &writer) && writer == 0);
+    assert(stage_name("1-12345678-1234-4234-9234-123456789abc", &writer) && writer == 1);
+    char maximum[80];
+    snprintf(maximum, sizeof(maximum), "%d-12345678-1234-4234-9234-123456789abc", INT_MAX);
+    assert(stage_name(maximum, &writer) && writer == INT_MAX);
+    const char *invalid[] = { "0", "00", "01", "-1", "+1", " 1", "2147483648",
+        "9007199254740991", "9007199254740992", "999999999999999999999999999999999999" };
+    for (size_t index = 0; index < sizeof(invalid) / sizeof(*invalid); index++) {
+        char name[100];
+        snprintf(name, sizeof(name), "%s-12345678-1234-4234-9234-123456789abc", invalid[index]);
+        assert(!stage_name(name, &writer));
+    }
+    assert(!stage_name("1-12345678-1234-4234-9234-123456789abC", &writer));
+    assert(!stage_name("1-12345678-1234-4234-9234-123456789abc-extra", &writer));
+
     char directory[] = "/tmp/nanosync-stage-guard-XXXXXX";
     assert(mkdtemp(directory));
     int parent = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

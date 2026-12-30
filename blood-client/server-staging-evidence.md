@@ -1,4 +1,85 @@
-# Startup-only legacy publication-link extension from 3fb4fc0
+# Startup-only normal PID-prefixed staging extension from c393535
+
+## Scope, authority and supported limits
+
+Started clean at `c393535` (also locally recorded `origin/blood-rewrite`); `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch or remote-freshness claim. **Independent parent verification remains pending.** No agents/goals, staging/commit/push, dependencies/defaults/pins, host services/settings, mobile or release changes. This section supersedes the PID-prefixed refusal boundary in the historical evidence below; every broad parity/recovery checkbox stays open.
+
+Read Blood/Ponytail/codehygiene guidance, existing evidence/fixture, native recovery and callers, Blood `serve`/`serve_owned`, `daemon/ownership.blood`, generic/offline `Disk.open`/setup, CLI/preview serving paths, and legacy server/storage ownership. `packages/server-object-storage/src/index.ts` has no diff from `fe20891`: its normal writer names are exactly `${process.pid}-${randomUUID()}`; initialization skips registered in-process active paths, accepts optional decimal PID plus lowercase UUID, checks other PIDs with signal 0, treats only ESRCH as absent (EPERM stays live; other errors propagate), and permits regular private stage link counts 1–2 before unlink/fsync. Blood deliberately does **not** copy legacy's self-PID skip: serving startup has no active Blood writer and self-PID residue must refuse.
+
+The sole production change is in `server-storage/disk.c`, at the already-owned serving-only recovery seam. No FFI/export/caller/order or ownership-rule change. Names now accept the existing lowercase UUID alone or canonical positive decimal PID followed by `-` and that UUID. Decimal accumulation checks the bound **before** multiplication/addition. Zero, signs, whitespace, leading zeroes, overflow and non-UUID suffixes refuse without probing. The checked Linux ABI has signed-int `pid_t`; the upper bound is `INT_MAX` (2147483647), well within JS exact-integer range. A compile-time `pid_t` shape assertion refuses an unsupported shape. No zero/negative/process-group value reaches `kill`.
+
+For a prefixed stage, only `kill(writer, 0) == -1 && errno == ESRCH` permits progress. Live/self/EPERM and every unknown result refuse conservatively. Liveness is checked after descriptor-relative stage validation during inventory, in whole-inventory revalidation, and once more at each consume, after the captured file identity check. No nonzero signal is sent by recovery. All existing descriptor-relative no-follow directory/type/effective-UID/0600/one-or-two-link checks, sorted duplicate device/inode rejection, full batch preflight, captured device/inode/link-count rechecks, `unlinkat` and directory fsync remain. Only staged names are consumed; no published destination is followed or removed. Generic/offline disk opens remain non-destructive occupied-staging refusals. Preflight refusal preserves the whole batch; I/O/revalidation failure during consume can leave partial progress, not rollback.
+
+**Authority limit:** all cooperative writers and recovery must share the same PID namespace and compatible exclusive `.sync-owner` lifetime, on the same private owned deployment. This is an operator precondition, not a namespace identity inferred from the legacy name. Do not use deployment storage shared across PID namespaces, lockless/hostile same-UID writers or concurrent external tree mutation. Legacy names carry no namespace/start-time identity; signal 0 is not proof against PID reuse or a race-free process lease. A currently live reused PID blocks conservatively. No cross-namespace or PID-reuse safety is claimed, and no ownership policy was broadened to compensate. Unknown namespace/ownership must be resolved before using recovery.
+
+## Isolated owned-child evidence
+
+The existing fixture retains regular UUID, normal publication-link, offline occupied-open and legacy owner-exclusion cases. The former arbitrary synthetic PID (`123`) is gone. Only two dedicated helper children supply PID-prefixed names. Helpers report readiness on stdout and wait for stdin EOF; stop closes stdin, awaits exit and drains both streams. Their `/proc/<owned-child>/ns/pid` links are checked against the fixture's namespace while alive. The fixture never probes an arbitrary sourced PID. There are no sleeps, deadlines, exploit/race/lock-bypass reproductions or actual interrupted writers.
+
+| Batch | Offline | Owned Blood startup | Preservation/recovery |
+| --- | --- | --- | --- |
+| Two UUID single-link stages | Exit 2, preserved | Healthy, stages removed | Published exact inode/bytes/0600/nlink 1 retained |
+| UUID publication link plus UUID single-link stage | Exit 2, preserved | Healthy, stages removed | Published inode/bytes/0600 retained, nlink normalized to 1 |
+| UUID publication link plus live helper PID-UUID single-link stage | Exit 2, preserved | Exit 2, entire batch preserved | Helper still live by check-0; after EOF stop/reap and confirmed ESRCH, Blood recovers **the same batch**, no fixture unlink |
+| UUID publication link plus separately reaped helper PID-UUID single-link stage | Exit 2, preserved | Healthy, stages removed | ESRCH confirmed before startup; published inode/bytes/0600 retained, nlink normalized to 1 |
+
+Every case retains initial live legacy-server exclusion and acquired legacy-storage-lease exclusion (Blood exit 3, no URL, staged identities/bytes untouched). Final legacy and Blood starts are healthy; ownership releases after stop/refusal. Totals: **12 healthy Blood starts, 1 live-residue refusal, 8 ownership refusals, 4 offline refusals, 8 healthy legacy starts**. Health is HTTP 200; healthy Blood stop exits 0 with empty stderr and one URL. Both helpers exit 0 and are reaped; no helper or server remains. Failure cleanup is in `finally`, with owned-child SIGKILL only if helper readiness fails or a preview child remains live. Namespace teardown also contains failure paths. Scratch removal/absence is asserted.
+
+Synthetic C guards add parser acceptance at 1 and INT_MAX and refusal for zero/leading zero/sign/whitespace/overflow/JS-unsafe values and malformed suffixes, **without any PID probes**. Existing mode/type/owner/link-count, sorted identity and captured-metadata guards remain. Runtime self/EPERM/unknown-error probing is deliberately not attempted; their fail-closed branches were source-reviewed.
+
+Final checks: **11 Blood tests passed**, none skipped/refused; scoped Blood check/lint, fresh CLI and preview builds, C warnings-as-errors/guard executable, strict TypeScript and existing legacy restart unit (**1 pass, 4 expectations**) passed. Codehygiene has no findings in touched native lines or either fixture; unrelated existing native findings remain. One naming-only pass changed fixture `stopHelper` to `stopWriter`; runtime/TS/hygiene were rerun. Codehygiene 0.5.0 advertises 0.8.0; no update/install.
+
+Execution correction: the first isolated fixture attempt rejected constructing a `Response` over an already-read helper stdout stream. Both helpers had exited/reaped; namespace teardown discarded its scratch. The fixture now uses one continuous stream drain, then awaits/drains all output before assertions; isolated runtime and TypeScript were rerun successfully, including after the naming-only pass. This was a fixture failure, not a native recovery result.
+
+## Exact commands, ABI and teardown
+
+Repository root; retained nonsecret logs/development ELFs: `/tmp/ns-server-pid.yOuVPg`. No deployment state retained. Cached pinned offline tools only, unchanged flake/lock, no CPU/target override. Commands describe successful gates; runtime/TS/hygiene were repeated after fixture corrections.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-server-pid.XXXXXX)
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+mkdir -m 700 "$OUT/home"
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+git diff --exit-code fe20891 -- packages/server-object-storage/src/index.ts
+(cd blood-client && nix develop --offline path:. --command bash -c 'command -v blood clang python3; python3 -c "import numpy"; blood --version; clang --version') > "$OUT/tools.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c) > "$OUT/c-warnings.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument interop/server-staging-test.c -lcrypto -o "$OUT/staging-guards") > "$OUT/c-build.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood) > "$OUT/blood-test.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main nanosync_cli.main) > "$OUT/blood-check.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/server.blood server-storage/storage.blood server-preview/main.blood cli/server.blood) > "$OUT/blood-lint.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview") > "$OUT/build-preview.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build-cli.log" 2>&1
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+    --chdir "$PWD" "$@"
+}
+sandbox "$OUT/staging-guards" > "$OUT/c-test.log" 2>&1
+sandbox "$BUN" blood-client/interop/server-staging.ts "$OUT/server-preview" > "$OUT/runtime.log" 2>&1
+sandbox "$BUN" test packages/server-object-storage/tests/local-filesystem.test.ts -t 'restart reclaims legacy staging and an interrupted publication hard link' > "$OUT/unit.log" 2>&1
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-staging.ts > "$OUT/tscheck.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/server-storage/disk.c" "$PWD/interop/server-staging.ts" "$PWD/interop/server-staging-test.c" --json) > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/nanosync" "$OUT/staging-guards"; readelf -l "$OUT/server-preview"; readelf -l "$OUT/nanosync"; ldd "$OUT/server-preview"; ldd "$OUT/nanosync"; sha256sum "$OUT/server-preview" "$OUT/nanosync" blood-client/server-storage/disk.c; } > "$OUT/abi.txt" 2>&1
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store" "$OUT/home"
+```
+
+ABI: Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix Clang **21.1.8**. CLI/preview are stripped dynamic ELF64 PIE, SYSV x86-64, GNU/Linux 3.10.0 ABI note; interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Linkage remains glibc 2.44-25, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3, libunistring 1.4.2 and zlib 1.3.2; CLI additionally uses pinned curl 8.22.0/dependencies (full `abi.txt`). No ABI support-floor/portable/install certification.
+
+SHA-256: preview `a4f8f85dc814e3ad05071185930e961930534ed6d61a743ac4448a70f7afc66a`; CLI `6b216d7e5de4aeca97b104bd9574817e710ac860884697a55231578ff43444bb`; native source `af725baa2fb14fc4ebf428aa80cff64b29f55033ea1c5329ce76503e2a8cfba8`.
+
+Runtime sandboxes clear inherited environment, hide home, mount checkout/host read-only, provide private network/PID namespaces and `/tmp`, and expose only owned build/log output as writable outside. Helpers and all servers share that PID namespace; no host listeners/credentials/real deployments. All normal helper stops are stdin EOF, preview stops use SIGTERM; only owned child failure cleanup may use SIGKILL. All are awaited/drained; owned deployment scratch and build store/HOME are removed. No actual interruption, power loss, cross-namespace/PID-reuse safety test, failure injection, installed CLI/service run, migration or general parity closure is claimed. Parent independently verifies.
+
+---
+
+# Historical startup-only legacy publication-link extension from 3fb4fc0
 
 ## Current boundary and evidence
 
