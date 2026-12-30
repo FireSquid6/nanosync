@@ -4443,3 +4443,160 @@ other final-source opt-ins, standalone default, unit/check/lint/native/workspace
 release/install/PTY/platform matrices. Serial poll, 5000 ms timeout and existing
 best-effort cleanup remain unchanged; no hard guarantee or parity closure.
 **t41 independently verifies final fixture and both evidence OUTs.**
+
+## Atomic matching rename at `8271f2c` — t41 verifies
+
+**Observed Started order passes; no scan-atomicity/parity closure.** Started clean
+on `parity-cli`. `git fetch origin blood-rewrite` succeeded;
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date.` HEAD and
+fetched origin/blood-rewrite both equal
+**`8271f2cc0bbb09d875e3c3aea6c93ea83f77d4fa`**. Only the interop test and this
+backlog entry change. No agents, goals, staging, commit or push.
+
+Read actual legacy `packages/cli/src/jobs.ts` (`fileSnapshot`, `fileChanges`,
+`runJobs`), Blood `cli/jobs_run.blood` (snapshot worker/join and owner dispatch),
+current paired file sequence and top-level routing in `interop/cli-server.ts`,
+unchanged `interop/job-fixture.c`, and the prior paired evidence above.
+`packages` and `bun.lock` remain byte-identical to `fe20891`; legacy jobs blob is
+**`fea65d35874a2348e88388e39aed1b24c9aadc58`** in both revisions.
+
+Both implementations compute creates/updates from the **after** map before
+collecting deletions from the **before** map; owner dispatch consumes that order.
+This is source support for create-before-delete in one captured pair, not proof
+that a filesystem traversal is atomic. Existing explicit create/delete and
+[unmatched/unchanged regression evidence](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41)
+remain unchanged and are not relabeled as same-snapshot evidence.
+
+Initial docs-only disposition concerned the absence of a file-only entrypoint:
+adding an inline case also runs ordinary prerequisites. t41 subsequently
+explicitly authorized those prerequisite reruns, superseding that limitation.
+
+### Authorized opt-in — final source
+
+At **mac-mini/t41**'s clarification, ordinary fixture prerequisites may be rerun;
+unrelated opt-in modes must not be. Added only **`--file-rename`** inside the
+existing paired sequence, reusing its runner, native helper, approval, completion
+map/stream collector and final lifecycle assertions. No duplicate runner,
+fixture extraction, runtime/helper/dependency/pin change or default behavior
+change. Final changed files: **`interop/cli-server.ts`** and this evidence.
+The initial docs-only boundary above is historical, not the final disposition.
+
+- Only the opt-in seeds **`rename-owned-old.txt`**, with exact bytes
+  `owned rename contents\n`, before startup. Exact independent pattern
+  **`^rename-owned-(old|new)\.txt$`** matches neither existing watch paths nor
+  config/results. `dev` adds **`rename-create`** / **`rename-delete`**, each
+  limited to its respective event and distinct **`rename-create-result`** /
+  **`rename-delete-result`**. Unselected `other` adds **`rename-wrong`** with
+  both events and distinct **`rename-wrong-result`**. Exact approval checked.
+- Original manual ready, matching update/create/delete, unmatched mutation and
+  unchanged-source gates remain intact. **After ordinary watch-delete success**,
+  verify old bytes, absent new path and absent rename results, then make exactly
+  **one `renameSync(old, new)`** within that owned directory. No further input
+  mutation, sleep, latency assertion or repeated change before observation.
+- Await **both** completions through the existing unexpected-exit guarded map.
+  Require exact result bytes, respectively:
+  **`rename-create:create:rename-owned-new.txt`** and
+  **`rename-delete:delete:rename-owned-old.txt`**. Old path absent, new bytes
+  preserved, wrong-group result absent before and after stop.
+- After EOF, filter the **unsorted observed diagnostics** for rename Started
+  lines and require exactly this sequence (not completion order):
+  **`Started job rename-create (create)` → `Started job rename-delete (delete)`**.
+  Full diagnostic **multiset** requires exactly one successful start/completion
+  per ready/watch/rename job, **12 lines total**; no wrong-group or repeated
+  starts. Paired result arrays also compare equal. No assertion orders child
+  completions or arbitrary directory enumeration.
+
+Exactly **one actual fixture execution**, exit **0**, passed on this final
+interop source. Blood file runner **237**, Bun file runner **290**; each observed
+both exact rename results and the exact Started order above. Both exited **0**,
+stdout exactly **`{"ok":true,"code":"OK","data":{"stopped":true}}`**.
+Existing separate update/create/delete, unmatched/unchanged, group and ordinary
+prerequisite/companion assertions passed in that invocation. No standalone
+default or unrelated opt-in was executed.
+
+**Limit:** the single rename is atomic, but traversal is not. No instrumentation
+identifies a common captured before/after pair or proves scan quiescence. This is
+an **observed ordered-start compatibility check**, possibly dependent on scan
+placement, not proof of same-snapshot delivery, all placements or every
+intermediate filesystem transition. The source ordering analysis remains just
+that. No timer, concurrency, delivery or other milestone is closed.
+
+### Fresh pinned offline build, exact commands and ABI
+
+Private 0700 OUT: **`/tmp/ns-cli-file-rename-t41.O94VZx`**. From checkout root:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-file-rename-t41.XXXXXX)
+# Build/typecheck/hygiene/ABI commands below used this network-disabled prefix:
+# /usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- ...
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command clang -Wall -Wextra -Werror -O2 blood-client/interop/job-fixture.c -o "$OUT/job-fixture"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+# Copy retained run.py into fresh OUT; it derives OUT from its path.
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock "$OUT/run.py"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/interop/job-fixture.c
+git diff --quiet HEAD -- . ':!blood-client/interop/cli-server.ts' ':!blood-client/cli-job-backlog-evidence.md'
+git diff --cached --exit-code
+git diff --check
+```
+
+Fresh private-store build, strict helper compile, strict TS, actual fixture,
+hygiene, ABI and scope checks exit **0**. Hygiene retains dense-line/layout and
+surrounding duplicate-block suggestions (`hygiene.json`); no heuristic-driven
+refactor added. Installed **0.5.0** advertises **0.8.0**; no update performed.
+One **collector preflight** failed before starting strace/Bun/the fixture: an
+unnecessary loopback SIOCSIFFLAGS needed unavailable capability. Bubblewrap already
+provides an up loopback; final collector instead **reads/asserts** IFF_UP with
+SIOCGIFFLAGS. `collector-preflight.log` retains the failure. No failed fixture
+assertion, skipped assertion, live retry or guard expiry.
+
+Linux **x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**, Clang
+**21.1.8**, Bun **1.4.2**. CLI/helper ELF64 dynamic PIE GNU/Linux **3.10.0**
+(CLI stripped/helper unstripped); Bun dynamic EXEC GNU/Linux **3.2.0**. All use
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+no missing libraries (`abi.log`). Nix-host preview, not portable-release ABI.
+SHA-256 (`sha256.log` also includes helper source and lockfiles):
+
+- CLI: `d3407a5d49c5d7b8ae811f8e96382d9936c2b157959b0723c0a56157a810f102`.
+- Helper: `3469c43e8c0fa72cfe18d4b965a2f491e6370d18b49f10db86e234896193cee4`.
+- Bun: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+- Final interop: `37a953f22403635cc14f786b046b089a2217a07dddec580ca599280b58f2b988`.
+- Collector: `2dda3911c4701087d2afb176878facbbedc7e6f45279755454d0ca0cc7d6d2bb`.
+
+### Safe logs and teardown
+
+Collector runs with cleared environment, private HOME/XDG, PATH=/absent; fixture
+uses owned-bin-only PATH. Read-only host filesystem, private network/PID namespace
+and /tmp, writable owned OUT only. Native helper jobs are harmless owned result
+writers. No credentials, personal state, host services, dependencies or unsafe
+symlink/target operations. Metadata-only strace logs clone/fork/connect/wait/exit,
+not exec argv/env, headers or payload I/O. All **80** INET connects assert IPv4
+**127.0.0.1**, none public/IPv6. `verification.json`/`live.log` persist only
+allowlisted synthetic summaries; raw fixture stderr (**2151 bytes**) is discarded
+in memory (only size/hash retained).
+
+`cleanup.json`: fixture scratch absent, children empty, no TCP/TCP6 LISTEN.
+Blocking subreaper wait reaches ECHILD after collecting existing ordinary
+approval-change/companion orphans **325 (status 9)** / **334 (status 0)**. Each
+file runner was joined with both streams EOF; outer finally joins tracked
+subprocesses and removes scratch. Namespace destruction disposes of sockets.
+`artifact-cleanup.json` records removal of private store, CLI/helper binaries and
+HOME/XDG. Only inactive collector, safe logs and metadata remain for **t41**;
+preexisting node_modules preserved. No process/listener/application installed.
+
+Not rerun: unrelated opt-ins, standalone default, Blood unit/check/lint/native,
+full workspace, release/install/PTY or non-Linux-x86-64 matrices. No runtime or
+other milestone change, staging, commit, push, goal or agent launch.
+**t41 independently verifies the final opt-in and retained OUT.**

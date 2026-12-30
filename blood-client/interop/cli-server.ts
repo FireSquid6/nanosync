@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, rmSync, lstatSync, writeFileSync, writeSync,
+  openSync, readFileSync, renameSync, rmSync, lstatSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { enrollServer, server } from '../../packages/cli/src/vault-client.ts';
@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
-  + '|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--file-rename|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
-  '--timeout-probe', '--overlap-probe', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--file-rename', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -591,6 +591,12 @@ async function ordinaryFixture() {
       const unmatched = join(fileRoot, 'unmatched.txt');
       writeFileSync(source, 'before\n');
       writeFileSync(unmatched, 'unmatched before\n');
+      const rename = process.argv[4] === '--file-rename';
+      const renameOld = join(fileRoot, 'rename-owned-old.txt');
+      const renameNew = join(fileRoot, 'rename-owned-new.txt');
+      const renameEvents = rename ? ['create', 'delete'] : [];
+      const renamePattern = '^rename-owned-(old|new)\\.txt$';
+      if (rename) writeFileSync(renameOld, 'owned rename contents\n');
       const events = ['update', 'create', 'delete'] as const;
       const pattern = '^owned-(source|created)\\.txt$';
       const fileConfig = JSON.stringify({ jobs: {
@@ -598,15 +604,20 @@ async function ordinaryFixture() {
           { name: 'ready', command: [job, 'file-ready'] },
           ...events.map(event => ({ name: `watch-${event}`, command: [job, `file-${event}`],
             file: { pattern, events: [event] } })),
+          ...renameEvents.map(event => ({ name: `rename-${event}`, command: [job, `rename-${event}-result`],
+            file: { pattern: renamePattern, events: [event] } })),
         ],
-        other: [{ name: 'wrong', command: [job, 'wrong'], file: { pattern, events } }],
+        other: [{ name: 'wrong', command: [job, 'wrong'], file: { pattern, events } },
+          ...(rename ? [{ name: 'rename-wrong', command: [job, 'rename-wrong-result'],
+            file: { pattern: renamePattern, events: renameEvents } }] : [])],
       } });
       writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), fileConfig);
       const fileArgs = (args: string[]) => [
         'job', ...args, '--client-dir', fileClient, '--path', fileRoot,
       ];
       assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
-        approved: { dev: ['ready', ...events.map(event => `watch-${event}`)], other: ['wrong'] },
+        approved: { dev: ['ready', ...events.map(event => `watch-${event}`),
+          ...renameEvents.map(event => `rename-${event}`)], other: ['wrong', ...(rename ? ['rename-wrong'] : [])] },
       });
       await success(fileArgs(['trigger', 'ready', '--group', 'dev']), baseline);
       const executable = baseline
@@ -617,7 +628,8 @@ async function ordinaryFixture() {
         cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
       });
       children.push(watching);
-      const completions = new Map(['ready', ...events.map(event => `watch-${event}`)]
+      const completions = new Map(['ready', ...events.map(event => `watch-${event}`),
+        ...renameEvents.map(event => `rename-${event}`)]
         .map(name => [name, Promise.withResolvers<void>()]));
       const fileErrors = (async () => {
         let text = '';
@@ -652,6 +664,28 @@ async function ordinaryFixture() {
         observed.push(result);
         assert(!existsSync(join(fileRoot, 'wrong')));
       }
+      const renameObserved: string[] = [];
+      if (rename) {
+        assert.equal(readFileSync(renameOld, 'utf8'), 'owned rename contents\n');
+        assert(!existsSync(renameNew));
+        for (const event of renameEvents) assert(!existsSync(join(fileRoot, `rename-${event}-result`)));
+        assert(!existsSync(join(fileRoot, 'rename-wrong-result')));
+        // One mutation after all ordinary gates; no claim that traversal is atomic.
+        renameSync(renameOld, renameNew);
+        await Promise.race([
+          Promise.all(renameEvents.map(event => completions.get(`rename-${event}`)!.promise)),
+          unexpectedExit,
+        ]);
+        for (const event of renameEvents) {
+          const path = event === 'create' ? 'rename-owned-new.txt' : 'rename-owned-old.txt';
+          const result = readFileSync(join(fileRoot, `rename-${event}-result`), 'utf8');
+          assert.equal(result, `rename-${event}:${event}:${path}`);
+          renameObserved.push(result);
+        }
+        assert(!existsSync(renameOld));
+        assert.equal(readFileSync(renameNew, 'utf8'), 'owned rename contents\n');
+        assert(!existsSync(join(fileRoot, 'rename-wrong-result')));
+      }
       watching.kill('SIGTERM');
       const exit = await watching.exited;
       const output = await fileOutput;
@@ -662,7 +696,20 @@ async function ordinaryFixture() {
         ...events.flatMap(event => [
           `Started job watch-${event} (${event})`, `Job watch-${event} exited with code 0`,
         ]),
+        ...renameEvents.flatMap(event => [
+          `Started job rename-${event} (${event})`, `Job rename-${event} exited with code 0`,
+        ]),
       ];
+      if (rename) {
+        const starts = diagnostics.split('\n').filter(line => line.startsWith('Started job rename-'));
+        assert.deepEqual(starts, ['Started job rename-create (create)', 'Started job rename-delete (delete)']);
+        assert(!existsSync(renameOld));
+        assert.equal(readFileSync(renameNew, 'utf8'), 'owned rename contents\n');
+        assert(!existsSync(join(fileRoot, 'rename-wrong-result')));
+        console.log(JSON.stringify({ t41: 'paired file rename', implementation, group: 'dev',
+          observed: renameObserved, starts, otherGroupAbsent: true,
+          scope: 'observed Started order only; scan placement and captured pair not certified' }));
+      }
       assert.deepEqual(diagnostics.trimEnd().split('\n').sort(), expectedDiagnostics.sort());
       assert.equal(readFileSync(source, 'utf8'), 'after: owned matching file changed\n');
       assert.equal(readFileSync(unmatched, 'utf8'), 'unmatched after: one size-changing update\n');
@@ -676,7 +723,7 @@ async function ordinaryFixture() {
         unmatched: { path: 'unmatched.txt', mutations: 1, starts: 0 },
         unchanged: { path: 'owned-source.txt', laterScanGates: ['create', 'delete'], repeatStarts: 0 },
         otherGroupAbsent: true, stopped }));
-      pairedResults.push(observed);
+      pairedResults.push([...observed, ...renameObserved]);
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
 
