@@ -1,5 +1,155 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 — one normal pre-AVX `Nehalem-v1` guest at `fe5ff02`
+
+**Negative compatibility smoke: guest boots; copied CLI exits SIGILL. No CLI or
+installer PASS. Implementing-agent evidence; parent independently verifies.**
+Started with clean worktree/index at `fe5ff0283e740c602d6b06dc4ae0232d49768141`,
+identical to supplied local `origin/blood-rewrite`; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date`. No fetch/public network;
+latest origin here means that supplied ref, not a refreshed remote observation.
+Read both preceding qemu64 negative/fresh-artifact records and the existing
+installed VM/installer fixtures. This is a separate ordinary compatibility run,
+not continuation of the preceding diagnostic probe.
+
+### Cached tools, fresh artifacts and commands
+
+Owned retained evidence: **`/tmp/ns-cli-t41-nehalem.pEosAz`**, mode 0700; locator
+`/tmp/ns-cli-t41-nehalem-path`. Cached QEMU **11.1.1** explicitly lists
+`Nehalem-v1` as `Intel Core i7 9xx (Nehalem Class Core i7)`; no alias/equivalent
+was needed. All 447 preceding guest paths, pinned Blood, QEMU and readelf package
+passed `nix-store --verify-path`. No missing tool/cache, install or download.
+Unchanged pinned project shell and captured 21-path application closure reused.
+
+Fresh build commands, from checkout root, executed within bwrap's network
+namespace (not merely Nix offline mode):
+
+```sh
+OUT=/tmp/ns-cli-t41-nehalem.pEosAz
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+  blood --version
+  cd blood-client
+  nix develop --offline path:. --command blood build nanosync_cli.main --dev -o "$1/nanosync-dev"
+  nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync-release"
+  ' bash "$OUT" > "$OUT/build.log" 2>&1
+```
+
+Blood **0.0.23 #304e45c1**, store vintage **#ce5d0f30**. No target/CPU override.
+
+| Fresh input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| dev (`first`, not executed) | 11515080 | `0159d381027fb3164831663dd49525ebb7853d01fcab0650dbb9a86d8476beb5` |
+| optimized (`second`, executed) | 5396832 | `9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e` |
+
+Optimized bytes match the preceding fresh d20b219 build, despite this being a
+new build invocation at fe5ff02 (intervening evidence-only change). Both ELF
+inventories were captured with cached GNU binutils **2.46** `readelf -hlnWdV`:
+ELF64 little-endian x86-64 PIE, Linux ABI note **3.10.0**, **x86-64-baseline**
+property, direct GLIBC versions through **2.42**, `GLIBC_ABI_DT_RELR`. Interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+unchanged checkout/Nix RUNPATH, native NEEDED entries and matched Nix closure.
+These metadata do not establish a CPU/kernel/libc floor or portable release ABI.
+
+VM dry-run and build used the **unchanged** repository expression and Python
+harness, not the previous scratch diagnostic. Both commands ran inside the same
+bwrap network isolation with cached Nix on PATH:
+
+```sh
+nix build --offline --impure --dry-run --file blood-client/interop/cli-installed-vm.nix \
+  --argstr first "$OUT/nanosync-dev" --argstr second "$OUT/nanosync-release" \
+  --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" \
+  --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result"
+# Same command without --dry-run builds the VM; separate logs retained.
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+```
+
+VM output `/nix/store/gl529j9fq15f3sm6p99kcg86nsamqz03-nixos-vm`;
+all **447 resulting guest paths** separately passed `nix-store --verify-path`.
+The existing controller/shim was copied into this owned evidence directory with
+only `qemu64-v1` replaced by `Nehalem-v1`. It asserts exactly one default launcher
+sequence `-machine accel=kvm:tcg -cpu max`, replaces it only in a scratch launcher
+with **`-machine accel=tcg -cpu Nehalem-v1`**, records actual expanded argv through
+the shim, then execs the same pinned QEMU. No duplicate CPU option, feature
+mask, host/KVM change, fixture or default modification.
+
+### Actual launch, boot and exact first-gate failure
+
+`qemu-argv.json` retains the complete actual argv, including append as one
+argument. QEMU path is
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`.
+Actual launch: TCG, `-cpu Nehalem-v1`, `-nic none`, 2048 MiB, two CPUs,
+`-name nanosync-cli-installed-test`, existing virtio devices, ephemeral raw
+`runtime-rabv9o9r/store.img`, `-nographic`, q35/smm, `-monitor none`.
+Kernel/system path is
+`/nix/store/bw8v7h979r72yxizpxp7qbnq1a9j8pnn-nixos-system-nanosync-cli-installed-test-26.11pre-git`;
+initrd remains Linux **6.18.54**. Launcher itself ran through bwrap
+`--unshare-net`, stdin `/dev/null`; `launch.json` preserves exact environment.
+
+Guest booted; Python **3.14.7**, verifier UID **1000**, sentinel, loopback-only,
+absent host home, no 9p/virtiofs, and read-only EROFS captured-store assertions
+passed. No host-store/checkout share, credentials, public application networking,
+application services, enrollment or real jobs. Broader host visibility during
+image construction is not guest access. Both guest CPU records identify
+GenuineIntel family 6/model 26/stepping 3; observed flags are identical:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl xtopology cpuid pni ssse3 cx16 sse4_1 sse4_2 popcnt hypervisor lahf_lm pti
+```
+
+**No AVX flags observed.** This is an emulated named model, not actual hardware
+or proof of an ISA support boundary. Guest digest-checked and copied optimized
+ELF mode 0755 to `/home/verifier/installed prefix/bin/nanosync`, CWD
+`/home/verifier/outside source`, prefix-only PATH, disposable HOME/XDG,
+`TERM=dumb`, `NO_COLOR=1`, absent legacy fallback. Exactly **one** CLI child:
+
+```json
+{"argv":["/home/verifier/installed prefix/bin/nanosync","--version"],"exit":-4,"stdout":"","stderr":""}
+```
+
+The unchanged first gate expected exit **2**, stdout exactly
+`Error [INVALID_INPUT]: error: unknown option '--version'\nRun nanosync --help to see available commands and flags.\n`,
+and empty stderr. Instead Python reported **-4 = SIGILL** with no output.
+Stopped there: **zero help/error/noninteractive smoke checks, zero ldd/loader
+checks, zero installer invocations**. Dev ELF was built/staged but not run.
+No retry, diagnostic child, ptrace, disassembly, process mapping, fault
+instrumentation, core/crash-dump collection or host/runtime alterations.
+No inference about instruction/module, loader success or CLI main being reached.
+The earlier `qemu64-v1` failures remain separate historical negative evidence;
+this adds only a negative for this named emulated model and exact closure.
+
+### Teardown and parent collection
+
+Guest finally removed the copied CLI and prefix; `work.rmdir()` then failed with
+`Directory not empty`. Contents were not inspected or retained: no claim about
+residual-file identity or complete in-guest cleanup. Existing service powered
+off the guest. Controller child **1590910** was waited/reaped, QEMU/launcher
+exit **0**, no timeout; this is **not** a fixture PASS. Entire owned
+`runtime-rabv9o9r`, including guest filesystem/store image and residual files,
+was removed and absence asserted. Final scoped check found no owned QEMU and no
+runtime directory. No VM left running.
+
+Retained build/VM/verification logs, ELF ABI inventories, fresh artifacts,
+closure lists, scripts, original/scratch launchers, actual argv, console,
+decoded guest records/CPU info, summary, cleanup and final-verification JSON
+are covered by `hashes.txt` for parent verification. Scratch controller/shim
+syntax compiled before the one launch; CPU/child-count/teardown assertions
+passed afterward. No production or fixture edits, general suite/hygiene claim,
+agent/goals/staging/commit/push, dependency/default or other milestone change.
+Only this documentation changes. After parent collection, remove only owned
+inactive evidence and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-t41-nehalem.pEosAz
+rm -- /tmp/ns-cli-t41-nehalem-path
+```
+
+**Not established:** CLI/installer compatibility success, fault cause, minimum
+CPU, actual hardware behavior, release ABI floor, portability, oldest distro/
+kernel/glibc, live workflows or any other milestone.
+
 ## t41 — current `d20b219` conservative-CPU ABI diagnosis: stopped at module guard
 
 **Fresh-artifact negative control reproduced SIGILL. Attribution is blocked, not
