@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [bounded live heartbeat/job regression at `b4e9860`](#bounded-live-heartbeatjob-regression-at-b4e9860--t41).
+Current continuation: [ordinary live file-trigger coverage at `52c9af7`](#ordinary-live-file-trigger-coverage-at-52c9af7--t41).
+Prior live run: [bounded heartbeat/job regression at `b4e9860`](#bounded-live-heartbeatjob-regression-at-b4e9860--t41).
 Implementation: [typed-callback heartbeat integration at `00ef835`](#typed-callback-heartbeat-integration-at-00ef835--t41).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
 and the prior heartbeat feasibility blocker are preserved separately.
@@ -1016,3 +1017,155 @@ Not checked: repeated periodic cadence, forced overlap or shutdown-during-held-I
 full workspace/unit reruns, command/PTY matrix, portable installers, host services,
 server/daemon parity, Linux arm64 or macOS. This live smoke does not close t41's
 broader concurrency, platform or release gates; parent verifies independently.
+
+## Ordinary live file-trigger coverage at `52c9af7` — t41
+
+### Scope and observable synchronization
+
+Started clean in `/home/firesquid/worktrees/nanosync/parity-cli`, branch
+`parity-cli`, HEAD and fetched `origin/blood-rewrite` both
+`52c9af7`. `git fetch origin` succeeded. The initial merge target
+`origin/parity-cli` did not exist and changed nothing; explicit
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date.`
+Read the full checklist, backlog and Linux CLI evidence, existing fixture/helper,
+CLI instructions, Blood/ponytail/codehygiene skills, and file-trigger semantics
+in baseline `fe20891:packages/cli/src/jobs.ts`. Only `interop/cli-server.ts`
+and this evidence changed. **Parent t41 independently verifies/integrates.**
+
+Added one ordinary production CLI scenario between the existing cron and
+approval-change cases; neither existing case nor the native helper changed:
+
+1. Create owned `owned-source.txt` with `before\n` before starting the runner.
+   Approve a selected `dev` group containing manual `ready` and file `watch`,
+   and an `other` group with the same file rule but the `wrong` output command.
+   Rule is anchored to the exact relative filename and accepts only `update`.
+2. Queue `ready` for `dev`, launch the actual copied CLI `job run --group dev`,
+   and await diagnostic **`Job ready exited with code 0`** (racing unexpected
+   runner exit). Assert the helper wrote exact **`ready:manual:`** and no file
+   result exists. Production startup approval, initial snapshot and lease claim
+   precede any manual admission; manual completion is thus observable readiness,
+   not an assumption based on spawn or elapsed time. It does not assert the
+   first later snapshot has finished, nor need to: its input can be before or
+   after the edit without losing the change against the initial snapshot.
+3. Change only the owned matching source to a different-size value
+   `after: owned matching file changed\n`. Size change avoids reliance on
+   filesystem timestamp resolution. Await **`Job watch exited with code 0`**,
+   assert exact **`watch:update:owned-source.txt`** from the existing O_EXCL
+   native helper, and assert `wrong` absent before and after shutdown.
+4. Send SIGTERM, require exit **0**, success JSON data **`{stopped:true}`**,
+   and diagnostic EOF. Require exactly one `Started job watch (update)` and
+   one successful watch exit in the complete diagnostic stream.
+
+The result file proves the actual harmless fixture argv ran in the vault root
+with the correct job/event/relative path; the unselected-group guard checks
+that group's command did not run. The helper's `file-ready`/`file-result` outputs
+are outside the exact pattern. No timer, sleep, stall, fault injection or runtime
+instrumentation is added. Negative unmatched/unchanged input behavior is **not
+claimed**: output paths are incidental unmatched changes, not a separately
+synchronized negative-case proof. Exactly-once assertions cover this finite run,
+not an indefinite no-repeat window.
+
+Baseline source agrees on startup snapshot-before-claim, manual-before-snapshot
+ordering, stamp-difference `update`, regex/event filtering and NANOSYNC_JOB /
+NANOSYNC_EVENT / NANOSYNC_PATH. Baseline `jobs.ts` is byte-identical to `fe20891`.
+**The baseline file scenario was not executed**, so this is new Blood live
+coverage with source-correlated contract, not a paired baseline parity pass.
+
+### Fresh checks, commands and artifact ABI
+
+Private retained OUT: **`/tmp/ns-parity-cli-t41-file.qUzwuo`** (0700).
+Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30**; Bun **1.4.2**;
+Linux **x86_64**, existing pinned offline Nix shell, no target/CPU override.
+
+| Fresh gate | Result / log in OUT |
+| --- | --- |
+| Production CLI build, fresh private store | Exit **0**; `build-cli.log` |
+| Unchanged helper, strict Clang build | Exit **0**; `build-helper.log` |
+| Extended live fixture, including preserved manual/cron/approval cases | Exit **0**, all assertions passed; sanitized `cli-server.log`, `cli-server-exit.log` |
+| CLI check / lint | Both exit **0**, **0 lint findings**; `check-cli.log`, `lint-cli.log` |
+| Strict TS/noUncheckedIndexedAccess check | Exit **0**; `tscheck.log` |
+| Codehygiene | No squiggles on added lines; unrelated existing warnings retained; `codehygiene.json` |
+| Payload-free lifecycle/loopback/teardown assertions | Passed; `lifecycle.trace`, `lifecycle-check.json` |
+
+Exact commands from checkout root (choose fresh OUT on repeat):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-file.XXXXXX)
+mkdir -m 700 "$OUT"/{harness-home,xdg-config,xdg-cache,xdg-data,xdg-runtime}
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+# Copy retained run.py to fresh OUT, then:
+python3 "$OUT/run.py"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+file "$OUT/nanosync" "$OUT/job-fixture"
+readelf -l "$OUT/nanosync"
+ldd "$OUT/nanosync"
+ldd "$OUT/job-fixture"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture"
+git diff --quiet fe20891 -- packages/cli/src/jobs.ts
+git diff --check
+git diff --cached --exit-code
+```
+
+`run.py` preserves the actual collection logic (saved after the successful inline
+Python execution, only formatting and OUT discovery changed). It launches the
+exact expanded argv retained in `runtime-command.json`: payload-free strace of
+`nix develop --offline path:./blood-client --command env -i` with disposable
+HOME/all XDG paths, PATH `/absent`, TERM `dumb`, TZ `UTC`, absolute pinned Bun,
+`blood-client/interop/cli-server.ts`, fresh CLI and helper. Its 120-second
+communicate cap plus TERM/15-second/KILL guard were **not hit**; these are teardown
+safety guards, not acceptance timing assertions. Synthetic verification-code lines
+are redacted in memory before logs; no raw verification/password/recovery log was
+written. The fixture retains its password/recovery nondisclosure assertions.
+
+CLI SHA-256 **`082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`**;
+helper **`86993e90d105931472c38fc2d8539eb5681f4f495a7a707b431224c0cfe92aaf`**.
+Both are dynamic Linux x86-64 ELF PIEs, GNU/Linux 3.10.0 annotation, CLI stripped,
+helper unstripped; loader
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`artifacts.log` records hashes, readelf and all Nix library dependencies. These
+same-revision Nix-backed previews are not portable releases or generic-x64 ABI
+certification and are not Nix GC roots. No tool/pin/dependency updates occurred.
+Codehygiene 0.5.0 advertised 0.8.0; not updated, no unrelated refactoring.
+
+### Isolation, teardown and limits
+
+Existing fixture prerequisites also ran (no job-only switch): disposable local
+server/enrollment, owner/receipt checks and Unix-socket launcher stub. This is
+not additional server/daemon/desktop parity work; no GUI or host service ran.
+Outer `env -i`, disposable HOME/XDG, private scratch client/storage, synthetic
+credentials and fixture-bin-only native PATH avoid personal state or real secrets.
+All traced IPv4 bind/connect addresses were **127.0.0.1**. Server ports were
+**45897, 35133, 43289, 38519**; bind port zero entries are reservation sockets.
+External example origins/proxy addresses are validation/header inputs only.
+
+All **149 trace-emitting task IDs** were absent from `/proc` after completion;
+no TCP listeners remained on bound ports. Fixture removed
+`/tmp/ns-cli-server-hIx0fz`, including credentials, files and launcher socket;
+before/after scratch listings empty. Normal child exits/reaps and diagnostic EOF
+passed, including the preserved held-group approval-change test. No separate
+pipe-inode or native pthread-join instrumentation is claimed. No unrelated
+process was touched. Lifecycle tracing records clone/connect/bind/listen/shutdown/
+wait4/kill/exit_group only, not exec argv, environments, payloads or file buffers.
+
+Removed exactly the **14 generated node_modules trees** recorded in
+`generated-dependencies.log` (none existed initially), the private Blood store,
+empty HOME/XDG and temporary OUT/baseline-read pointers. No checkout `.blood`,
+owned runtime, listener, installation or generated dependency tree remains.
+Runtime/helper/packages/pins and index unchanged; whitespace/scope checks passed.
+Inactive binaries, sanitized logs and scratch collector remain only in OUT for
+parent verification; after collection remove only that owned OUT directory.
+
+Not checked: separate create/delete/unmatched/unchanged cases, repeated runs,
+paired baseline runtime, full unit/workspace/2,551-command/PTY matrices, portable
+installation, host services or other platforms. No concurrency, stalled-I/O,
+backlog/saturation, cancellation-transfer or deadline claim. A blocked worker
+can still delay join/shutdown; admission/poll remain serial. No defaults, runtime
+source, agents, goals, staging, commit/push or checklist closures.

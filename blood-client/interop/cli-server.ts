@@ -258,6 +258,54 @@ try {
     assert.equal(await scheduled.exited, 0, await cronErrors);
     assert.deepEqual(JSON.parse(await cronOutput).data, { stopped: true });
 
+    const source = join(files, 'owned-source.txt');
+    writeFileSync(source, 'before\n');
+    const fileRule = { pattern: '^owned-source\\.txt$', events: ['update'] };
+    const fileConfig = JSON.stringify({ jobs: {
+      dev: [
+        { name: 'ready', command: [job, 'file-ready'] },
+        { name: 'watch', command: [job, 'file-result'], file: fileRule },
+      ],
+      other: [{ name: 'wrong', command: [job, 'wrong'], file: fileRule }],
+    } });
+    writeFileSync(join(files, 'nanosync-jobs.yaml'), fileConfig);
+    await success(jobArgs(['approve', '--yes']));
+    await success(jobArgs(['trigger', 'ready', '--group', 'dev']));
+    const watching = Bun.spawn([cli, ...args], {
+      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(watching);
+    const fileReady = Promise.withResolvers<void>();
+    const fileExited = Promise.withResolvers<void>();
+    const fileErrors = (async () => {
+      let text = '';
+      for await (const bytes of watching.stderr) {
+        text += new TextDecoder().decode(bytes);
+        if (text.includes('Job ready exited with code 0\n')) fileReady.resolve();
+        if (text.includes('Job watch exited with code 0\n')) fileExited.resolve();
+      }
+      return text;
+    })();
+    const fileOutput = new Response(watching.stdout).text();
+    const unexpectedExit = watching.exited.then(async code => {
+      throw new Error(`file runner exited ${code}: ${await fileErrors}`);
+    });
+    await Promise.race([fileReady.promise, unexpectedExit]);
+    assert.equal(readFileSync(join(files, 'file-ready'), 'utf8'), 'ready:manual:');
+    assert(!existsSync(join(files, 'file-result')));
+    // Manual completion follows startup snapshot/claim; size change avoids timestamp-resolution assumptions.
+    writeFileSync(source, 'after: owned matching file changed\n');
+    await Promise.race([fileExited.promise, unexpectedExit]);
+    assert.equal(readFileSync(join(files, 'file-result'), 'utf8'), 'watch:update:owned-source.txt');
+    assert(!existsSync(join(files, 'wrong')));
+    watching.kill('SIGTERM');
+    assert.equal(await watching.exited, 0, await fileErrors);
+    assert.deepEqual(JSON.parse(await fileOutput).data, { stopped: true });
+    assert(!existsSync(join(files, 'wrong')));
+    const fileDiagnostics = await fileErrors;
+    assert.equal(fileDiagnostics.split('Started job watch (update)\n').length - 1, 1);
+    assert.equal(fileDiagnostics.split('Job watch exited with code 0\n').length - 1, 1);
+
     const holdConfig = JSON.stringify({ jobs: {
       dev: [{ name: 'hold', command: [job, '--hold-group'] }],
     } });
