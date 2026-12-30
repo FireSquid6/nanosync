@@ -1,5 +1,332 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Separate default dev/optimized regression rerun at `d6fa7c9`
+
+**PASS, implementing-agent result; t41 independently verifies.** Follow-up to
+`t41`'s pre-integration request: actually reran the unchanged default two-Blood-build
+path in the same modified `interop/cli-install.py`, without `--upgrade-rollback`.
+No further fixture/runtime/tool/pin/default changes. This supplements the
+AST-equivalence check below; it is separate from the legacy upgrade/rollback run.
+Same HEAD `d6fa7c92cdfe8b8c38ec267d59d59f3ea0627632`, empty index; no fetch,
+installation, staging, commit, push, agent or goal.
+
+Owned evidence: **`/tmp/ns-cli-default-rerun.bPQAOh`**, mode 0700. Built both
+artifacts afresh from current source with cached Blood **0.0.23 #304e45c1**, store
+**#ce5d0f30**, unchanged pinned offline Nix shell: first `--dev`, then production.
+Dev and optimized are distinct real ELF64 x86-64 PIE builds, same unchanged pinned
+interpreter and native dependencies as the cycle below. Full `file`/`readelf
+-hlnWdV` and loader inventories are retained as `abi-*.log`/`loader-*.log`.
+
+| Fresh artifact | SHA-256 |
+| --- | --- |
+| dev | `2b9bfd41a7cf05b0033308157492677b2574b8e1d5fa8103dae9f8472d464a96` |
+| optimized | `72923f0fb53a36ac2978761accb4104e6fe0df3fb65e9ea35d05e4aa060e89a7` |
+| unchanged-since-cycle harness | `f27e75fe2df41cc9cd6cb6021784221bdc6031f560236f87ada18423dca99923` |
+| scratch default-run controller | `dc8542f55014278b75f7dcaa720eec9800cebb4e048cddbc04be9faab9dff5b7` |
+| installer.stdout | `13520c669fa6ded819b367b8ed785a4c97e0cd8c23cda9c45ea2a8753acb1e71` |
+
+The scratch controller supplies a new empty owned namespace with exactly the same
+**40 read-only Nix store paths**, all verified with `nix-store --verify-path`
+before runtime. No whole host root/store, Bun/Node/compiler, home, checkout,
+node_modules, package cache, credentials, real user state or app network. Same
+native-only tool links/offline curl shim, outside-source CWD, prefix-only CLI PATH,
+private proc/dev/tmp and unshared network/PID namespaces. **No LD_LIBRARY_PATH**
+in this rerun, including installer/CLI environments. Ordinary owned artifact
+copies preserve the default symlink guard's intended input provenance. Isolated
+loader inventories for both artifacts exactly match their host-discovered native
+file sets; resolved paths and per-file SHA-256 are retained. `isolation.json`
+asserts absent host paths/Bun/Node and loopback-only networking.
+
+**Actual default harness count: 37 subprocess records = 13 installer invocations
+(four successes, nine expected refusals) + 24 exact installed CLI help/error
+checks. Forty JSON records total** (also input identities, real tools, retrievals).
+First install, owned rerun, distinct-build update and final explicit adoption each
+pass all six CLI checks. Downgrade/checksum/tamper/receipt/PATH/Nix-path/symlink/
+manual-adoption guard assertions all pass unchanged, including their byte/receipt
+preservation, mode, retrieval-count and install-lock/stage cleanup checks. Separate
+from these counts: **two isolated loader checks and one namespace-inspection
+check**. No seven-command copied-prefix or historical 46-subprocess guest-run
+count is imported into this result. No blocker or failed attempt in this rerun.
+
+Exact build/run commands, from checkout root (OUT already created with `mktemp`):
+
+```sh
+OUT=/tmp/ns-cli-default-rerun.bPQAOh # actual; fresh mktemp for replay
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+  blood --version
+  cd blood-client
+  nix develop --offline path:. --command blood build nanosync_cli.main --dev -o "$1/nanosync-dev"
+  nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync-optimized"
+  ' bash "$OUT" > "$OUT/build.log" 2>&1
+# Retained controller; copy into a fresh OUT for replay. It resolves OUT from __file__.
+python3 "$OUT/probe.py" > "$OUT/probe.stdout" 2> "$OUT/probe.stderr"
+# Exact isolated invocation is in installer-command.json:
+# python3 -I -u /fixture/repo/blood-client/interop/cli-install.py \
+#   /fixture/inputs/dev /fixture/inputs/optimized
+sha256sum --check "$OUT/hashes.txt"
+git diff --check
+git diff --cached --exit-code
+```
+
+The namespace's default fixture printed its complete PASS marker followed by
+`CLEANED: /fixture/tmp/ns-cli-install with spaces-0qizqvkj`. Both stderr files
+empty; controller exit 0. The prefix, inputs and entire host `fixture` tree were
+removed with absence assertions; all synchronous children waited/reaped and
+namespace mounts ended. `cleanup.json`/`final-verification.json` record cleanup
+and absence of surviving owned matching processes. Only inactive evidence/ELFs,
+controller and exact fixture snapshots remain; `hashes.txt`, `manifest.json`,
+`native-manifest.json`, `closure.json`, `summary.json`, isolation and loader/argv
+records are separate from the earlier cycle. After t41 collection:
+
+```sh
+rm -rf -- /tmp/ns-cli-default-rerun.bPQAOh
+```
+
+Still only a supplied-Nix-closure host-namespace installer regression. Not a
+pristine guest, portable release, live-work/state migration, networking/security
+or publication test; the earlier distribution limits remain unchanged.
+
+## Bounded legacy → Blood → legacy installer cycle at `d6fa7c9`
+
+**PASS in an owned, networkless, Nix-backed host namespace; implementing-agent
+result, t41 independently verifies. Not a pristine guest or portable package.**
+The real unchanged installer installed locally compiled unchanged `fe20891` legacy
+bytes, upgraded to a fresh production Blood ELF, refused an implicit downgrade
+without changing either binary or receipt, then explicitly rolled back with
+`--allow-downgrade`. No external release assets, installer/runtime/dependency/default
+changes, publication, security assurance or broader milestone claim.
+
+Started with clean index/worktree at
+`d6fa7c92cdfe8b8c38ec267d59d59f3ea0627632`, identical to the supplied/local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date`. No fetch/network refresh: “latest origin” here means that
+supplied local ref. Read the `4621f69` local legacy compilation/ABI boundary and
+`037e3f9` complete offline installer proof, plus unchanged `build/binary.sh`,
+`build/install.sh`, and `interop/cli-install.py`. Prior CLI job/state handoff
+remains separate evidence; this run neither repeats nor extends that result.
+
+### Fixture change and actual isolation
+
+Only `interop/cli-install.py` and this evidence change. New explicit invocation:
+
+```sh
+python3 blood-client/interop/cli-install.py --upgrade-rollback LEGACY_CLI BLOOD_CLI
+```
+
+The existing two-Blood-build invocation and imported `exercise(first, second)`
+retain the dev/optimized fixture and all its original guards, retrieval counts
+and default behavior. This opt-in mode reuses the real installer, curl allowlist,
+synthetic `v0.0.1`/`v0.0.2` sidecars, receipt/mode assertions and exact six-command
+smoke. It skips the default fixture's unrelated tamper/adoption tests, not any
+installer verification. It additionally logs exact receipts and preservation,
+checks the exact downgrade diagnostic, and intentionally carries the fixture's
+`LD_LIBRARY_PATH` into its child environment **only in this mode**. No installer
+`--no-verify`, adoption, ELF patch, source/runtime fallback or release endpoint.
+
+Private retained evidence: **`/tmp/ns-cli-upgrade-rollback.gpBK4h`**, mode 0700.
+Runtime used existing bwrap **0.11.1**, `--unshare-all --die-with-parent
+--new-session --clearenv`, private proc/dev/tmp, kernel **7.0.0-48-generic**.
+The otherwise empty namespace mounts exactly **40 enumerated Nix store paths**
+read-only, plus one writable owned disposable `/fixture` tree. Not the host root
+or whole store. No host home, `/usr`, `/bin`, `/lib`, `/etc`, checkout, dependency
+cache, node_modules, credentials, user state or network interface except isolated
+loopback. `isolation.json` asserts these absences and records the environment.
+No Bun, Node or Blood compiler store output is in the runtime closure. The fixture
+copies only the two artifacts, installer, Python harness and help expectations;
+CWD is `/fixture/work`, outside the copied fixture source.
+
+Installer PATH contains ten links to pinned native tools only (bash, uname,
+sha256sum, mkdir, mktemp, chmod, mv, rm, cmp, readlink) and the existing Python-backed
+**offline** curl substitute; actual CLI smoke PATH is just the artifact/installed
+prefix. Python **3.14.7**, Bash **5.3.15**, coreutils **9.11**, diffutils **3.12**.
+The namespace has no external curl implementation or app networking.
+`LD_LIBRARY_PATH` supplies only pinned glibc and GCC native library directories:
+
+```text
+/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib
+/nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib/lib
+```
+
+This deliberately satisfies the compiled legacy embedded argon2 addon's native
+`libgcc_s`/glibc dependencies; it does not supply a Bun executable or external
+addon. Legacy root help preflight and every six-command smoke pass without such
+fallbacks. `closure.json` enumerates store paths; `nix-store --verify-path` verified
+**all 40** successfully before the measured run. `store-manifest.json` records
+exact NAR hashes; `native-files.json` records sizes/SHA-256 of **31** resolved
+native files, including loader and addon dependency libraries. `manifest.json`
+checks both copied artifacts and all three fixture/installer files against their
+sources. Nothing missing was downloaded or provisioned.
+
+### Artifacts, ABI and exact outcomes
+
+Legacy source is `fe20891c9c5551b153da3fdd904d50fd6e42a62d`, also recorded in
+`baseline.txt`; `git archive fe20891` supplied the unchanged source.
+Pinned cached Bun **1.4.2 (744846f84)** compiled unchanged `build/binary.sh` after
+**227 cached packages**, offline/frozen/ignore-scripts. The clean final build used
+only the current XDG Bun cache read-only, no external asset. Source manifest
+checks build script/frontend/root manifest/lock/CLI manifest against that commit;
+`packages`, root manifest/lock and binary build script also match current HEAD.
+Fresh Blood production build: cached **0.0.23 #304e45c1**, store vintage
+**#ce5d0f30**, unchanged pinned offline project Nix shell, no dev/target/CPU override.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Unchanged local legacy Linux x64 | 84,121,056 | `0aa2268cfb909e5fcbfc639db7d4f69023684b35f95728c06b4ae035878faf6c` |
+| Fresh production Blood Linux x64 | 5,388,640 | `72923f0fb53a36ac2978761accb4104e6fe0df3fb65e9ea35d05e4aa060e89a7` |
+
+Both are ELF64 little-endian x86-64 with unchanged interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Legacy is EXEC, Linux ABI note **3.2.0**, direct GLIBC requirements through **2.17**,
+no RPATH/RUNPATH. Blood is stripped PIE, ABI note **3.10.0**, x86-64-baseline
+property, direct GLIBC through **2.42** plus `GLIBC_ABI_DT_RELR`, unchanged Nix and
+checkout RUNPATH. Native closure requires pinned glibc **2.44**; the absent checkout
+RUNPATH is not needed for these checks. ABI logs retain all NEEDED/version entries;
+`addon-identity.json`/`addon-abi.log` separately identify the compiled build's
+`@node-rs/argon2` **2.0.2** GNU addon. Neither ABI notes nor these smokes certify a
+minimum supported CPU/distro, upstream Ubuntu-built legacy ABI or portability.
+
+Final prefix (inside the disposable namespace):
+`/fixture/tmp/ns-cli-install with spaces-t0elth_8/home/.local/bin/nanosync`.
+Receipts live in that owned HOME's `state/nanosync-installer`, keyed by the
+SHA-256 of the destination plus newline. Each successful receipt is exactly
+`DESTINATION\nTAG\nARTIFACT_SHA256\n`, mode **0600**; destination is **0755**,
+byte-identical to the staged real ELF.
+
+| Ordered installer call | Actual result |
+| --- | --- |
+| Latest → synthetic v0.0.1 | Exit 0; exact legacy digest/receipt; six installed checks pass |
+| Latest → synthetic v0.0.2 | Exit 0; exact fresh Blood digest/receipt; six installed checks pass |
+| `NANOSYNC_VERSION=v0.0.1`, no permission flag | Exit 1, empty stdout; exact refusal below; full binary and receipt bytes unchanged; six Blood checks still pass |
+| Same requested version, `--allow-downgrade` | Exit 0; exact original legacy digest/receipt restored; six installed checks pass |
+
+```text
+nanosync installer: Refusing downgrade from v0.0.2 to v0.0.1. Use --allow-downgrade intentionally.
+```
+
+**Four installer calls, three successes and one expected refusal. Thirty exact
+CLI checks:** six input-legacy checks before first installation, then six each
+on installed legacy, upgraded Blood, Blood after refusal, and rolled-back legacy.
+Adjacent snapshots serve as the before/after boundary for each transition; no
+installed executable exists before the first install. Each snapshot checks root
+`--help`, `client --help --json`, unknown-option and missing-URL noninteractive
+errors in human/JSON form: exact exit/stdout/stderr and checked-in help bytes.
+No prompt, enrollment or actual work is requested. `installer.stdout` has **34
+subprocess records**, three exact successful receipt records and one preserved
+receipt record. Installer stderr is empty outside the expected refusal captured
+inside its JSON record. Eight retrievals, all local allowlisted copies: latest
+twice, legacy payload/sidecar twice, Blood payload/sidecar once. Downgrade refusal
+does not retrieve payloads. No residual install lock/staging paths after any call;
+no config or `.nanosync` state. No optional state-preservation probe was added.
+
+### Exact offline commands and retained verification
+
+From checkout root; prerequisites are already cached. `probe.py` and `verify.py`
+are retained scratch scripts, not new product fixtures. Their complete argv,
+closure construction, file copying/digests, subprocess assertions and finally
+cleanup are inspectable at the path above. Do not provision missing prerequisites
+or weaken manifest/installer checks. To reproduce in a new owned OUT, copy these
+two scripts there before running; the scripts resolve OUT from their own path.
+
+```sh
+set -eu
+git status --porcelain=v1
+git rev-parse HEAD origin/blood-rewrite fe20891
+git merge --ff-only origin/blood-rewrite
+OUT=/tmp/ns-cli-upgrade-rollback.gpBK4h # actual run; use fresh mktemp for replay
+mkdir "$OUT/legacy-source"
+git archive fe20891 | tar -x -C "$OUT/legacy-source"
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin
+BASH=/nix/store/1mv3qz005gkbalxfghk4y3s8ayv4d2dl-bash-interactive-5.3p15/bin
+CORE=/nix/store/2gfxiwls9hbgwdwcy43mprchwsq36mg6-coreutils-9.11/bin
+CACHE=/home/firesquid/.cache/.bun/install/cache
+/usr/bin/bwrap --unshare-all --die-with-parent --new-session \
+  --ro-bind /nix/store /nix/store --ro-bind "$CACHE" "$CACHE" \
+  --proc /proc --dev /dev --tmpfs /tmp --bind "$OUT" "$OUT" --clearenv \
+  --setenv HOME /tmp/home --setenv BUN_INSTALL_CACHE_DIR "$CACHE" \
+  --setenv PATH "$BUN:$BASH:$CORE" --chdir "$OUT/legacy-source" -- "$BASH/bash" -c \
+  'set -eu; bun --version; bun install --offline --frozen-lockfile --ignore-scripts;
+   bash build/binary.sh linux-x64 dist/nanosync-linux-x64' > "$OUT/build-legacy.log" 2>&1
+cp "$OUT/legacy-source/dist/nanosync-linux-x64" "$OUT/nanosync-legacy"
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+  blood --version
+  cd blood-client
+  nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync-blood"
+  ' bash "$OUT" > "$OUT/build-blood.log" 2>&1
+LOADER=/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2
+"$LOADER" --list "$OUT/nanosync-blood" > "$OUT/loader-blood.log"
+"$LOADER" --list "$OUT/nanosync-legacy" > "$OUT/loader-legacy.log"
+# probe constructs closure.json, manifests and namespace; full actual argv is retained.
+python3 "$OUT/probe.py" > "$OUT/probe.stdout" 2> "$OUT/probe.stderr"
+/nix/var/nix/profiles/default/bin/nix-store --verify-path $(python3 -c \
+  'import json,sys; print(" ".join(json.load(open(sys.argv[1]))))' "$OUT/closure.json")
+python3 "$OUT/verify.py" > "$OUT/verification.json" 2> "$OUT/verification.stderr"
+git diff --check
+git diff --cached --exit-code
+```
+
+Build namespace visibility is broader than runtime: legacy sees the cached build
+tool store and one package cache; Blood build uses the existing host-visible
+project shell with network namespace isolation. Neither build runs the app or
+uses credentials. Only the measured runtime has the restricted 40-path closure.
+The final `probe.py` itself verifies all store paths before any runtime exec;
+`verify-store.log` retains its success. Preliminary closure verification also passed.
+`verify.py` additionally captures native/ABI/source identities before source cleanup.
+`final-default-ast.json` checks the final code's default-mode function ASTs against
+HEAD with opt-in branches projected away: identical. That initial cycle did not
+rerun the default dev/optimized fixture; the separate follow-up above now does.
+Offline codehygiene 0.5.0 found only the existing long default
+PASS message at its newly indented line; no unrelated reformatting. It advertises
+0.8.0; no update was installed.
+
+Setup history is retained, not counted as successes: first bwrap bind was masked
+by a later `/tmp` mount, so chdir failed before executing anything; corrected mount
+ordering. Next install looked in old non-XDG Bun cache, whose packages were not
+all available; selected the already-existing current XDG cache, no downloads.
+Discarded the partially populated source tree and rebuilt from a fresh `fe20891`
+archive with that one cache (227 packages). Both builds produced the same final
+legacy hash; the partial-cache attempt is not its provenance claim. A first addon
+inspection used an absent flattened node_modules path; corrected inspection to
+the real `.bun` package layout, without changing artifact or dependencies. No CLI
+runtime/fallback failure or failed manifest verification occurred in this fixture.
+
+| Retained record | SHA-256 |
+| --- | --- |
+| probe.py | `8e91110072109c4775e03864b7cb85d064db3b558d22537fe5fd912cf47aa9f2` |
+| verify.py | `d4073a485534dd719274049b4eecb382f6331d492402fe50d6c7e9ebee7b78a4` |
+| store-manifest.json | `ab51ad2b930cf9352f486decbfa5e83fd6338b2a37e800c3960098c4db99f43a` |
+| native-files.json | `739087687456bca0f0bd2be2fb3413a0713bbd723c9ffdd98bf53c4f071070d8` |
+| unchanged build/install.sh | `ac49b2681e4bc4e22156852b9f795c907f59c601a8bdc57e7207fd038f3bbd64` |
+
+`hashes.txt` retains final harness/snapshot/manifest/output hashes; exact installer
+and namespace argv are in `installer.stdout`, `installer-command.json`,
+`namespace-argv.json` and `isolation.json`. Both full ABI logs, build logs,
+source/addon identities, verification results, cleanup records and inactive ELFs
+remain for t41. Final CLI run prints `CLEANED: /fixture/tmp/ns-cli-install with
+spaces-t0elth_8`; the host fixture tree and legacy scratch source/node_modules were
+removed with absence assertions. `final-cleanup.json` also records no surviving
+owned matching process. All children were synchronous and reaped; namespace
+mounts disappear on exit. No VM, service, installed prefix, GC root, profile,
+privileged host change, agent, staging, commit, push or goal. After independent
+collection, remove only this owned inactive evidence directory:
+
+```sh
+rm -rf -- /tmp/ns-cli-upgrade-rollback.gpBK4h
+```
+
+**Limits:** selected offline installer transport/ownership/version transitions and
+help/error execution with an explicitly supplied pinned Nix closure only. Not a
+portable release, dependency-provisioning solution, pristine guest qualification,
+real release tag/update service, signing/security/publication claim, full runtime
+closure for live work, sync-journal/credential migration, old distro/CPU test,
+network/auth/TLS/live job test, or another milestone/default change. The packaging
+boundary and prerequisites below remain unchanged.
+
 ## Private explicit-loader multi-file preview at `98d825b`
 
 **Bounded feasibility PASS, implementing-agent evidence; t41 verifies actual

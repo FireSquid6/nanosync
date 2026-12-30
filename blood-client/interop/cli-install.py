@@ -1,4 +1,4 @@
-"""Offline Linux installer smoke: pass two distinct, real Blood CLI builds."""
+"""Offline Linux installer smoke; opt in to a legacy/Blood upgrade and rollback."""
 import hashlib
 import json
 import os
@@ -80,7 +80,7 @@ def smoke(cli, environment, work):
             assert (actual.returncode, actual.stdout, actual.stderr) == (2, *streams)
 
 
-def exercise(first, second):
+def exercise(first, second, *, upgrade_rollback=False):
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     for binary in [first, second]:
         header = binary.read_bytes()[:20]
@@ -120,6 +120,8 @@ def exercise(first, second):
             "FIXTURE_ASSETS": str(root / "assets"), "FIXTURE_LOG": str(root / "retrieval.log"),
             "FIXTURE_LATEST": FIRST,
         }
+        if upgrade_rollback and "LD_LIBRARY_PATH" in os.environ:
+            environment["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
         cli = home / ".local/bin/nanosync"
         installer = [shell, str(REPOSITORY / "build/install.sh")]
 
@@ -130,6 +132,10 @@ def exercise(first, second):
             result = run([*installer, *flags], child_environment, work)
             assert (result.returncode == 0) == success, result
             assert contains.encode() in result.stdout + result.stderr, result
+            if upgrade_rollback and not success:
+                expected = (f"nanosync installer: Refusing downgrade from {SECOND} to {FIRST}. "
+                            "Use --allow-downgrade intentionally.\n").encode()
+                assert (result.returncode, result.stdout, result.stderr) == (1, b"", expected)
             assert not list(home.rglob(".nanosync-install*"))
             assert not list(home.rglob(".stage.*"))
 
@@ -141,14 +147,20 @@ def exercise(first, second):
             assert stat.S_IMODE(receipts[0].stat().st_mode) == 0o600
             assert stat.S_IMODE(cli.stat().st_mode) == 0o755
             assert cli.read_bytes() == binary.read_bytes()
+            if upgrade_rollback:
+                print(json.dumps({"installed_sha256": digest(cli), "receipt": expected.decode(),
+                                  "binary_mode": "0755", "receipt_mode": "0600"}))
             return receipts[0]
 
+        if upgrade_rollback:
+            smoke(first, environment, work)
         install(contains=f"Installed nanosync {FIRST}")
         owned = receipt(FIRST, first)
         smoke(cli, environment, work)
-        install(overrides={"PATH": f"{cli.parent}:{tools}"})
-        receipt(FIRST, first)
-        smoke(cli, environment, work)
+        if not upgrade_rollback:
+            install(overrides={"PATH": f"{cli.parent}:{tools}"})
+            receipt(FIRST, first)
+            smoke(cli, environment, work)
         environment["FIXTURE_LATEST"] = SECOND
         install(contains=f"Installed nanosync {SECOND}")
         receipt(SECOND, second)
@@ -158,54 +170,68 @@ def exercise(first, second):
         def refused(contains, flags=(), overrides=None):
             install(False, contains, flags, overrides)
             assert (cli.read_bytes(), owned.read_bytes()) == before
+            if upgrade_rollback:
+                print(json.dumps({"refusal_preserved_sha256": digest(cli),
+                                  "receipt": owned.read_text()}))
 
         refused("downgrade", overrides={"NANOSYNC_VERSION": FIRST})
-        checksum = root / "assets" / SECOND / (ASSET + ".sha256")
-        checksum.write_text(f"{'0' * 64}  {ASSET}\n")
-        refused("SHA-256 mismatch")
-        checksum.write_text(f"{digest(second)}  {ASSET}\n")
-        cli.write_bytes(before[0] + b"tampered\n")
-        install(False, "Modified destination", ["--adopt-existing", "--no-verify"])
-        assert cli.read_bytes() == before[0] + b"tampered\n" and owned.read_bytes() == before[1]
-        cli.write_bytes(before[0])
-        owned.write_bytes(before[1] + b"extra\n")
-        install(False, "Malformed ownership receipt", ["--adopt-existing", "--no-verify"])
-        assert cli.read_bytes() == before[0] and owned.read_bytes() == before[1] + b"extra\n"
-        owned.write_bytes(before[1])
-        cli.unlink()
-        install(False, "Receipt exists but destination is missing", ["--adopt-existing"])
-        assert not cli.exists() and owned.read_bytes() == before[1]
-        cli.write_bytes(before[0])
-        cli.chmod(0o755)
+        if upgrade_rollback:
+            smoke(cli, environment, work)
+            install(contains=f"Installed nanosync {FIRST}", flags=["--allow-downgrade"],
+                    overrides={"NANOSYNC_VERSION": FIRST})
+            receipt(FIRST, first)
+            smoke(cli, environment, work)
+        else:
+            checksum = root / "assets" / SECOND / (ASSET + ".sha256")
+            checksum.write_text(f"{'0' * 64}  {ASSET}\n")
+            refused("SHA-256 mismatch")
+            checksum.write_text(f"{digest(second)}  {ASSET}\n")
+            cli.write_bytes(before[0] + b"tampered\n")
+            install(False, "Modified destination", ["--adopt-existing", "--no-verify"])
+            assert cli.read_bytes() == before[0] + b"tampered\n" and owned.read_bytes() == before[1]
+            cli.write_bytes(before[0])
+            owned.write_bytes(before[1] + b"extra\n")
+            install(False, "Malformed ownership receipt", ["--adopt-existing", "--no-verify"])
+            assert cli.read_bytes() == before[0] and owned.read_bytes() == before[1] + b"extra\n"
+            owned.write_bytes(before[1])
+            cli.unlink()
+            install(False, "Receipt exists but destination is missing", ["--adopt-existing"])
+            assert not cli.exists() and owned.read_bytes() == before[1]
+            cli.write_bytes(before[0])
+            cli.chmod(0o755)
 
-        for directory, diagnostic in [(home / "unknown-bin", "Unknown nanosync provenance"),
-                                      (home / ".nix-profile/bin", "Nix-managed")]:
-            directory.mkdir(parents=True)
-            shutil.copy2(cli, directory / "nanosync")
-            refused(diagnostic, ["--adopt-existing"], {"PATH": f"{directory}:{tools}"})
-            assert (directory / "nanosync").read_bytes() == before[0]
+            for directory, diagnostic in [(home / "unknown-bin", "Unknown nanosync provenance"),
+                                          (home / ".nix-profile/bin", "Nix-managed")]:
+                directory.mkdir(parents=True)
+                shutil.copy2(cli, directory / "nanosync")
+                refused(diagnostic, ["--adopt-existing"], {"PATH": f"{directory}:{tools}"})
+                assert (directory / "nanosync").read_bytes() == before[0]
 
-        cli.unlink()
-        cli.symlink_to(second)
-        install(False, "Refusing symlink", ["--adopt-existing"])
-        assert cli.is_symlink() and second.read_bytes() == before[0]
+            cli.unlink()
+            cli.symlink_to(second)
+            install(False, "Refusing symlink", ["--adopt-existing"])
+            assert cli.is_symlink() and second.read_bytes() == before[0]
 
-        cli.unlink()
-        cli.write_bytes(before[0])
-        cli.chmod(0o755)
-        owned.unlink()
-        install(False, "Unknown destination ownership")
-        assert cli.read_bytes() == before[0]
-        install(contains="previous version is unknown", flags=["--adopt-existing"])
-        receipt(SECOND, second)
-        smoke(cli, environment, work)
+            cli.unlink()
+            cli.write_bytes(before[0])
+            cli.chmod(0o755)
+            owned.unlink()
+            install(False, "Unknown destination ownership")
+            assert cli.read_bytes() == before[0]
+            install(contains="previous version is unknown", flags=["--adopt-existing"])
+            receipt(SECOND, second)
+            smoke(cli, environment, work)
         requests = (root / "retrieval.log").read_text().splitlines()
         assert requests.count(f"{BASE_URL}/download/{FIRST}/{ASSET}") == 2
-        assert requests.count(f"{BASE_URL}/download/{SECOND}/{ASSET}") == 3
+        assert requests.count(f"{BASE_URL}/download/{SECOND}/{ASSET}") == (1 if upgrade_rollback else 3)
         print(json.dumps({"retrievals": requests}))
         assert not (home / "config").exists() and not (home / ".nanosync").exists()
-        print("PASS: first install, owned rerun, distinct-build update, 24 installed help/error checks; "
-              "downgrade/checksum/tamper/receipt/PATH/Nix-path/symlink/manual-adoption guards")
+        if upgrade_rollback:
+            print("PASS: legacy install, Blood upgrade, downgrade refusal preserving bytes/receipt, "
+                  "explicit legacy rollback; 30 exact help/error checks")
+        else:
+            print("PASS: first install, owned rerun, distinct-build update, 24 installed help/error checks; "
+                  "downgrade/checksum/tamper/receipt/PATH/Nix-path/symlink/manual-adoption guards")
     assert not root.exists()
     print(f"CLEANED: {root}")
 
@@ -214,5 +240,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--curl"]:
         retrieve(sys.argv[2:])
     else:
-        assert len(sys.argv) == 3, "Usage: python3 cli-install.py FIRST_BLOOD_CLI SECOND_BLOOD_CLI"
-        exercise(*[Path(argument).resolve(strict=True) for argument in sys.argv[1:]])
+        arguments = sys.argv[1:]
+        upgrade_rollback = arguments[:1] == ["--upgrade-rollback"]
+        if upgrade_rollback:
+            arguments = arguments[1:]
+        assert len(arguments) == 2, (
+            "Usage: python3 cli-install.py FIRST_BLOOD_CLI SECOND_BLOOD_CLI\n"
+            "   or: python3 cli-install.py --upgrade-rollback LEGACY_CLI BLOOD_CLI")
+        exercise(*[Path(argument).resolve(strict=True) for argument in arguments],
+                 upgrade_rollback=upgrade_rollback)
