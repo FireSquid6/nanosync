@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Latest bounded regression: [paired unmatched/unchanged file scans at `0a32b04`](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41).
+Latest bounded check: [ordinary approved lease replacement at `e2a91d2`](#ordinary-approved-lease-replacement-at-e2a91d2--t41-parent-verifies).
+Previous bounded regression: [paired unmatched/unchanged file scans at `0a32b04`](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41).
 Previous bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
 
 Current continuation: [destructive poll characterization at `832aeda`](#destructive-poll-characterization-at-832aeda--t41-no-production-change).
@@ -3071,3 +3072,186 @@ Not run: held/timeout/state-handoff opt-ins, full Blood/native/workspace/CLI/PTY
 matrices, installed-release or other-platform checks. No sustained watcher,
 intermediate-transition delivery, blocked-I/O/backlog/concurrency or other
 milestone closure; existing stuck-I/O join/stop limits remain. Parent verifies.
+
+## Ordinary approved lease replacement at `e2a91d2` — t41, parent verifies
+
+**PASS for this one synthetic CLI lease replacement only; independent parent
+verification pending.** Clean `parity-cli` HEAD and freshly fetched
+`origin/blood-rewrite` were `e2a91d2f29448c8651647854e6c440133beeabe6`;
+`git merge --ff-only origin/blood-rewrite` reported Already up to date. There is
+no `origin/parity-cli`. Read the backlog, state-handoff and held-admission/periodic
+evidence, ordinary paired fixture/helper, current `cli/jobs_run.blood`, unchanged
+`packages/cli/src/jobs.ts`, and read-only coordinator references
+`packages/server-core/src/jobs.ts` / `server-storage/jobs.blood`.
+`docs/jobs.md` Ownership and delivery documents ordinary same-vault/group claim
+replacement and cooperative detection on the old runner's next request. This is
+not a server milestone or a change to that policy.
+
+Only `interop/cli-server.ts` and this evidence changed. New mutually exclusive
+**`--lease-replacement`** takes a separate bounded branch; ordinary fixture,
+held/timeout/handoff branches and native helper remain intact. No production,
+server, daemon, mobile, dependency, lock, default, installer, staging, commit,
+push, agent or goal changes. Baseline CLI main/jobs/connections/security/
+vault-client and legacy coordinator remain byte-identical to `fe20891`.
+
+### Explicit barriers and observed behavior
+
+One disposable Blood loopback server, one synthetic vault, two normally enrolled
+and explicitly approved devices, two private client directories/roots bound by
+ordinary `createConnection` to the **same vault**, and group **dev**. Each root
+has exact locally approved YAML, with only absolute owned native-helper argv:
+old Blood advertises `hold` (`--hold-pipe`) and `tail` (`tail-result`); unchanged
+Bun advertises `distinct` (`distinct-result`). No actual jobs, public network,
+user state, credential/lease spoofing or direct coordinator calls. Normal
+first-party code reads its own disposable auth state; the collector does not
+read credential, token, key or recovery files. Recovery output is never opened.
+
+Each enrollment uses its own IPv4 loopback forwarding listener from the start;
+no registration/auth rewriting. Listeners forward original method, headers and
+body to the actual server. They retain only role/action/status and poll **names**,
+not request bodies, leases, tokens or auth headers. No response/status is
+fabricated in the successful run.
+
+1. Ordinary Blood triggers queue `hold`, then `tail`. Old runner claims, sends
+   heartbeat 1, destructively polls **[hold, tail]**, and heartbeat 2 admits hold.
+   Helper creates a private FIFO and emits `fixture-pipe-ready`; it cannot finish
+   successfully without `x`, which this test **never writes**.
+2. Old heartbeat **3**, admission of the already-consumed **tail** candidate,
+   enters its forwarding handler but is not transmitted until the replacement
+   claim returns real **200**. Wait for **both** request-entered and exact
+   start/fixture-ready diagnostics; inspect `/proc` to verify exactly one live
+   direct child, correct parent and its own process group, and live old CLI.
+   Only then launch the unchanged `fe20891` Bun runner normally.
+3. Replacement claim returns **200** while the old CLI and previously ready
+   helper are still live (checked again at that status barrier). Release the
+   waiting old request unchanged. The actual server returns **409 CONFLICT**
+   to old heartbeat 3, then **409 CONFLICT** to its normal best-effort release.
+   No expiry clock, sleep, timeout injection, forced network failure or forged
+   lease is used. This is a request-transmission ordering barrier, not the older
+   successful-heartbeat-response hold or an instantaneous-fencing claim.
+4. Old runner **1485512** exits **5**, stdout empty, stderr exactly four lines
+   (first two allowed either writer order):
+   `Started job hold (manual)`, `fixture-pipe-ready`,
+   `Runner release failed (lease will expire)`, and
+   `{"ok":false,"code":"CONFLICT","message":"server 409: CONFLICT","exitCode":5}`.
+   Both streams reach EOF; helper **1485515** is absent from `/proc` (killed and
+   reaped). `tail-result` is absent. Its complete request ledger has no later
+   poll, admission, reclaim, retry or replay:
+   **trigger 200 → trigger 200 → claim 200 → heartbeat 200 → poll 200 →
+   heartbeat 200 → heartbeat 409 → release 409**.
+5. **After** old exit/EOF and observed release 409, ordinary Bun trigger queues
+   `distinct`. Replacement **1485517**, without another claim, sends successful
+   heartbeat/poll/admission heartbeat **200** and completes the distinct helper:
+   exact bytes **`distinct:manual:`**, exact start/exit-0 diagnostic pair. Then
+   SIGTERM; exit **0**, exact stopped JSON, both streams EOF and final real
+   **release 200**. Old tail remains absent. Server **1485485** on
+   **127.0.0.1:37789** shuts down normally.
+
+`fixture.stdout` retains the entire ordered sanitized status ledger and four
+barriers. Replacement's initial empty poll may interleave with old unwind; it is
+not used to prove lease survival. Its successful requests **after** old release,
+with exactly one replacement claim in the ledger, show that old cleanup did not
+remove the replacement lease in this run. The server's validation-before-delete
+and clients' reuse of their owned claim token are **source-correlated**, not
+raw-token artifact inspection. Observed live code is **CONFLICT**, not the
+scripted tests' `STALE_LEASE` spelling. Admission attribution of heartbeat 3 is
+source-correlated with `jobs_run.blood`'s serial batch/admission order; HTTP paths,
+statuses, poll names and process state are directly observed.
+
+### Fresh checks, pinned build and exact ABI
+
+Retained private OUT **`/tmp/ns-cli-lease-t41.3dJfxy`** (0700).
+Fresh offline frozen install, pinned native CLI build, strict unchanged C helper
+build, final strict TypeScript and fixture execution exit **0**. One development
+execution first failed only an overly narrow expected error envelope: actual
+correctly included `exitCode: 5`. Fixed that fixture expectation, added live-child
+recheck at claim 200, then one final successful execution. Sanitized failed
+stdout/stderr/exit remain in `initial/`; no retry-until-pass timing loop. After
+success only layout and a named intermediate for the same claim-count assertion
+changed; final TS/hygiene were rerun, not the live job. No broad suite or old
+opt-in was rerun.
+
+Codehygiene JSON exits 0 but reports fixture layout warnings (including existing
+ordinary-body warnings); **not** a warning-free hygiene claim. Kept explicit
+barriers/assertions instead of generalizing this one diagnostic. Installed 0.5.0
+advertises 0.8.0; no tool/dependency update performed.
+
+Linux **x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Clang **21.1.8**, Bun **1.4.2**, locked offline project shell, no target/CPU override.
+CLI/helper are dynamic ELF PIE, GNU/Linux ABI note **3.10.0**, CLI stripped/helper
+unstripped. Bun is dynamic ELF EXEC, ABI note **3.2.0**. Interpreter for all:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` has file/readelf headers/program headers/notes/ldd with no missing
+libraries. Nix-backed host previews, **not** portable release/generic-x64 ABI
+certification. SHA-256 (`sha256.log` also records final fixture/helper source and locks):
+
+- CLI `2522c14627ae6b33f8745c33c10eb807b7a1db31d5bfde4160e045c7167561ff`
+- Helper `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`
+- Bun `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`
+
+Build from checkout root, existing cached tools:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-lease-t41.XXXXXX)
+mkdir "$OUT"/{home,config,cache,data,state,runtime}
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -e
+  OUT=$1
+  BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+  nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts > "$OUT/install.log" 2>&1
+  cd blood-client
+  nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture" > "$OUT/helper.log" 2>&1
+' bash "$OUT"
+```
+
+`runtime-command.json` contains the exact executed argv, including absolute tool
+and private paths. Runtime was a Python `subprocess.run(cmd, stdout=PIPE,
+stderr=PIPE)` collector; it saves stdout and exit status, and removes lines
+starting `Verification code:` **in memory** before persisting stderr. Development
+stderr was sanitized likewise. No password, token, lease, key or raw enrollment
+verification value is retained. The executed command, with OUT substitution, is:
+
+```sh
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --ro-bind / / --bind "$OUT" "$OUT" --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev -- /usr/bin/env -i \
+  HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-server.ts \
+  "$OUT/nanosync" "$OUT/job-fixture" --lease-replacement
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+```
+
+The 120-second external safety guard did not fire; it is not an acceptance clock.
+Real Curl still has its unchanged 5000ms timeout: a delayed barrier can fail the
+probe, not establish a bounded-drain/deadline property. Build networking was
+namespaced off; runtime had fresh isolated loopback, read-only host root,
+private `/tmp`, cleared environment and disposable HOME/all XDG. PATH contains
+only copied CLI/helper for jobs; the explicit pinned Bun is an oracle, not Blood
+fallback. No public network or human application state access.
+
+### Teardown and limits
+
+Both runner streams and server shutdown are awaited. Inner finally stops tracked
+runners and both forwarding listeners; existing outer finally reaps all tracked
+CLI/server processes and deletes the whole synthetic scratch with an absence
+assertion. `cleanup.json` independently confirms all four recorded PIDs absent
+and `/tmp/ns-cli-server-SaqHNt` absent after namespace exit; namespace teardown
+removes its private FIFO/auth/approval/binding/recovery state and listeners.
+Private build store and HOME/XDG directories were removed; inactive ELFs and
+sanitized logs remain only in the exact OUT for parent verification. No native
+helper/source, server code, or ordinary/default probe changes.
+
+Not checked: reverse direction, full ordinary/held/timeout/handoff/native/unit/
+workspace/PTY/release/platform matrix, expiry, restart/crash durability, arbitrary
+process detachment, long queues or any broader parity/server milestone. This
+proves one ordinary approved claim replacing a live ready runner and subsequent
+cooperative stale admission/cleanup, not durable leases or instantaneous fencing.
+**t41 reports this bounded result; parent independently verifies.**

@@ -15,10 +15,12 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
-  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe|--state-handoff]]');
+  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe'
+  + '|--state-handoff|--lease-replacement]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
-  '--timeout-probe', '--state-handoff'].includes(process.argv[4]));
-assert(process.argv[4] !== '--state-handoff' || process.argv[3], 'handoff requires native helper');
+  '--timeout-probe', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement'].includes(process.argv[4]!) || process.argv[3],
+  'handoff/replacement requires native helper');
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -211,6 +213,195 @@ async function stateHandoff() {
   console.log(JSON.stringify({ rehearsal: 'CLI state handoff', binding, before, results,
     server: { pid: running.pid, url: running.url, stopped: true },
     unchanged: true, streamsEOF: true }));
+}
+async function leaseReplacement() {
+  assert.equal(process.platform, 'linux');
+  await success(local(['init', '--password-file', passwordFile]));
+  const vault = await success(local(['vaults', 'create', '--name', 'replacement',
+    '--recovery-output', join(scratch, 'unread-recovery')]));
+  const running = await startServer();
+  const job = join(bin, 'fixture-job');
+  copyFileSync(resolve(process.argv[3]!), job);
+  chmodSync(job, 0o700);
+  const pipe = join(scratch, 'owned.pipe');
+  const replacementClaimed = Promise.withResolvers<void>();
+  const candidateEntered = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const completed = Promise.withResolvers<void>();
+  const proxyFailure = Promise.withResolvers<never>();
+  const wire: { runner: string; action: string; status: number; names?: string[] }[] = [];
+  const barriers: string[] = [];
+  const proxies: ReturnType<typeof Bun.serve>[] = [];
+  const runners: { child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+    errors: Promise<string>; output: Promise<string> }[] = [];
+  let oldHeartbeats = 0;
+  let ownedFixture = 0;
+  try {
+    const setups = [];
+    for (const role of ['old', 'replacement'] as const) {
+      const forwarding = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0,
+        async fetch(request) {
+          try {
+            const path = new URL(request.url).pathname;
+            const body = await request.arrayBuffer();
+            const action = path.startsWith('/v1/jobs/') ? path.slice('/v1/jobs/'.length) : '';
+            if (action) assert.equal(JSON.parse(new TextDecoder().decode(body)).group, 'dev');
+            // Hold transmission, not a successful stale reply: the ordinary replacement claim must win.
+            if (role === 'old' && action === 'heartbeat' && ++oldHeartbeats === 3) {
+              candidateEntered.resolve();
+              await replacementClaimed.promise;
+            }
+            const response = await fetch(`${running.url}${path}`, {
+              method: request.method, headers: request.headers,
+              ...(request.method === 'GET' ? {} : { body }), redirect: 'error',
+            });
+            const bytes = await response.arrayBuffer();
+            if (action) {
+              const expected = role === 'old' &&
+                ((action === 'heartbeat' && oldHeartbeats === 3) || action === 'release') ? 409 : 200;
+              assert.equal(response.status, expected, `${role} ${action}`);
+              const decoded = JSON.parse(new TextDecoder().decode(bytes));
+              const names = action === 'poll'
+                ? decoded.triggers.map((trigger: { name: string }) => trigger.name) : undefined;
+              if (response.status === 409) assert.equal(decoded.code, 'CONFLICT');
+              wire.push({ runner: role, action, status: response.status, ...(names ? { names } : {}) });
+              if (role === 'old' && action === 'poll') assert.deepEqual(names, ['hold', 'tail']);
+              if (role === 'replacement' && action === 'claim') {
+                assert.equal(runners[0]!.child.exitCode, null);
+                const state = readFileSync(`/proc/${ownedFixture}/stat`, 'utf8')
+                  .split(') ')[1]!.split(' ')[0]!;
+                assert(!['Z', 'X'].includes(state), 'prior ready fixture still live at claim 200');
+                barriers.push('replacement-claim-200-old-still-live');
+                replacementClaimed.resolve();
+              }
+            }
+            return new Response(bytes, { status: response.status, headers: response.headers });
+          } catch (error) {
+            proxyFailure.reject(error);
+            return new Response(null, { status: 500 });
+          }
+        },
+      });
+      proxies.push(forwarding);
+      const directory = join(scratch, `${role}-client`);
+      const files = join(scratch, `${role}-root`);
+      mkdirSync(directory, { mode: 0o700 });
+      mkdirSync(files, { mode: 0o700 });
+      const url = `http://127.0.0.1:${forwarding.port}`;
+      const pending = await enrollServer(directory, url, password, `${role} lease fixture`, 0);
+      assert.equal(pending.status, 'pending');
+      assert(typeof pending.deviceId === 'string');
+      await success(local(['devices', 'approve', '--device-id', pending.deviceId]));
+      const enrolled = await enrollServer(directory, url, undefined, `${role} lease fixture`, 0);
+      assert.equal(enrolled.status, 'approved');
+      assert(typeof enrolled.serverId === 'string' && typeof enrolled.deviceId === 'string');
+      createConnection(directory, files, enrolled.serverId, vault.vaultId, enrolled.deviceId, false);
+      const config = JSON.stringify({ jobs: { dev: role === 'old' ? [
+        { name: 'hold', command: [job, '--hold-pipe', pipe] },
+        { name: 'tail', command: [job, 'tail-result'] },
+      ] : [{ name: 'distinct', command: [job, 'distinct-result'] }] } });
+      writeFileSync(join(files, 'nanosync-jobs.yaml'), config, { mode: 0o600 });
+      const args = (action: string[]) => ['job', ...action,
+        '--client-dir', directory, '--path', files];
+      await success(args(['approve', '--yes']), role === 'replacement');
+      setups.push({ role, files, args });
+    }
+    const [old, replacement] = setups;
+    assert(old && replacement);
+    const launch = (setup: typeof old, baseline: boolean) => {
+      const executable = baseline
+        ? [process.execPath, join(repository, 'packages/cli/src/main.ts')] : [cli];
+      const child = Bun.spawn([...executable, ...setup.args(['run', '--group', 'dev']),
+        '--json', '--non-interactive'], {
+        cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      });
+      children.push(child);
+      const errors = (async () => {
+        let text = '';
+        for await (const bytes of child.stderr) {
+          text += new TextDecoder().decode(bytes);
+          if (setup.role === 'old' && text.includes('Started job hold (manual)\n') &&
+              text.includes('fixture-pipe-ready\n')) ready.resolve();
+          if (setup.role === 'replacement' && text.includes('Job distinct exited with code 0\n')) {
+            completed.resolve();
+          }
+        }
+        return text;
+      })();
+      const runner = { child, errors, output: new Response(child.stdout).text() };
+      runners.push(runner);
+      return runner;
+    };
+    await success(old.args(['trigger', 'hold', '--group', 'dev']));
+    await success(old.args(['trigger', 'tail', '--group', 'dev']));
+    const prior = launch(old, false);
+    const priorExit = prior.child.exited.then(async code => {
+      throw new Error(`old runner exited early ${code}: ${await prior.errors}`);
+    });
+    await Promise.race([Promise.all([ready.promise, candidateEntered.promise]),
+      priorExit, proxyFailure.promise]);
+
+    const owned = readFileSync(`/proc/${prior.child.pid}/task/${prior.child.pid}/children`, 'utf8')
+      .trim().split(/\s+/).filter(Boolean).map(Number);
+    assert.equal(owned.length, 1);
+    const leader = owned[0]!;
+    ownedFixture = leader;
+    const fields = readFileSync(`/proc/${leader}/stat`, 'utf8').split(') ')[1]!.split(' ');
+    assert(!['Z', 'X'].includes(fields[0]!));
+    assert.equal(Number(fields[1]), prior.child.pid);
+    assert.equal(Number(fields[2]), leader);
+    assert.equal(prior.child.exitCode, null);
+    barriers.push('old-live-child-ready-and-tail-heartbeat-entered');
+
+    const next = launch(replacement, true);
+    const nextExit = next.child.exited.then(async code => {
+      throw new Error(`replacement exited early ${code}: ${await next.errors}`);
+    });
+
+    assert.equal(await Promise.race([prior.child.exited, nextExit, proxyFailure.promise]), 5);
+    assert.equal(await prior.output, '');
+    const diagnostics = await prior.errors;
+    const lines = diagnostics.trimEnd().split('\n');
+    assert.equal(lines.length, 4);
+    assert.deepEqual(lines.slice(0, 2).sort(),
+      ['Started job hold (manual)', 'fixture-pipe-ready'].sort());
+    assert.equal(lines[2], 'Runner release failed (lease will expire)');
+    assert.deepEqual(JSON.parse(lines[3]!),
+      { ok: false, code: 'CONFLICT', message: 'server 409: CONFLICT', exitCode: 5 });
+    assert(!existsSync(`/proc/${leader}`), 'old fixture killed and reaped');
+    assert(!existsSync(join(old.files, 'tail-result')));
+    assert.deepEqual(wire.filter(entry => entry.runner === 'old').map(({ action, status }) =>
+      [action, status]), [['trigger', 200], ['trigger', 200], ['claim', 200], ['heartbeat', 200],
+      ['poll', 200], ['heartbeat', 200], ['heartbeat', 409], ['release', 409]]);
+    barriers.push('old-exit-5-EOF-child-reaped-release-409');
+
+    await success(replacement.args(['trigger', 'distinct', '--group', 'dev']), true);
+    await Promise.race([completed.promise, nextExit, proxyFailure.promise]);
+    assert.equal(readFileSync(join(replacement.files, 'distinct-result'), 'utf8'), 'distinct:manual:');
+    barriers.push('replacement-distinct-completed');
+    next.child.kill('SIGTERM');
+    assert.equal(await next.child.exited, 0, await next.errors);
+    assert.equal(await next.output, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+    assert.equal(await next.errors, 'Started job distinct (manual)\nJob distinct exited with code 0\n');
+    const replacementClaims = wire.filter(entry =>
+      entry.runner === 'replacement' && entry.action === 'claim');
+    assert.equal(replacementClaims.length, 1);
+    assert.deepEqual(wire.at(-1), { runner: 'replacement', action: 'release', status: 200 });
+    assert(!existsSync(join(old.files, 'tail-result')));
+    await running.stop();
+    console.log(JSON.stringify({ t41: 'ordinary approved lease replacement', wire, barriers,
+      old: { runner: prior.child.pid, fixture: leader, exit: 5, diagnostics, tailAbsent: true },
+      replacement: { runner: next.child.pid, exit: 0, result: 'distinct:manual:' },
+      server: { pid: running.pid, url: running.url, stopped: true }, scratch, streamsEOF: true }));
+  } finally {
+    replacementClaimed.resolve();
+    for (const runner of runners) {
+      if (runner.child.exitCode === null) runner.child.kill('SIGTERM');
+      await runner.child.exited;
+      await Promise.all([runner.errors, runner.output]);
+    }
+    for (const proxy of proxies) await proxy.stop(true);
+  }
 }
 async function ordinaryFixture() {
   await failure(['server', 'devices', 'view'], 'INPUT_REQUIRED');
@@ -825,6 +1016,7 @@ async function ordinaryFixture() {
 }
 try {
   if (process.argv[4] === '--state-handoff') await stateHandoff();
+  else if (process.argv[4] === '--lease-replacement') await leaseReplacement();
   else await ordinaryFixture();
 } finally {
   for (const child of children) {
