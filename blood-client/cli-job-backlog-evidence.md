@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [paired production file triggers at `cf1ae73`](#paired-production-file-triggers-at-cf1ae73--t41).
+Current continuation: [admission-heartbeat plan at `262edaa`](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change).
+Previous continuation: [paired production file triggers at `cf1ae73`](#paired-production-file-triggers-at-cf1ae73--t41).
 Previous continuation: [one held later periodic heartbeat at `7f72e21`](#one-held-later-periodic-heartbeat-at-7f72e21--t41).
 Previous continuation: [ordinary live file-trigger coverage at `52c9af7`](#ordinary-live-file-trigger-coverage-at-52c9af7--t41).
 Prior live run: [bounded heartbeat/job regression at `b4e9860`](#bounded-live-heartbeatjob-regression-at-b4e9860--t41).
@@ -1493,3 +1494,231 @@ coverage, blocked-I/O scheduling/backlog, timeout/cancellation races, release
 install/upgrade, full workspace/CLI/PTY matrices or other targets. No checklist
 closure or complete parity claimed. Existing stuck-worker join/shutdown limits
 remain; this clean finite trace does not eliminate them.
+
+## Admission-heartbeat plan at `262edaa` — t41, no runtime change
+
+### Baseline, scope and disposition
+
+Planning only, for parent **mac-mini/t41 independent verification**. Clean
+`parity-cli` began at `262edaac96c3d87eae5b62682d9d88f385069fc4`.
+`git fetch origin` succeeded. `origin/parity-cli` does not exist: the initial
+`git merge --ff-only origin/parity-cli` refused without changing files/HEAD.
+`git ls-remote origin HEAD refs/heads/parity-cli` confirmed no such branch.
+The correct `git merge --ff-only origin/blood-rewrite` reported `Already up to
+date.` HEAD and fetched `origin/blood-rewrite` both equal the supplied revision.
+No production implementation, signature, test, runtime, default or dependency
+change is delivered. Only this evidence and stale rows of the single Linux
+handoff are updated. No agents, goals, staging, commit or push.
+
+### Source ledger and actual side effects
+
+References below are to `262edaa` unless explicitly historical:
+
+- `cli/jobs_run.blood:117-141`: **every** production `start_job` caller is in
+  the same owner's cron (`:323`), manual (`:338`) and file (`:346`) paths.
+  Test callers at `cli/jobs_run_tests.blood:339,428,486` use the same helper.
+  Current admission is approval/binding → interruption → lease heartbeat →
+  approval/binding → interruption → argv/C strings → native start → register
+  successful pid/start time → diagnostic. Heartbeat mutates server lease expiry;
+  it is not a pure validation or a transferable permission to execute later.
+  No retry follows failure. Negative pid logs and returns without a child;
+  output failure after registration still leaves the child owned for cleanup.
+- `cli/jobs_run.blood:247-280`, `cli/jobs.blood:56-75`, `cli/main.blood:122`:
+  public `job_command` → `run_jobs` → `run_jobs_owner` is generic/serial HTTP;
+  standalone `curl_job_command` → `run_curl_jobs` supplies the concrete callback.
+  Both share `run_jobs_with_heartbeat`; neither needs a copied runner.
+- `cli/jobs_run.blood:282-353`: startup parses the approved group, checks approval,
+  takes the initial snapshot, claims with ordered names, parses the lease, installs
+  release/child/backlog defers, then arms schedules. Each iteration reaps, drains
+  schedules in configured order, and only when due checks approval → periodic
+  heartbeat → destructive poll → each manual item → joined snapshot → each file
+  change/job match → publishes `next` → sets next poll to completion + 1000 ms.
+  A cron callback queued during a held operation is not admitted inside that wait.
+- `cli/jobs_heartbeat.blood:3-55`: concrete owned remote/group/lease plus borrowed
+  cancellation capture, worker-local Curl provision/TLS save/restore, typed
+  response/Failure/Malformed result, owned spawn and shared join. Unchanged
+  `cli/jobs.blood:45-53` supplies endpoint/body/auth/vault, 5000 ms timeout and
+  error mapping. It validates status/UTF-8, not a required JSON heartbeat body.
+- `cli/jobs_run.blood:178-224`: `join_job_worker` catches owner Failure/IoError,
+  always consumes the join handle, preserves the owner error, then checks stop
+  before publishing. `await_job_worker` only checks interruption, reaps, observes
+  cron, and parks with timer-aware 25 ms cap. It does not start, approve or request.
+  A worker already finished can bypass the wait loop; do not assume it reaped.
+- `cli/jobs_backlog.blood:19-44`, `cli/jobs_timing.blood:29-70`: offer only actual
+  callbacks; per job retain one pending, count further observed skips with
+  saturation, reset on take, count a canceled pending once. Child count is not
+  pending-callback capacity. No reconstruction of missed civil ticks.
+- `server-storage/jobs.blood:76-110`: claim replaces the group's runner;
+  heartbeat extends expiry after lease/device/principal checks; poll removes all
+  advertised-name triggers before returning the selected list; release clears
+  the runner. An uncertain/failed poll cannot safely be repeated as a recovery
+  mechanism. See also `docs/jobs.md:82-110` for at-most-once manual delivery,
+  cooperative takeover and explicitly allowed same-job subprocess overlap.
+- `cli/jobs.c:113-208`: native start configures environment/cwd/stdio/process group
+  and deadline ownership. Reap joins the deadline watcher before PID reuse,
+  kills remaining group members, then waits the leader. These are owner effects,
+  not worker tasks; this proposal must not relocate them or touch their runtime.
+- `fe20891:packages/cli/src/jobs.ts:130-210`: legacy startup snapshot-before-claim,
+  serial main-loop periodic heartbeat/poll/manual/snapshot/file sequence and
+  post-work delay; cron callbacks independently invoke async `execute`. Legacy
+  execute checks approval once, then active/signal, heartbeat, active/signal,
+  spawn/register/report. Blood's existing second approval is stronger and must
+  remain, not be removed to imitate legacy. Legacy cron can interleave during
+  awaited manual/file work; this plan deliberately retains the approved bounded
+  owner backlog, **not** arbitrary legacy coordinator overlap. `git diff
+  --exit-code fe20891 -- packages/cli/src/main.ts packages/cli/src/jobs.ts` passed;
+  jobs SHA-256 on both revisions is
+  `73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`.
+- `955a49b` live probe is the preceding held-heartbeat section and current
+  `interop/cli-server.ts:363-466`: exact claim/HB/poll/admission-HB/later-periodic-HB
+  order, real owner reaping behind one held response, then release. It proves
+  one **periodic**, not admission, overlap; response consumption before SIGTERM,
+  timer backlog under live HTTP and general drain latency were not proved.
+  The paired file evidence above proves finite update/create/delete order, not
+  admission concurrency. Earlier failed service/authority probes above remain
+  historical: the typed-callback implementation supersedes their blocker.
+
+### Smallest actual method for a later authorized implementation
+
+1. Extend the existing **ordinary typed callback** boundary down the shared
+   private admission path, carrying the owner's schedules/backlogs/children and
+   timer, rather than spawning `start_job` or adding an owner service. The Curl
+   route can call the existing `curl_job_heartbeat` with a fresh capture for this
+   particular remote/group/current lease. The generic route supplies the same
+   serial `JobRunnerIo.request` operation as today; no common Curl requirement,
+   runtime Option/provider substitution, changed public API or generic offload.
+   Forward callback effects through private callers only. Pinned compiler proof
+   for periodic typed callbacks already exists; expanded admission borrow/effect
+   wiring still needs a real compile/build gate, not an assumption of success.
+2. Owner retains the **current candidate** on its own stack: immutable approved
+   job, event and relative path; for manual, current poll cursor/item; for file,
+   current diff/change/job position; for cron, the already-taken batch. Only the
+   request tuple and borrowed Curl context cross to the worker. No candidate
+   queue, cached admission permit, trigger lookup after join, or completion IDs.
+3. Admission order remains first exact approval/binding → interruption → fresh
+   current-lease heartbeat (spawn, service owner, unconditional join, decode) →
+   second exact approval/binding → interruption → evaluate the **current** child
+   policy → native start → register child → diagnostic. Stop at join returns a
+   stopped outcome, not heartbeat success or an empty response; propagate it out
+   of the Curl candidate/list processing without retry or another admission.
+   Preserve the existing generic serial traces, including its current early
+   interruption behavior, rather than silently changing them with this seam.
+   No extra network request belongs between successful heartbeat and start.
+4. One lexical worker at a time: periodic heartbeat joins before poll, each
+   admission heartbeat joins before continuing its cursor, snapshot joins before
+   diff dispatch. During any wait the owner only reaps/timeouts, queues actual
+   cron callbacks and checks stop. It must **not drain** backlogs/start cron from
+   inside a manual/file/cron admission wait. No speculative next heartbeat, poll,
+   release, approval, filesystem operation or second snapshot can overlap it.
+5. Owner remains sole writer of children/schedules/backlogs. Admission cannot
+   receive a schedule's live mutable element borrow while waiting also mutates
+   the vector. The present `for schedule in mut schedules` must, in a later
+   patch, release that borrow after taking/reporting its batch and before calling
+   admission (e.g. indexed traversal with a scoped element update). Retain job
+   order; never hold a child reference/index across reap, which can remove it.
+6. Policy is currently **allow overlap**, including the same job, with no
+   max-parallel setting (`Job` has no such field). Reaping during the wait changes
+   children, not policy. The final decision must use the live vector after wait,
+   not a pre-heartbeat `len`, same-name lookup, reservation or cloned child list.
+   No additional policy helper/limit is needed for today's unconditional rule.
+   If a future approved policy limits children, evaluate it again after join and
+   final approval/stop checks immediately before spawn, including when completion
+   skipped the wait loop. Do not add an extra reap merely to create a new rule.
+   Deferral/drop/replacement on a failed capacity check is a **user decision**,
+   especially for already-consumed manual/file items, not permission to retry.
+7. Reuse `join_job_worker` for owner errors, output errors and stop-before/after
+   completion; never propagate those out while retaining a live handle. Capture
+   on owner, install/save/restore TLS only on worker, retain both borrowed fds
+   without close/reuse through join on every exit, including error. Capture does
+   not duplicate/own fds or consume cancellation readiness. Do not request a new
+   release until join, backlog cancellation/reporting, child kill/blocking reap;
+   then existing best-effort lease release. No trap/crash recovery or bounded
+   cancellation/drain deadline is promised; existing I/O can delay shutdown.
+
+### Source-specific ordering and consumed-list handling
+
+| Source | Exact owner progression in the proposal | Side effects that must not move/change |
+| --- | --- | --- |
+| Cron | At existing schedule turn, observe/take/report one batch → checked admission and its joined HB → next schedule. Newly observed callbacks during that HB stay in that job's backlog until its next normal drain turn. | Already-taken occurrence is consumed even if admission fails/start returns negative; never put it back. Further actual callbacks are new occurrences, not replay. No recursive drain, catch-up burst or manual/file preemption from a wait. |
+| Manual | Periodic HB joins → one destructive poll → parse `triggers` → next element/name → selected-job match → admission/join/start → resume **same** cursor → next element. Finish list before snapshot. | Duplicate names are distinct occurrences and must each retain their attempt, not be deduplicated/coalesced. Unknown local names cause no admission; server normally retains unadvertised names. No prevalidation/reordering of the entire response: malformed later element fails after any earlier accepted starts, as today. Never re-poll/requeue the consumed prefix or tail. |
+| File | After manual list, join one exact snapshot → derive existing ordered diff → event filter then regex → current change/job admission/join/start → next job/change → assign captured `next` once → next poll = final work completion + 1000 ms. | Preserve job/argv/event/path bytes and diff order. Never resnapshot or rerun matching to redefine a held candidate. Job-created changes during the HB are considered by a later scan against captured `next`; rapid intermediate changes can still be missed. No publish before dispatch, no file retry after failure/stop. |
+
+A successful HB is consumed once, for **this** candidate only; periodic success
+cannot authorize a manual/file/cron start and one admission success cannot cover
+the next list item. On Curl stop during an admission wait, drain/discard, abandon
+remaining local items and unwind cleanup; they were already destructively polled
+or captured, not promised durable delivery. On error do the same but preserve the
+error. Do not retry a failed start, restore a consumed manual trigger, count it as
+a cron skip, or retain a file candidate across runner restart. Earlier accepted
+children remain owned even when a later trigger JSON/match/output operation fails.
+Snapshot assignment and poll deadline are reached only on the normal completed
+iteration; stopping must not publish a partial diff as a completed batch.
+
+Periodic reuse shares transport construction, TLS handoff, spawn/result decoding,
+wait/join/error precedence and timer/backlog primitives. It **must not share** a
+cached result, pre-HB approval, admission decision, candidate cursor or in-flight
+handle. Periodic has owner approval before HB and then poll; admission additionally
+has fresh checks around its own HB and then start. Do not silently add periodic
+post-approval or move destructive poll/claim/release/approval/fs into this worker.
+That is a separate ordering change, not required reuse.
+
+### Deterministic acceptance matrix for that later patch (not new passes)
+
+Use the existing real owner/admission paths with native joined workers and explicit
+barriers; only owner advances `Clock.Test`. No sleeps, wall-clock deadlines, real
+network, credentials or actual jobs. Preserve existing serial tests verbatim.
+
+| Case / precise barrier | Required assertion | Existing evidence vs missing admission proof |
+| --- | --- | --- |
+| Hold admission HB for manual, file and cron independently; advance/service 1, 2, 3 seconds | Existing fake child reaped/timeout serviced by owner; 3 observed recurring callbacks produce pending + 2 skips, independent one-shot pending + 0; zero start/poll/claim/release/approval/fs during hold | Periodic/snapshot/backlog primitives covered (`jobs_run_tests:667,907,1015`; backlog tests); **admission hold missing** |
+| Complete each source's HB once | Join before second approval, interruption, current policy and one native start; exact job/argv/event/path; no second consumption; pending cron drains only at normal schedule turn | Serial admission checks covered (`:410,453`); new seam proof required |
+| Before first approval, pre-HB interruption, stale/transport/malformed HB, second approval failure, post-HB interruption | No start; preserve Failure code/exit and Malformed.at; no fallback/retry; only reached calls occur; stop is not successful permission | Serial checks (`:194,410,540`), periodic result mapping (`:709`) covered; apply to held admission |
+| Stop while held; stop immediately after completed worker; worker finishes before first wait | Join/discard; no later candidate/start/poll/snapshot; cancel/report backlogs once; kill/reap children then release; last policy/stop never relies on wait having run | Shared join stop covered (`:697,935,984`); candidate-tail propagation is new |
+| Owner reap/kill/timer failure or broken diagnostic output during hold | Drain before returning original owner error, then cleanup; worker failure must not hide owner failure; no live handle/fd use after return | Shared join reap failure (`:750,950`), reporting cleanup (`:741,1048`) covered; admission wiring needs proof |
+| Spawn denial; worker success/failure with disabled/cancel-only/peer-only/both fds | No request on denial, no serial fallback; owner slots unchanged; worker previous slots restored; both borrowed fds close/reuse only after join | Existing concrete denial (`:776`), `http-curl/cancellation_tests.blood` and C four-case pipe matrix cover primitives; no duplicate helper test needed |
+| Poll list [known, same known, unknown, known]; separately malformed later element | Exactly three ordered candidate attempts; unknown ignored; no extra poll; malformed-tail variant preserves earlier owned child then fails/cleans up | Current cursor/source ordering known; held per-item continuation missing, **not** a new poll-retry policy |
+| Two matching file jobs and two captured changes, mutate source during hold; second identical snapshot | Exact original ordered tuples once; publish captured map once; identical next map yields no duplicate; subsequent genuinely different snapshot remains eligible | Snapshot exact-result test (`:907,1015`) and paired live file evidence cover current path, not admission cursor hold |
+| Existing same-name/different-name child stays live, exits or times out during admission HB | Current allow-overlap yields exactly one candidate start in all cases; use post-wait children, no stale indices/reservations. Any future capacity policy needs approved blocked→allowed/allowed→blocked expectations | No configured capacity rule today; admission child-change proof missing |
+| Complete work at fake 3500 ms, next poll gate | Next poll due 4500 ms, not start-of-HB + 1000; queued callback count independent of elapsed missed ticks; second worker cannot start before first joins | Current cadence (`:158,667,907`) covered; repeat through admission seam |
+| Generic public route with non-Curl provider | Existing ordered serial traces and signatures/effects still work; no native Curl request/capture/spawn reachable from generic admission | Current public route covered; compile/check/lint/full CLI build plus native regression required after future wiring |
+
+Already approved/preserved: one coordinator lane, owner-only admission/reaping,
+per-job one-pending observed cron policy and skip diagnostics, current overlap,
+exact approval/binding checks, at-most-once manual and snapshot-based file delivery,
+unchanged Curl timeout/cancellation/cleanup and serial generic route. No new user
+policy decision is needed merely to reuse the concrete HB mechanism. **Not
+approved by this planning slice:** implementing it, concurrent coordinator lanes,
+changing cron/manual/file priority, adding maxParallel/same-job exclusion, durable
+queues/retries, new stop deadlines, transport/provider/default changes or broader
+async filesystem/poll/approval work. Those require separate authorization; a new
+capacity rejection policy requires an explicit delivery decision, not just coding.
+
+### Test decision, exact fresh checks and cleanup
+
+No tiny **unseen** invariant can be tested on the current admission-wait path:
+that path does not exist. Existing actual-path tests already cover fresh serial
+checks, shared join/stop/error, exact snapshot consumption, cadence, native Curl
+TLS transfer and denial. Adding another helper test duplicates coverage; testing
+a held admission now would require prohibited seam/signature/runtime edits or a
+simulated runner. Therefore **no test added or executed**; historical pass counts
+above are not fresh passes. No tool/dependency installation or build was needed.
+
+Fresh checks executed from the checkout root: `git status --short` (initially
+empty); `git fetch origin`; failed nonexistent-target merge noted above; `git
+config --get-all remote.origin.fetch`; `git branch -r`; `git ls-remote origin HEAD
+refs/heads/parity-cli`; correct ff-only merge and `git rev-parse HEAD
+origin/blood-rewrite`; caller/source/test searches; read full runner/tests,
+heartbeat, backlog evidence, recent Linux handoff, legacy runner and the cited
+request/native/policy paths; `git show --stat 955a49b`, `git show --stat fe20891`,
+`git show 955a49b -- blood-client/interop/job-fixture.c`; protected legacy diff and
+SHA-256 comparison. Final `git diff --check`, `git diff --cached --exit-code` and
+allowed-file/status checks passed (only the two Markdown files changed).
+
+No OUT/store, binary, pipe, listener, job, worker, dependency tree, fixture state,
+installed prefix or background child was created; nothing needed runtime cleanup.
+No prior retained artifact was touched. Git fetch updated repository metadata only.
+No application network/credentials/host service or host state changes. Not checked:
+new compiler wiring, unit/native/build reruns, live admission overlap, full CLI or
+workspace/PTY/release matrices or other platforms. A future blocked worker may
+still delay drain, and lease fencing remains cooperative. **t41 parent verifies;
+no production-threading implementation or parity/checklist closure claimed.**
