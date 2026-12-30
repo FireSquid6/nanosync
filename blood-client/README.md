@@ -19,6 +19,14 @@ mkdir -p "$out"
 (cd blood-client/desktop && nix develop path:. --command blood build -o "$out/nanosync-desktop")
 ```
 
+For an opt-in **Nix-dependent Linux x86-64 CLI preview** with Blood's documented generic CPU setting, use the same `out` directory above (offline requires the cached shell/toolchain):
+
+```sh
+(cd blood-client && BLOOD_CPU=generic nix develop --offline path:. --command blood build nanosync_cli.main -o "$out/nanosync-generic")
+```
+
+This per-command override changes neither defaults nor toolchain pins and does not rebuild every precompiled dependency. See [verified source/help and optimized build](cli-linux-install-evidence.md#bounded-documented-generic-cpu-experiment-at-aa2c1e9), captured full installer checks on [SandyBridge-v1](cli-linux-install-evidence.md#bounded-generic-cpu-full-installer-smoke-at-19389cc) and [qemu64-v1](cli-linux-install-evidence.md#bounded-exact-generic-artifact-qemu64-v1-installer-verification-at-c0e987e), and the [qemu64-v1 local init/create/view workflow](cli-linux-install-evidence.md#bounded-generic-artifact-guest-only-local-workflow-at-1f1abed). These previews still need the captured Nix closure; ordinary-binary failures on selected guest models do not establish a general CPU fault cause. No minimum supported CPU/ABI, actual-hardware, other-platform, portable-release or cutover claim follows; [packaging decisions remain pending](FULL-PARITY-CHECKLIST.md#cli).
+
 Run the opt-in Blood commands directly. Server, administration, client, job and launcher commands are native; there is no legacy CLI fallback. `NANOSYNC_LEGACY_CLI` is ignored. Production executables, service/release routing and defaults are unchanged.
 
 ```sh
