@@ -114,6 +114,12 @@ def verify_server_reports(commands, environment, work, root):
     storage_body = (b"Total: 0\nUnchecked: 0\nVerified: 0\nMissing: 0\nCorrupt: 0\nCiphertext bytes: 0\n")
     report_bodies = {
         "storage": b"Storage report\n" + storage_body,
+        "retention-dry-run": (b"Retention dry run (no changes made)\nSelected: 0\nProtected: 0\n"
+                              b"Not selected: 0\nDeletable revisions: 0\n"),
+        "gc-dry-run": (b"Garbage collection dry run (no changes made)\nPotential: 0\nEligible: 0\n"
+                       b"Pending: 0\nGrace ms: 86400000\n"),
+        "scan": (b"Integrity scan batch\nCursor: \nDone: true\nCounts:\n"
+                 b"  Verified: 0\n  Missing: 0\n  Corrupt: 0\n"),
         "diagnostics": (b"Server diagnostics\nStorage:\n  Total: 0\n  Unchecked: 0\n  Verified: 0\n"
                         b"  Missing: 0\n  Corrupt: 0\n  Ciphertext bytes: 0\nRetention:\n"
                         b"  Selected: 0\n  Protected: 0\n  Not selected: 0\n  Deletable revisions: 0\n"
@@ -137,7 +143,24 @@ def verify_server_reports(commands, environment, work, root):
                         json.loads(initialized.stdout) == {"ok": True, "code": "OK", "data": {
                             "initialized": True, "serverDirectory": str(server)}},
                         "report fixture init failed")
-        for report, expected in [("storage", storage), ("diagnostics", diagnostics)]:
+        for report, expected in [
+            ("storage", storage), ("retention-dry-run", diagnostics["retention"]),
+            ("gc-dry-run", diagnostics["gc"]),
+            ("scan", {"cursor": "", "done": True, "counts": {
+                "verified": 0, "missing": 0, "corrupt": 0}}),
+            ("diagnostics", diagnostics),
+        ]:
+            entries = list(server.rglob("*"))
+            require_private(len(entries) <= 32 and not any(item.is_symlink() for item in entries) and
+                            sum(item.stat().st_size for item in entries if item.is_file()) <= 4 * 1024 * 1024,
+                            "report fixture exceeds small owned-state bound")
+            require_private(all(item.is_dir() for item in (server / "objects").rglob("*")),
+                            "report object fixture contains data; refusing maintenance")
+            with sqlite3.connect((server / "metadata.sqlite").as_uri() + "?mode=ro", uri=True) as database:
+                database.execute("PRAGMA query_only=ON")
+                for table in ["object_catalog", "revisions", "gc_candidates"]:
+                    require_private(database.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,),
+                                    "report fixture is not empty; refusing maintenance")
             arguments = ["server", "admin", report, *local]
             human = run(command, arguments, environment, work)
             machine = run(command, arguments + ["--json"], environment, work)
@@ -165,9 +188,9 @@ def verify_server_reports(commands, environment, work, root):
                               "jsonStdout": machine.stdout.decode(), "jsonStderr": ""}))
         shutil.rmtree(server)
     source.unlink()
-    print("8 ordinary report commands: exact paired bodies, one human stdout progress line, "
-          "no JSON/other progress; 2 native capable-TTY checks suppress progress. "
-          "No listener/scan/services; owned state removed.")
+    print("20 ordinary report commands: exact paired bodies, one human stdout progress line, "
+          "no JSON/other progress; 5 native capable-TTY checks suppress progress. "
+          "Scan limited to empty owned fixture; no listener/services; owned state removed.")
 
 
 def verify_server_run(commands, environment, work, root):
