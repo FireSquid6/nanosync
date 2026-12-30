@@ -24,8 +24,15 @@ import { METADATA_MIGRATIONS } from '../../packages/server-metadata/src/migratio
 import { OwnerOperations } from '../../packages/server-core/src/index.ts';
 import { LocalFilesystem } from '../../packages/server-object-storage/src/index.ts';
 
+import { formatAuthFailure, type AuthPhase } from './server-auth-failure.ts';
+
+let phase: AuthPhase = 'setup';
+let failure: string | undefined;
+async function run() {
 const binary = resolve(process.argv[2] ?? '');
-assert(process.argv[2], 'usage: bun blood-client/interop/server-auth.ts BLOOD_SERVER_PREVIEW');
+assert(process.argv[2], 'usage: bun blood-client/interop/server-auth.ts BLOOD_SERVER_PREVIEW [--migration-only]');
+assert(process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === '--migration-only'));
+const migrationOnly = process.argv[3] === '--migration-only';
 assert.equal(Bun.version, '1.4.2', 'use the pinned baseline Bun');
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-auth-'));
 const password = 'disposable auth fixture password';
@@ -143,7 +150,8 @@ async function material(name: string, deviceId = OWNER_GENESIS_AUTHOR_ID) {
   } };
 }
 
-try {
+async function fullSequence() {
+  phase = 'fresh-bootstrap';
   const root = join(scratch, 'fresh-bootstrap');
   await command(root, '--disposable-init');
   await command(root, '--disposable-init', undefined, false);
@@ -197,6 +205,7 @@ try {
   for (const path of ['/admin', '/v1/jobs']) await status(path, 404, saved.token);
   await status('/v1/admin/storage', 200, saved.token);
 
+  phase = 'enrollment-owner';
   const modernClient = join(scratch, 'modern-client');
   loseEnrollmentReply = true;
   const pending = await enrollServer(modernClient, url, password, 'Modern device', 0, { alias: 'fixture' });
@@ -245,6 +254,7 @@ try {
     readFileSync(join(modernClient, 'servers', `${connection.serverId}.json`)), connectionBytes,
   );
 
+  phase = 'denial-recovery';
   const deniedClient = join(scratch, 'denied-client');
   const denied = await enrollServer(deniedClient, url, password, 'Denied device', 0);
   assert.equal(denied.status, 'pending');
@@ -279,6 +289,7 @@ try {
   recovery.fill(0);
   await stop();
 
+  phase = 'fresh-owner-lockout';
   const freshOwner = join(scratch, 'fresh-owner');
   await command(freshOwner, '--disposable-init');
   await owner(freshOwner, 'setup', { protocolVersion: 1, password });
@@ -309,6 +320,10 @@ try {
   await status('/v1/head', 200, standalone, undefined, { 'x-nanosync-vault-id': standaloneVault.input.vaultId });
   await stop();
 
+}
+
+async function migrationSequence() {
+  phase = 'migration-seed';
   const upgraded = join(scratch, 'upgraded-v4');
   mkdirSync(upgraded, { mode: 0o700 });
   mkdirSync(join(upgraded, 'objects'), { mode: 0o700 });
@@ -351,7 +366,9 @@ try {
     bootstrap.complete(genesis.vaultId, genesis, 3);
     ledger = legacyDb.all('SELECT * FROM metadata_migrations ORDER BY version');
   } finally { legacyDb.close(); }
+  phase = 'migration-upgrade';
   await command(upgraded, '--disposable-upgrade');
+  phase = 'migration-preservation';
   const upgradedLedger = metadata(upgraded, database => database.all(
     'SELECT * FROM metadata_migrations WHERE version<=4 ORDER BY version',
   ));
@@ -360,6 +377,7 @@ try {
     'SELECT credential_digest FROM devices WHERE device_id=?', [initialDevice],
   ))!.credential_digest;
   assert.deepEqual(Buffer.from(preservedDigest), digest);
+  phase = 'migration-auth';
   running = await start(upgraded);
   await status('/v1/head', 200, token);
   const legacyRemote = new HttpRemote({
@@ -369,6 +387,7 @@ try {
     legacyMaterial.input.genesisRevision.revisionId, legacyMaterial.master,
   );
   assert.equal(upgradedManifest.manifest.vaultId, legacyMaterial.input.vaultId);
+  phase = 'migration-verifier';
   const upgradedSession = await login(url, password);
   await status('/v1/head', 401, upgradedSession);
   const upgradedVerifier = metadata(upgraded, database => database.get(
@@ -379,6 +398,7 @@ try {
     password_updated_at_ms: verifierTime + 1,
   });
   await stop();
+  phase = 'typescript-reopen';
   // Existing deployments without an independent proof remain usable, but initial authorization fails closed.
   assert(!existsSync(join(upgraded, 'bootstrap.hex')));
   const reservation = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('reserved') });
@@ -390,15 +410,39 @@ try {
     const handedOff = await api(legacyRuntime.url, '/v1/head', {}, token);
     assert.equal(handedOff.revisionId, legacyMaterial.input.genesisRevision.revisionId);
   } finally { await legacyRuntime.stop(); }
+  phase = 'migration-envelope';
   const persistedEnvelope = metadata(upgraded, database => database.get<{ canonical_envelope_json: string }>(
     'SELECT canonical_envelope_json FROM revisions',
   ))!.canonical_envelope_json;
   assert.equal(canonicalizePersistedRevisionEnvelope(legacyMaterial.input.genesisRevision), persistedEnvelope);
-  console.log('server-auth: fresh bootstrap + owner setup, real registration lost-reply resume,',
-    'approval/denial, recovery unlock, owner-only creation/replay, access denial/revocation/deletion,',
-    'persistent lockout, populated v4-to-v6 upgrade + Argon2 upgrade + TypeScript handoff passed');
+}
+
+try {
+  if (!migrationOnly) await fullSequence();
+  await migrationSequence();
+} catch (error) {
+  failure = formatAuthFailure(phase, error);
 } finally {
-  await stop();
-  await proxy.stop(true);
-  rmSync(scratch, { recursive: true, force: true });
+  phase = 'cleanup';
+  try { await stop(); } finally {
+    try { await proxy.stop(true); } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+}
+if (!failure) {
+  if (migrationOnly) {
+    console.log('server-auth: migration-only populated v4-to-v6 upgrade + Argon2 upgrade + TypeScript handoff passed');
+  } else {
+    console.log('server-auth: fresh bootstrap + owner setup, real registration lost-reply resume,',
+      'approval/denial, recovery unlock, owner-only creation/replay, access denial/revocation/deletion,',
+      'persistent lockout, populated v4-to-v6 upgrade + Argon2 upgrade + TypeScript handoff passed');
+  }
+}
+}
+
+try { await run(); } catch (error) { failure ??= formatAuthFailure(phase, error); }
+if (failure) {
+  console.error(failure);
+  process.exitCode = 1;
 }

@@ -89,11 +89,15 @@ bun=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
 # export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/absolute/path/to/nix/chromium
 "$bun" blood-client/interop/server-admin.ts "$out/nanosync-server-preview"
 "$bun" blood-client/interop/server-auth.ts "$out/nanosync-server-preview"
+# Optional: only the existing populated synthetic v4→v6 upgrade/current TypeScript v6 reopen:
+"$bun" blood-client/interop/server-auth.ts "$out/nanosync-server-preview" --migration-only
 "$bun" blood-client/interop/server-storage.ts "$out/nanosync-server-preview"
 (cd blood-client && nix develop path:. --command sh -ec 'blood test; blood check; blood lint')
 ```
 
 The fixture provisions/enrolls through the real TypeScript server, stops it, then opens the same disposable deployment with Blood. The unchanged TypeScript `HttpRemote` and actual filesystem-backed `SyncRunner` authenticate, decrypt, download, upload and publish, including concurrent proposals and a two-parent merge. It checks legacy-to-Blood and Blood-to-TypeScript replay, restart replay, both object layouts, missing-object retry, and preservation of the schema and migration ledger.
+
+The auth fixture's default sequence is unchanged; `--migration-only` calls its same extracted migration block without the preceding auth workflows. Failures emit only stable phase labels and validated fixture source coordinates, not raw diagnostics. Run `bun test blood-client/interop/server-auth-failure.test.ts` before runtime verification. See [bounded opt-in evidence and default-smoke limits](../server-migration-only-evidence.md); neither synthetic upgrade nor current-v6 reopen proves real-release downtime, downgrade or audit completeness.
 
 The auth fixture uses real baseline bootstrap, `enrollServer`, registration persistence and `unlockVault` clients. It covers lost-enrollment-reply resume, both live local-owner approval and denial, fresh password-only setup, owner-only creation, renamed creation replay across runtimes, recovery-key decryption, access denial/revocation/deletion, persistent lockout, a populated v4-to-v6 upgrade (including the v5 table rebuild) retaining its administrator credential, real legacy Argon2id upgrade and TypeScript runtime handoff. Deterministic native tests exercise exact expiration/admission boundaries, pending/device/session caps, name reuse, transaction-time administrator checks, and injected approval/bootstrap/vault-creation failures. Failed vault metadata publication retains immutable ciphertext for a safe retry.
 
