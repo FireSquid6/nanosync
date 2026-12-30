@@ -26,9 +26,9 @@ ssize_t send(int fd, const void *buffer, size_t size, int flags) {
         body_length = strtoull(length + 16, &end, 10);
         assert(end > length + 16 && *end == '\r' && body_length > 0);
     }
-    if (reported == 1 && pending_poll && fd != file_socket && result > 0 && size >= 8 &&
+    if (reported >= 1 && reported <= 2 && pending_poll && fd != file_socket && result > 0 && size >= 8 &&
         !memcmp(buffer, "HTTP/1.1", 8) && body_sent < body_length) {
-        reported = 2;
+        reported++;
         assert(write(3, "P", 1) == 1);
     }
     if (fd == file_socket && result > 0) {
@@ -42,7 +42,7 @@ ssize_t send(int fd, const void *buffer, size_t size, int flags) {
 }
 
 static void observe_poll(struct pollfd *fds, nfds_t count, int result) {
-    // Ignore the serial health writer's separate one-socket readiness wait.
+    // Ignore ordinary writers' separate one-socket readiness waits.
     if (count != 4) return;
     pending_poll = 0;
     for (nfds_t index = 0; result >= 0 && index < count; index++) {

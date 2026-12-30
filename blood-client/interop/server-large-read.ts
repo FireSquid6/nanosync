@@ -296,11 +296,15 @@ try {
     assert.equal(stats.nlink, 1);
     assert.equal(stats.size, object.frame.length);
   }
+  const bloodCapabilities = {
+    ...caps, limits: { ...caps.limits, maximumObjectCiphertextBytes: 8_388_608 },
+  };
   if (observer) {
     await legacy.stop(); legacy = undefined;
     assert(!existsSync(join(directory, '.sync-owner')));
-    stage = 'observed real socket backpressure + health + full drain';
-    await queuedHealth(binary, directory, saved.token, saved.vaultId, large, observer, true);
+    stage = 'observed real socket backpressure + health/capabilities + full drain';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
+      observer, bloodCapabilities, true);
     assert(!existsSync(join(directory, '.sync-owner')));
     console.log('observer ownership lease released');
     return;
@@ -319,9 +323,7 @@ try {
   preview = await startPreview();
   await healthy(preview.url);
   const blood = new HttpRemote({ ...saved, baseUrl: preview.url, fetch, retries: 0 });
-  assert.deepEqual(await blood.capabilities(), {
-    ...caps, limits: { ...caps.limits, maximumObjectCiphertextBytes: 8_388_608 },
-  });
+  assert.deepEqual(await blood.capabilities(), bloodCapabilities);
   stage = 'Blood large';
   await compare(preview.url, saved.token, saved.vaultId, large, false);
   stage = 'Blood control';
@@ -335,7 +337,7 @@ try {
   if (!cliServerRun && process.env.NS_TEST_EGRESS_GUARD) {
     stage = 'synchronized queued file + health';
     await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
-      process.env.NS_TEST_EGRESS_GUARD);
+      process.env.NS_TEST_EGRESS_GUARD, bloodCapabilities);
     assert(!existsSync(join(directory, '.sync-owner')));
   }
   stage = 'offline benign missing/corrupt fixture';

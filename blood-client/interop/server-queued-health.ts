@@ -8,7 +8,7 @@ import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
 // Only called by the disposable large-read fixture with its own generated credentials/object.
 export async function queuedHealth(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject, guard: string,
-  observer = false,
+  capabilities: unknown, observer = false,
 ) {
   const child = spawn(binary, ['--disposable-existing', root, '--port', '0'], {
     env: { ...process.env, LD_PRELOAD: guard }, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
@@ -24,12 +24,18 @@ export async function queuedHealth(
     if (stdout.endsWith('\n')) ready.resolve(stdout.trim());
   });
   child.stderr!.on('data', bytes => { stderr += bytes.toString(); });
+
   const barrier = Promise.withResolvers<void>();
   const pendingHealth = Promise.withResolvers<void>();
+  const pendingCapabilities = Promise.withResolvers<void>();
+  let pendingResponses = 0;
   (child.stdio[3] as Readable).on('data', bytes => {
     for (const event of bytes.toString()) {
-      if (observer && event === 'P') pendingHealth.resolve();
-      else {
+      if (observer && event === 'P') {
+        assert(++pendingResponses <= 2);
+        if (pendingResponses === 1) pendingHealth.resolve();
+        else pendingCapabilities.resolve();
+      } else {
         assert.equal(event, observer ? 'B' : 'H');
         barrier.resolve();
       }
@@ -101,14 +107,26 @@ export async function queuedHealth(
     assert.deepEqual(await health.json(), { protocolVersion: 1, status: 'ok' });
     assert(!fileDone, 'file must remain pending until explicit reader/readiness release');
 
+    if (observer) await Promise.race([pendingHealth.promise, earlyExit]);
+    const capability = await fetch(new URL('/v1/capabilities', url));
+    assert.equal(capability.status, 200);
+    assert.equal(capability.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(capability.headers.get('cache-control'), 'no-store');
+    assert.equal(capability.headers.get('connection'), 'close');
+    const capabilityBody = await capability.text();
+    assert.equal(Number(capability.headers.get('content-length')), Buffer.byteLength(capabilityBody));
+    assert.deepEqual(JSON.parse(capabilityBody), capabilities);
+    assert(!fileDone, 'capabilities must complete before explicit file release');
+
     if (observer) {
-      await Promise.race([pendingHealth.promise, earlyExit]);
+      await Promise.race([pendingCapabilities.promise, earlyExit]);
       assert(input.isPaused());
       assert.equal(received, pausedBytes);
       reader!.stdin!.end('R\n');
       input.resume();
     } else (child.stdio[4] as Writable).write('R');
-    if (observer) console.log('health 200 complete while reader paused/pending; reader resumed');
+    if (observer) console.log('health and exact capabilities 200 (8 MiB limit) ' +
+      'complete while reader paused/pending; reader resumed');
     const bytes = await Promise.race([body.promise, earlyExit]);
     if (observer) {
       assert.equal(await readerExited, 0);
@@ -141,9 +159,11 @@ export async function queuedHealth(
     });
     console.log(observer
       ? 'observer loopback: normal header/body prefix -> owned reader paused -> real poll nonwritable -> ' +
-        'Blood health 200 while paused/pending -> reader resumed -> exact 9 MiB file/EOF -> ' +
+        'Blood health and exact capabilities 200 while paused/pending -> ' +
+        'reader resumed -> exact 9 MiB file/EOF -> ' +
         'capabilities 200 -> SIGTERM 0/reaped/listener refused'
-      : 'guarded real loopback: file header sent -> Blood health 200 while file pending -> ' +
+      : 'guarded real loopback: file header sent -> ' +
+        'Blood health and exact capabilities 200 while file pending -> ' +
         'readiness released -> exact normal 9 MiB file/EOF -> SIGTERM 0');
   } finally {
     peer?.destroy();

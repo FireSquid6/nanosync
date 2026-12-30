@@ -157,7 +157,8 @@ int main(void) {
     assert(nanosync_server_ingress_file(owner, sockets[0], writer, 9437184, 0, 1,
         header, 6) == -EBUSY);
     pair(deferred);
-    seed(&owner->slots[0], deferred[0], "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\n\r\n");
+    seed(&owner->slots[0], deferred[0],
+        "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer synthetic\r\n\r\n");
     yield(owner); // File makes bounded partial progress, then the native socket is not writable.
     assert(owner->writing && sends > 0 && reads > 0);
     assert(owner->write.next < 70000 || owner->write.chunk_offset < owner->write.chunk_length);
@@ -168,6 +169,15 @@ int main(void) {
     assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
     nanosync_server_connection_close(done);
     close(health[0]); close(health[1]);
+
+    pair(health);
+    seed(&owner->slots[1], health[0],
+        "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nContent-Length: 0\r\n\r\n");
+    done = nanosync_server_ingress_next(owner, out, 2);
+    assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
+    nanosync_server_connection_close(done);
+    close(health[0]); close(health[1]);
+
     pair(refused);
     seed(&owner->slots[1], refused[0],
         "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nContent-Length: 8388609\r\n\r\n");
@@ -202,21 +212,49 @@ int main(void) {
     close(refused[0]); close(refused[1]);
     tracked_socket = tracked_file = -1;
 
-    // Exact health classifier never bypasses bodies, query variants or selected special headers.
-    const char *not_health[] = {
+    // Both exact paths share the same conservative gates; auth/errors stay deferred.
+    const char *not_plain[] = {
         "GET /v1/health?x=1 HTTP/1.1\r\nHost: local\r\n\r\n",
         "POST /v1/health HTTP/1.1\r\nHost: local\r\n\r\n",
         "GET /v1/health HTTP/1.1\r\nHost: local\r\nRange: bytes=0-1\r\n\r\n",
         "GET /v1/health HTTP/1.1\r\nHost: loc\xc3\xa4l\r\n\r\n",
         "GET /v1/health HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nx",
-        "GET /v1/health HTTP/1.1\r\nHost: local\r\n"
+        "GET /v1/health HTTP/1.1\r\nHost: local\r\n",
+        "GET /v1/capabilities?x=1 HTTP/1.1\r\nHost: local\r\n\r\n",
+        "POST /v1/capabilities HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /v1/capabilities/ HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /v1/capabilities HTTP/1.1\r\nHost: loc\xc3\xa4l\r\n\r\n",
+        "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nx",
+        "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\n",
+        "GET /admin HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /v1/bootstrap/status HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /v1/head HTTP/1.1\r\nHost: local\r\n\r\n"
     };
-    for (size_t index = 0; index < sizeof(not_health) / sizeof(*not_health); index++) {
+    for (size_t index = 0; index < sizeof(not_plain) / sizeof(*not_plain); index++) {
         pair(health);
-        seed(&owner->slots[0], health[0], not_health[index]);
-        assert(!ingress_health(&owner->slots[0]));
+        seed(&owner->slots[0], health[0], not_plain[index]);
+        assert(!ingress_plain_read(&owner->slots[0]));
         ingress_clear(owner);
         close(health[1]);
+    }
+
+    const char *paths[] = { "/v1/health", "/v1/capabilities" };
+    const char *headers[] = { "", "Content-Length: 0\r\n", "Content-Length: 00\r\n",
+        "Authorization: Bearer synthetic\r\n", "Range: bytes=0-1\r\n",
+        "Cookie: synthetic\r\n", "Origin: http://local\r\n",
+        "X-Nanosync-Vault-Id: synthetic\r\n", "X-Nanosync-Bootstrap-Authorization: synthetic\r\n" };
+    for (size_t path = 0; path < sizeof(paths) / sizeof(*paths); path++) {
+        for (size_t index = 0; index < sizeof(headers) / sizeof(*headers); index++) {
+            char request[512];
+            int length = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: local\r\n%s\r\n",
+                paths[path], headers[index]);
+            assert(length > 0 && (size_t)length < sizeof(request));
+            pair(health);
+            seed(&owner->slots[0], health[0], request);
+            assert(ingress_plain_read(&owner->slots[0]) == (index < 2));
+            ingress_clear(owner);
+            close(health[1]);
+        }
     }
 
     // Even a native request allocation failure stays in its existing slot while writing.
@@ -294,6 +332,6 @@ int main(void) {
     nanosync_server_ingress_close(owner);
     close(writer); close(listener);
     assert(!unlink(name) && !rmdir(directory));
-    puts("one owned file: copied header, exact fd/socket transfer, partial progress + health only, "
+    puts("one owned file: copied header, exact fd/socket transfer, partial progress + health/capabilities, "
         "deferred completion/error, deadline/stop/I/O/poll/ABI/close cleanup and cleansing passed");
 }

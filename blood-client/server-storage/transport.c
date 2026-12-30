@@ -462,11 +462,12 @@ static void *ingress_take(struct ingress *owner, unsigned index, int complete, i
     return NULL;
 }
 
-// Only this exact parsed, bodyless ordinary request may bypass a pending file.
-static int ingress_health(const struct receive_slot *slot) {
+// Only exact parsed, bodyless ordinary config/health reads may bypass a pending file.
+static int ingress_plain_read(const struct receive_slot *slot) {
     const struct server_connection *conn = slot->conn;
     if (slot->terminal != REQUEST_COMPLETE || strcmp(conn->fields[METHOD], "GET") ||
-        strcmp(conn->fields[PATH], "/v1/health") || conn->body_length) return 0;
+        (strcmp(conn->fields[PATH], "/v1/health") &&
+         strcmp(conn->fields[PATH], "/v1/capabilities")) || conn->body_length) return 0;
     for (unsigned index = AUTHORIZATION; index < PEER; index++) {
         if (index == HOST) continue;
         if (index == CONTENT_LENGTH && !strcmp(conn->fields[index], "0")) continue;
@@ -516,7 +517,7 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             if (slot->terminal == REQUEST_NEEDS_INPUT && now >= slot->deadline)
                 slot->terminal = REQUEST_REFUSED;
             if (slot->terminal != REQUEST_NEEDS_INPUT) {
-                if (!owner->writing || ingress_health(slot))
+                if (!owner->writing || ingress_plain_read(slot))
                     return ingress_take(owner, index, slot->terminal == REQUEST_COMPLETE, out);
                 continue;
             }
@@ -567,7 +568,7 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             enum request_parse_result result = request_parse_feed(&slot->parse, input, (size_t)size);
             OPENSSL_cleanse(input, sizeof(input));
             slot->terminal = result;
-            if (result != REQUEST_NEEDS_INPUT && (!owner->writing || ingress_health(slot)))
+            if (result != REQUEST_NEEDS_INPUT && (!owner->writing || ingress_plain_read(slot)))
                 return ingress_take(owner, index, result == REQUEST_COMPLETE, out);
         }
         if (stopping) continue;
