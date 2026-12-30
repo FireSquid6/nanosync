@@ -24,8 +24,9 @@ server_selection = sys.argv[3:] == ["--server-selection"]
 password_file = sys.argv[3:] == ["--password-file"]
 vault_create = sys.argv[3:] == ["--vault-create"]
 server_run = sys.argv[3:] == ["--server-run"]
+server_reports = sys.argv[3:] == ["--server-reports"]
 prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
-    server_selection or password_file or vault_create or server_run
+    server_selection or password_file or vault_create or server_run or server_reports
 ) else None
 repository = Path(__file__).resolve().parents[2]
 
@@ -100,6 +101,73 @@ def require_private(condition, message):
 def no_file_disclosure(outputs, value):
     require_private(all(value not in output for output in outputs),
                     "secret disclosure detected; captured streams discarded")
+
+
+def verify_server_reports(commands, environment, work, root):
+    progress = "Preparing server report…\n".encode()
+    storage = dict.fromkeys(["total", "unchecked", "verified", "missing", "corrupt", "ciphertextBytes"], 0)
+    diagnostics = {
+        "storage": storage,
+        "retention": dict.fromkeys(["selected", "protected", "notSelected", "deletableRevisions"], 0),
+        "gc": {"potential": 0, "eligible": 0, "pending": 0, "graceMs": 86400000},
+    }
+    storage_body = (b"Total: 0\nUnchecked: 0\nVerified: 0\nMissing: 0\nCorrupt: 0\nCiphertext bytes: 0\n")
+    report_bodies = {
+        "storage": b"Storage report\n" + storage_body,
+        "diagnostics": (b"Server diagnostics\nStorage:\n  Total: 0\n  Unchecked: 0\n  Verified: 0\n"
+                        b"  Missing: 0\n  Corrupt: 0\n  Ciphertext bytes: 0\nRetention:\n"
+                        b"  Selected: 0\n  Protected: 0\n  Not selected: 0\n  Deletable revisions: 0\n"
+                        b"GC:\n  Potential: 0\n  Eligible: 0\n  Pending: 0\n  Grace ms: 86400000\n"),
+    }
+    password = b"disposable synthetic report fixture password"
+    source = root / "synthetic-password"
+    with source.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(password + b"\n")
+    for implementation, command in zip(["bun", "native"], commands):
+        server = root / f"{implementation}-reports"
+        server.mkdir(mode=0o700)
+        # Both report implementations expect initialized object storage, not a listener.
+        (server / "objects").mkdir(mode=0o700)
+        local = ["--server-dir", str(server), "--non-interactive"]
+        initialized = run(command, ["server", "init", *local,
+                          "--password-file", str(source), "--json"], environment, work)
+        no_file_disclosure([initialized.stdout, initialized.stderr], password)
+        require_private(initialized.returncode == 0 and initialized.stderr == b"" and
+                        json.loads(initialized.stdout) == {"ok": True, "code": "OK", "data": {
+                            "initialized": True, "serverDirectory": str(server)}},
+                        "report fixture init failed")
+        for report, expected in [("storage", storage), ("diagnostics", diagnostics)]:
+            arguments = ["server", "admin", report, *local]
+            human = run(command, arguments, environment, work)
+            machine = run(command, arguments + ["--json"], environment, work)
+            no_file_disclosure([human.stdout, human.stderr, machine.stdout, machine.stderr], password)
+            require_private(human.returncode == machine.returncode == 0 and
+                            human.stderr == machine.stderr == b"", "report status/stream differs")
+            require_private(human.stdout.startswith(progress) and human.stdout.count(progress) == 1,
+                            "report progress prefix/count differs")
+            body = human.stdout[len(progress):]
+            require_private(body == report_bodies[report],
+                            "principal report body differs; inspect separately, do not normalize")
+            expected_json = json.dumps({"ok": True, "code": "OK", "data": expected}, separators=(",", ":"))
+            require_private(machine.stdout == expected_json.encode() + b"\n", "report JSON differs")
+            require_private(machine.stdout.count(b"\n") == 1 and b"Preparing" not in machine.stdout,
+                            "JSON contains progress/extra output")
+            if implementation == "native":
+                status, stdout, stderr, transcript = terminal(command, arguments,
+                    {**environment, "TERM": "xterm-256color"}, work)
+                no_file_disclosure([stdout, stderr, transcript], password)
+                require_private(status == 0 and stdout == stderr == b"" and
+                                transcript == body.replace(b"\n", b"\r\n"),
+                                "native capable terminal changed or emitted progress")
+            print(json.dumps({"implementation": implementation, "report": report, "exit": 0,
+                              "stdout": human.stdout.decode(), "stderr": "",
+                              "jsonStdout": machine.stdout.decode(), "jsonStderr": ""}))
+        shutil.rmtree(server)
+    source.unlink()
+    print("8 ordinary report commands: exact paired bodies, one human stdout progress line, "
+          "no JSON/other progress; 2 native capable-TTY checks suppress progress. "
+          "No listener/scan/services; owned state removed.")
 
 
 def verify_server_run(commands, environment, work, root):
@@ -432,6 +500,14 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         "NANOSYNC_LEGACY_CLI": "/absent/legacy-nanosync", "NO_COLOR": "1",
     }
     commands = [[str(bun.resolve()), str(repository / "packages/cli/src/main.ts")], [str(cli)]]
+    if server_reports:
+        try:
+            verify_server_reports(commands, environment, work, root)
+        except Exception:
+            raise SystemExit("Server-report verification failed; captured output discarded.") from None
+        print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
+        print("Owned input/server/HOME/XDG/prefix scratch removed on exit; children reaped.")
+        sys.exit(0)
     if server_run:
         try:
             verify_server_run(commands, environment, work, root)

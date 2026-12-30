@@ -114,7 +114,10 @@ pub fn server_command(input: Invocation) -> str
         return "{\"stopped\":true}"
     }
     let action = input.words[2]
-    if input.words[1] == "admin" { return owner_call(directory, action)? }
+    if input.words[1] == "admin" {
+        progress("Preparing server report…", input.machine)?
+        return owner_call(directory, action)?
+    }
     if input.words[1] == "devices" {
         if action == "view" { return "{\"devices\":${owner_call(directory, "devices")?},\"pending\":${owner_call(directory, "pending")?}}" }
         let revoke = action == "revoke"
