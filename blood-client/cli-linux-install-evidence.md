@@ -1,5 +1,189 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 — current `d20b219` conservative-CPU ABI diagnosis: stopped at module guard
+
+**Fresh-artifact negative control reproduced SIGILL. Attribution is blocked, not
+an instruction/module diagnosis or CLI/installer PASS. Implementing-agent evidence;
+parent independently verifies.** Started clean at
+`d20b2191e83e7b63525851b60986cca7de1ee435`, identical to the supplied local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date`. No fetch/public network: latest-origin identity here is the
+supplied local ref, not a refreshed remote observation. Read the conservative-CPU
+negative evidence below, retained controller/shim/closure/launchers in
+`/tmp/ns-cli-t41-conservative-cpu.XOawsa`, and installed-VM/build fixtures.
+No tasks, goals, agents, staging, commit, push or release.
+
+### Current build and verified cached inputs
+
+Owned retained evidence: **`/tmp/ns-cli-t41-abi.bbh1Ic`**, mode 0700; locator
+`/tmp/ns-cli-t41-abi-path`. Built **one fresh optimized current-source artifact**,
+not the older `4012474` ELF used by the preceding conservative-CPU experiment:
+
+```sh
+OUT=/tmp/ns-cli-t41-abi.bbh1Ic
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+  blood --version
+  cd blood-client
+  nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync-current"
+  ' bash "$OUT" > "$OUT/build.log" 2>&1
+```
+
+Cached Blood **0.0.23 #304e45c1**, store vintage **#ce5d0f30**, unchanged pinned
+project shell; no dev/target/CPU override or dependency/pin change. Artifact
+**5,396,832 bytes**, SHA-256
+**`9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e`**.
+`readelf -hlnWdV` retains ELF64 little-endian x86-64 PIE, Linux ABI note **3.10.0**,
+**x86-64-baseline** property, direct GLIBC versions through **2.42** plus
+`GLIBC_ABI_DT_RELR`. Interpreter remains
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Nix/checkout RUNPATH remains unchanged; checkout path is absent in the guest.
+No minimum CPU/kernel/glibc/distro claim follows from these ELF notes.
+
+Host interpreter `--list` (not application initialization) confirmed every listed
+native path belongs to the same captured **21-path application closure**.
+`closure.json`, `runtime-paths.json`, ABI and loader inventories are retained.
+All **447 prior guest paths**, pinned Blood, QEMU **11.1.1**, and cached GNU
+binutils **2.46** (`/nix/store/1r4l0ml67smnxb4abbym0mhl3m8bfzg6-binutils-2.46`)
+passed `nix-store --verify-path`. Cached guest Python **3.14.7** successfully
+imported `ctypes`, checked 64-bit `long`, and resolved `ptrace` before launch.
+No required tool/cache download or installation; disassembler was verified but
+**not used**, because the diagnostic stopped before retaining an address/module.
+
+### One isolated guest and exact differences
+
+Scratch `guest-vm.nix` is the existing installed-VM expression with only absolute
+source-path substitutions and `ExecStart` pointing at scratch `guest-probe.py`.
+It uses the current artifact for both payload slots; this is **not** a two-build
+installer fixture. Original durable VM/installer/Python fixture files are unchanged.
+`vm-overrides.json` retains substitutions. Offline network-namespace dry-run/build
+needed only **10 generated payload/service/config/closure/launcher derivations**,
+not new tools. VM output:
+`/nix/store/gsf9y670v4bg5inrb07rrvdsl4s43cyq-nixos-vm`.
+All **447 resulting guest store paths** were separately verified before launch.
+
+The retained original controller/shim was reused in the new owned directory,
+changing only the controller's result-marker field. Its scratch launcher asserts
+and replaces exactly `-machine accel=kvm:tcg -cpu max` with
+**`-machine accel=tcg -cpu qemu64-v1`**. Shim asserts one CPU option, TCG and
+**`-nic none`**, records actual expanded argv, and execs the same pinned QEMU.
+No default/CPU-feature/host-permission change. Remaining actual QEMU options:
+
+```text
+-name nanosync-cli-installed-test -m 2048 -smp 2
+-device virtio-rng-pci -nic none
+-drive file=/tmp/ns-cli-t41-abi.bbh1Ic/runtime-7abjvn2w/store.img,format=raw,id=drive1,if=none,index=1
+-device virtio-blk-pci,bootindex=2,drive=drive1 -device virtio-keyboard
+-usb -device usb-tablet,bus=usb-bus.0
+-object memory-backend-memfd,id=mem0,size=2048M,share=on -machine memory-backend=mem0
+-kernel /nix/store/7ic1g30wighhz7w13p9xhp0s4x7xxf5f-nixos-system-nanosync-cli-installed-test-26.11pre-git/kernel
+-initrd /nix/store/pv9n2zjvxd5c6z3p6asf5rwd9brlf56c-initrd-linux-6.18.54/initrd
+-append 'root=fstab loglevel=4 net.ifnames=0 lsm=landlock,yama,bpf init=/nix/store/7ic1g30wighhz7w13p9xhp0s4x7xxf5f-nixos-system-nanosync-cli-installed-test-26.11pre-git/init regInfo=/nix/.ro-store/jjdsijiy3716wibli4bgm37zlmxzxkdh-closure-info/registration console=tty0 console=ttyS0,115200n8 '
+-nographic -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -monitor none
+```
+
+`qemu-argv.json` is authoritative, preserving the append string as one argument.
+Compared with the preceding guest, changed payload/probe/system/registration paths
+and owned ephemeral image path; same QEMU, CPU, TCG, NIC absence, initrd and device
+options. Linux **6.18.54**, verifier UID **1000**, Python **3.14.7** ran.
+Both observed CPU flag lists exactly match the retained preceding guest:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm rep_good nopl xtopology cpuid extd_apicid pni cx16 hypervisor lahf_lm cmp_legacy svm 3dnowprefetch vmmcall
+```
+
+Guest assertions confirmed loopback only, absent host home, no 9p/virtiofs mount,
+read-only EROFS captured guest store. No host/store/checkout shares, certificates,
+credentials, host attach, services under test or real jobs. Build/controller host
+visibility is broader for building the closure image, not a guest mount. Launcher
+ran inside bwrap `--unshare-net`, with stdin `/dev/null`; only the VM's captured
+closure crossed into the guest.
+
+### Ordinary control, single diagnostic child, and exact stop boundary
+
+Guest copied and digest-checked the ELF mode 0755 at
+`/home/verifier/installed prefix/bin/nanosync`. CWD
+`/home/verifier/outside source`; prefix-only PATH, disposable verifier HOME/XDG,
+`TERM=dumb`, `NO_COLOR=1`, absent `NANOSYNC_LEGACY_CLI=/absent/legacy`, same
+application environment as the preceding probe. `guest-records.json` records exact
+environment. Guest probe set **RLIMIT_CORE=0** for itself and children to prevent
+core creation; no coredump service/default/host change. Exactly **two CLI children**:
+
+1. Ordinary uninstrumented `nanosync --version`, Python subprocess wait/reap:
+   **exit -4 (SIGILL), empty stdout and stderr**. Expected unsupported-option exit
+   2 was not reached; no help/installer checks attempted after this negative control.
+2. One no-secret child forked by the guest Python parent, **TRACEME**, self-SIGSTOP,
+   parent **EXITKILL** and continue, exec of that exact copied CLI and `--version`,
+   expected exec SIGTRAP, continue, then **SIGILL stop**. Same environment/CWD/core
+   limit; diagnostic stdio `/dev/null`, unlike captured ordinary control output.
+   No attach, fork/clone-following, debugger, core or memory/process-wide dump.
+
+At SIGILL the parent read **only RIP** with x86-64 `PTRACE_PEEKUSER` offset 128,
+then selected its containing executable mapping from this child's `/proc/PID/maps`.
+The next safety assertion **failed**:
+
+```python
+assert module == cli or str(module).startswith("/nix/store/")
+```
+
+**Stopped, no retry or guard relaxation. Exact missing requirement:** a validated
+containing-module pathname attributable to the copied executable or the captured
+application closure, before any instruction-byte read. The scratch probe did not
+emit RIP/mapping/path before this assertion, so those values are **not retained**;
+there is no evidence to name the rejected path or distinguish a pathname/parser
+problem from another mapping identity. Do not infer a module from this failure.
+The closure-membership/hash/file-offset checks and two planned 8-byte PEEKTEXT
+reads were **not reached**. Thus **no instruction bytes, module, fault offset,
+disassembly or exact instruction attribution**. The cached disassembler cannot
+supply the missing address evidence. No speculative CPU floor/fix or loader/main
+success claim. Capturing the narrowly scoped containing mapping before this guard
+and validating its identity would require a separately authorized follow-up;
+this run does not broaden observation or guess a path.
+
+The assertion traceback is retained. Guest diagnostic child **689** was killed
+with **SIGKILL**, waited/reaped, and `/proc/689` absence asserted by its guest
+parent. Guest finally removed the copied CLI, prefix and empty work directory,
+with explicit success records. Guest powered off; controller child **1588371**
+was waited/reaped, QEMU/launcher exit **0**, no timeout. This is **not** application
+success: `diagnosis_complete=false`. Entire owned
+`runtime-7abjvn2w`, including VM filesystem/store image, was removed and absence
+asserted. Final scoped check found no QEMU referencing this owned evidence path;
+no runtime directories remain. Original conservative-CPU evidence was not altered.
+
+### Retained proof and limits
+
+`preflight.json`, build/VM dry-run/build and verification logs, current ELF and
+ABI/loader inventories, guest probe/VM expression, controller/shim, default/test
+launchers, actual argv/env, console/decoded JSON, CPU info, closure lists, summary,
+cleanup and `final-verification.json` remain for parent collection. AST parsing
+passed for all three scratch Python scripts; mapping arithmetic has one assert
+self-check. No general lint/hygiene/full-suite claim for this scratch-only probe.
+Only this durable evidence file changes; no runtime/dependency/installer/default,
+host libraries/permissions, production code or test infrastructure changed.
+
+| Retained record | SHA-256 |
+| --- | --- |
+| guest-probe.py | `51a1c50aa424cd407c0cc9f5061d2240185c37d6ed9e0c9cc028e37d56712d19` |
+| console.log | `001ddd9fb701336487574eeaa84307acd149ebf4aa40be54734920a78c8fefa2` |
+| qemu-argv.json | `26f72e7bf012e9728aba9331c23c886f621ba08191399c33eab6eaf41415eb2c` |
+| guest-cpuinfo.txt | `b1631db1f7f82c544f7ead4fae15c14d33e19390f30c5aa68fcf1548ebc34a0f` |
+
+`hashes.txt` covers the retained regular scratch files. Final `git diff --check`
+and empty-index checks are separate from runtime outcome. After independent
+collection, remove only this owned inactive evidence and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-t41-abi.bbh1Ic
+rm -- /tmp/ns-cli-t41-abi-path
+```
+
+**Not established:** faulting instruction/module, conservative-CPU CLI or installer
+success, CPU floor, portability, oldest distro/kernel/glibc, physical hardware,
+release support, live workflows or another milestone. Current-artifact SIGILL is
+confirmed; precise ABI/ISA cause remains unresolved.
+
 ## t41 — one conservative-CPU guest at `a35d87d`
 
 **Negative smoke: guest boots; copied CLI process dies with SIGILL. No CLI or
