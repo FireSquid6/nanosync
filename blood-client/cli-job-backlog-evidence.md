@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Latest bounded check: [literal CLI spawn contract at `dafde73`](#literal-cli-spawn-contract-at-dafde73--t41-parent-verifies).
+Latest bounded check: [stable owned directory symlink at `6be6d8a`](#stable-owned-directory-symlink-at-6be6d8a--t41-verifies).
+Previous bounded check: [literal CLI spawn contract at `dafde73`](#literal-cli-spawn-contract-at-dafde73--t41-parent-verifies).
 Previous bounded check: [same-job manual overlap at `98011af`](#same-approved-job-two-live-manual-groups-at-98011af--t41-independently-verifies).
 Latest bounded fix: [post-cleanup owned-child exit diagnostics at `4dbe7eb`](#post-cleanup-owned-child-exit-diagnostics-at-4dbe7eb--t41-verifies-before-integration).
 Previous bounded fix: [constant release-conflict diagnostic at `618246f`](#constant-release-conflict-diagnostic-at-618246f--t41-independently-verifies).
@@ -4600,3 +4601,162 @@ Not rerun: unrelated opt-ins, standalone default, Blood unit/check/lint/native,
 full workspace, release/install/PTY or non-Linux-x86-64 matrices. No runtime or
 other milestone change, staging, commit, push, goal or agent launch.
 **t41 independently verifies the final opt-in and retained OUT.**
+
+## Stable owned directory symlink at `6be6d8a` — t41 verifies
+
+**Bounded paired event-exclusion check passed; no broader security/parity closure.**
+Started clean at **`6be6d8a68458b09322907985b41584ced7c16436`**.
+`git fetch origin blood-rewrite` succeeded; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` HEAD and fetched origin match.
+An initial automatic `origin/parity-cli` merge lookup found no such remote ref;
+no merge or checkout change occurred. Only `interop/cli-server.ts` and this
+backlog evidence change; checklist/packaging decisions remain untouched.
+
+Read the paired fixture, unchanged harmless native helper, actual legacy
+`packages/cli/src/jobs.ts`, Blood `cli/jobs_run.blood`, CLI instructions,
+Linux evidence/checklist and prior paired/rename evidence. Legacy snapshot
+recurses only Dirent directories and records only regular files; a symlink is
+neither. Blood uses descriptor-relative `fstatat(AT_SYMLINK_NOFOLLOW)`, recurses
+only directory mode using `open_dir_at_nofollow`, and records only regular mode.
+Both initial snapshots precede claim/manual ready dispatch. Later snapshots
+are diffed and dispatched by the respective ordinary owners. This source
+analysis supports the observed exclusion; the trace below does not audit file
+reads or prove absence of every possible syscall through a link.
+
+### One minimal opt-in and exact gates
+
+Added **`--file-symlink`** within the existing paired sequence. No new job/helper,
+runner, production code, dependency, default, rename behavior or other opt-in
+change. Existing ordinary prerequisites execute; no other opt-in executes.
+For **each** independently enrolled/approved implementation:
+
+1. Before startup, create private sibling directory
+   **`scratch/{blood,bun}-owned-target`**, normal file **`owned-target.txt`**
+   containing `owned target before\n`, and stable job-root symlink
+   **`owned-link`** targeting that owned sibling. Both job root and target are
+   under the same disposable **`/tmp/ns-cli-server-*`** fixture, never a host,
+   personal or outside-owned path. Record link identity with `lstat`.
+2. Use existing watch-update/create/delete jobs and exact approval with pattern
+   **`^(owned-(source|created)\.txt|owned-link/owned-target\.txt)$`**.
+   Explicit RegExp assertion proves the nested linked relative path matches.
+   Result files/config do not match. Other-group jobs remain unselected.
+3. Await successful manual **ready** completion through the existing stream
+   barrier and unexpected-exit guard. Require exact `ready:manual:` output and
+   no watch results. Only then change target bytes once to
+   `owned target after: one size-changing update\n`, then mutate the normal
+   in-root **`owned-source.txt`** sentinel via the unchanged ordinary sequence.
+   Both changes differ in size, so no timestamp-resolution assumption is needed.
+4. Await **watch-update** completion; create **`owned-created.txt`**, await
+   **watch-create** completion; delete it, await **watch-delete** completion.
+   These later full scan gates also cover the now-stable target mutation.
+   No sleeps, deadlines-as-success, replacement, repeated target mutation or
+   assumed traversal atomicity/quiescence. Exact results for both CLIs:
+   - `watch-update:update:owned-source.txt`
+   - `watch-create:create:owned-created.txt`
+   - `watch-delete:delete:owned-created.txt`
+5. SIGTERM/join runner and drain both streams. Full diagnostic multiset is
+   exactly **eight** lines: one successful start/completion each for ready and
+   the three watch jobs. A followed target update would invoke the existing
+   watch-update helper with a linked path; either its output or exclusive-create
+   failure/extra diagnostics would violate these assertions. No linked job/report,
+   repeat start or wrong-group output is allowed. Require unchanged symlink
+   inode/device/type and final `readlink` target; directly read the owned target
+   to verify its changed bytes. Exact positive files remain intact.
+
+### Observed results and limits
+
+Exactly **one** final-source fixture execution, exit **0**, no retry/guard expiry.
+Blood runner **237**, actual legacy Bun runner **284**, both group **dev**:
+three exact positive results above, eight diagnostics each, zero linked starts,
+matching target pattern, stable link and later create/delete gates. Both stop
+with exit **0** and stdout exactly
+**`{"ok":true,"code":"OK","data":{"stopped":true}}\n`**.
+Paired arrays compare equal. Ordinary manual/cron, unmatched/unchanged,
+approval-change and companion/admin prerequisite assertions also passed.
+
+This proves bounded **event exclusion for a stable symlink-to-directory** in
+this owned fixture, supported by the no-follow source. It does not certify
+replacement races, hostile paths, authorization boundaries, arbitrary link
+kinds, root replacement, all scan placements, atomic traversal, or every
+intermediate transition. None was attempted; no runtime fix or milestone closed.
+
+### Pinned offline build, commands and ABI
+
+Private **0700 OUT `/tmp/ns-cli-file-symlink-t41.k2eM2G`**. Build from checkout
+root, fresh private Blood store; no target/CPU override or dependency install:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-file-symlink-t41.XXXXXX)
+# All build/check/hygiene/ABI commands use this network-disabled prefix:
+# /usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- ...
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command clang -Wall -Wextra -Werror -O2 blood-client/interop/job-fixture.c -o "$OUT/job-fixture"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+# Copy retained run.py into fresh OUT (derives OUT from its own path).
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock "$OUT/run.py"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/interop/job-fixture.c
+git diff --quiet HEAD -- . ':!blood-client/interop/cli-server.ts' ':!blood-client/cli-job-backlog-evidence.md'
+git diff --cached --exit-code
+git diff --check
+```
+
+Build, strict helper compile, strict TS, live fixture/collector, ABI, hygiene
+invocation and scope checks exit **0**. Hygiene still flags dense argument/import
+lines and surrounding layout/duplicate blocks; retained existing fixture style,
+not a warning-free claim or reason to refactor unrelated cases. Installed
+codehygiene **0.5.0** advertises **0.8.0**; no update performed.
+
+Host/target **Linux x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Clang **21.1.8**, Bun **1.4.2**. CLI/helper are dynamic ELF64 x86-64 PIE,
+GNU/Linux ABI **3.10.0**, CLI stripped/helper unstripped. Bun dynamic ELF64 EXEC,
+ABI **3.2.0**, unstripped. Interpreter for all:
+**`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`**;
+no missing libraries (`abi.log`). Nix-host preview, not portable release ABI.
+
+SHA-256 in `sha256.log` (also helper source and lockfiles):
+- CLI: `11334f0f9de278a24d5c8c9fef333b072dcd4ef81d5c5a40a943ccb8e45c3237`.
+- Helper: `3469c43e8c0fa72cfe18d4b965a2f491e6370d18b49f10db86e234896193cee4`.
+- Bun: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+- Final interop: `d75ddf25ed84d4fed7f02a65aa9d9e03753930694684f3c642a57b04b708d428`.
+- Collector: `535fa9ef468cc2108fa7e9ca7a8f866ebd1c0c42b5b6c089cc1561434a1cc183`.
+
+### Synthetic isolation and cleanup
+
+Retained `run.py` clears environment, sets private HOME/XDG and PATH=/absent,
+asserts loopback is up, uses Linux child-subreaper and payload-free
+`strace -f -qq -e trace=clone,clone3,fork,vfork,wait4,waitid,exit,exit_group,connect`.
+Its exact fixture argv is **`$BUN blood-client/interop/cli-server.ts
+$OUT/nanosync $OUT/job-fixture --file-symlink`**. Fixture jobs use owned-bin-only
+PATH. Network/PID namespaces, private /tmp, read-only host filesystem and only
+owned OUT writable. Only synthetic loopback fixture services/credentials;
+no actual services, personal state, authorization probes, evasion or malicious paths.
+
+`live.json` retains only allowlisted synthetic summaries and final success line;
+raw stderr discarded in memory, only size/hash in `exit.json`. All **72** INET
+connects assert IPv4 **127.0.0.1**, ports **32817, 38017, 42689, 46473**;
+no public/IPv6 connections. `cleanup.json` asserts scratch absent, empty child
+list and no TCP/TCP6 LISTEN, blocking waitpid reaches ECHILD after reaping
+ordinary prerequisite orphans **317 (status 9)** and **326 (status 0)**.
+Every tracked fixture child is joined; namespace destruction disposes sockets.
+`artifact-cleanup.json` records removal of the private Blood store, fresh
+CLI/helper binaries and HOME/XDG. Only inactive collector, synthetic summaries,
+metadata trace and build/check/ABI/hash logs remain. Preexisting node_modules
+untouched; no application/service/process installed or left running.
+
+Not rerun: standalone default, rename or unrelated opt-ins, Blood unit/check/
+lint/native/full-workspace, release/install/PTY or non-Linux-x86-64 matrices.
+Default/rename/other opt-in source paths are preserved, not newly certified.
+No extra agents, staging, commit, push, goals, production/default/dependency or
+other milestone changes. **t41 independently verifies final fixture and OUT.**

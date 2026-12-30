@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, renameSync, rmSync, lstatSync, writeFileSync, writeSync,
+  openSync, readFileSync, readlinkSync, renameSync, rmSync, lstatSync, symlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { enrollServer, server } from '../../packages/cli/src/vault-client.ts';
@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
-  + '|--file-rename|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--file-rename|--file-symlink|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
-  '--timeout-probe', '--overlap-probe', '--file-rename', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -597,8 +597,21 @@ async function ordinaryFixture() {
       const renameEvents = rename ? ['create', 'delete'] : [];
       const renamePattern = '^rename-owned-(old|new)\\.txt$';
       if (rename) writeFileSync(renameOld, 'owned rename contents\n');
+      const symlink = process.argv[4] === '--file-symlink';
+      const targetRoot = join(scratch, `${implementation}-owned-target`);
+      const target = join(targetRoot, 'owned-target.txt');
+      const link = join(fileRoot, 'owned-link');
+      if (symlink) {
+        mkdirSync(targetRoot, { mode: 0o700 });
+        writeFileSync(target, 'owned target before\n');
+        symlinkSync(targetRoot, link, 'dir');
+      }
+      const linkBefore = symlink ? lstatSync(link) : undefined;
       const events = ['update', 'create', 'delete'] as const;
-      const pattern = '^owned-(source|created)\\.txt$';
+      const pattern = symlink
+        ? '^(owned-(source|created)\\.txt|owned-link/owned-target\\.txt)$'
+        : '^owned-(source|created)\\.txt$';
+      if (symlink) assert(new RegExp(pattern).test('owned-link/owned-target.txt'));
       const fileConfig = JSON.stringify({ jobs: {
         dev: [
           { name: 'ready', command: [job, 'file-ready'] },
@@ -650,6 +663,8 @@ async function ordinaryFixture() {
       for (const event of events) assert(!existsSync(join(fileRoot, `file-${event}`)));
       assert.equal(readFileSync(unmatched, 'utf8'), 'unmatched before\n');
       writeFileSync(unmatched, 'unmatched after: one size-changing update\n');
+      // Ready follows the initial snapshot; later create/delete completions gate subsequent scans.
+      if (symlink) writeFileSync(target, 'owned target after: one size-changing update\n');
       const observed = [];
       for (const event of events) {
         // Create follows update's completed snapshot; delete then proves another full scan.
@@ -711,6 +726,20 @@ async function ordinaryFixture() {
           scope: 'observed Started order only; scan placement and captured pair not certified' }));
       }
       assert.deepEqual(diagnostics.trimEnd().split('\n').sort(), expectedDiagnostics.sort());
+      if (symlink) {
+        const linkAfter = lstatSync(link);
+        assert(linkBefore!.isSymbolicLink() && linkAfter.isSymbolicLink());
+        assert.equal(linkAfter.ino, linkBefore!.ino);
+        assert.equal(linkAfter.dev, linkBefore!.dev);
+        assert.equal(readlinkSync(link), targetRoot);
+        assert.equal(readFileSync(target, 'utf8'), 'owned target after: one size-changing update\n');
+        assert(!diagnostics.includes('owned-link'));
+        console.log(JSON.stringify({ t41: 'paired stable directory symlink', implementation,
+          linkedPath: 'owned-link/owned-target.txt', patternMatchesLinkedPath: true,
+          targetMutations: 1, stableLink: true, laterScanGates: ['create', 'delete'],
+          observed, diagnosticLines: expectedDiagnostics.length, linkedStarts: 0,
+          scope: 'stable owned sibling target only; no replacement or traversal-atomicity claim' }));
+      }
       assert.equal(readFileSync(source, 'utf8'), 'after: owned matching file changed\n');
       assert.equal(readFileSync(unmatched, 'utf8'), 'unmatched after: one size-changing update\n');
       assert(!existsSync(created));
