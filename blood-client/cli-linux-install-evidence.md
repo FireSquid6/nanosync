@@ -1,5 +1,128 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 — exact retained artifacts in one `Haswell-v1` guest at `1454824`
+
+**Bounded CLI Linux install checks PASS; implementing-agent evidence, parent
+independently verifies.** Started with clean worktree/index at
+`1454824d007982139317ec76cc81f62fd829af26`, identical to supplied local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date`. No fetch/public network; latest origin means that supplied
+local ref, not a refreshed remote observation. Read the Nehalem-v1 and both
+qemu64 negative reports below. No inference about their failure cause follows
+from this separate successful named-model run.
+
+### Exact cached inputs; no rebuild
+
+Private retained OUT: **`/tmp/ns-cli-t41-haswell.5n2sk9z5`**, mode 0700;
+locator `/tmp/ns-cli-t41-haswell-path`. Reused exactly the two verified artifacts
+and 21-path application closure from **`/tmp/ns-cli-t41-nehalem.pEosAz`**:
+
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| dev / first | 11515080 | `0159d381027fb3164831663dd49525ebb7853d01fcab0650dbb9a86d8476beb5` |
+| optimized / second | 5396832 | `9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e` |
+
+All preceding `hashes.txt` entries passed `sha256sum -c` before copying. Git diff
+from that run's `fe5ff02` to HEAD contains **only this evidence document**:
+runtime/build/installer/harness/config source is unchanged. Cached VM payload
+`/nix/store/vmp3m8rb6wwaq8ph7iy983wvh98ih72l-nanosync-cli-installed-verification`
+first/second/closure bytes match the retained files exactly; its installer,
+Python fixture and help fixture match checkout bytes. Cached guest Python harness
+also matches checkout bytes. No CLI, payload or VM build was performed.
+
+Reused cached VM `/nix/store/gl529j9fq15f3sm6p99kcg86nsamqz03-nixos-vm`.
+The prior local `result` link was absent, but the exact cached VM exists; created
+only a new OUT-local result link. All **447 guest paths**, VM output, resolved
+launcher and pinned QEMU passed `nix-store --verify-path`. QEMU **11.1.1** locally
+lists **Haswell-v1**, `Intel Core Processor (Haswell)`; no alias or feature masks.
+Initial preflight suffix matching also selected the sentinel alongside the
+payload and failed its uniqueness assertion; corrected to the exact cached
+payload path before copying or launching. No missing cache/tool or extra launch.
+
+### One launch and actual observed CPU
+
+Existing networkless controller and exec shim were copied unchanged except for
+literal **Nehalem-v1 → Haswell-v1** in their test-only CPU override/assertion.
+Both syntax-compiled before launch. Default cached launcher bytes match the
+preceding retained launcher. Controller asserts one default
+`-machine accel=kvm:tcg -cpu max` sequence and replaces it only in its owned
+scratch launcher with **`-machine accel=tcg -cpu Haswell-v1`**. Shim asserts one
+CPU option, TCG and **`-nic none`**, records actual expanded argv, then execs the
+same pinned QEMU:
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`.
+
+Exactly one launch:
+
+```sh
+python3 /tmp/ns-cli-t41-haswell.5n2sk9z5/run-vm.py \
+  > /tmp/ns-cli-t41-haswell.5n2sk9z5/controller.log 2>&1
+```
+
+`qemu-argv.json` records the **complete actual argv**, including append as one
+argument; `actual-argv.sh.txt` is its shell-quoted rendering. Launch used 2048 MiB,
+two CPUs, existing virtio devices, q35/smm, `-nographic -monitor none`, and ephemeral
+`runtime-bgwl4n6s/store.img`. Same kernel/system/initrd/registration paths as the
+Nehalem run. `launch.json` retains bwrap `--unshare-net`, stdin `/dev/null`, and
+exact controller environment. No host/checkout/store share into the guest.
+Guest sentinel, UID 1000, loopback-only, absent host home, no 9p/virtiofs and
+read-only EROFS captured-store assertions passed. Both CPU flag lists match:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx rdtscp lm rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm pti fsgsbase bmi1 avx2 smep bmi2 erms xsaveopt arat
+```
+
+**AVX and AVX2 observed**, not inferred from model name. Full `/proc/cpuinfo`
+is retained in `guest-cpuinfo.txt` and decoded guest records.
+
+### Exact unchanged checks reached
+
+- Digest-checked optimized ELF copied mode 0755 to
+  `/home/verifier/installed prefix/bin/nanosync`, outside-source CWD,
+  prefix-only PATH, disposable HOME/XDG, absent legacy fallback.
+- `--version` returned expected exit **2**, exact unsupported-option stdout and
+  empty stderr (not SIGILL). Six further exact copied-prefix checks passed:
+  top-level help; client help with JSON flag; human/JSON invalid option; human/JSON
+  missing server URL with `--non-interactive`. Exact streams/exits asserted.
+- `ldd` and explicit interpreter `--list` both succeeded, no missing entries;
+  resolved path sets matched and belonged to captured application closure.
+- Unchanged offline installer fixture completed **13 calls: four successes and
+  nine refusals**; **24 installed help/error/noninteractive checks**, covering both
+  distinct dev/optimized bytes. First install, owned rerun, update and manual
+  adoption passed; downgrade/checksum/tamper/malformed receipt/missing destination/
+  unknown PATH/Nix PATH/symlink/unknown ownership refusals preserved asserted state.
+  Installed bytes, mode 0755, exact receipt and mode 0600 were checked.
+- **31 CLI invocations total = 7 copied-prefix + 24 installed**, plus the two
+  linker inventory commands. No first failure; final `T41 PASS` observed.
+  Synthetic tags v0.0.1/v0.0.2 and in-guest file-only curl substitute; URL strings
+  in retrieval logs are fixture assertions, **not public network requests**.
+
+### Full scoped teardown and collection
+
+Guest emitted `CLEANED` installer scratch and `CLEANED INPUTS` markers, removed
+copied CLI/prefix/work directory and emitted the final owned-files-removed PASS.
+Existing service powered off guest. Controller child **1591711** exited **0**,
+was waited/reaped, `/proc/1591711` absent, no timeout. Entire owned
+`runtime-bgwl4n6s`, including image and exchange/temp directories, was removed;
+absence asserted. Final scoped `/proc` scan found **zero owned QEMU survivors**;
+zero owned runtime directories remain. OUT-local result link removed after use;
+no profile, GC-root policy or persistent install created. Prior evidence untouched.
+
+Retained scripts, exact artifact copies/closure, verification logs, default/test
+launchers, expanded argv/env, console/decoded guest records/CPU info, summary and
+final-verification JSON are covered by `hashes.txt`. Parent verifies before
+integration. After collection, remove only this inactive OUT and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-t41-haswell.5n2sk9z5
+rm -- /tmp/ns-cli-t41-haswell-path
+```
+
+No ptrace, disassembly, fault introspection, core profiling, dependency/download,
+host configuration/permission/runtime change, credentials, agents, goals, staging,
+commit or push. Only this evidence document changes. No platform floor or fault
+cause, distro, portability, physical-device, general-availability or release-parity
+claim; broader/live workflows and general suites were not tested.
+
 ## t41 — one normal pre-AVX `Nehalem-v1` guest at `fe5ff02`
 
 **Negative compatibility smoke: guest boots; copied CLI exits SIGILL. No CLI or
