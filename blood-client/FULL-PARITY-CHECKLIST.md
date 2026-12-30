@@ -68,6 +68,8 @@ Sources: [CLI baseline](parity-baseline.md#cli), [CLI client evidence](cli-clien
 
 ## Server
 
+Bounded [HTTPS deployment smoke at `26d1064`](server-deployment-smoke-evidence.md): fresh offline generic CLI copied outside checkout, namespace-local loopback/socket preflight, tiny cached Bun TLS fixture with explicitly verifier-only trusted disposable CA and hostname/SAN validation, advertised HTTPS origin, exact embedded admin HTML, normal owner login/Secure session/no-store/logout and closed shutdown passed. Inherited `/sys` view is historical only, not a networking blocker. The coordinator independently rebuilt and reran the fixture. Not a supported production proxy/browser/release, service, upload/scale or certification result; all deployment gates remain open.
+
 - [ ] Match baseline concurrent request handling and transport interoperability under load. The Blood preview is serial, buffers bodies, and closes HTTP/1.1 connections. Verify concurrent clients and administration, slow clients, and the documented deployment/proxy path.
 - [ ] Match the existing object-size and transfer contract or make a deliberate compatibility decision. The preview still advertises/caps uploads at 8 MiB; existing-object GET now has a temporary 64 MiB read ceiling with bounded preverification/same-descriptor transfer. This is not the legacy 64 GiB transfer contract.
 - [ ] Match restart recovery for abandoned storage staging and verify import/upgrade of disposable copies of existing deployments, retaining credentials, registrations, vaults, objects, and audit state.
