@@ -89,6 +89,7 @@ pub fn server_command(input: Invocation) -> str
         if !input.values.contains("--password-file") && (std.sys.Env.var("NANOSYNC_PASSWORD") ?? "").is_empty() &&
             password != prompt("Confirm owner password", input, true)? { fail Failure { code: "INVALID_INPUT", message: "password confirmation mismatch" } }
         if password.is_empty() || password.len() > 1024 { fail Failure { code: "OPERATION_FAILED", message: "password must be 1..1024 bytes" } }
+        init_progress(input.machine)?
         let metadata = std.path.join(directory, "metadata.sqlite")
         if !std.sys.Fs.exists(metadata)? {
             let parent = std.path.parent(directory) ?? "/"

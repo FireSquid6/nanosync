@@ -23,6 +23,13 @@ pub fn diagnostic(message: str, machine: bool) needs { std.sys.Stdio } fails { s
     if machine { std.sys.Stdio.eprintln(message) } else { std.sys.Stdio.write_out_no_sigpipe("${readable(message)}\n")? }
 }
 
+pub fn init_progress(machine: bool) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if machine { return }
+    // shortcut: capable TTY progress stays unchanged until spinner/prompt disposition is explicit.
+    if std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "") != "dumb" { return }
+    std.sys.Stdio.write_out_no_sigpipe("Initializing server…\n")?
+}
+
 pub fn warning(message: str, machine: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     diagnostic(if machine { message.clone() } else { "Warning: $message" }, machine)?
 }

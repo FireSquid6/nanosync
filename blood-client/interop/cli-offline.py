@@ -109,8 +109,11 @@ def verify_password_files(commands, environment, work, root):
     checked = 0
     for implementation, command in zip(["bun", "native"], commands):
         for machine in [False, True]:
-            for case in ["private", "unsafe-mode", "symlink", "missing"]:
-                server = root / f"{implementation}-{machine}-{case}-server"
+            cases = [(case, "dumb") for case in ["private", "unsafe-mode", "symlink", "missing"]]
+            if not machine:
+                cases.append(("private", "xterm-256color"))
+            for case, term in cases:
+                server = root / f"{implementation}-{machine}-{case}-{term}-server"
                 server.mkdir(mode=0o700)
                 value = secrets.token_hex(32).encode()
                 source = root / "synthetic-input"
@@ -135,7 +138,7 @@ def verify_password_files(commands, environment, work, root):
                     if case != "missing":
                         arguments += ["--password-file", str(link if case == "symlink" else source)]
                     try:
-                        result = run(command, arguments, environment, work)
+                        result = run(command, arguments, {**environment, "TERM": term}, work)
                     except subprocess.TimeoutExpired as error:
                         no_file_disclosure([error.stdout or b"", error.stderr or b""], value)
                         raise AssertionError("password-file child hit hang guard") from None
@@ -145,9 +148,7 @@ def verify_password_files(commands, environment, work, root):
                     if success:
                         envelope = {"ok": True, "code": "OK", "data": {
                             "initialized": True, "serverDirectory": str(server)}}
-                        human = f"Server initialized.\nInitialized: true\nServer directory: {server}\n"
-                        if implementation == "bun":
-                            human = "Initializing server…\n" + human
+                        human = f"Initializing server…\nServer initialized.\nInitialized: true\nServer directory: {server}\n"
                         database_path = server / "metadata.sqlite"
                         require_private(database_path.is_file(), "successful init has no metadata")
                         with sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True) as database:
@@ -175,7 +176,7 @@ def verify_password_files(commands, environment, work, root):
                     require_private((result.stdout, result.stderr) == (stdout, stderr),
                                     "exact stream/envelope differs")
                     print(json.dumps({"implementation": implementation, "json": machine,
-                                      "case": case, "status": result.returncode,
+                                      "case": case, "term": term, "status": result.returncode,
                                       "code": envelope["code"], "owner": success,
                                       "refusalDirectoryEmpty": not success,
                                       "noDisclosure": True, "exactStreams": True}))

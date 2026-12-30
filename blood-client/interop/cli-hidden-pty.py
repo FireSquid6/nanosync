@@ -308,6 +308,8 @@ def main():
                     arguments = ['server', '--server-dir', str(server), 'init'] + (['--json'] if machine else [])
                     status, stdout, stderr, transcript, restored = terminal(command, arguments, environment, work, answers)
                     no_disclosure([stdout, stderr, transcript], [password, different])
+                    require(implementation != 'native' or b'Initializing server' not in transcript,
+                            'native capable-TTY progress changed')
                     require(stderr == b'' and (machine and outcome == 'match' or stdout == b''),
                             'unexpected piped stream output')
                     require(restored, 'terminal attributes not restored')

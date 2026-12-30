@@ -3031,3 +3031,137 @@ Syntax/whitespace/empty-index checks passed. Hygiene retains explicit-matrix war
 creates no bytecode or new cleanup obligation. Only the existing two test/evidence
 files remain modified. Prior scope limits and message/progress differences remain;
 parent t41 independently verifies before integration.
+
+## Bounded nonanimated `server init` progress at 2a85a6c — t41 handoff
+
+Started clean at `2a85a6cdaf97da063930f2c20d87d82c1614566a` on Linux x86-64.
+`git fetch origin` and `git merge --ff-only origin/blood-rewrite` confirmed already
+up to date, with both refs at that commit. Read the password-file evidence above,
+unchanged `fe20891` `packages/cli/src/{main,output}.ts`, CLI init/output/prompts and
+the pinned terminal capability API. Only `cli/{server,output}.blood`, the existing
+`interop/cli-offline.py` password-file mode, one assertion in the ordinary
+`interop/cli-hidden-pty.py` path and this evidence change. No agents,
+goals, staging, commit, push, dependency/default or other milestone changes.
+
+### Mechanism and exact output
+
+Pinned Blood **0.0.23** exposes `std.sys.Stdio.is_tty(fd: i32) -> bool` in
+`std/sys/host.blood`; its SystemStdio provider uses the existing descriptor-specific
+isatty mechanism on POSIX (and console detection on Windows). `terminal-api.log`
+retains the inspected declarations/provider. No new C, FFI symbols, ABI shim,
+capability, package or lock change was needed. The first API lookup also requested
+`std.sys.SystemStdio.is_tty` as a definition; that name is a layer method, not a
+standalone definition. Inspecting the full provider resolved it; no substitute or
+capability blocker remained.
+
+The init-only output helper returns immediately for JSON. For human output it
+returns unchanged when **stdout fd 1 is a TTY and TERM is not `dumb`**, matching the
+baseline output-animation decision, including absent TERM. Neither stdin,
+`--non-interactive`, prompt eligibility, NO_COLOR nor stderr gates this decision.
+Capable-TTY styling/spinners are **not implemented**; the existing native TTY
+output/prompt behavior remains unchanged pending explicit disposition.
+
+The single call is after secret-file/input validation, hidden confirmation and
+password-length validation, before the existing filesystem/init sequence. The
+remaining init operation order and error propagation are unchanged. No generic
+diagnostic, other command, refusal wording, redaction or server-runtime internals
+change. Nonanimated human success now has these exact stdout bytes (LF, empty
+stderr), with one progress line and no extra blank line:
+
+```text
+Initializing server…
+Server initialized.
+Initialized: true
+Server directory: <own-server>
+```
+
+JSON success remains the exact envelope documented above, with empty stderr and
+**no progress on either stream**. Missing/unsafe-mode/symlink refusals retain their
+previous exact streams/messages/status 2 and entirely empty server directories;
+the documented Bun/Blood protected-file refusal wording differences remain open.
+
+### Gates and safeguards
+
+All final commands passed on the ordinary `nanosync_cli.main` build:
+
+| Gate | Result |
+| --- | --- |
+| Pinned offline `blood test cli/server_tests.blood` | 4 passed, 0 failed/skipped/refused |
+| Pinned offline `blood check cli` / `blood lint cli` / build | Pass / 0 lint findings / pass |
+| Password-file fixture, outer **umask 077** | Original **16** checks preserved and passed; **2** added paired human private-file successes with redirected stdout and `TERM=xterm-256color`; **18 total** |
+| Ordinary unchanged hidden-input PTYs | **12 passed**: Bun/native × human/JSON × success/mismatch/SIGINT |
+| Existing ordinary offline helper | **28** exact oracle comparisons, **2** installed help checks, **12** PTY cancellations, **36** suppressed prompts |
+| Python compile without bytecode / whitespace / empty index | Pass |
+| Existing workspace dependency inventory and pins | Unchanged; packages and bun.lock byte-identical to fe20891 |
+
+The success fixture now uses **one shared full human expectation**, not an
+implementation-specific progress prefix or normalized comparison. All existing
+metadata/mode, owner-boolean, empty-refusal-state, stream, disclosure-diagnostic
+self-check and cleanup assertions remain. The additional xterm pair proves that
+TERM alone does not suppress progress on redirected stdout; all 16 original runs
+still use TERM=dumb. All use stdin `/dev/null` and `--non-interactive`. The existing
+capable-TTY hidden cases retain exact native result/error suffix checks and now
+explicitly assert that no init progress appears anywhere on the native terminal
+stream. They also check both secret prompts hidden, secret bytes absent, confirmation
+and SIGINT refusals, unchanged statuses and full terminal restoration.
+
+No synthetic value is passed in argv/environment or retained in raw transcripts.
+Owner inspection remains only read-only SQLite `SELECT EXISTS`; no credential
+columns are read. No real credentials, server listener, authentication, enrollment,
+network workflow, daemon or service was used. Codehygiene ran offline on the touched
+Python fixtures: existing explicit-matrix nesting/layout warnings remain, including
+touched nested assertions; no scope-expanding refactor or clean-hygiene claim.
+Installed preview 0.5.0 reports 0.8.0 available; no update performed.
+
+### Reproduction, ABI and cleanup
+
+Retained private OUT: `/tmp/ns-parity-cli-2a85a6c-init-progress.2iUxM0` (0700).
+Use the private OUT/cache/HOME/XDG setup and locked `nix develop --offline` stanza
+from the password-file section above with a fresh OUT. Build environment remains
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$OUT/pkg-cache"`, pinned absolute
+Blood/Bun paths from that section, fresh `--db "$OUT/store"`, ordinary target and
+CPU, no hooks. Within that shell the final compiler commands were:
+
+```sh
+"$BLOOD" --db "$OUT/store" test cli/server_tests.blood > "$OUT/tests.log" 2>&1
+"$BLOOD" --db "$OUT/store" check cli > "$OUT/check.log" 2>&1
+"$BLOOD" --db "$OUT/store" lint cli > "$OUT/lint.log" 2>&1
+"$BLOOD" --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+```
+
+From checkout root (BUN is the pinned 1.4.2 absolute path):
+
+```sh
+(umask 077; printf 'outer umask: '; umask
+ env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+   blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --password-file
+) > "$OUT/password-file-umask077.log" 2>&1
+env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" > "$OUT/hidden-pty.log" 2>&1
+env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+  blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" > "$OUT/offline.log" 2>&1
+```
+
+`abi.log` records file/readelf/ldd, pin hashes and versions: Blood 0.0.23
+(`#304e45c1`, store vintage `#ce5d0f30`), Bun 1.4.2, Nix 2.35.6. ELF SHA-256:
+`d2eea2d2872cceb2c651b7058e653c8fb0055451bb6f81b980ac00cc7c4279e8`.
+Stripped ELF64 little-endian x86-64 SYSV PIE, GNU/Linux 3.10.0 tag; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+All llhttp/pthread/crypto/SQLite/curl/unistring/libc and transitive dependencies
+resolve to Nix store libraries. The absent checkout output-lib RUNPATH entry
+remains, with no resolution there. This is a **Nix-backed host preview**, not a
+portable release, generic-x64, installer, non-Linux or GC-rooted closure claim.
+
+Helpers copy the ELF into a disposable prefix with spaces, use fresh HOME/XDG and
+outside-checkout CWD, and put only that CLI on native PATH; Bun is a separate oracle.
+All children were reaped, temporary inputs/credential state/prefixes removed and
+terminal settings restored. `cleanup.log` records no fixture scratch directories
+or processes remaining. Owned copied build cache/store/HOME/XDG were removed after
+verification (chmod owner-write only on the copied cache/store for deletion); no
+bytecode was generated. Only the inactive ELF and sanitized logs remain in OUT for
+t41 independent collection; remove that identified OUT after review. No unrelated
+temporary directory, user state or dependency was removed.
+
+Not rerun: Ctrl-D/SIGTERM specialized PTYs, full workspace/client/server suites,
+installer/update, services, hardware/other architectures. No other parity gate is
+closed; interactive styling and the protected-file wording differences remain open.
