@@ -300,6 +300,8 @@ that Bun accepts is one intentional refusal, not an equality claim. Scoped Blood
 tests pass 31/31; CLI/probe builds, scoped check/lint and TypeScript checking pass.
 Code hygiene reports no findings on changed TypeScript lines (Blood is unsupported).
 No configured job is executed; no timer policy, dependencies or native code change.
+The later [nonpadded space-date slice](#t41-nonpadded-space-date-slice-after-5a2f074)
+adds only the oracle-confirmed literal-space subset; other historical refusals remain.
 
 ## t41 standard string group-key slice after 2572df6
 
@@ -455,3 +457,146 @@ state, vendor edits, new dependencies, agents, staging/commit/push/goals or othe
 milestones. Git fetch was only repository synchronization. Full workspace/live
 runner/PTY/other-platform and exhaustive ECMAScript gates were not run. Remaining
 resource limits and other documented gaps are not waived; no default switch.
+
+## t41 nonpadded space-date slice after 5a2f074
+
+Started clean at `5a2f07436aded591c050631c8c2bd2a93c5bb2d8`, equal to local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already
+up to date. There is no `origin/parity-cli` ref. No fetch/network was used, so live
+remote freshness is not asserted. Read the configuration report, prior timestamp,
+ISO-spelling and date-only evidence, parser/callers/tests, `docs/jobs.md`, actual
+`packages/cli/src/jobs.ts` and installed Croner. `jobs.ts` remains byte-identical to
+`fe20891` (SHA-256 `73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`).
+The unchanged `interop/job-configuration.ts --oracle` function imports that parser
+and Croner **11.0.1**, asserting it and Bun **1.4.2**; no Date.parse-only oracle or
+pre-normalized legacy input substitutes for the supplied string.
+
+### Characterization before implementation
+
+Private retained OUT: **`/tmp/ns-parity-cli-date.rfTmsm`**. Scratch `characterize.py`
+and `characterization.json`/`.log` record **250 exact strings × four process TZs ×
+quoted JSON configuration/cron requests = 2,000 paired oracle/native observations**.
+Zones are UTC, America/New_York, Asia/Kathmandu and Pacific/Apia, with no Croner
+zone override. The unchanged oracle accepts `2026-6-1 09:00Z`, independent one-digit
+month (`2026-6-01`) and day (`2026-06-1`), local/Z/z and both signs of colon/compact
+full offsets, seconds, fractions and exact end-of-day. For example:
+
+| Supplied string | TZ | Oracle next occurrence UTC |
+| --- | --- | --- |
+| `2026-6-1 09:00Z` | UTC / New York | `2026-06-01T09:00:00Z` |
+| `2026-6-1 09:00` | New York | `2026-06-01T13:00:00Z` |
+| `2026-6-1 09:00+0545` | New York | `2026-06-01T03:15:00Z` |
+| `2026-3-8 02:30:15.125` | New York | `2026-03-08T07:30:15.125Z` (gap position retained) |
+| `2026-11-1 01:30:15.125` | New York | `2026-11-01T05:30:15.125Z` (earlier fold only) |
+
+The oracle also accepts invalid February/April rollover, non-zero sub-millisecond
+end-of-day fractions, abbreviated/out-of-range offsets, slash dates, unpadded clock
+fields and named zones. Those remain explicit Blood refusals, **not** parity claims.
+Nonpadded `T`/`t`, date-only/colon-less clocks, zero/out-of-range month/day, `24:01`,
+nonzero end-of-day seconds and minute fractions fail the actual oracle. Tabs,
+CR/LF/FF/VT and NBSP can be accepted by the oracle but remain outside this new
+literal-space subset; U+2028/U+2029 examples fail both. No generic legacy-Date grammar
+is adopted.
+
+### Small implementation and deterministic gates
+
+Only 14 lines in the shared `parse_job_cron` path are added: for exactly two tokens,
+require four decimal year digits, one/two decimal month/day digits (at least one
+unpadded), and printable ASCII source, then pad month/day. Existing token collapse
+allows repeated/surrounding **literal spaces only** for this branch. The existing
+space-to-`T`, strict date/time parser, offset conversion, millisecond truncation,
+exact-zero `24:00` check, signed-nanosecond bounds and local resolver do everything
+else. Already accepted padded/`T` spellings and their existing whitespace rules
+are untouched. No callers, public/native/provider ABI, timezone engine or dependencies
+change. No hand-written date normalization, cron/timer policy or defaults change.
+
+| Gate | Result / log in OUT |
+| --- | --- |
+| Original complete matrix on pre-edit probe | **634: 608 equality, 25 explicit refusals, one range difference**; `matrix-before.log` |
+| Focused native cron tests | **13/13**, no failures/skips/refusals; `cron-tests.log` |
+| Scoped native job/config/cron/pattern/timer tests | **43/43**, none cached/skipped/refused; `tests.log` |
+| Complete extended matrix | **1,545: 1,208 equality, 336 explicit refusals, one range difference**; `matrix.log` |
+| Before/after exploratory sweep | **272 previously accepted results unchanged; 972 new acceptances equal oracle; 756 retained refusals**; `verify-after.py`, `after.json`/`.log` |
+| CLI + probe check/lint | Passed, **0 lint findings**; `check.log`, `lint.log` |
+| CLI + probe builds | Passed; `build-cli.log`, `build-probe.log` |
+| Strict TS fixture checking | Passed; `tscheck.log` (empty) |
+| Code hygiene | No findings on touched TS lines; old findings in `codehygiene.json`. Blood unsupported. Preview 0.5.0 advertises 0.8.0; no update. |
+
+The old single explicit refusal for `2026-6-1 09:00Z` is replaced by equality
+coverage, not silently deleted. The new slice has **228 cases in each of four
+zones**, covering cron occurrences and quoted config through the unchanged legacy
+parser, both widths independently, valid/invalid leaps, boundary/range controls,
+negative timestamps, offsets/fractions/end-of-day, gap/fold and excluded syntax.
+Native assertions verify exact instants, strict-future exhaustion and unchanged
+`once`/`local_once` storage; fake zone layers provide deterministic gap/fold checks.
+All clocks/observations are supplied; no sleeps or latency assertions.
+
+An initial new matrix case requested a negative-wall current-second `due` check.
+The existing fixture intentionally refuses that, even for the already-supported
+padded date (`signed-wall-control.json`). Final differential cases test pre-epoch
+config acceptance and exhaustion from a nonnegative observation; native tests
+assert the signed fractional timestamp directly. The existing nonnegative runner
+wall constraint is not changed or claimed closed. A post-gate log-summary `tail -5`
+was refused by the shell's tail implementation; gates themselves had completed
+successfully and their logs were read directly.
+
+### Exact offline commands, ABI and t41 cleanup
+
+From checkout root, reusing pre-existing dependency directories (no install):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Created with mktemp -d /tmp/ns-parity-cli-date.XXXXXX
+OUT=/tmp/ns-parity-cli-date.rfTmsm
+export OUT BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+git merge --ff-only origin/blood-rewrite
+find . -name node_modules -prune -print > "$OUT/dependencies-before.txt"
+# Before edits:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/probe-before")
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/probe-before")
+python3 "$OUT/characterize.py"
+# After edits:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_cron_tests.blood --engine native)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+python3 "$OUT/verify-after.py"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood --engine native)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts)
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene interop/job-configuration.ts --json)
+uname -sm
+blood --version
+file "$OUT/nanosync" "$OUT/job-probe"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" "$OUT/job-probe" blood-client/{flake.nix,flake.lock,package.lock} bun.lock packages/cli/src/jobs.ts packages/cli/node_modules/croner/dist/croner.js
+git diff --quiet fe20891 -- packages/cli/src/jobs.ts
+git diff --quiet 5a2f074 -- packages bun.lock blood-client/{flake.nix,flake.lock,package.lock,cli/package.blood,cli/jobs_fixture.blood}
+git diff --check
+git diff --cached --exit-code
+find . -name node_modules -prune -print > "$OUT/dependencies-after.txt"
+diff -u "$OUT/dependencies-before.txt" "$OUT/dependencies-after.txt"
+rm -rf -- "$OUT/store"
+rm -- /tmp/ns-parity-cli-date-current
+```
+
+Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Croner
+**11.0.1**; oracle function/version checks unchanged. Host Linux x86-64 ELF64
+PIE/SYSV, stripped, interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+No target/CPU override or portability certification. Full linkage and pinned-input
+hashes: `abi.txt`. CLI SHA-256
+`79a38b4945f2814fb54a2e068ff76435eb4b6778eab2d9d0266c395c3bea8b17`;
+probe `bfbd6f4894ce5c515bebcb3cda1f50ab688edf0da481eaef78e9d8a509f5b1e6`.
+
+All owned oracle/probe children exited and were awaited; PATH and legacy CLI are
+absent inside probe children. Configured argv stayed data. Removed only the owned
+private Blood store and OUT pointer; pre-existing dependencies remain unchanged
+(`cleanup.log`). Inactive binaries/logs/scratch sources remain in OUT for independent
+t41/parent verification; remove that owned directory after review. No actual jobs,
+host clock/settings, network, real secrets, agents, staging/commit/push/goals or
+other milestones. No full-workspace/live-runner/other-platform or exhaustive parser
+certification; all other documented limits remain. Parent verifies independently.

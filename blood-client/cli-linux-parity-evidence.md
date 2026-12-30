@@ -2640,3 +2640,22 @@ Full offline/default initialization suites and Blood tests/check/lint were not
 rerun: they would broaden this test-only task (default match creates credential
 state). No portability, raw stream-EOF, indefinite Bun behavior or parity-closure
 claim. Remove only this owned OUT after independent review.
+
+## Bounded nonpadded job space-dates after 5a2f074 — t41
+
+The [job configuration evidence](job-configuration-parity.md#t41-nonpadded-space-date-slice-after-5a2f074)
+records the unchanged-oracle characterization, exact offline checks, ABI/hashes and
+cleanup for this slice. Clean HEAD matched local `origin/blood-rewrite`; ff-only
+merge was already up to date, with no network fetch. Only CLI cron parsing/tests,
+the existing configuration matrix and job evidence change. Four-digit year plus
+one/two-digit month/day now pads through the existing strict parser **only with
+literal spaces**, leaving `T`/Unicode/VT and other shortcuts outside the new subset.
+
+Native scoped tests pass **43/43**. Original matrix: **634 cases** (608 equality,
+25 refusals, one range difference). Extended matrix: **1,545 cases** (1,208 equality,
+336 explicit refusals, one existing range difference), not 1,545 parity successes.
+CLI/probe check/lint/build and strict TS checking pass on the pinned offline shell.
+Retained private OUT: `/tmp/ns-parity-cli-date.rfTmsm`; owned store/pointer removed,
+pre-existing dependencies unchanged. No configured jobs, host clock/settings,
+network, real secrets, default/dependency/native ABI changes, agents or Git writes
+to the index/history. No other milestone is claimed; t41/parent verifies independently.

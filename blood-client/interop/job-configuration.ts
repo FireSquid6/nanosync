@@ -231,7 +231,7 @@ if (process.argv[2] === '--oracle') {
   }
   cron('\v2026-06-01 09:00:00', undefined, 'refused');
   for (const expression of ['2026-02-30 09:00Z', '2026-02-29 24:00', '2026-04-31 09:00:00+0545',
-    '2026-06-01 09:00+05', '2026-06-01 09:00 UTC', '2026-6-1 09:00Z', '2026-06-01 09:00+2400',
+    '2026-06-01 09:00+05', '2026-06-01 09:00 UTC', '2026-06-01 09:00+2400',
   ]) cron(expression, undefined, 'refused');
   cron('2026-02-30T24:00Z', undefined, 'refused');
   cron('2262-04-11T24:00Z', undefined, 'refused');
@@ -426,11 +426,60 @@ if (process.argv[2] === '--oracle') {
     cases.push({ label: `YAML unsupported numeric/tagged group key ${key}`, gap: 'refused',
       request: { mode: 'config', source: `jobs: {${key}: []}` } });
   }
+  const dateStart = cases.length;
+  const dateCase = (expression: string, gap?: Case['gap'], after?: string) => {
+    cron(expression, after, gap);
+    cases.push({ label: `quoted cron config ${JSON.stringify(expression)}`, gap, request: {
+      mode: 'config', source: JSON.stringify({ jobs: { dev: [
+        { name: 'benign', command: ['never-executed'], cron: expression },
+      ] } }),
+    } });
+  };
+  for (const date of ['2026-6-1', '2026-6-01', '2026-06-1']) {
+    for (const time of ['09:00', '09:00Z', '09:00z', '09:00+05:45', '09:00-04:00', '09:00+0545',
+      '09:00-0400', '09:00+2359', '09:00-2359', '09:00:15', '09:00:15.123456789Z',
+      '09:00:15.123456789+0545', '24:00', '24:00Z', '24:00:00.0000000000+0545']) {
+      dateCase(`${date} ${time}`);
+    }
+  }
+  dateCase('  2026-6-1  09:00Z ');
+  dateCase('2024-2-29 24:00Z', undefined, '2024-02-01T00:00:00Z');
+  dateCase('1969-6-1 09:00:00.123456789Z');
+  dateCase('1677-9-22 00:00Z');
+  dateCase('2262-4-11 23:47:16.854Z');
+  dateCase('2026-3-8 02:30:15.125', undefined, '2026-03-08T06:59:59Z');
+  dateCase('2026-3-08 02:30', undefined, '2026-03-08T06:59:59Z');
+  dateCase('2026-03-8 02:30-0500', undefined, '2026-03-08T06:59:59Z');
+  dateCase('2026-11-1 01:30:15.125', undefined, '2026-11-01T04:59:59Z');
+  dateCase('2011-12-3 24:00', undefined, '2011-12-01T00:00:00Z');
+  for (const expression of ['2026-0-1 09:00Z', '2026-13-1 09:00Z', '2026-1-0 09:00Z', '2026-1-32 09:00Z',
+    '2026-6-1T09:00Z', '2026-6-01t09:00Z', '2026-06-1T09:00Z', '2026-6-1', '2026-6-1 0900Z',
+    '2026-6-1 24:01Z', '2026-6-1 24:00:01Z', '2026-6-1 09:00.123Z', '2026-6-1 09:00:00.Z',
+    '026-6-1 09:00Z']) dateCase(expression);
+  for (const expression of ['2026-2-29 09:00Z', '2026-2-30 24:00Z', '2026-4-31 09:00Z', '1900-2-29 09:00Z',
+    '2026-6-1 9:00Z', '2026-6-1 09:0Z', '2026-6-1 09:00 UTC', '2026/6/1 09:00Z',
+    '2026-6-1 09:00+05', '2026-6-1 09:00+545', '2026-6-1 09:00+2400', '2026-6-1 09:00+2360',
+    '2026-6-1 24:00:00.0000000001Z', '+2026-6-1 09:00Z', '2026-006-1 09:00Z', '2026-6-001 09:00Z',
+    '3000-6-1 09:00Z', '1677-9-21 00:00Z', '2262-4-11 24:00Z', '2262-4-11 23:47:16.855Z',
+    '0000-6-1 09:00Z']) dateCase(expression, 'refused');
+  for (const whitespace of ['\t', '\r', '\n', '\f', '\v', '\u00a0', '\u2028', '\u2029']) {
+    for (const expression of [`2026-6-1${whitespace}09:00Z`, `${whitespace}2026-6-1 09:00Z`,
+      `2026-6-1 09:00Z${whitespace}`]) {
+      dateCase(expression, whitespace === '\u2028' || whitespace === '\u2029' ? undefined : 'refused');
+    }
+  }
+  const dateCases = cases.slice(dateStart);
   const utcRequests = cases.map(item => item.request);
   const utcOracle = await probe([process.execPath, import.meta.path, '--oracle'], utcRequests, 'UTC');
   compare(cases, utcOracle, await probe([executable], utcRequests, 'UTC'), 'UTC');
 
   let total = cases.length;
+  for (const zone of ['America/New_York', 'Asia/Kathmandu', 'Pacific/Apia']) {
+    const requests = dateCases.map(item => item.request);
+    compare(dateCases, await probe([process.execPath, import.meta.path, '--oracle'], requests, zone),
+      await probe([executable], requests, zone), zone);
+    total += dateCases.length;
+  }
   for (const [zone, after, expressions] of [
     ['America/New_York', '2026-03-08T06:59:59Z', ['30 2 * * *', '30 2,14 * * *', '*/15 * * * *',
       '15 30 2 * * *', '*/15 30 2 * * *', '15,45 30 2 * * *']],

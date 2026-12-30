@@ -98,6 +98,20 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     let fields: Vec<str> = []
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
+        if tokens.len() == 2 {
+            let date = tokens[0].split("-")
+            if date.len() == 3 && date[0].len() == 4
+                && date[1].len() >= 1 && date[1].len() <= 2 && date[2].len() >= 1 && date[2].len() <= 2
+                && (date[1].len() == 1 || date[2].len() == 1) {
+                for char in source.chars() {
+                    if char < 32 || char > 126 { fail invalid_jobs("Nonpadded ISO dates require literal spaces") }
+                }
+                for part in date { let _ = cron_number(part)? }
+                let month = if date[1].len() == 1 { "0${date[1]}" } else { date[1].clone() }
+                let day = if date[2].len() == 1 { "0${date[2]}" } else { date[2].clone() }
+                text = "${date[0]}-${month}-${day} ${tokens[1]}"
+            }
+        }
         if text.len() > 10 && text.byte(10) == 32 {
             for char in source.chars() {
                 if char > 127 || char == 11 { fail invalid_jobs("Unsupported whitespace in ISO space spelling") }
