@@ -23,10 +23,11 @@ binary, bun = map(Path, sys.argv[1:3])
 server_selection = sys.argv[3:] == ["--server-selection"]
 password_file = sys.argv[3:] == ["--password-file"]
 vault_create = sys.argv[3:] == ["--vault-create"]
+legacy_state = sys.argv[3:] == ["--legacy-state"]
 server_run = sys.argv[3:] == ["--server-run"]
 server_reports = sys.argv[3:] == ["--server-reports"]
 prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
-    server_selection or password_file or vault_create or server_run or server_reports
+    server_selection or password_file or vault_create or legacy_state or server_run or server_reports
 ) else None
 repository = Path(__file__).resolve().parents[2]
 
@@ -365,15 +366,49 @@ def verify_password_files(commands, environment, work, root):
     print(f"Password-file checks: {checked}; disclosure diagnostic self-check passed.")
 
 
-def verify_vault_create(commands, environment, work, root):
+def verify_legacy_views(commands, environment, work, server, root, created):
+    def metadata(path):
+        info = path.lstat()
+        require_private(info.st_uid == os.getuid() and info.st_mode & 0o177777 == 0o100600 and
+                        info.st_nlink == 1, "protected fixture file is not private/owned/single-link")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink)
+
+    protected = [server / "metadata.sqlite", server / "pepper.hex", *root.glob("bun-*-recovery")]
+    before = {path: metadata(path) for path in protected}
+    expected_vaults = sorted(created, key=lambda vault: vault["name"].lower())
+    envelope = {"ok": True, "code": "OK", "data": {"vaults": expected_vaults}}
+    machine = (json.dumps(envelope, separators=(",", ":")) + "\n").encode()
+    lines = ["Server vaults", "Vaults:"]
+    for index, vault in enumerate(expected_vaults, 1):
+        lines += [f"  Record {index}:", f"    Vault ID: {vault['vaultId']}",
+                  f"    Name: {vault['name']}", f"    Sequence: {vault['sequence']}"]
+    human = ("\n".join(lines) + "\n").encode()
+    for phase, command in zip(["legacy-before", "blood", "legacy-after"],
+                              [commands[0], commands[1], commands[0]]):
+        arguments = ["server", "--server-dir", str(server), "--non-interactive", "vaults", "view"]
+        for flags, expected in [([], human), (["--json"], machine)]:
+            result = run(command, arguments + flags, environment, work)
+            require_private((result.returncode, result.stdout, result.stderr) == (0, expected, b""),
+                            "legacy-state view exact status/streams differ; output discarded")
+            require_private({path: metadata(path) for path in protected} == before,
+                            "protected file presence/identity/permissions differ")
+            print(json.dumps({"phase": phase, "json": bool(flags), "exit": 0,
+                              "stdout": expected.decode(), "stderr": ""}))
+    print("Legacy/Blood/legacy public views agree; protected file identity/permissions agree. "
+          "No database bytes/journal preservation or migration claim; no repairs invoked.")
+
+
+def verify_vault_create(commands, environment, work, root, handoff=False):
     # Never read recovery files or interpolate unverified child output, even on failure.
     password = root / "synthetic-password"
     password.write_text("disposable vault presentation fixture password\n")
     password.chmod(0o600)
     checked = 0
-    for implementation, command in zip(["bun", "native"], commands):
+    implementations = list(zip(["bun", "native"], commands))
+    for implementation, command in implementations[:1] if handoff else implementations:
         server = root / (implementation + "-server")
         server.mkdir(mode=0o700)
+        created = []
         local = ["server", "--server-dir", str(server), "--non-interactive"]
         initialized = run(command, local + ["init", "--password-file", str(password), "--json"],
                           environment, work)
@@ -382,9 +417,10 @@ def verify_vault_create(commands, environment, work, root):
         require_private((initialized.returncode, initialized.stdout, initialized.stderr) ==
                         (0, (json.dumps(envelope, separators=(",", ":")) + "\n").encode(), b""),
                         "vault fixture initialization differs")
+        cases = [("create", "dumb"), ("create", "xterm-256color"),
+                 ("missing-name", "dumb"), ("missing-recovery", "dumb")]
         for machine in [False, True]:
-            for case, term in [("create", "dumb"), ("create", "xterm-256color"),
-                               ("missing-name", "dumb"), ("missing-recovery", "dumb")]:
+            for case, term in cases[:1] if handoff else cases:
                 name = f"presentation-{machine}-{case}-{term}"
                 recovery = root / f"{implementation}-{machine}-{case}-{term}-recovery"
                 require_private(not recovery.exists(), "recovery path is not fresh")
@@ -409,6 +445,7 @@ def verify_vault_create(commands, environment, work, root):
                     require_private(str(uuid.UUID(identity)) == identity, "public vault ID differs")
                     envelope = {"ok": True, "code": "OK", "data": {
                         "vaultId": identity, "name": name}}
+                    created.append({"vaultId": identity, "name": name, "sequence": 1})
                     human = f"Creating vault…\nVault created.\nVault ID: {identity}\nName: {name}\n"
                     status = 0
                 else:
@@ -428,6 +465,10 @@ def verify_vault_create(commands, environment, work, root):
                                   "case": case, "term": term, "status": status,
                                   "exactStreams": True, "recoveryRead": False}))
                 checked += 1
+        if handoff:
+            require_private(len({vault["vaultId"] for vault in created}) == 2,
+                            "legacy-state requires two distinct fresh vaults")
+            verify_legacy_views(commands, environment, work, server, root, created)
     print(f"Vault-create checks: {checked}; recovery contents never read; no listener/services.")
 
 
@@ -541,11 +582,11 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
         print("Owned server/input/HOME/XDG/prefix scratch removed on exit; children reaped.")
         sys.exit(0)
-    if vault_create:
+    if vault_create or legacy_state:
         try:
-            verify_vault_create(commands, environment, work, root)
+            verify_vault_create(commands, environment, work, root, handoff=legacy_state)
         except Exception:
-            raise SystemExit("Vault-create verification failed; captured output discarded.") from None
+            raise SystemExit("Vault-create/legacy-state verification failed; captured output discarded.") from None
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
         print("Private server/recovery/HOME/XDG/prefix scratch removed on exit.")
         sys.exit(0)

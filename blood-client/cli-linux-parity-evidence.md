@@ -3479,3 +3479,188 @@ logs remain in the identified OUT for t41; remove that owned OUT after review.
 Not checked: full workspace, create capable-TTY/spinner UI, installed runtime,
 other platforms, recovery delivery/retry/auth/crypto/storage correctness beyond
 ordinary success and the two preconditions. No broader parity blocker waived.
+
+## Bounded legacy server-state CLI views at `27d3901` — t41 verification pending
+
+**Implementing-agent PASS for one disposable legacy → Blood → legacy public-view
+handoff only. t41 independently verifies.** No migration, database/journal byte
+preservation, general rollback, runtime cutover, installer or release claim.
+
+Started clean at `27d39013d016c7649b640fe2ad6ae2e226098220`.
+`git fetch origin` refreshed the refs; `git merge --ff-only origin/blood-rewrite`
+reported already up to date, and both refs resolve to that revision. An initial
+ff-only attempt against `origin/main` refused divergence without changing HEAD
+or files; there is no `origin/parity-cli`. Read the existing server-selection,
+password-file and vault-create evidence/fixture, installer upgrade/rollback and
+`4621f69` state-handoff evidence, documented generic build, and the unchanged
+legacy `main.ts` → `withLocalOwner` → `listVaults`/human-output path.
+`git diff --exit-code fe20891 -- packages bun.lock package.json` passes: the
+baseline is the unchanged ordinary Bun CLI source, not a reconstructed format,
+test database, compiled legacy release or HTTP server.
+
+### Small opt-in and exact observed result
+
+Only `interop/cli-offline.py` and this evidence change. `--legacy-state` reuses
+`verify_vault_create`, `run`, protected-output diagnostics, TemporaryDirectory,
+copied-prefix ELF and private HOME/XDG setup. The default matrix remains intact.
+The opt-in runs only legacy ordinary JSON init and its existing human/JSON
+synthetic create cases (`TERM=dumb`, one fresh server, two distinct vaults), then
+six ordinary read-only **commands**: human and JSON `server vaults view` with
+legacy, Blood, legacy in that order. This does not assert that the underlying
+SQLite/lock implementation never writes while opening for administration.
+No repair, rename, deletion, direct DB query, authentication/enrollment, listener,
+server run, daemon, app network, service or app launch is invoked.
+
+One measured fixture invocation, exit **0**, empty outer stderr. Both fresh
+recovery deliveries were owned single-link regular **0600** files; contents were
+never opened by the collector. Legacy init and two creates passed the reused
+exact success/status/stream assertions. Across all six view commands, stdout is
+byte-identical within each presentation, exit **0**, stderr empty. Human output
+is exactly (LF terminators, including final LF):
+
+```text
+Server vaults
+Vaults:
+  Record 1:
+    Vault ID: 6487d695-7892-4fe0-a1ed-dca81aeb6490
+    Name: presentation-False-create-dumb
+    Sequence: 1
+  Record 2:
+    Vault ID: 8b6f3461-70e7-4fcc-b080-c3abef94b677
+    Name: presentation-True-create-dumb
+    Sequence: 1
+```
+
+JSON stdout is exactly this single line plus LF:
+
+```json
+{"ok":true,"code":"OK","data":{"vaults":[{"vaultId":"6487d695-7892-4fe0-a1ed-dca81aeb6490","name":"presentation-False-create-dumb","sequence":1},{"vaultId":"8b6f3461-70e7-4fcc-b080-c3abef94b677","name":"presentation-True-create-dumb","sequence":1}]}}
+```
+
+There is **no observed view output difference** in this case. Legacy-after views
+succeed without intervening repairs. The collector only `lstat`s
+`metadata.sqlite`, `pepper.hex` and the two recovery files: presence, device/inode,
+mode, owner and link count remain equal after each view. It requires owned
+single-link regular 0600 files, but does not inspect/hash/copy their bytes or
+snapshot DB/journal contents, receipts or encrypted objects. Ordinary first-party
+CLI internals necessarily access their own synthetic state. This is usability
+and public identity evidence, not a storage-preservation or migration test.
+No raw credential, recovery or DB output was retained; view logging uses only
+constructed expected public bytes after exact equality succeeds. Failure paths
+discard captures without tracebacks. Only the public CLI ELF is hashed.
+
+### Isolation, fresh artifact and ABI
+
+Private retained OUT: **`/tmp/ns-cli-legacy-state.uS8ded`**, mode **0700**.
+Runtime bwrap uses `--unshare-all --die-with-parent --new-session --clearenv`,
+private proc/dev/tmp, **49 enumerated verified Nix store paths** read-only,
+read-only project `packages`, existing `node_modules`, root package manifest,
+fixture and ELF only. No host root, home, `/etc`, host `/tmp`, user state, Nix
+socket or writable checkout is mounted. CWD is `/tmp`; the existing fixture
+creates a private prefix with spaces and runs its copied ELF outside source,
+PATH containing only that prefix. Legacy uses pinned Bun by absolute path;
+Blood does not invoke it. The fixture constructs its child environment from
+scratch and does **not** inherit the launcher's `LD_LIBRARY_PATH` or credentials.
+No unsafe host file target, credential-file experiment or recovery read.
+
+Payload-free `strace -ff` records only socket/socketpair/bind/listen/connect/accept
+metadata. The only such calls are namespace setup's AF_UNIX datagram socket and
+AF_NETLINK route socket/bind; there are no AF_INET/AF_INET6 sockets, connects,
+listens or accepts anywhere in the trace. No read/write/send/recv buffers traced.
+
+One successful fresh optimized **`BLOOD_CPU=generic`** ordinary
+`nanosync_cli.main` build, separate artifact, pinned offline project Nix shell,
+Blood **0.0.23 #304e45c1**, store vintage **#ce5d0f30**, Clang **21.1.8**,
+Bun **1.4.2**, Python **3.14.7**, Nix **2.35.6**, Linux x86-64. Existing local
+node_modules used unchanged; no dependency install/pin/default change. No dev,
+explicit target, ELF patch or fallback. The first build preflight stopped because
+Nix's host cache was read-only; the second because `/tmp` was read-only. Final
+invocation redirects HOME/all XDG to OUT and supplies tmpfs `/tmp`; both failed
+logs remain. No guard was disabled and no CLI state existed in those attempts.
+
+ELF **5,409,120 bytes**, SHA-256
+`abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a`.
+Stripped dynamic ELF64 x86-64 PIE, GNU/Linux ABI note **3.10.0**, GNU ISA property
+**x86-64-baseline**, direct GLIBC symbol versions through **2.42**. Bun is dynamic
+ELF EXEC, GNU/Linux **3.2.0**, unstripped. Both interpreters are
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+CLI DT_NEEDED: libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4, unistring 5,
+libc. Full headers/version requirements/RUNPATH/ldd are in `abi.log`; no missing
+libraries. The checkout output-lib RUNPATH entry is absent inside runtime; actual
+libraries come from captured Nix paths. Compiler version is not an application
+release version: no CLI `--version` check or version equivalence is claimed.
+This is a **Nix-backed host preview, not a portable release**, pristine guest,
+minimum CPU/OS/ABI qualification, or assurance about precompiled dependencies.
+
+### Exact commands and cleanup
+
+From checkout root (choose a new OUT for reproduction):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-cli-legacy-state.XXXXXX)
+chmod 700 "$OUT"
+mkdir -m 700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+ /usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --setenv HOME "$OUT/home" --setenv XDG_CONFIG_HOME "$OUT/config" --setenv XDG_CACHE_HOME "$OUT/cache" \
+ --setenv XDG_DATA_HOME "$OUT/data" --setenv XDG_STATE_HOME "$OUT/state" --setenv XDG_RUNTIME_DIR "$OUT/runtime" \
+ -- nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync-generic") > "$OUT/build-final.log" 2>&1
+nix develop --offline path:./blood-client --command bash -c '
+ set -eu
+ OUT=$1
+ BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+ python3 -c "import ast,pathlib; ast.parse(pathlib.Path(\"blood-client/interop/cli-offline.py\").read_text())"
+ { uname -sm; blood --version; clang --version; "$BUN" --version; nix --version; for artifact in "$OUT/nanosync-generic" "$BUN"; do file "$artifact"; readelf -h -l -d -n -V "$artifact"; ldd "$artifact"; done; } > "$OUT/abi.log"
+ PYTHON=$(command -v python3)
+ printf "%s\n" "$PYTHON" > "$OUT/python-path"
+ { printf "%s\n" "${PYTHON%%/bin/*}" "${BUN%%/bin/*}"; ldd "$OUT/nanosync-generic" | grep -oE "/nix/store/[^ /]+"; printf "%s\n" /nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib; } | sort -u | xargs nix-store --query --requisites | sort -u > "$OUT/runtime-closure"
+ while IFS= read -r store; do nix-store --verify-path "$store"; done < "$OUT/runtime-closure" > "$OUT/closure-verify.log" 2>&1
+ python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py --json > "$OUT/hygiene.json"
+' bash "$OUT"
+umask 077
+PYTHON=$(<"$OUT/python-path")
+mounts=()
+while IFS= read -r store; do mounts+=(--ro-bind "$store" "$store"); done < "$OUT/runtime-closure"
+/usr/bin/strace -ff -o "$OUT/network-metadata" -e trace=socket,socketpair,bind,listen,connect,accept,accept4 \
+ /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+ "${mounts[@]}" --proc /proc --dev /dev --tmpfs /tmp \
+ --ro-bind "$PWD/packages" /repo/packages --ro-bind "$PWD/node_modules" /repo/node_modules \
+ --ro-bind "$PWD/package.json" /repo/package.json \
+ --ro-bind "$PWD/blood-client/interop/cli-offline.py" /repo/blood-client/interop/cli-offline.py \
+ --ro-bind "$OUT/nanosync-generic" /input/nanosync-generic \
+ --setenv HOME /tmp --setenv PATH /absent --setenv LC_ALL C.UTF-8 \
+ --setenv LD_LIBRARY_PATH /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib:/nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib/lib \
+ --chdir /tmp -- "$PYTHON" /repo/blood-client/interop/cli-offline.py /input/nanosync-generic "$BUN" --legacy-state \
+ > "$OUT/legacy-state.log" 2> "$OUT/legacy-state.stderr"
+git diff --exit-code fe20891 -- packages bun.lock package.json
+git diff --cached --exit-code
+git diff --check
+```
+
+Python AST syntax, live exact-envelope/metadata assertions, 49-path store
+verification, hygiene execution and source/index/whitespace checks pass. Hygiene
+retains the existing nested matrix/dense-line findings; no finding in the new
+view helper, no checker-driven refactor. Informational codehygiene **0.5.0 →
+0.8.0** notice only; no update/install.
+
+TemporaryDirectory removes server, unread recovery, password input, copied prefix,
+HOME/XDG and outside-checkout CWD; private tmpfs is destroyed when bwrap exits.
+All subprocesses are joined/reaped. No live owned child, listener, mount or
+synthetic server state remains. Only owned compiler scratch is removed:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" \
+ "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- /tmp/ns-cli-legacy-state-path
+```
+
+Inactive ELF, build/ABI/closure/hygiene logs and public-only fixture output plus
+payload-free metadata traces remain in OUT for t41; remove that OUT after review.
+Not rerun: default CLI matrix, password/selection/PTY fixtures, full Blood/native/
+workspace tests, installer/VM or any other milestone. No runtime/server/installer/
+default/dependency/pin changes; no cryptographic analysis, other agents, staging,
+commit, push or goals. No broader parity blocker waived.
