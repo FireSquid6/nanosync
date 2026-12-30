@@ -9,6 +9,22 @@
 #include <sys/un.h>
 
 int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1], "--spawn-contract")) {
+        char directory[4096], input;
+        if (strcmp(argv[3], "literal space") || strcmp(argv[4], "") ||
+            strcmp(argv[5], ";|&<>$(){}[]*?!")) return 2;
+        if (!getcwd(directory, sizeof(directory)) || strcmp(directory, argv[2])) return 3;
+        if (read(STDIN_FILENO, &input, 1) != 0) return 4;
+        const char *name = getenv("NANOSYNC_JOB");
+        const char *event = getenv("NANOSYNC_EVENT");
+        const char *path = getenv("NANOSYNC_PATH");
+        const char *inherited = getenv("NANOSYNC_FIXTURE_INHERITED");
+        if (!name || strcmp(name, "contract") || !event || strcmp(event, "manual") ||
+            !path || strcmp(path, "") || !inherited || strcmp(inherited, "owned-inherited")) return 5;
+        if (write(STDOUT_FILENO, "contract-stdout\n", 16) != 16 ||
+            write(STDERR_FILENO, "contract-stderr\n", 16) != 16) return 6;
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--client-dir")) {
         const char *socket_path = getenv("NANOSYNC_TEST_LAUNCH_SOCKET");
         const char *cli = getenv("NANOSYNC_CLI_PATH");

@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe|--overlap-probe'
-  + '|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
-  '--timeout-probe', '--overlap-probe', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -45,7 +45,7 @@ const env: NodeJS.ProcessEnv = {
 delete env.NANOSYNC_PASSWORD;
 delete env.NANOSYNC_RECOVERY_SECRET;
 const repository = resolve(import.meta.dir, '../..');
-const children: Bun.Subprocess<'ignore', 'pipe', 'pipe'>[] = [];
+const children: Bun.Subprocess<'ignore' | Blob, 'pipe', 'pipe'>[] = [];
 let recovery = '';
 async function collect(child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>) {
   const [exit, out, err] = await Promise.all([
@@ -572,7 +572,7 @@ async function ordinaryFixture() {
     for (const baseline of [false, true]) {
       const implementation = baseline ? 'bun' : 'blood';
       const fileClient = join(scratch, `${implementation}-file-client`);
-      const fileRoot = join(scratch, `${implementation}-file-root`);
+      const fileRoot = join(scratch, `${implementation}-file-root${process.argv[4] === '--spawn-contract' ? ' with space' : ''}`);
       mkdirSync(fileClient, { mode: 0o700 });
       mkdirSync(fileRoot, { mode: 0o700 });
       const pending = await enrollServer(fileClient, running.url, password, implementation, 0,
@@ -679,6 +679,66 @@ async function ordinaryFixture() {
       pairedResults.push(observed);
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
+
+      if (process.argv[4] === '--spawn-contract') {
+        writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), JSON.stringify({ jobs: {
+          dev: [{ name: 'contract', command: [job, '--spawn-contract', fileRoot,
+            'literal space', '', ';|&<>$(){}[]*?!'] }],
+        } }));
+        assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
+          approved: { dev: ['contract'] },
+        });
+        for (const json of [false, true]) {
+          await success(fileArgs(['trigger', 'contract', '--group', 'dev']), baseline);
+          const checking = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+            ...(json ? ['--json'] : []), '--non-interactive'], {
+            cwd: scratch, env: { ...env, NANOSYNC_JOB: 'fixture-sentinel',
+              NANOSYNC_EVENT: 'fixture-sentinel', NANOSYNC_PATH: 'fixture-sentinel',
+              NANOSYNC_FIXTURE_INHERITED: 'owned-inherited' },
+            stdin: new Blob(['owned parent stdin must not reach job\n']),
+            stdout: 'pipe', stderr: 'pipe',
+          });
+          children.push(checking);
+          const completed = Promise.withResolvers<void>();
+          const drain = async (stream: ReadableStream<Uint8Array>, diagnostics: boolean) => {
+            let text = '';
+            for await (const bytes of stream) {
+              text += new TextDecoder().decode(bytes);
+              if (diagnostics && text.includes('Job contract exited with code 0\n')) completed.resolve();
+            }
+            return text;
+          };
+          const errors = drain(checking.stderr, json);
+          const output = drain(checking.stdout, !json);
+          try {
+            await Promise.race([completed.promise, checking.exited.then(async code => {
+              throw new Error(`contract runner exited ${code}: ${await errors}`);
+            })]);
+          } finally {
+            if (checking.exitCode === null) checking.kill('SIGTERM');
+            await checking.exited;
+          }
+          const out = await output;
+          const err = await errors;
+          assert.equal(checking.exitCode, 0, err);
+          const diagnostics = ['Started job contract (manual)', 'Job contract exited with code 0'];
+          if (json) {
+            assert.deepEqual(err.trimEnd().split('\n').sort(),
+              [...diagnostics, 'contract-stdout', 'contract-stderr'].sort());
+            assert.equal(out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+          } else {
+            assert.equal(err, 'contract-stderr\n');
+            assert(out.endsWith('Job run\nStopped: true\n'));
+            assert.deepEqual(out.trimEnd().split('\n').sort(),
+              [...diagnostics, 'contract-stdout', 'Job run', 'Stopped: true'].sort());
+          }
+          console.log(JSON.stringify({ t41: 'paired spawn contract', implementation, json,
+            runner: checking.pid, root: fileRoot, exit: checking.exitCode, out, err,
+            argv: ['literal space', '', ';|&<>$(){}[]*?!'], stdinEOF: true,
+            overridden: { job: 'contract', event: 'manual', path: '' },
+            inherited: 'owned-inherited', streamsEOF: true }));
+        }
+      }
 
       // Opt-in: requires Linux /proc and an external child-subreaper for orphan reaping.
       if (process.argv[4] === '--overlap-probe') {

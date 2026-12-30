@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Latest bounded check: [same-job manual overlap at `98011af`](#same-approved-job-two-live-manual-groups-at-98011af--t41-independently-verifies).
+Latest bounded check: [literal CLI spawn contract at `dafde73`](#literal-cli-spawn-contract-at-dafde73--t41-parent-verifies).
+Previous bounded check: [same-job manual overlap at `98011af`](#same-approved-job-two-live-manual-groups-at-98011af--t41-independently-verifies).
 Latest bounded fix: [post-cleanup owned-child exit diagnostics at `4dbe7eb`](#post-cleanup-owned-child-exit-diagnostics-at-4dbe7eb--t41-verifies-before-integration).
 Previous bounded fix: [constant release-conflict diagnostic at `618246f`](#constant-release-conflict-diagnostic-at-618246f--t41-independently-verifies).
 Previous bounded check: [reverse ordinary approved lease replacement at `bed2c85`](#reverse-ordinary-approved-lease-replacement-at-bed2c85--t41-independently-verifies).
@@ -3986,3 +3987,188 @@ arbitrary detachment or all scheduler loads. Existing blocking cleanup/release
 semantics remain best effort, with no retry. No C/transport/signals/defaults,
 dependencies/locks, server/daemon/mobile or generic-runtime changes.
 **t41 verifies this diff/artifacts before integration.**
+
+## Literal CLI spawn contract at `dafde73` — t41, parent verifies
+
+**PASS for one bounded paired live verification; independent parent/t41 review
+remains required. No parity/checklist closure.** Started with clean `parity-cli`,
+`git fetch origin` succeeded; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date.` HEAD and origin/blood-rewrite both
+`dafde73bac7a0e56134f166d37d49573a6d773c5`. No agents, goals, staging, commit or push.
+An initial ff-only merge of the ancestral origin/main also left HEAD unchanged.
+Read current backlog policy and recent paired/cleanup evidence, `docs/jobs.md`,
+actual `fe20891:packages/cli/src/jobs.ts`, current `jobs.c` and `launch_job` in
+`jobs_run.blood`, existing ordinary paired fixture and native helper.
+
+Only `interop/cli-server.ts`, `interop/job-fixture.c` and this evidence changed.
+Opt-in **`--spawn-contract`** reuses the ordinary paired enrollment, binding,
+approval, trigger, server readiness and tracked-runner cleanup. The existing
+ordinary and specialized cases are retained; default paired roots are unchanged.
+Only this option adds ` with space` to each paired bound root and, after its
+existing file checks, approves one harmless native `contract` job. No production,
+installer, pin, default, other milestone or dependency changes. `packages` and
+`bun.lock` remain byte-identical to `fe20891`.
+
+### What the real child asserts
+
+Each implementation runs twice, **human then JSON**, through its ordinary CLI
+`job approve --yes`, `job trigger contract --group dev`, `job run --group dev`.
+Only approve/trigger always use JSON; run uses the selected output mode and
+`--non-interactive`. There is no injected spawn adapter, shell or interpreter job.
+The native helper checks exactly:
+
+- argc **6**, argv `[owned fixture-job, --spawn-contract, owned bound root,
+  "literal space", "", ";|&<>$(){}[]*?!"]`. The punctuation is one inert literal
+  token, with no executable shell code; neither implementation invokes a shell.
+- `getcwd()` equals that exact owned, bound root (including the space), not the
+  runner's launch cwd (`scratch`). Both implementations' existing paired file
+  checks also passed with these space-containing roots.
+- `read(0, ..., 1)` returns **0**, while the parent CLI is explicitly supplied
+  `new Blob(['owned parent stdin must not reach job\n'])`, rather than ignored
+  stdin. This observes EOF, not merely a successful child exit with unread data.
+- Parent sentinels `NANOSYNC_JOB/EVENT/PATH=fixture-sentinel` are replaced by exactly
+  **`contract` / `manual` / empty string**, and the one safe inherited variable
+  **`NANOSYNC_FIXTURE_INHERITED=owned-inherited`** is preserved.
+- Only after every check passes, writes fixed **`contract-stdout\n`** to fd 1 and
+  **`contract-stderr\n`** to fd 2 and exits **0**. Failure codes 2/3/4/5/6 distinguish
+  argv/cwd/stdin/env/write errors; it never prints arbitrary arguments/environment.
+
+Source contract agrees: legacy `jobs.ts:159-162` uses detached `spawn`, root cwd,
+ignored child stdin, inherited env with the three overrides, and fd 2 for child
+stdout in JSON. Blood `launch_job` encodes every arg with its terminating NUL,
+including the empty arg; `jobs.c` decodes the complete vector, replaces only those
+three env keys, chdirs, opens `/dev/null` on fd 0, and dup2s fd 2 to fd 1 in machine
+mode before `posix_spawnp`. This run observes those actual production boundaries.
+
+Completion is the existing **`Job contract exited with code 0\n`** diagnostic on
+stdout in human mode, stderr in JSON mode, raced against unexpected runner exit.
+Only then send SIGTERM, await runner exit and drain **both** streams to EOF.
+No sleeps, time thresholds, polling readiness or filesystem timing gates added.
+The outer 120-second guard is only a stuck-run safety limit; it did not fire.
+
+### Exact result and streams
+
+Private 0700 OUT: **`/tmp/ns-cli-spawn-t41.zRqK6W`**.
+`verification.json` retains all exact stream bytes below (each listed line ends
+with LF), runner PIDs, fixed values and roots. Namespace runner PIDs:
+**Blood human 246, JSON 252; Bun human 339, JSON 369**. All four child exits
+are **0**, all four runner exits **0**, fixture exit **0**, both streams EOF.
+Owned scratch was `/tmp/ns-cli-server-VjiN9J`; roots were respectively
+`blood-file-root with space` and `bun-file-root with space` beneath it.
+
+Human **Blood stdout**, in observed order:
+```text
+Started job contract (manual)
+contract-stdout
+Job contract exited with code 0
+Job run
+Stopped: true
+```
+Human **Bun stdout**, in observed order:
+```text
+contract-stdout
+Started job contract (manual)
+Job contract exited with code 0
+Job run
+Stopped: true
+```
+Human stderr, both: **`contract-stderr\n`**, exactly.
+JSON stdout, both: **`{"ok":true,"code":"OK","data":{"stopped":true}}\n`**, exactly.
+JSON **Blood stderr**:
+```text
+Started job contract (manual)
+contract-stdout
+contract-stderr
+Job contract exited with code 0
+```
+JSON **Bun stderr**:
+```text
+contract-stdout
+contract-stderr
+Started job contract (manual)
+Job contract exited with code 0
+```
+The parent/child write-order race is expected, not a parity discrepancy. Assertions
+check exact line multisets on the shared diagnostic stream, exact other stream,
+and exact human final result tail; records preserve observed unsorted bytes.
+The ordinary manual/cron, paired update/create/delete and unmatched/unchanged,
+approval-change, guarded admin and companion checks also reached final success.
+No held/timeout/overlap/handoff/replacement opt-in was executed.
+
+### Exact commands and ABI
+
+From checkout root (all tools already cached; no installation/download):
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-cli-spawn-t41.zRqK6W
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Build, TS and hygiene commands inside a network-disabled wrapper:
+# /usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- ...
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock "$OUT/run.py"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Final build, helper `-Wall -Wextra -Werror`, strict TS, live run, ABI collection,
+protected-source/pin/index/whitespace checks all exit **0**. Hygiene JSON exits
+**0** with existing layout/duplicate findings and long option/root lines; no native
+helper findings. Kept surrounding explicit fixture style, not a warning-free
+claim. Installed hygiene 0.5.0 advertises 0.8.0; no update performed.
+One preflight collector failed at unnecessary `ip link set lo up` (EPERM) before
+spawning any CLI; bwrap already provides loopback. Removed that call. Initial TS
+caught the Blob-specific stdin generic: widened only the tracked child type to
+`'ignore' | Blob`. **One actual live fixture execution** followed; no failed live
+case or runtime assertion was weakened.
+
+Host/target **Linux x86_64**; Blood **0.0.23 #304e45c1**, store **#ce5d0f30**;
+Clang **21.1.8**, Bun **1.4.2**. No NANOSYNC_TESTS, target or CPU override.
+`abi.log`: CLI/helper dynamic ELF64 x86-64 PIE, GNU/Linux **3.10.0** ABI (CLI
+stripped/helper unstripped); Bun dynamic EXEC, GNU/Linux **3.2.0** ABI. All use
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+ldd found no missing libraries. Nix host preview, not a portable release gate.
+SHA-256: CLI **`72923f0fb53a36ac2978761accb4104e6fe0df3fb65e9ea35d05e4aa060e89a7`**;
+helper **`b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`**;
+Bun **`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`**.
+Final fixture/helper source, locks and collector hashes are in `sha256.log`.
+
+### Isolation, cleanup and limits
+
+Runtime used disposable network/PID namespaces, read-only host filesystem, private
+/tmp and writable OUT only. The collector clears environment, assigns private
+0700 HOME/XDG, PATH `/absent`, TERM dumb, TZ UTC; fixture further uses fixture-bin
+only PATH. Server binds disposable **IPv4 127.0.0.1** through existing readiness.
+No public/app networking, personal state, real credentials, host services or
+installer changes. Enrollment data and password/recovery material are synthetic;
+collector strips `Verification code:` in memory before persisting stderr. No auth,
+request bodies, arbitrary process argv/env or personal files inspected/dumped.
+
+`cleanup.json`: fixture scratch absent, children empty, **no TCP/TCP6 LISTEN** in
+the disposable namespace. Collector uses PR_SET_CHILD_SUBREAPER, blocking waitpid
+to ECHILD, positively reaping the existing approval-change orphan **391 (raw status
+9)** and companion launcher **400 (0)**. Fixture finally reaps tracked children
+and removes scratch. Namespace exit removes all transient sockets/state. Removed
+owned store and private HOME/XDG and exact temporary OUT pointer;
+`artifact-cleanup.json` records removal. Preexisting project node_modules was
+preserved. Only inactive binaries, collector and sanitized logs remain in OUT for
+**parent/t41 verification**, removable after review. No owned process/job/listener
+or installed application remains.
+
+Not checked: a second default-without-option execution, other opt-ins, nonempty
+file-trigger PATH in this new helper (previous paired checks still cover it),
+unit/native/workspace/release/PTY/other-platform matrices or arbitrary detachment.
+No claim about all inherited env keys, all argument sizes, signal disposition,
+or blocked-I/O behavior. This is one bounded manual spawn observation; existing
+completion/cleanup semantics are unchanged. **Parent independently verifies.**
