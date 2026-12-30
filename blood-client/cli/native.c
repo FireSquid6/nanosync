@@ -17,12 +17,26 @@
 
 static volatile sig_atomic_t interrupted;
 static struct sigaction previous_int, previous_term;
+// Only the standalone entry opts in; helpers and lifecycle handlers keep their policy.
+static int standalone_prompts, prompt_terminated;
+void nanosync_cli_standalone_prompts(void) { standalone_prompts = 1; }
+int32_t nanosync_cli_prompt_terminated(void) { return prompt_terminated; }
+void nanosync_cli_terminate_prompt(void) {
+    struct sigaction action = { .sa_handler = SIG_DFL };
+    sigset_t signal;
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGTERM, &action, NULL) ||
+        sigemptyset(&signal) || sigaddset(&signal, SIGTERM) ||
+        sigprocmask(SIG_UNBLOCK, &signal, NULL)) _exit(2);
+    raise(SIGTERM);
+    _exit(2); // Never masquerade as a signal death if delivery fails.
+}
 
 static void interrupt_command(int signal) { interrupted = signal; }
 int32_t nanosync_cli_interrupted(void) { return interrupted; }
 int32_t nanosync_cli_signals(void) {
     struct sigaction action = { .sa_handler = interrupt_command };
     interrupted = 0;
+    standalone_prompts = prompt_terminated = 0;
     if (sigemptyset(&action.sa_mask) || sigaction(SIGINT, &action, &previous_int)) return errno;
     if (sigaction(SIGTERM, &action, &previous_term)) {
         int error = errno;
@@ -32,6 +46,7 @@ int32_t nanosync_cli_signals(void) {
     return 0;
 }
 void nanosync_cli_finish(void) {
+    standalone_prompts = prompt_terminated = 0;
     sigaction(SIGINT, &previous_int, NULL);
     sigaction(SIGTERM, &previous_term, NULL);
 }
@@ -175,23 +190,47 @@ int32_t nanosync_cli_rpc_line(int64_t handle, char *output, uint64_t capacity) {
 
 int32_t nanosync_cli_prompt(int32_t output, int32_t secret, const char *title, uint64_t title_size,
                             char *buffer, uint64_t capacity) {
+    if (standalone_prompts) prompt_terminated = 0;
     if (!isatty(0) || !isatty(output)) return -ENOTTY;
     struct termios saved, hidden;
-    if (tcgetattr(0, &saved)) return -errno;
+    int status;
+    do {
+        status = tcgetattr(0, &saved);
+    } while (standalone_prompts && interrupted == SIGTERM && status && errno == EINTR);
+    if (status) return -errno;
     hidden = saved;
     if (secret) hidden.c_lflag &= ~(ECHO | ECHONL);
-    if (secret && tcsetattr(0, TCSAFLUSH, &hidden)) return -errno;
+    if (secret) {
+        do {
+            status = tcsetattr(0, TCSAFLUSH, &hidden);
+        } while (standalone_prompts && interrupted == SIGTERM && status && errno == EINTR);
+        if (status) return -errno;
+    }
     size_t size = 0;
     int error = 0;
+    int terminated = 0;
     while (title_size) {
+        if (standalone_prompts && interrupted == SIGTERM) {
+            terminated = 1;
+            error = EINTR;
+            break;
+        }
         ssize_t count = write(output, title, title_size);
         if (count < 0 && errno == EINTR && !interrupted) continue;
-        if (count <= 0) { error = count < 0 ? errno : EIO; break; }
+        if (count <= 0) {
+            error = count < 0 ? errno : EIO;
+            terminated = standalone_prompts && error == EINTR && interrupted == SIGTERM;
+            break;
+        }
         title += count;
         title_size -= count;
     }
     while (!error) {
-        if (interrupted) { error = EINTR; break; }
+        if (interrupted) {
+            terminated = standalone_prompts && interrupted == SIGTERM;
+            error = EINTR;
+            break;
+        }
         char byte;
         ssize_t count = read(0, &byte, 1);
         if (count < 0 && errno == EINTR) continue;
@@ -201,10 +240,18 @@ int32_t nanosync_cli_prompt(int32_t output, int32_t secret, const char *title, u
         buffer[size++] = byte;
     }
     if (secret) {
-        int restored = tcsetattr(0, TCSAFLUSH, &saved);
-        if (restored && !error) error = errno;
-        (void)write(output, "\n", 1);
+        int restored;
+        do {
+            restored = tcsetattr(0, TCSAFLUSH, &saved);
+        } while (terminated && restored && errno == EINTR);
+        if (restored) {
+            terminated = 0;
+            if (!error) error = errno;
+        }
+        if (!terminated) (void)write(output, "\n", 1);
     }
+    // Latch the prompt's captured source only after restoration, never a later signal.
+    if (terminated) prompt_terminated = 1;
     return error ? -error : (int32_t)size;
 }
 

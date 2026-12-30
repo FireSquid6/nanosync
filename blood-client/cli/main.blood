@@ -141,18 +141,28 @@ priv fn run(input: Invocation) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Threads.Live, Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
+    let outcome: Option<u8> = provide { std.sys.Threads.Live, Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
         nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
         nanosync_sqlite.Native, nanosync_http_curl.Curl, nanosync_replica.NativeInstall, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring } {
         let args = std.os.args()
         let input = parse(args)
         if Native.signals() != 0 { return report(Failure { code: "OPERATION_FAILED", message: "Could not install interruption handlers" }, input.machine) }
         defer Native.finish()
-        run(input) catch {
-            Failure { code, message, exit_code } => report(Failure { code: move code, message: move message, exit_code }, input.machine),
-            std.sys.IoError { .. } => report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine),
-            std.json.Bad { .. } => report(Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }, input.machine),
-            std.Malformed { .. } => report(Failure { code: "OPERATION_FAILED", message: "Invalid UTF-8 in daemon response." }, input.machine),
+        Native.standalone_prompts()
+        try { .Some(run(input)?) } catch {
+            Failure { code, message, exit_code } => {
+                // The prompt latched its own SIGTERM source after restoring the terminal.
+                if Native.prompt_terminated() != 0 { .None } else {
+                    .Some(report(Failure { code: move code, message: move message, exit_code }, input.machine))
+                }
+            },
+            std.sys.IoError { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine)),
+            std.json.Bad { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }, input.machine)),
+            std.Malformed { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Invalid UTF-8 in daemon response." }, input.machine)),
         }
     }
+    if outcome is .Some(status) { return status }
+    // Command buffers, providers and the signal-registration defer have unwound.
+    provide { Native } { Native.terminate_prompt() }
+    2
 }

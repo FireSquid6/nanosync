@@ -145,23 +145,21 @@ def verify_sigterm(commands, environment, work, root):
                 require(stdout == stderr == b'', 'unexpected piped output')
                 require(not list(server.iterdir()), 'SIGTERM mutated empty server directory')
                 native = implementation == 'native'
-                require(status == (130 if native else -signal.SIGTERM), 'SIGTERM wait outcome changed')
-                require(observation['waitidCode'] == (os.CLD_EXITED if native else os.CLD_KILLED), 'waitid cause mismatch')
-                require(observation['waitidStatus'] == (130 if native else signal.SIGTERM), 'waitid status mismatch')
+                require(status == -signal.SIGTERM, 'SIGTERM wait outcome changed')
+                require(observation['waitidCode'] == os.CLD_KILLED, 'waitid cause mismatch')
+                require(observation['waitidStatus'] == signal.SIGTERM, 'waitid status mismatch')
+                suffix = b''
                 if native:
-                    suffix = (b'{"ok":false,"code":"INTERRUPTED","message":"User force closed the prompt","exitCode":130}'
-                              if machine else b'Error [INTERRUPTED]: User force closed the prompt') + b'\r\n'
-                    prompts = b'Owner password: \r\nConfirm owner password: \r\n' if hidden else b'Server directory (--server-dir): '
-                    require(transcript == prompts + suffix, 'exact SIGTERM terminal stream mismatch')
+                    prompts = b'Owner password: \r\nConfirm owner password: ' if hidden else b'Server directory (--server-dir): '
+                    require(transcript == prompts, 'exact SIGTERM terminal stream mismatch')
                     require(restored, 'native terminal restoration changed')
                 else:
-                    suffix = b''
                     require(b'{"ok"' not in transcript and b'Error [' not in transcript, 'unexpected Bun result/error')
                     require(not restored, 'Bun terminal restoration observation changed')
                 print(json.dumps({'implementation': implementation, 'json': machine, 'hiddenConfirmation': hidden,
                                   'returncode': status, 'shellMappedStatus': status if status >= 0 else 128 - status,
                                   'pipedStdout': '', 'pipedStderr': '', 'terminalStream': 'stderr' if machine else 'stdout',
-                                  'resultSuffix': suffix.decode(), 'promptOnly': not native,
+                                  'resultSuffix': suffix.decode(), 'promptOnly': True,
                                   'terminalRestored': restored, 'serverDirectoryEmpty': True,
                                   'secretAbsentAllStreams': True, **observation}), flush=True)
                 checked += 1

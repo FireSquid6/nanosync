@@ -2334,3 +2334,164 @@ for parent review; after collection remove only that owned directory. No held jo
 probes, unrelated matrices/default initialization suite, full workspace, live
 server/service/network tests, actual credentials, crypto analysis, agents, goals,
 staging, commit or push. Runtime/terminal/signal semantics and checklist unchanged.
+
+## Standalone prompt SIGTERM cleanup and signal death, based on `2bb1e0e`
+
+### Scope and implementation
+
+Started clean at `2bb1e0e94b326964467aaf36a38cf1af1918c9fa`. `git fetch origin`
+completed; `git merge --ff-only origin/blood-rewrite` reported already up to date,
+with HEAD and that remote ref equal. The local `parity-cli` branch has no matching
+remote branch (an initial ff-only attempt against that name failed without changing
+HEAD). Read the committed characterization above, both interop prompt suites,
+Blood prompts/main/Native ABI/manifest, all Native signal callers, job stop/admission
+paths and the separate daemon/server handlers. No agents, goals, staging, commit or
+push. Independent t41 verification is still separate from this implementation run.
+
+The standalone entry explicitly opts into a **prompt-only source**. Registration
+still installs the same handlers/dispositions; neither handler re-raises anything.
+Native prompt captures SIGTERM at its pending-entry/label/read interruption path,
+then restores hidden input with the existing **TCSAFLUSH**. Only that captured
+source permits suppressing the hidden cleanup newline and recording the outcome.
+The source is replaced at each prompt call and is not inferred from the mutable
+signal flag at an arbitrary command error. A late SIGTERM during EOF/error cleanup
+cannot manufacture it; a late SIGINT during SIGTERM restoration cannot replace it.
+Terminal EINTR retries are confined to this SIGTERM cleanup/setup path. Pending
+Ctrl-C still takes its previous label path. Failed restoration does not authorize
+signal death; the existing error path remains, rather than claiming successful
+restoration. No new return-number/error-code sentinel is used.
+
+`prompts.blood` is byte-identical: native returns the existing interruption failure,
+so the **existing 8192-byte volatile-zero defer** and normal command ownership
+unwind execute before entry handles the prompt source. Main carries the deliberate
+termination as `Option<u8>.None`, not exit 143. It leaves the provider block and
+runs `Native.finish()` before resetting SIGTERM to SIG_DFL, unblocking it and
+raising it against self. If setup/delivery fails, the native fallback exits 2,
+never a fake normal exit 143. No report/result envelope is emitted on this path.
+
+The opt-in is absent from the public helper fixture and defaults to off/reset on
+registration/finish. Failure/Invocation, prompt signatures, generic helper behavior,
+EOF, SIGINT, normal errors, noninteractive/machine selection, job code and daemon/
+server lifecycle handlers are unchanged. Added ABI symbols only expose opt-in,
+prompt source and the post-unwind termination operation. No dependencies, pins,
+registration defaults, package TypeScript, milestones or checklist changes.
+
+### Verification results
+
+All final commands below exited 0; final artifacts are the ones under OUT below.
+
+| Gate | Result |
+| --- | --- |
+| Full workspace `blood check` / `blood lint` | pass / **0 findings** |
+| CLI deterministic tests | **101 executed, 101 passed**, no skips/refusals |
+| Focused existing `jobs_run_tests.blood` | **35 passed** (33 executed, 2 cached) |
+| CLI and public helper builds | both pass |
+| Native deterministic source fixture | pass, strict C11 `-Wall -Wextra -Werror` |
+| Real ordinary SIGTERM paired PTYs | **8 passed**: both implementations × human/JSON × public/hidden confirmation |
+| Existing hidden initialization PTYs | **all 12 passed**: match/mismatch/Ctrl-C, both modes and implementations |
+| Existing offline/public helper suite | **28** exact command comparisons, **2** help checks, **12** Ctrl-C cancellations, **36** suppressed prompts; **10** public helper noninteractive comparisons and **64** public helper PTYs including **4** native EOF/SIGTERM guards |
+| Syntax / scope / index / whitespace | pass |
+
+In every paired SIGTERM case both implementations now have **returncode -15**,
+**waitid CLD_KILLED (2), si_status 15**, shell mapping 143, empty piped stdout and
+stderr, no result/error suffix, and **0 observed post-signal bytes**. Native's whole
+terminal stream is asserted exactly: public `Server directory (--server-dir): `;
+hidden `Owner password: \r\nConfirm owner password: ` (escaped CRLF notation).
+Native restores the complete original termios in all four cases, including echo
+and canonical mode. Baseline still leaves echo/canonical off, with termios changes
+at indices 0/3/6. Every owned server directory remains completely empty; synthetic
+values are absent from every stream. No raw hidden transcript/value is retained.
+
+`interop/cli-prompt-native.c` includes the actual native implementation with mocked
+terminal syscalls, not a duplicate algorithm. It deterministically checks pending
+SIGTERM, interrupted label/read, generic defaults, pending Ctrl-C label behavior,
+EOF/error versus a later SIGTERM, captured SIGTERM versus later SIGINT, interrupted
+TCSAFLUSH restoration, restoration failure, stale-source replacement and registration
+reset. It also passes the platform SIGTERM constant (15) directly to the unchanged
+handler and verifies that a non-prompt signal leaves the prompt source unset. No sleeps, networking or
+child processes. The final fixture uses ordinary pinned compiler hardening; an
+initial fixture attempt accidentally exercised libc fortified read aliases rather
+than the mock, corrected by including syscall headers before defining mocks.
+
+Ordinary jobs retain their nonzero interruption policy: the unchanged adapter
+returns `Native.interrupted()` and all owner/admission/join checks use zero versus
+nonzero, including SIGTERM=15. Existing deterministic scripted tests exercise stop,
+kill/reap/release, admission cancellation and successful owner return. Their scripted
+stop value is 1, not a live delivered SIGTERM; together with the native constant-15/
+no-prompt-source check and unchanged predicates, this verifies the existing stop
+path without held probes, job execution, servers or networking. No claim of a new
+live job/daemon integration run.
+
+### Exact commands and retained artifacts
+
+Private OUT (0700): **`/tmp/ns-parity-cli-prompt-term.fnpCpD`**. Linux x86-64;
+Blood 0.0.23 (`304e45c1`, store vintage `ce5d0f30`), Bun 1.4.2, Nix 2.35.6.
+From checkout root, using cached pinned tools only (create a fresh OUT to reproduce):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-prompt-term.fnpCpD
+# Actual creation: mktemp -d /tmp/ns-parity-cli-prompt-term.XXXXXX
+# Temporary OUT pointer: /tmp/ns-parity-cli-prompt-term-path
+git fetch origin
+git merge --ff-only origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command sh -ec '
+  blood --db "$1/store" test cli
+  blood --db "$1/store" check
+  blood --db "$1/store" lint
+  blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync"
+  blood --db "$1/store" build nanosync_prompt_fixture.main -o "$1/prompt-fixture"
+' sh "$OUT")
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood)
+nix develop --offline path:./blood-client --command sh -ec '
+  "$BLOOD_CC" -std=c11 -Wall -Wextra -Werror blood-client/interop/cli-prompt-native.c -lllhttp -o "$1/prompt-native"
+  "$1/prompt-native"
+' sh "$OUT"
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" --sigterm
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN"
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" "$OUT/prompt-fixture"
+nix develop --offline path:./blood-client --command python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("blood-client/interop/cli-hidden-pty.py").read_text()); print("AST syntax PASS")'
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/cli/native.c blood-client/interop/cli-prompt-native.c blood-client/interop/cli-hidden-pty.py --json
+sha256sum "$OUT/nanosync" "$OUT/prompt-fixture" "$OUT/prompt-native"
+file "$OUT/nanosync"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+git diff --check
+git diff --cached --exit-code
+```
+
+Final CLI SHA-256: `99643098a8221dea9e3eea25db6b9a081f71e305fe81b3ad789e0f4664c00d91`.
+`abi.txt` records all three artifact hashes, stripped ELF64 PIE, Nix glibc loader
+and complete linkage. This is Nix-backed Linux x86-64 verification, not a portable,
+other-CPU or other-platform release certification; artifacts are not GC roots.
+
+Retained sanitized logs: `final-gates.log`, `jobs-tests.log`,
+`prompt-native-final.log`, `sigterm-final.log`, `hidden-final.log`,
+`offline-final.log`, `syntax.log`, `abi.txt`, `scope-gates.log`, `cleanup.log`,
+`dependencies-before.log`, `generated-dependencies.log`, `dependencies-after.log`,
+`hygiene.json` and `hygiene.stderr`. Earlier successful `build.log`, `tests.log`,
+`install.log`, `sigterm.log`, `prompt-native.log` are also retained, not the final
+artifact proof. Hygiene exited 0; dense fixture/legacy lines remain and are not
+claimed clean. Wrapped the touched native retry loops/fixture diagnostic; no broad
+refactor. Preview 0.5.0 advertises 0.8.0; no tool update performed.
+
+Every PTY child was reaped; TemporaryDirectory removed server/HOME/XDG/CWD/prefix
+state. `cleanup.log` independently confirms all logged owned hidden/SIGTERM scratch
+paths absent. No dependencies existed initially; removed only this run's generated
+node_modules directories and private Blood store, leaving inactive binaries and
+sanitized evidence for independent review:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+find . -name node_modules -prune -print > "$OUT/dependencies-after.log"
+rm -- /tmp/ns-parity-cli-prompt-term-path
+```
+
+No real credentials/personal state, live services, held probes, network tests,
+agents, staging, commit, push or goals. Existing full workspace tests beyond the
+101 CLI tests were not run; full workspace check/lint and requested CLI builds
+were run. Remove only the owned OUT directory after independent artifact review.
