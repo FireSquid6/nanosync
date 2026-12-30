@@ -276,7 +276,19 @@ int32_t nanosync_server_reply(int32_t fd, const unsigned char *data, uint64_t si
     return send_before(fd, data, size, monotonic_ms() + 10000);
 }
 
-int32_t nanosync_server_file_reply(int32_t fd, int32_t file, uint64_t length,
+enum file_write_result { FILE_WRITE_DONE, FILE_WRITE_MORE };
+struct file_write {
+    int fd, file;
+    const unsigned char *header;
+    uint64_t header_length, header_offset, next, end;
+    size_t chunk_length, chunk_offset;
+    int64_t deadline;
+    int result;
+    unsigned char chunk[65536];
+};
+
+// Borrows the verified file and header; neither may change or close until completion/abort.
+static int file_write_init(struct file_write *cursor, int fd, int file, uint64_t length,
     uint64_t start, uint64_t end, const unsigned char *header, uint64_t header_length) {
     _Static_assert(sizeof(off_t) >= 8, "positioned reads require 64-bit off_t");
     if (length <= 8388608 || length > 67108864 || start > end || end > length) return -EINVAL;
@@ -285,19 +297,56 @@ int32_t nanosync_server_file_reply(int32_t fd, int32_t file, uint64_t length,
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_nlink != 1 ||
         (info.st_mode & 07777) != 0600 || info.st_size < 0 || (uint64_t)info.st_size != length)
         return -EIO;
-    int64_t deadline = monotonic_ms() + 10000;
-    int result = send_before(fd, header, header_length, deadline);
-    unsigned char buffer[65536];
-    while (!result && start < end) {
-        size_t take = end - start;
-        if (take > sizeof(buffer)) take = sizeof(buffer);
-        if (stopping) return -ECANCELED;
-        ssize_t size = pread(file, buffer, take, (off_t)start);
-        if (size < 0 && errno == EINTR) continue;
-        if (size <= 0) return size ? -errno : -EIO;
-        result = send_before(fd, buffer, (uint64_t)size, deadline);
-        start += (uint64_t)size;
+    *cursor = (struct file_write){ .fd = fd, .file = file, .header = header,
+        .header_length = header_length, .next = start, .end = end,
+        .deadline = monotonic_ms() + 10000, .result = FILE_WRITE_MORE };
+    return 0;
+}
+
+// At most one send or pread per call; regular-file pread can still block on storage.
+static int file_write_step(struct file_write *cursor) {
+    if (cursor->result != FILE_WRITE_MORE) return cursor->result;
+    int64_t now = monotonic_ms();
+    if (now < 0) return cursor->result = -EIO;
+    if (stopping) return cursor->result = -ECANCELED;
+    if (now >= cursor->deadline) return cursor->result = -ETIMEDOUT;
+    int header = cursor->header_offset < cursor->header_length;
+    if (!header && cursor->chunk_offset == cursor->chunk_length && cursor->next < cursor->end) {
+        size_t take = cursor->end - cursor->next;
+        if (take > sizeof(cursor->chunk)) take = sizeof(cursor->chunk);
+        ssize_t size = pread(cursor->file, cursor->chunk, take, (off_t)cursor->next);
+        if (size < 0 && errno == EINTR) return FILE_WRITE_MORE;
+        if (size <= 0) return cursor->result = size ? -errno : -EIO;
+        cursor->next += (uint64_t)size;
+        cursor->chunk_length = (size_t)size;
+        cursor->chunk_offset = 0;
+        return FILE_WRITE_MORE;
     }
+    const unsigned char *data = header ? cursor->header + cursor->header_offset
+        : cursor->chunk + cursor->chunk_offset;
+    uint64_t remaining = header ? cursor->header_length - cursor->header_offset
+        : cursor->chunk_length - cursor->chunk_offset;
+    if (!remaining) return cursor->result = FILE_WRITE_DONE;
+    ssize_t written = send(cursor->fd, data, remaining, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (written < 0 && (errno == EINTR || errno == EAGAIN)) return FILE_WRITE_MORE;
+    if (written <= 0) return cursor->result = -EIO;
+    if (header) cursor->header_offset += (uint64_t)written;
+    else cursor->chunk_offset += (size_t)written;
+    if (cursor->header_offset == cursor->header_length && cursor->next == cursor->end &&
+        cursor->chunk_offset == cursor->chunk_length) cursor->result = FILE_WRITE_DONE;
+    return cursor->result;
+}
+
+int32_t nanosync_server_file_reply(int32_t fd, int32_t file, uint64_t length,
+    uint64_t start, uint64_t end, const unsigned char *header, uint64_t header_length) {
+    struct file_write cursor;
+    int result = file_write_init(&cursor, fd, file, length, start, end, header, header_length);
+    if (result) return result;
+    do {
+        result = wait_socket(fd, POLLOUT, cursor.deadline);
+        if (result) return result;
+        result = file_write_step(&cursor);
+    } while (result == FILE_WRITE_MORE);
     return result;
 }
 
