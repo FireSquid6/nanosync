@@ -14,8 +14,10 @@ import { METADATA_MIGRATIONS } from '../../packages/server-metadata/src/migratio
 import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index.ts';
 
 assert.equal(Bun.version, '1.4.2');
-assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE [--held-heartbeat-probe|--held-admission-probe]]');
-assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe'].includes(process.argv[4]));
+assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
+  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe]]');
+assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
+  '--timeout-probe'].includes(process.argv[4]));
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -356,11 +358,96 @@ try {
       pairedResults.push(observed);
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
+
+      // Opt-in: the real app deadline may outrun descendant readiness under scheduler load.
+      if (process.argv[4] === '--timeout-probe') {
+        assert.equal(process.platform, 'linux');
+        const timeoutMs = 2000;
+        const timeoutConfig = JSON.stringify({ jobs: {
+          dev: [{ name: 'deadline', command: [job, '--hold-group'], timeoutMs }],
+          other: [{ name: 'wrong', command: [job, 'wrong'] }],
+        } });
+        writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), timeoutConfig);
+        await success(fileArgs(['approve', '--yes']), baseline);
+        await success(fileArgs(['trigger', 'deadline', '--group', 'dev']), baseline);
+        const timing = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+          '--json', '--non-interactive'], {
+          cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        children.push(timing);
+        const completed = Promise.withResolvers<void>();
+        let owned: number[] = [];
+        const timeoutLine = `Job deadline timed out after ${timeoutMs}ms\n`;
+        const exitLine = 'Job deadline exited with code null\n';
+        const deadlineErrors = (async () => {
+          let text = '';
+          for await (const bytes of timing.stderr) {
+            text += new TextDecoder().decode(bytes);
+            if (!owned.length && text.includes('fixture-ready\n')) {
+              if (text.includes(timeoutLine) || text.includes(exitLine)) {
+                throw new Error(`${implementation}: INCONCLUSIVE: readiness not observed before timeout`);
+              }
+              try {
+                const leaders = readFileSync(`/proc/${timing.pid}/task/${timing.pid}/children`, 'utf8')
+                  .trim().split(/\s+/).filter(Boolean).map(Number);
+                assert.equal(leaders.length, 1);
+                const leader = leaders[0]!;
+                const descendants = readFileSync(`/proc/${leader}/task/${leader}/children`, 'utf8')
+                  .trim().split(/\s+/).filter(Boolean).map(Number);
+                assert.equal(descendants.length, 1);
+                owned = [leader, descendants[0]!];
+                for (const pid of owned) {
+                  const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.split(' ');
+                  assert(!['Z', 'X'].includes(fields[0]!));
+                  assert.equal(Number(fields[2]), leader, 'owned process group');
+                }
+              } catch (error) {
+                throw new Error(`${implementation}: INCONCLUSIVE: live descendant readiness unavailable`,
+                  { cause: error });
+              }
+            }
+            if (text.includes(exitLine)) completed.resolve();
+          }
+          return text;
+        })();
+        const deadlineOutput = new Response(timing.stdout).text();
+        try {
+          await Promise.race([
+            completed.promise,
+            deadlineErrors.then(text => { throw new Error(`deadline stream ended: ${text}`); }),
+            timing.exited.then(code => { throw new Error(`deadline runner exited early: ${code}`); }),
+          ]);
+          assert.equal(owned.length, 2, `${implementation}: INCONCLUSIVE: no observed descendant readiness`);
+          assert(!existsSync(`/proc/${owned[0]}`), 'leader reaped before exit diagnostic');
+          if (existsSync(`/proc/${owned[1]}/stat`)) {
+            const state = readFileSync(`/proc/${owned[1]}/stat`, 'utf8').split(') ')[1]!.split(' ')[0];
+            assert.equal(state, 'Z', 'descendant killed; external subreaper must reap the orphan');
+          }
+          timing.kill('SIGTERM');
+          const result = { exit: await timing.exited, out: await deadlineOutput, err: await deadlineErrors };
+          const expectedDiagnostics = [
+            'Started job deadline (manual)', 'fixture-ready', timeoutLine.trim(), exitLine.trim(),
+          ];
+          const diagnostics = result.err.trimEnd().split('\n');
+          console.log(JSON.stringify({ t41: 'paired configured timeout', implementation,
+            runner: timing.pid, owned, timeoutMs, result, diagnostics, streamsEOF: true,
+            otherGroupAbsent: !existsSync(join(fileRoot, 'wrong')) }));
+          assert.equal(result.exit, 0, result.err);
+          assert.equal(result.out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+          // Start/ready writers race; retain their observed order, assert the exact line multiset.
+          assert.deepEqual([...diagnostics].sort(), [...expectedDiagnostics].sort());
+          assert(diagnostics.indexOf(timeoutLine.trim()) < diagnostics.indexOf(exitLine.trim()));
+          assert(!existsSync(join(fileRoot, 'wrong')));
+        } finally {
+          if (timing.exitCode === null) timing.kill('SIGTERM');
+          await timing.exited;
+        }
+      }
     }
     assert.deepEqual(pairedResults[0], pairedResults[1]);
 
     // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
-    if (process.argv[4]) {
+    if (process.argv[4] && process.argv[4] !== '--timeout-probe') {
       const admission = process.argv[4] === '--held-admission-probe';
       const candidate = 'fresh-approval-candidate';
       const candidateResult = join(files, 'fresh-approval-result');

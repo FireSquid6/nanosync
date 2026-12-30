@@ -2539,3 +2539,186 @@ created by this slice. Parent may remove that exact OUT after verification.
 No TS differential, server tests, live HTTP, Curl/C cancellation rerun, release/
 install, full-workspace or non-Linux-x86-64 gate claimed. No other milestone or
 checklist changed. **t41 verifies the design decision and bounded evidence.**
+
+## Real configured CLI timeout at `1894db3` — t41, opt-in paired observation
+
+### Scope, baseline and decision
+
+Started clean on local `parity-cli`, fetched origin, then `git merge --ff-only
+origin/blood-rewrite` reported already up to date at **1894db3**. There is no
+`origin/parity-cli` ref (the initial attempt to merge that name failed without
+changing the checkout). `origin/blood-rewrite` is the remote branch containing
+this latest parity work. No reset, rebase, staging, commit, push, agents or goal
+updates. Only `interop/cli-server.ts` and this evidence changed.
+
+Read the preceding live/admission/paired/poll evidence, paired fixture and native
+`interop/job-fixture.c`, actual `fe20891:packages/cli/src/jobs.ts`, and current
+`cli/jobs_run.blood`/`cli/jobs.c`. The Bun `main.ts` and `jobs.ts` remain byte-identical
+to `fe20891`. Production Blood/C, helper source, locks and defaults are unchanged.
+
+Added **`--timeout-probe`**, mutually exclusive with the existing two held flags.
+The ordinary manual/cron/file/approval-change probes remain, and neither held
+probe body changed. Inside the existing Blood/Bun paired loop, reuse each
+implementation's independent disposable enrolled client/root, binding, approval,
+trigger command and executable. After its file probe stops, approve a single
+`dev.deadline` job with argv `[fixture-job, --hold-group]` and **timeoutMs: 2000**;
+`other.wrong` remains untriggered and absent. No mock timer, injected expiry,
+cron trigger, payload, shell, runtime instrumentation or deadline change.
+Existing synthetic server/enrollment/receipt/admin prerequisites still run;
+there is no new authentication/cryptography work or personal-state access.
+
+This is an **opt-in observation**, not a timing-sensitive CI gate. No sleeps,
+wall-time performance checks, exact-latency assertions or repeated-until-pass
+readiness scheme. The application deadline is itself the behavior under test.
+If output/`/proc` cannot establish two live owned group members before timeout,
+the probe fails explicitly **INCONCLUSIVE** rather than certifying cleanup.
+
+### Observed result and explicit stream difference
+
+Private retained OUT: **`/tmp/ns-parity-cli-t41-timeout.lWEvPu`** (0700).
+`verification.json`, `fixture.stdout`, and `lifecycle-check.json` contain the
+successful supervised run. Observed identities:
+
+| Implementation | Runner | Helper/group leader | Holding descendant |
+| --- | ---: | ---: | ---: |
+| ordinary Blood CLI | 1392532 | 1392535 | 1392538 |
+| unchanged Bun CLI | 1392637 | 1392652 | 1392653 |
+
+For each, actual `fixture-ready` output was received before timeout diagnostics;
+reading the runner's `/proc/.../children`, then leader's children and both stat
+records established one live direct helper and one live descendant in the
+helper's process group. This is not readiness inferred merely from `Started`.
+The unchanged helper forks, receives its child's pipe byte, writes readiness,
+and both processes then pause indefinitely.
+
+Exact diagnostic lines (once each):
+
+```text
+Started job deadline (manual)
+fixture-ready
+Job deadline timed out after 2000ms
+Job deadline exited with code null
+```
+
+**Observed mismatch: these complete stderr streams are not byte-identical.**
+Blood produced the order above; Bun produced `fixture-ready` **before** `Started
+job deadline (manual)`. The independent parent/child writers race. The fixture
+retains actual raw order in `result.err` and `diagnostics`; its assertion checks
+the exact four-line multiset and timeout-before-exit, not start-before-ready.
+This is not presented as a byte-for-byte stderr parity pass or silently rewritten
+into one. The timeout text, exit diagnostic and final result do match exactly.
+
+Both CLI processes stayed running after the job exited; only then did the probe
+send SIGTERM. Both had **exit 0** and stdout exactly (including final newline):
+
+```json
+{"ok":true,"code":"OK","data":{"stopped":true}}
+```
+
+Both stdout/stderr were drained through EOF. Helper leaders were already absent
+from `/proc` on the exit diagnostic. Descendants were dead/absent (a zombie is
+allowed only pending external orphan reaping). The Linux child-subreaper
+supervisor positively `waitpid`-reaped both recorded descendants with status
+**9 / SIGKILL**. It also reaped the existing approval-change hold descendant
+1392669 (9) and detached launcher 1392678 (0). No other-group output was created.
+Both existing paired file cases again produced exact ordered update/create/delete
+results, and the rest of the ordinary fixture reached its final success line.
+Neither held heartbeat/admission probe was selected or rerun.
+
+### What the observation does and does not prove
+
+Bun source (`fe20891`, `jobs.ts:130-210`) arms a JS timeout after detached spawn;
+its callback reports then kills the group, its close callback clears the timer,
+removes ownership and reports `null` for signal termination. Abort stops schedules
+and kills groups; finally awaits tracked close promises and releases the lease.
+
+Blood `jobs_run.blood` passes configured timeout to native spawn, owns the PID
+before reporting start, and can kill/report from owner `reap_jobs`. Independently,
+`jobs.c:add_deadline/watch_deadline` arms a pthread `CLOCK_MONOTONIC` condition
+watchdog after spawn and kills the group on timed-wait failure/expiry. Native
+reap uses `waitid(WNOWAIT)`, joins the watchdog, kills remaining group members,
+then `waitpid`s the leader and returns expiry/status encoding. Owner decoding
+reports the timeout once and signal exit as `null`.
+
+**The native watchdog exists by source inspection, not direct attribution in this
+run.** Ordinary unblocked Blood also services owner-side expiration; the visible
+kill/diagnostics cannot identify which path won. No blocked-owner, watchdog-only,
+exact expiry instant, all scheduler loads, non-JSON output, non-Linux platform or
+general deadline parity claim. No invasive tracing or captured request bodies.
+
+### Reproduction, pinned build, ABI and checks
+
+Exact expanded invocation is retained in `runtime-command.json`; `run.py` is the
+external payload-free collector, using Linux `prctl(PR_SET_CHILD_SUBREAPER)` and
+SIGCHLD-driven `/proc` ownership observation/reaping. It invokes the pinned
+offline Nix shell and `env -i` with private HOME/all XDG, PATH=/absent, TERM=dumb,
+TZ=UTC, then pinned Bun and `--timeout-probe`. Runtime fixture PATH contains only
+its copied CLI/helper. Only owned loopback services and synthetic private state
+are used; no public networking or personal services. Its 120-second alarm is
+teardown-only, not a correctness/latency assertion; it did not fire. No sleeps
+establish readiness. Reproduce from the repo root (copy retained `run.py` into
+fresh OUT; it derives OUT from its own path):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-timeout.XXXXXX)
+mkdir "$OUT"/{home,config,cache,data,runtime}
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+python3 "$OUT/run.py"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+file "$OUT/nanosync" "$OUT/job-fixture" "$BUN"
+# For each executable: readelf -l EXE; ldd EXE
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock
+git diff --exit-code fe20891 -- packages/cli/src/main.ts packages/cli/src/jobs.ts
+git diff --exit-code HEAD -- blood-client/cli blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock bun.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Host/target **Linux x86-64**, native `nanosync_cli.main`, no cross-target flags or
+`NANOSYNC_TESTS`; Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30**;
+Bun **1.4.2**. The unchanged locked flake supplies Clang and native libraries.
+Fresh CLI/helper are dynamic ELF x86-64 PIE, GNU/Linux 3.10.0 (CLI stripped,
+helper unstripped); Bun is dynamic ELF EXEC, GNU/Linux 3.2.0. Interpreter for all:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` retains full file/readelf/ldd output, no missing libraries. `sha256.log`
+records CLI **4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa**,
+helper **1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818**,
+and Bun **ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f**.
+
+One earlier run produced both timeout summaries and the final ordinary success
+line, but its **collector failed** on `/proc/<dead-helper>/fd` permission denial.
+That attempt is retained under `attempt-1/`, **not counted as a lifecycle pass**;
+its recorded PIDs and fixture scratch were subsequently verified absent. Removed
+fd inspection from the external collector and reran, without changing CLI probe
+behavior or widening privileges. The successful run above is the lifecycle gate.
+
+After that live run, the fixture gained a `finally` that sends graceful SIGTERM
+and awaits the runner on probe failure, tightened stdout to exact string equality,
+and wrapped the usage line. These small final changes are typechecked and the
+retained real results rechecked, not claimed as another live run. Codehygiene's
+final exit 2 and long-line/nesting warnings are retained, not a clean hygiene pass;
+no broad fixture refactor. Installed 0.5.0 advertises 0.8.0; no update/install.
+
+### Cleanup and bounded disposition
+
+`lifecycle-check.json` verifies all 12 event-observed owned PIDs and all recorded
+probe PIDs absent, no remaining subreaper children, and no LISTEN on the observed
+primary fixture port **38167**. This is event-driven ownership observation, **not
+an exhaustive task trace**. All tracked server subprocesses were awaited; the
+ordinary fixture's additional transient servers were not port-instrumented.
+Before/after `/tmp/ns-cli-server-*` lists are both empty. No proxy was introduced.
+Fixture scratch, helper descendants, detached launcher and server are gone.
+`cleanup.json` records deletion of all 14 generated node_modules trees (none
+existed initially), private store, binaries and private HOME/XDG. Only inactive
+logs, summaries and the collector remain in OUT for **t41 verification**.
+
+Not rerun: held probes, full unit/native/workspace/PTY/release/install matrices.
+No runtime/C/default changes or other milestones. The scheduler readiness limit
+and observed start/readiness stderr-order difference remain explicit.
