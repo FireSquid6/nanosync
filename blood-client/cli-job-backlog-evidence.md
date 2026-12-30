@@ -278,3 +278,62 @@ may remove `/tmp/ns-parity-cli-t41-snapshot.Rdh1Yd` after review.
 Not rerun: full workspace, TS differential/live I/O or jobs, native process/deadline,
 command/PTY/installed-prefix/release matrix, Linux arm64 or macOS. Their existing
 gates remain separate; this is not broader platform or full CLI parity closure.
+
+## Periodic heartbeat feasibility at `03ce204` — blocked for t41
+
+Started clean at `03ce204504eedc50481bb3413f1bc5bfc3ef0517`; no fetch,
+merge, staging, commit, push, goal or other agent. Read Blood/ponytail skills,
+CLI instructions, the snapshot implementation/tests and preceding snapshot/live
+evidence. Installed Blood reports **0.0.23**, compiler **304e45c1**, store
+**ce5d0f30**. This is a source-level feasibility result, not a worker/test pass.
+
+**Stopped before implementation:** forwarding the existing shareable HTTP service
+into a dedicated worker does not preserve arbitrary caller-installed cancellation
+state. The current CLI-only API cannot capture that state, and this task prohibits
+changing transport/provider defaults or cancellation. No alternate runner or
+additional simulated HTTP proof was authored.
+
+Exact checked-in evidence for independent verification:
+
+- `cli/main.blood:143-146` supplies `nanosync_http_curl.Curl` to the CLI.
+  `cli/jobs.blood:45-53` calls existing `post_json` with **5000 ms**, unchanged
+  endpoint/body/auth/vault handling and failure mapping. `cli/jobs_run.blood`
+  currently executes the periodic heartbeat and following destructive poll
+  synchronously through `JobRunnerIo.request`.
+- `http/http.blood:3-12` declares `Native` shareable, but explicitly documents
+  **thread-local borrowed descriptors**. Its `cancel_fd` and `peer_fd` operations
+  are setters only; there is no capture/getter or request-scoped cancellation
+  input. `http-curl/curl.blood:11-16,23-25` forwards them to the C ABI.
+- `http-curl/http.c:23-42` initializes each thread's `cancel_fd` and `peer_fd`
+  separately to **-1**. The progress callback reads those thread-local slots.
+  A newly spawned thread does not inherit the owner's configured slots merely
+  because the Blood service is shareable.
+- `http-curl/http.c:182` checks cancellation before request initialization;
+  `:222-225` preserves the passed timeout, sets `NOSIGNAL`, and disables progress
+  when both current-thread descriptors are negative. Moving a request from an
+  owner with either descriptor installed to a fresh worker therefore changes
+  both the initial cancellation check and ongoing progress cancellation.
+- `daemon/worker.blood:34-35` explicitly installs/resets its known cancellation
+  descriptor inside its worker. This is evidence of the existing required
+  mechanism, not authorization to reuse/change daemon behavior. The CLI runner
+  has no equivalent known descriptor input to transfer.
+
+Important qualification: the ordinary standalone CLI entrypoint does **not** set
+these HTTP descriptors; repository caller search finds no such setter in `cli/`.
+For that particular default execution, both owner and fresh worker slots would
+be disabled. This report does **not** claim that ordinary CLI invocation currently
+loses an enabled cancellation descriptor. The unresolved requirement is unchanged
+caller-supplied HTTP service/cancellation: public `run_jobs` and `job_command`
+accept `nanosync_http.Native`, without a disabled-cancellation precondition.
+Shareability proves availability across threads, not TLS-state inheritance.
+Assuming disabled slots, resetting them, or substituting a provider would narrow
+that existing contract rather than demonstrate preservation.
+
+No runtime/test code changed. Existing one-operation snapshot ownership, stop/join,
+approval/admission/lease behavior, counts and serial HTTP paths remain untouched.
+No network, credentials, jobs, process-start fixture, compiler/test build or new
+simulation ran. Documentation whitespace/scope/index checks only; previous test
+counts above were **not rerun**. Parent `t41` independently verifies this blocker;
+no parity checklist closure is claimed. Resumption requires resolving how the
+existing HTTP cancellation context is preserved without violating the authorized
+boundary, rather than silently treating shareable service authority as that proof.
