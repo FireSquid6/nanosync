@@ -266,3 +266,33 @@ change using the existing monotonic timer, preserve the native clocks/process co
 and 25 ms signal/reap/manual-poll behavior, and extend this differential to compare the
 new state while retaining all existing timing tests. Exact counterexamples, commands,
 verification and cleanup: [CLI evidence](cli-linux-parity-evidence.md#fourth-slice-two-clock-timer-characterization-after-ee725bc).
+
+## t41 ISO spelling slice after 509378f
+
+The parser now normalizes an ASCII whitespace date/time separator to `T`, using
+its existing whitespace collapse. Only this new branch requires ASCII input and
+excludes vertical tab; existing `T`/`t` spellings and their whitespace behavior are
+unchanged. Confirmed new whitespace is space, tab, CR, LF and form feed, including
+surrounding whitespace and repeated separators. Unicode whitespace and vertical
+tab remain refused in space-separated spellings, even where Bun accepts them.
+
+The supported core remains validated `YYYY-MM-DD` plus `HH:mm`, optional `:ss`
+and optional seconds fraction, with local time, `Z`/`z`, or exact `±HH:MM`/`±HHMM`
+offsets (hours 00–23, minutes 00–59). Exact zero-only `24:00` rolls the validated
+civil date forward. Fractions truncate to milliseconds. Calendar validation,
+signed-nanosecond bounds, local gap/fold resolution and timer policy are unchanged.
+Date-only/basic ISO, non-padded dates, named zones, abbreviated offsets and Bun's
+invalid-calendar rollover are not added.
+
+Offline disposable evidence is at `/tmp/ns-t41-iso-NLiPiW/`: before/after JSON
+matrices cover 1,096 spellings in UTC, America/New_York and Pacific/Apia. The first
+unconstrained separator normalization admitted eight oracle-refused VT/U+2028/U+2029
+variants; the final constraint refuses all eight. Focused tests also preserve the
+previously accepted corresponding `T` spellings. Per zone, all 330 newly accepted
+matrix spellings match Bun exactly; every previously accepted Blood matrix result
+is unchanged. The final original-harness run passes 421 cases: 402 equality,
+18 explicit refusals and one explicit range difference. The leading-VT spelling
+that Bun accepts is one intentional refusal, not an equality claim. Scoped Blood
+tests pass 31/31; CLI/probe builds, scoped check/lint and TypeScript checking pass.
+Code hygiene reports no findings on changed TypeScript lines (Blood is unsupported).
+No configured job is executed; no timer policy, dependencies or native code change.

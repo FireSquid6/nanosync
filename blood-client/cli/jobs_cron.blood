@@ -98,6 +98,12 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     let fields: Vec<str> = []
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
+        if text.len() > 10 && text.byte(10) == 32 {
+            for char in source.chars() {
+                if char > 127 || char == 11 { fail invalid_jobs("Unsupported whitespace in ISO space spelling") }
+            }
+            text = "${text[0..10]}T${text[11..text.len()]}"
+        }
         if text.len() >= 21 {
             let start = text.len() - 5
             if text.byte(start) == 43 || text.byte(start) == 45 {

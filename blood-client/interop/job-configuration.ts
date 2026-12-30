@@ -217,6 +217,23 @@ if (process.argv[2] === '--oracle') {
     '2026-06-01T09:00+05', '2026-06-01T09:00+05x5',
     '2026-06-01T24:00:00.Z', '2026-06-01T24:00.000Z',
   ]) cron(expression);
+  for (const expression of [
+    '2026-06-01 09:00', '2026-06-01 09:00z', '2026-06-01t09:00z',
+    '2026-06-01 09:00:00.123456789+0545', '2026-06-01 09:00-04:00',
+    ' \t2026-06-01  24:00Z\r\n', '2028-02-29 24:00Z',
+    '2026-03-08 02:30', '2026-11-01 01:30',
+    '2026-06-01 24:01Z', '\f2026-06-01\t09:00Z\f',
+  ]) cron(expression);
+  for (const whitespace of ['\v', '\u2028', '\u2029']) {
+    const text = '2026-06-01 09:00:00';
+    cron(`${text}${whitespace}`);
+    cron(`${whitespace}${text}${whitespace}`);
+    if (whitespace !== '\v') cron(`${whitespace}${text}`);
+  }
+  cron('\v2026-06-01 09:00:00', undefined, 'refused');
+  for (const expression of ['2026-02-30 09:00Z', '2026-02-29 24:00', '2026-04-31 09:00:00+0545',
+    '2026-06-01 09:00+05', '2026-06-01 09:00 UTC', '2026-6-1 09:00Z', '2026-06-01 09:00+2400',
+  ]) cron(expression, undefined, 'refused');
   cron('2026-02-30T24:00Z', undefined, 'refused');
   cron('2262-04-11T24:00Z', undefined, 'refused');
   cron('2026-02-30T09:00:00Z', undefined, 'refused');
