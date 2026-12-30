@@ -8,6 +8,8 @@ priv struct RunnerStep {
     priv status: i32 = 0
     priv advance_ns: i64 = 0
     priv failed: bool = false
+    priv failure: Option<Failure> = .None
+    priv malformed: bool = false
     priv at_ns: Option<u64> = .None
     priv machine: i32 = 1
     priv during_wait: bool = false
@@ -74,12 +76,15 @@ priv layer JobRunnerIo.Scripted: JobRunnerIo needs { RunnerScript } {
         }
         files
     }
-    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure } {
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed } {
         assert(remote.base_url == "not-a-network-endpoint" && remote.token.is_empty() && remote.vault_id.is_empty())
         assert(group == "dev")
         if action == "claim" { assert(fields == ",\"jobs\":[\"tick\",\"file\"]") }
         else { assert(fields == ",\"lease\":\"lease\"") }
-        runner_read(action)?.text
+        let step = runner_read(action)?
+        if step.failure is .Some(error) { fail error.clone() }
+        if step.malformed { fail std.Malformed { at: 0 } }
+        step.text
     }
     fn interrupted() -> i32 { RunnerScript.take("interrupted").status }
     fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
@@ -230,6 +235,57 @@ test "serial runner main read failures stop without retry and release failure st
         let steps = runner_startup()
         runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release", failed: true }])
         runner_script(steps)
+    }
+}
+
+test "runner release warning matches only normalized conflict and preserves primary failure" {
+    let releases: Vec<RunnerStep> = [
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "secret-code", message: "server 409: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT\nsecret-body", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 2 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 500: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failed: true },
+        RunnerStep { label: "release", malformed: true }]
+    for machine in [true, false] {
+        for index in 0..releases.len() {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11)
+            admission[5].machine = if machine { 1 } else { 0 }
+            runner_append(mut steps, admission)
+            runner_append(mut steps, [RunnerStep { label: "snapshot", failed: true }, RunnerStep { label: "kill:11" },
+                RunnerStep { label: "reap:11:1" }, releases[index].clone()])
+            provide { Native, std.sys.Clock.Test, std.sys.Stdio.Capture,
+                RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+                let exit = try {
+                    run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, machine)?
+                    0
+                } catch {
+                    Failure { code, message, exit_code } => {
+                        assert(code == "OPERATION_FAILED" && message == "scripted snapshot" && exit_code == 2)
+                        report(Failure { code: code.clone(), message: message.clone(), exit_code }, machine)
+                    },
+                    _ => ?,
+                }
+                assert(exit == 2)
+                RunnerScript.done()
+                let warning = if index == 0 {
+                    "Runner release failed (lease will expire): RemoteError: server 409: CONFLICT\n"
+                } else { "Runner release failed (lease will expire)\n" }
+                let diagnostics = "Started job tick (manual)\n$warning"
+                assert(std.sys.Stdio.Capture.stdout_text()? == if machine { "" } else { "${diagnostics}Error [OPERATION_FAILED]: scripted snapshot\n" })
+                assert(std.sys.Stdio.Capture.stderr_text()? == if machine {
+                    "${diagnostics}{\"ok\":false,\"code\":\"OPERATION_FAILED\",\"message\":\"scripted snapshot\",\"exitCode\":2}\n"
+                } else { "" })
+            }
+            provide { Native, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+                let stopped = runner_startup()
+                runner_append(mut stopped, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval", failed: true }, releases[index].clone()])
+                runner_script(stopped, "scripted approval", "dev", RUNNER_YAML, machine)
+            }
+        }
     }
 }
 

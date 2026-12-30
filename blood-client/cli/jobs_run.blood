@@ -315,7 +315,14 @@ priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding
     let lease = std.json.Cursor.new(claim).field("lease")?.as_str()?
     defer {
         let _ = JobRunnerIo.request(remote, group, "release", ",\"lease\":${std.json.encode(lease)}") catch {
-            Failure { .. } | std.Malformed { .. } => {
+            Failure { code, message, exit_code } => {
+                let warning = if code == "CONFLICT" && message == "server 409: CONFLICT" && exit_code == 5 {
+                    "Runner release failed (lease will expire): RemoteError: server 409: CONFLICT"
+                } else { "Runner release failed (lease will expire)" }
+                diagnostic(warning, machine) ?? ()
+                "{}"
+            },
+            std.Malformed { .. } => {
                 diagnostic("Runner release failed (lease will expire)", machine) ?? ()
                 "{}"
             },

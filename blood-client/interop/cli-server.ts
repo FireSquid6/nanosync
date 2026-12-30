@@ -373,7 +373,7 @@ async function leaseReplacement() {
     const unwind = oldBaseline ? [
       'Job hold exited with code null',
       'Runner release failed (lease will expire): RemoteError: server 409: CONFLICT',
-    ] : ['Runner release failed (lease will expire)'];
+    ] : ['Runner release failed (lease will expire): RemoteError: server 409: CONFLICT'];
     assert.deepEqual(lines.slice(2, -1), unwind);
     assert.deepEqual(JSON.parse(lines.at(-1)!),
       { ok: false, code: 'CONFLICT', message: 'server 409: CONFLICT', exitCode: 5 });
