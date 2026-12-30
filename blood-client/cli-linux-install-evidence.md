@@ -1,5 +1,214 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Actual normal install and local workflow at `29371bc`
+
+**PASS: one fresh owned networkless TCG `qemu64-v1` guest, one unchanged normal
+installer invocation, then three calls to that exact genuinely installed ELF:
+local synthetic server init, one vault create, and public vault view.** All four
+children exit **0**, exact validated stdout, empty stderr. No copied-prefix CLI
+execution, installer matrix rerun, job, application listener or server run.
+Implementing-agent evidence only; **t41 independently verifies** before acceptance.
+
+Started clean at `29371bc6ea281bea9fd22feeb05a4ea4dd3d9cc2`. `git fetch origin`
+and `git merge --ff-only origin/blood-rewrite` succeeded, **Already up to date**;
+HEAD and refreshed branch ref equal that revision. Read the generic full installer
+and separate copied-prefix init/create/view evidence above/below, plus tracked
+`interop/cli-install.py` and `interop/cli-installed-vm.{nix,py}`.
+
+### Fresh current-source optimized generic ELF
+
+Retained generic-installer `hashes.txt` passed, but its protected-source snapshot
+fails for current CLI `cli/jobs_cron.blood` (and other changed tracked files).
+**Rejected the stale ELF; neither retained ELF was executed or included in the new
+payload.** The previous copied-prefix workflow scratch is absent. After t41's
+clarification, reused only the small existing launcher and tracked VM/fixture
+structure, with a scratch guest workflow addition; no broad harness or product
+change. Both new payload ELF slots contain the same fresh optimized build; the
+old two-build matrix fixture is not called.
+
+Private nonsecret OUT: **`/tmp/ns-cli-actual-installed.25yuyT0t`**, mode **0700**;
+locator `/tmp/ns-cli-actual-installed-current`. Snapshot of every tracked file
+except this document passes after build, before launch and after collection.
+Pinned Blood **0.0.23 (#304e45c1, store vintage #ce5d0f30)**, cached project Nix
+shell/pins, supported per-command **`BLOOD_CPU=generic`**, ordinary optimized build:
+no `--dev`, explicit target, optimization, LTO, linker or default changes.
+
+```sh
+OUT=/tmp/ns-cli-actual-installed.25yuyT0t
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  blood --version
+  cd blood-client
+  BLOOD_CPU=generic nix develop --offline path:. --command \
+    blood build nanosync_cli.main -o "$1/nanosync-generic"
+  ' bash "$OUT" > "$OUT/build.log" 2>&1
+```
+
+Exit **0**; **5,409,120 bytes**, SHA-256
+**`8839ec4633a2522c0a39933b7346003f9c1cfb4c362426fd09663288ef94a836`**.
+Fresh cached readelf `-h -l -d -n -V` and host interpreter `--list` inventories
+are retained. ELF64 little-endian x86-64 dynamic PIE, Linux ABI note **3.10.0**,
+GNU property **x86-64-baseline**, direct GLIBC versions through **2.42**, plus
+OPENSSL_3.0.0/CURL_OPENSSL_4. PT_INTERP remains
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+NEEDED: libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4, unistring 5, libc.
+Exact RUNPATH in `abi-generic.log` retains the absent-in-guest checkout output-lib
+path and existing Nix library directories. Host loader resolves entirely within
+the captured **21-path Nix application closure**. No guest linker subprocess or
+new compatibility inference; not static/portable. Earlier documented generic
+compiler/precompiled-dependency policy limits still apply.
+
+### Small scratch fixture and one actual launch
+
+OUT `setup.py` derives `guest.nix` from tracked VM definition, changing only
+absolute source references, guest Python entry and service hang cap 300→600.
+`workflow.py` preserves guest sentinel/UID/network/share/read-only-store gates,
+uses the unchanged tracked file-only curl retrieval implementation, and performs
+only the requested install/workflow. `run-vm.py` and `exec-qemu.py` are byte-copies
+from retained generic qemu64 launcher evidence; their single scratch CPU override
+remains **`-machine accel=tcg -cpu qemu64-v1`**. No runtime/installer/test-default
+or toolchain edits.
+
+Setup first rejected an overbroad substring count; corrected to the exact Nix
+expression before dry run. Preflight then rejected an ambiguous sentinel/payload
+suffix and a launcher-root calculation (`/nix`, not a store path); corrected
+only scratch selectors before boot. No guest retry or relaxed guest assertion.
+Final AST parsing and host invocation refusal pass without host CLI execution.
+Offline VM dry run lists **10 local harness/payload/configuration/launcher
+builds**, no missing tools/downloads; one realization and one boot:
+
+```sh
+python3 "$OUT/setup.py"
+# Both --dry-run and actual build used this networkless wrapper and arguments:
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /nix/var/nix/profiles/default/bin/nix build \
+  --offline --impure --file "$OUT/guest.nix" \
+  --argstr first "$OUT/nanosync-generic" --argstr second "$OUT/nanosync-generic" \
+  --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" \
+  --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result" \
+  > "$OUT/vm-build.log" 2>&1
+python3 "$OUT/preflight.py"
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+python3 "$OUT/verify-results.py" > "$OUT/verification.log" 2>&1
+(cd "$OUT" && sha256sum -c hashes.txt)
+```
+
+VM `/nix/store/c1d00px9vix61214icnyiksiafaf1a31-nixos-vm`, payload
+`/nix/store/r92w06sy4g8h392xppjaychnfq6rv6fp-nanosync-cli-installed-verification`.
+All **447 guest store paths**, VM, launcher, QEMU, Blood and readelf store outputs
+pass `nix-store --verify-path`. Payload installer/Python fixture match checkout;
+both payload ELFs match the fresh build; actual service's store-resident Python
+matches OUT `workflow.py` byte-for-byte.
+
+Complete final expanded argv is in **`qemu-argv.json`**, shell-quoted in
+**`actual-argv.sh.txt`**: pinned QEMU **11.1.1**
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`,
+**`-machine accel=tcg -cpu qemu64-v1 -nic none -m 2048 -smp 2`**, nographic,
+monitor none, existing q35/smm/virtio devices, one CPU option, no masks/fallback.
+Kernel system `/nix/store/mpyrziwpnc5c89jb082gn6xd3a7h5csr-nixos-system-nanosync-cli-installed-test-26.11pre-git`,
+Linux **6.18.54**, initrd
+`/nix/store/pv9n2zjvxd5c6z3p6asf5rwd9brlf56c-initrd-linux-6.18.54/initrd`.
+Actual two guest CPU flag lists agree:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm rep_good nopl xtopology cpuid extd_apicid pni cx16 hypervisor lahf_lm cmp_legacy svm 3dnowprefetch vmmcall
+```
+
+**AVX/AVX2/SSSE3/SSE4.1/SSE4.2 absent**, observed rather than inferred.
+Guest Python **3.14.7**, UID **1000**, loopback only, host home absent, no
+9p/virtiofs, `/nix/store` read-only EROFS `/dev/vda`. No host shares or persistent
+disk. Controller uses bwrap `--unshare-net --die-with-parent --new-session`,
+stdin `/dev/null`, owned runtime CWD/TMPDIR, `USE_TMPDIR=1`,
+`QEMU_OPTS='-monitor none'`. Host visibility for image construction is not a
+share into the guest.
+
+### Genuine install, exact public results and privacy
+
+Guest scratch **`/tmp/ns-cli-actual-installed-8rq3t3rb`**, umask **077**;
+HOME/all XDG/TMPDIR/TMP/TEMP are private owned scratch children. CWD `work` is
+outside checkout. Fresh `prefix/nanosync` is absent before install. Installer
+PATH is `prefix:tools`; tools contain only required utility symlinks and the
+file-only curl wrapper. Guest-owned local synthetic **v0.0.2** assets serve
+latest resolution, the fresh ELF and exact checksum. Three retrievals are exact
+allowlisted strings, **not public network requests**.
+
+One direct invocation of unchanged normal `build/install.sh` through cached Bash,
+**no installer flags**; latest selected by fixture only. Exact stdout:
+
+```text
+Installed nanosync v0.0.2 to /tmp/ns-cli-actual-installed-8rq3t3rb/prefix/nanosync
+Restart any running nanosync client/server manually to use the new executable. No processes or sync state were changed.
+```
+
+Exact three-line receipt contains installed absolute path, `v0.0.2`, and fresh
+SHA-256 above, each LF-terminated. Receipt filename is SHA-256 of destination+LF:
+`24d4a124f64ff218b95def9787d140859547f00bd4ea9066c8a80d044b51b72f.receipt`.
+Receipt owned/single-link regular **0600**; installed ELF owned/single-link regular
+**0755**, digest exact. No leftover installer locks/stages. Receipt public text
+and executable digest are inspected/emitted before workflow and checked again
+afterward; collector never opens private application state.
+
+With `ROOT=/tmp/ns-cli-actual-installed-8rq3t3rb`, exactly these direct CLI argv
+run, PATH **only prefix**, `NANOSYNC_LEGACY_CLI=/absent/legacy`:
+
+```sh
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json init --password-file "$ROOT/synthetic-password"
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json vaults create --name actual-installed-scratch --recovery-output "$ROOT/private-recovery"
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json vaults view
+```
+
+Init returns exact compact success JSON with `initialized:true` and the synthetic
+server directory, LF. Create returns public data
+`{"vaultId":"057bdf68-9d50-4c67-abfc-b1874c4962f5","name":"actual-installed-scratch"}`;
+view returns one vault with **that same canonical UUID/name**, `sequence:1`.
+All exact complete envelopes/argv/status/streams retained in `guest-records.json`.
+
+Password is generated/written only in guest to a fresh regular **0600** file,
+never in argv/environment/logs, unlinked immediately after successful init.
+Recovery path starts absent; after create and view lstat confirms owned single-link
+regular **0600**. **No collector reads/hashes password, recovery or DB/private
+bytes**; recovery contents never opened. Captured child streams remain in memory
+until exact public-field validation; failure/timeout uses constant safe diagnostics
+without dumping streams or exceptions. No secret/private application state is
+retained. Empty TCP/UDP tables checked before and after; no application listener.
+
+### Teardown, retained evidence and limits
+
+Guest temporary directory removed/absence asserted before final **T41 PASS**;
+existing harness oneshot powers off. Controller child **1731848** exit **0**,
+waited/reaped, `/proc/1731848` absent, no timeout. Entire owned
+`runtime-qyi2lq1n` including image removed/absence asserted; zero runtime
+directories or scoped owned QEMU survivors. OUT result symlink removed. Only
+nonsecret inert scripts/logs, build artifact and inactive Nix outputs remain.
+Prior evidence untouched. Hang caps are guards, not timing tests; no sleeps,
+second guest, retry or alternative artifact execution.
+
+| Retained record | SHA-256 |
+| --- | --- |
+| `workflow.py` | `900f54652c84bf6abc22de76434b577795ce10b305e536c5dd54b71f29117fc3` |
+| `guest.nix` | `29f72757dae17134d49dab6053761566d7474b1875e70661aa48716d0ec41b54` |
+| `console.log` | `2e377b897088f1691b0fb57cc4df9d851fd59be3a7e9bbcefcca7f65a9c1bf82` |
+| `qemu-argv.json` | `aeb3a27e904ad9f617d3715819aa58d92a104d3a902610ed64502c4bf5593398` |
+| `guest-records.json` | `e8c2542abb50429d1a67ec71f049ed42776467015dc4d3c7cfc20ad33467e6a3` |
+| `final-verification.json` | `012a9621504a04cf4d07375c2f7eef088d96588bfdae7c59fef5b1b97f3bbf28` |
+| `hashes.txt` | `8e3223d58d981ab1fa23ca7d60a419df0724fcbe68f6601af88680b8baf6c438` |
+
+Scratch AST/host refusal and exact collector assertions pass. Offline
+codehygiene **0.5.0** reports layout/long-line warnings in scratch scripts;
+not a clean hygiene claim. Available 0.8.0 not installed. No product Blood
+check/lint suite rerun because product source is unchanged. Only this evidence
+document changes; no agents/goals, staging/commit/push, downloads/tools,
+installer/runtime/default/toolchain/host changes. No portable/public release,
+CPU floor, cross-version state migration, production readiness or broader
+milestone claim. **t41 verification pending.** After collection, remove only:
+
+```sh
+rm -rf -- /tmp/ns-cli-actual-installed.25yuyT0t
+rm -- /tmp/ns-cli-actual-installed-current
+```
+
 ## Bounded generic-artifact guest-only local workflow at `1f1abed`
 
 **PASS: exactly one fresh networkless TCG `qemu64-v1` guest, three ordinary
