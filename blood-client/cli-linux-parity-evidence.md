@@ -2158,3 +2158,179 @@ OUT for independent t41/parent verification; after review remove only that owned
 directory. No full workspace, process/deadline/live server/PTY gates, exhaustive
 YAML conformance, other platforms or broader tag/type/merge semantics were tested.
 Existing gaps are not approved; no production/checklist gate is closed.
+
+## Ordinary-command external SIGTERM at prompts, `e93f7f3` (t41)
+
+### Scope and proof
+
+Started clean at `e93f7f31b9c892f421fb2e00a9a1c7ff66b414d5`, equal to the
+locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite`
+reported already up to date. No fetch or remote-freshness claim. All `packages`
+remain byte-identical to `fe20891`. Read both prompt implementations, ordinary
+server-init callers, CLI signal installation/teardown, terminal restoration and the
+existing PTY harness. Only this evidence and the opt-in proof changed. No runtime,
+terminal, signal, daemon/job semantics, defaults, dependencies or pins changed.
+Parent t41 independently verifies; this is characterization, not parity closure.
+
+Added explicit `--sigterm` mode to `interop/cli-hidden-pty.py`, reusing its isolated
+prefix/HOME/XDG/CWD and controlling-terminal harness. Default initialization tests
+are not selected in this mode (the unchanged footer's `checks:0` denotes those
+skipped default cases; `sigtermChecks:8` is this proof). Ordinary commands are:
+
+```text
+<BUN> <checkout>/packages/cli/src/main.ts server devices view [--json]
+<copied-prefix>/nanosync server devices view [--json]
+<BUN> <checkout>/packages/cli/src/main.ts server --server-dir <owned-empty-dir> init [--json]
+<copied-prefix>/nanosync server --server-dir <owned-empty-dir> init [--json]
+```
+
+Public case stops at visible `Server directory (--server-dir)` without answering.
+It cannot reach server storage; its separately owned empty server directory remains
+unused/empty. Hidden case accepts one synthetic in-memory first password **only via
+PTY**, then stops at visible `Confirm owner password` with both `ECHO` and `ECHONL`
+observed disabled. No second answer or setup operation occurs. No actual credentials,
+authentication, crypto analysis, networking, server run, daemon, service, job probe
+or personal state is involved. Every case has a fresh owned mode-0700 directory.
+Child environments are constructed from scratch; native PATH contains only the
+copied ELF and the legacy CLI path is absent.
+
+SIGTERM is sent with `Popen.send_signal(SIGTERM)` to that owned direct child only,
+not a shell, process group or unrelated process. Linux `pidfd_open` + `select`
+waits for exit, then `waitid(P_PID, pid, WEXITED | WNOWAIT)` records the actual
+kernel cause/status without reaping. `communicate` reaps normally afterward.
+Prompt/output and hidden no-echo are readiness gates; 60-second bounds are hang
+guards only. No sleeps or latency assertions. Post-signal byte counts are
+observations, not flaky chunk-boundary assertions. Raw stdout/stderr/transcripts
+are never printed or written, including failure. Synthetic value absence is
+asserted on all streams; the existing deliberate disclosure-assertion self-check
+also runs. Sanitized assertion diagnostics contain no captured bytes.
+
+### Actual outcomes: eight cases
+
+Both human and JSON modes independently gave these outcomes for **both** the
+public prompt and real hidden confirmation:
+
+| Implementation | Actual wait outcome | Python returncode / shell mapping | Prompt stream / piped streams | Terminal after exit | Server directory |
+| --- | --- | --- | --- | --- | --- |
+| unchanged Bun `fe20891` | `CLD_KILLED=2`, `si_status=15` | **-15 / 143**, not an ordinary exit 143 | prompt-only; no error/success envelope; **0 observed post-signal bytes**; both pipe captures empty | **not restored** | empty |
+| native ordinary CLI | `CLD_EXITED=1`, `si_status=130` | **130 / 130**, ordinary exit, not signal termination | exact existing interruption error below; both pipe captures empty | **fully restored** | empty |
+
+Human prompt/error bytes use terminal **stdout**, with piped stderr empty. JSON
+prompt/error bytes use terminal **stderr**, with piped stdout empty. Neither case
+emits an extra piped envelope. Bun leaves `ECHO` and `ICANON` off in all four
+cases, including the public prompt. Full termios comparison differs at indices
+`0`, `3`, `6` (input flags, local flags, control characters). Native's full termios
+snapshot equals the original in all four, with echo and canonical mode restored.
+The harness does not repair the observed child PTY before measuring; afterward it
+closes only its own PTY, never the human terminal.
+
+Native human error is exactly:
+`Error [INTERRUPTED]: User force closed the prompt\r\n`.
+Native JSON error is exactly:
+`{"ok":false,"code":"INTERRUPTED","message":"User force closed the prompt","exitCode":130}\r\n`.
+The proof asserts **the whole native terminal stream**, not only these suffixes:
+public prefix `Server directory (--server-dir): `; hidden prefix
+`Owner password: \r\nConfirm owner password: \r\n`. Consequently observed native
+post-signal counts are human **51** public / **53** hidden and JSON **91** public /
+**93** hidden (the extra hidden CRLF is terminal-read cleanup). Bun has no result
+suffix; its decorated prompt transcript is deliberately neither retained nor
+claimed presentation-identical. There is no metadata file or initialized owner in
+any server directory; the proof checks complete directory emptiness without
+opening a database, reading credential columns or hashing credential state.
+
+### Disposition: preserve restoration rather than copy its failure
+
+The mismatch previously observed only in the isolated public-helper proof is now
+confirmed in ordinary CLI commands, including real hidden confirmation. Exact Bun
+behavior includes a terminal-restoration failure; reproducing that is not a safe
+parity requirement to assume silently.
+
+Smallest **candidate**, not implemented/proven here: after a prompt read interrupted
+specifically by SIGTERM, restore terminal state first, suppress the normal
+`Failure`/JSON/human error path, then restore SIGTERM's default disposition and
+re-raise it against self. This could preserve actual signal termination (shell
+mapping 143), prompt-only output and safe terminal restoration. Hidden prompt's
+current unconditional cleanup newline must also be considered: merely changing
+130 to 143, suppressing `report`, or globally defaulting SIGTERM is insufficient.
+A candidate must cover a signal already pending at prompt entry and interruption
+during label write/read, without adding a global daemon/job policy. Scope any
+future handling strictly to prompt cleanup, not CLI-wide handler installation or
+held job/daemon SIGTERM paths. This is source-review guidance, not a tested fix.
+
+**User/parent decision remains:** accept/document native's safe restoration + exit
+130/error divergence, or authorize a separate prompt-scoped signal/no-envelope
+change and targeted proof retaining restoration. No runtime edit or checklist
+closure is part of this slice.
+
+### Commands, gates, ABI and cleanup
+
+Private OUT: `/tmp/ns-parity-cli-t41-sigterm.lpdzY0` (0700). From checkout root;
+reproduction creates a fresh OUT. Pinned cached tools only:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Actual OUT was created by mktemp -d /tmp/ns-parity-cli-t41-sigterm.XXXXXX
+OUT=/tmp/ns-parity-cli-t41-sigterm.lpdzY0
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command python3 blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" --sigterm
+nix develop --offline path:./blood-client --command python3 -c 'import ast,pathlib; ast.parse(pathlib.Path("blood-client/interop/cli-hidden-pty.py").read_text()); print("AST syntax PASS")'
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-hidden-pty.py --json
+file "$OUT/nanosync"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync"
+uname -sm
+blood --version
+"$BUN" --version
+nix --version
+git diff --quiet fe20891 -- packages
+git diff --quiet e93f7f3 -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Ordinary CLI build passed. Initial eight-case characterization (`sigterm.log`) and
+a distinct strengthened final eight-case proof (`sigterm-final.log`) both exit
+**0**. Final proof adds exact whole-native-stream assertions and explicit no-echo
+observations; byte counts remain observations. Syntax gate passes (`syntax.log`).
+`gates.log` records unchanged `fe20891` packages, runtime/pins, clean index and
+whitespace checks. Hygiene ran offline (`hygiene.json`, `hygiene.stderr`), exit 0
+but **not a clean readability claim**: dense-line diagnostics remain in explicit
+fixture matrices and pre-existing nested default tests; no unrelated refactor.
+Preview installed 0.5.0 advertises 0.8.0; no update performed.
+
+Linux **x86-64**, Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun
+**1.4.2**, Nix **2.35.6**. Fresh private Blood store, no CPU/target overrides or
+runtime instrumentation. CLI SHA-256:
+`4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa`.
+Stripped ELF64 x86-64 PIE/SYSV, GNU/Linux 3.10.0 annotation; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.txt` retains complete Nix glibc/llhttp/OpenSSL/SQLite/curl/libunistring and
+transitive linkage. This is a Nix-backed host check, not portable-release,
+generic-CPU or other-platform certification; inactive ELF is not a GC root.
+
+Every child is reaped by communicate/wait or owned-child kill/wait in `finally`.
+TemporaryDirectory removes all server/HOME/XDG/CWD/copied-prefix state on success
+or failure. `cleanup.log` independently confirms both runs' logged scratch paths
+absent. No secret file or raw capture exists. Removed only this run's generated
+dependencies (none existed initially), private build store and temporary OUT
+pointer; `generated-dependencies.log` and empty `dependencies-after.log` record it:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+find . -name node_modules -prune -print > "$OUT/dependencies-after.log"
+rm -- /tmp/ns-parity-cli-t41-sigterm-path
+```
+
+Only inactive ELF and sanitized build/proof/ABI/gate logs remain privately in OUT
+for parent review; after collection remove only that owned directory. No held job
+probes, unrelated matrices/default initialization suite, full workspace, live
+server/service/network tests, actual credentials, crypto analysis, agents, goals,
+staging, commit or push. Runtime/terminal/signal semantics and checklist unchanged.

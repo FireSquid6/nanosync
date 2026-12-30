@@ -9,6 +9,7 @@ import pty
 import secrets
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -35,7 +36,7 @@ def controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def terminal(command, arguments, environment, work, answers):
+def terminal(command, arguments, environment, work, answers, *, hidden=True, observation=None):
     master, slave = pty.openpty()
     saved = termios.tcgetattr(slave)
     process = None
@@ -54,7 +55,7 @@ def terminal(command, arguments, environment, work, answers):
             while True:
                 require(time.monotonic() < deadline, 'prompt/readiness hang guard')
                 flags = termios.tcgetattr(slave)[3]
-                if marker in transcript[consumed:] and not flags & (termios.ECHO | termios.ECHONL):
+                if marker in transcript[consumed:] and (not hidden or not flags & (termios.ECHO | termios.ECHONL)):
                     break
                 # Once the label arrives, observe termios until echo is disabled.
                 # No timed sleeps or inferred delay before sending secret bytes.
@@ -65,7 +66,25 @@ def terminal(command, arguments, environment, work, answers):
                     require(bool(block), 'prompt stream closed')
                     transcript += block
             consumed = len(transcript)
-            require(os.write(master, answer) == len(answer), 'incomplete PTY input')
+            if isinstance(answer, int):
+                require(answer == signal.SIGTERM and observation is not None, 'unsupported signal action')
+                observation['bytesAtSignal'] = len(transcript)
+                observation['echoAtSignal'] = bool(flags & termios.ECHO)
+                observation['echonlAtSignal'] = bool(flags & termios.ECHONL)
+                process.send_signal(answer)
+            else:
+                require(os.write(master, answer) == len(answer), 'incomplete PTY input')
+        if observation is not None:
+            # WNOWAIT preserves the real kernel outcome for Popen to reap normally.
+            descriptor = os.pidfd_open(process.pid)
+            try:
+                require(bool(select.select([descriptor], [], [], 60)[0]), 'SIGTERM exit hang guard')
+                waited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            finally:
+                os.close(descriptor)
+            require(waited.si_pid == process.pid, 'waitid child mismatch')
+            observation['waitidCode'] = waited.si_code
+            observation['waitidStatus'] = waited.si_status
         stdout, stderr = process.communicate(timeout=60)
         while select.select([master], [], [], 0)[0]:
             try:
@@ -77,7 +96,13 @@ def terminal(command, arguments, environment, work, answers):
             if not block:
                 break
             transcript += block
-        restored = termios.tcgetattr(slave) == saved
+        after = termios.tcgetattr(slave)
+        restored = after == saved
+        if observation is not None:
+            observation['postSignalBytes'] = len(transcript) - observation.pop('bytesAtSignal')
+            observation['changedAttributeIndices'] = [index for index in range(len(saved)) if saved[index] != after[index]]
+            observation['echoAfter'] = bool(after[3] & termios.ECHO)
+            observation['canonicalAfter'] = bool(after[3] & termios.ICANON)
         return process.returncode, stdout or b'', stderr or b'', transcript, restored
     finally:
         if process is not None and process.poll() is None:
@@ -97,10 +122,57 @@ def owner_configured(server):
         return database.execute('SELECT EXISTS(SELECT 1 FROM accounts WHERE singleton=1)').fetchone() == (1,)
 
 
+def verify_sigterm(commands, environment, work, root):
+    global phase
+    checked = 0
+    for implementation, command in commands:
+        for machine in [False, True]:
+            for hidden in [False, True]:
+                phase = f'{implementation}/{machine}/sigterm/{hidden}'
+                server = root / (implementation + '-' + str(machine) + '-' + str(hidden))
+                server.mkdir(mode=0o700)
+                require(not list(server.iterdir()), 'nonempty initial state')
+                value = secrets.token_hex(24).encode()
+                arguments = ['server', '--server-dir', str(server), 'init'] if hidden else ['server', 'devices', 'view']
+                if machine:
+                    arguments.append('--json')
+                answers = [(b'Owner password', value + b'\n'), (b'Confirm owner password', signal.SIGTERM)] if hidden else [
+                    (b'Server directory (--server-dir)', signal.SIGTERM)]
+                observation = {}
+                status, stdout, stderr, transcript, restored = terminal(
+                    command, arguments, environment, work, answers, hidden=hidden, observation=observation)
+                no_disclosure([stdout, stderr, transcript], [value])
+                require(stdout == stderr == b'', 'unexpected piped output')
+                require(not list(server.iterdir()), 'SIGTERM mutated empty server directory')
+                native = implementation == 'native'
+                require(status == (130 if native else -signal.SIGTERM), 'SIGTERM wait outcome changed')
+                require(observation['waitidCode'] == (os.CLD_EXITED if native else os.CLD_KILLED), 'waitid cause mismatch')
+                require(observation['waitidStatus'] == (130 if native else signal.SIGTERM), 'waitid status mismatch')
+                if native:
+                    suffix = (b'{"ok":false,"code":"INTERRUPTED","message":"User force closed the prompt","exitCode":130}'
+                              if machine else b'Error [INTERRUPTED]: User force closed the prompt') + b'\r\n'
+                    prompts = b'Owner password: \r\nConfirm owner password: \r\n' if hidden else b'Server directory (--server-dir): '
+                    require(transcript == prompts + suffix, 'exact SIGTERM terminal stream mismatch')
+                    require(restored, 'native terminal restoration changed')
+                else:
+                    suffix = b''
+                    require(b'{"ok"' not in transcript and b'Error [' not in transcript, 'unexpected Bun result/error')
+                    require(not restored, 'Bun terminal restoration observation changed')
+                print(json.dumps({'implementation': implementation, 'json': machine, 'hiddenConfirmation': hidden,
+                                  'returncode': status, 'shellMappedStatus': status if status >= 0 else 128 - status,
+                                  'pipedStdout': '', 'pipedStderr': '', 'terminalStream': 'stderr' if machine else 'stdout',
+                                  'resultSuffix': suffix.decode(), 'promptOnly': not native,
+                                  'terminalRestored': restored, 'serverDirectoryEmpty': True,
+                                  'secretAbsentAllStreams': True, **observation}), flush=True)
+                checked += 1
+    print(json.dumps({'sigtermChecks': checked}), flush=True)
+
+
 def main():
     global phase
-    require(len(sys.argv) == 3, 'usage: cli-hidden-pty.py CLI BUN')
-    binary, bun = (Path(argument).resolve() for argument in sys.argv[1:])
+    sigterm = sys.argv[3:] == ['--sigterm']
+    require(len(sys.argv) == 3 or sigterm, 'usage: cli-hidden-pty.py CLI BUN [--sigterm]')
+    binary, bun = (Path(argument).resolve() for argument in sys.argv[1:3])
     # Regression self-check: even a failing disclosure assertion carries no raw bytes.
     sentinel = b'fixture-disclosure-self-check'
     try:
@@ -126,7 +198,9 @@ def main():
         for name in ['CONFIG', 'STATE', 'CACHE', 'RUNTIME', 'DATA']:
             environment['XDG_' + name + '_HOME' if name != 'RUNTIME' else 'XDG_RUNTIME_DIR'] = str(home / name.lower())
         commands = [('bun', [str(bun), str(REPO / 'packages/cli/src/main.ts')]), ('native', [str(cli)])]
-        for implementation, command in commands:
+        if sigterm:
+            verify_sigterm(commands, environment, work, root)
+        for implementation, command in [] if sigterm else commands:
             for machine in [False, True]:
                 for outcome in ['mismatch', 'match', 'interrupt']:
                     phase = f'{implementation}/{machine}/{outcome}'
