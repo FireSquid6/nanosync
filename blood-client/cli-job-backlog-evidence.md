@@ -1,5 +1,144 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
+## Generic CLI / paired oracle guest prerequisite at `a9fb7a8` — blocked
+
+**BLOCKED before the default fixture: pinned Bun 1.4.2 `--version` terminated
+by SIGILL in the one requested TCG `qemu64-v1` guest.** Exit **-4** as reported
+by Python subprocess (signal 4), **empty stdout and stderr**. Stopped without
+another CPU/model/control, oracle substitution, dependency installation/download,
+changed fixture or runtime fallback. This is not a Blood runtime failure or a
+paired live-regression pass. **Parent independently verifies.**
+
+Started clean at `a9fb7a8c92a029c74a6f081d555827c43cfe1853`, identical to
+cached `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned
+Already up to date. No fetch or independent remote-freshness claim. Read the
+qemu64 generic installer and guest-only local-vault evidence in
+`cli-linux-install-evidence.md`, and the generic native-host default regression
+below (introduced by `b004f6e`, tested at `ef000c1`). The latter's successful
+native-host result is not evidence that its paired Bun oracle executes on this
+guest CPU. Only this evidence document changes; all tracked source hashes passed
+before this append, including unchanged `interop/cli-server.ts`, helper, legacy
+packages, locks, pins and defaults.
+
+### Fresh build and captured inputs
+
+Private 0700 OUT: **`/tmp/ns-cli-generic-guest-live.jkMaBiQS`**. Fresh private
+Blood store, copied cached packages, private HOME/all XDG/TMPDIR; build behind
+network-disabled bwrap with read-only host filesystem except OUT. Pinned Blood
+**0.0.23 #304e45c1**, store vintage **#ce5d0f30**, cached locked Nix shell,
+Clang **21.1.8**, `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`. Ordinary optimized
+`nanosync_cli.main`, per-command **`BLOOD_CPU=generic`**, no `--dev`, target,
+optimization override, patch or installation. The unchanged native helper uses
+its ordinary `-Wall -Wextra -Werror -O2` build. Exact commands in OUT `build.sh`;
+actual outer invocation from checkout root:
+
+```sh
+OUT=/tmp/ns-cli-generic-guest-live.jkMaBiQS
+/usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev --setenv OUT "$OUT" \
+  -- /bin/bash "$OUT/build.sh" > "$OUT/build.log" 2>&1
+```
+
+| Input | SHA-256 |
+| --- | --- |
+| Fresh optimized generic CLI | `8839ec4633a2522c0a39933b7346003f9c1cfb4c362426fd09663288ef94a836` |
+| Ordinary native helper | `b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8` |
+| Pinned Bun | `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f` |
+| Unchanged default fixture | `6e59bf5b638acea3db72e235bb34c4115c8272703a24740059c54796a526cfbd` |
+
+CLI/helper and a 22-path combined application/Bun closure inventory were captured
+as immutable store payload inputs, using the prior 21-path application inventory
+and cached pinned Bun's store closure. Fresh CLI readelf/ldd inventories are
+retained (`abi.log`, `linked.log`); no missing library reported. No claim that
+`BLOOD_CPU` rebuilds every precompiled component, dependency or independent static
+regexp input. Existing node_modules was not installed or captured: the oracle
+execution prerequisite failed before paired source/dependency capture was needed.
+
+### One owned guest and exact execution blocker
+
+Reused prior VM definition and qemu64 controller/shim, changing only the scratch
+payload and guest prerequisite entry. Cached GitHub-locked nixpkgs revision
+`c59305bab2065cfecc4944690d9eedbb56f3a9fa`; no local dependency pin. Offline dry
+run listed ten harness/configuration derivations, no download/install. Initial
+host preflight found Bun absent from the image closure: corrected the scratch
+payload's declared runtime inputs and realized it offline again **before any
+boot** (`preflight-first.log`, `vm-build-final.log`). No assertion was relaxed.
+Final **448** guest store paths, VM and QEMU passed `nix-store --verify-path`.
+Exact scratch setup/config/preflight/controller/verifier sources are retained.
+
+Actual commands after setup, from checkout root:
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+python3 "$OUT/setup.py"
+"$NIX" build --offline --impure --file "$OUT/guest.nix" \
+  --arg first null --arg second null --arg runtimePaths '[]' \
+  --arg closureManifest null --out-link "$OUT/result"
+python3 "$OUT/preflight.py"
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+python3 "$OUT/verify-results.py" > "$OUT/verification.log" 2>&1
+```
+
+Final expanded exec argv is captured in `qemu-argv.json` / `actual-argv.sh.txt`:
+QEMU **11.1.1** at
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`,
+**`-machine accel=tcg -cpu qemu64-v1 -nic none -m 2048 -smp 2`**, exactly one
+CPU and NIC option, no masks/KVM/fallback/host shares. Existing q35/memfd options
+remain; memfd `share=on` is not a guest host-directory share. Kernel **6.18.54**,
+prior initrd. Controller uses the prior bwrap network namespace, stdin EOF,
+owned runtime CWD/TMPDIR and `QEMU_OPTS='-monitor none'`.
+
+Guest UID **1000**, only loopback, absent host home, no 9p/virtiofs, read-only
+EROFS `/dev/vda` store. Both observed CPU flag lists equal the prior qemu64
+installer run exactly: **no AVX, AVX2, SSSE3, SSE4.1 or SSE4.2**. Guest scratch
+umask 077, private HOME/XDG/TMPDIR, copied CLI/helper prefix-only PATH,
+`NANOSYNC_LEGACY_CLI=/absent/legacy`, CWD outside checkout, core dumps disabled.
+First and only application/tool execution in guest:
+
+```sh
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun --version
+```
+
+It exited **-4 / SIGILL**, stdout `""`, stderr `""`; exact record in
+`guest-records.json`. No crash introspection or instruction attribution. **Zero
+default fixture invocations and zero Blood runtime invocations.** Real manual,
+cron, file update/create/delete, group exclusion, approval-change, server,
+SIGTERM and diagnostic EOF assertions were **not reached**. No alternative model,
+control, changed fixture, second guest or native-host rerun.
+
+### Privacy, teardown and evidence limits
+
+No synthetic credential, recovery, token or DB was created/read/logged; no real
+user state, jobs, mounts, host services/permissions or public runtime network.
+Empty TCP/TCP6/UDP/UDP6 tables asserted before and after the prerequisite only;
+this is **not** the unreached live fixture's no-listener assertion. Guest scratch
+removed and absence asserted. QEMU controller child **1719915** exited **0**,
+waited/reaped, `/proc/1719915` absent, no timeout. Entire owned
+`runtime-vdfoi6i6`, including store image, removed; no owned QEMU survivor or
+runtime directory. Build store/copied cache/HOME/XDG/TMPDIR and result symlink
+removed; inert CLI/helper and nonsecret reproduction/provenance records remain
+for parent review. `build-cleanup.json` asserts absence. Existing evidence and
+inputs untouched.
+
+Verifier and Python AST checks pass; offline codehygiene **0.5.0** exits 0 with
+scratch layout/long-line findings retained, **not a clean-hygiene claim**. It
+advertises 0.8.0; no update installed. Installer-centric copied controller
+`summary.json` has false pass/CPU-info labels; the guest flag records and
+`final-verification.json` explicitly verify the **blocked**, not passing, result.
+
+| Retained record | SHA-256 |
+| --- | --- |
+| `console.log` | `ae22d140947eb51b2546b2c1b14b66773dcc0a563bbefad52436cf9c9a1fc3af` |
+| `qemu-argv.json` | `2e46795981e776eae08db3e521e2cc7e926615742fb6b71f23032c3a7fe04875` |
+| `guest-records.json` | `b77ed0ac94919c67fbff78f767e7051ef94cc4ff4fdf25c0a7577a6a9e797d3e` |
+| `final-verification.json` | `476b47b5d2f1d81f5f55dd74f2e9c20df34e64c1fe0ba11d725fd230b4991d6f` |
+| `hashes.txt` | `3a3d58775ef4e6095ec921c175b1d05681a03d088fae042b753d733b1c866f79` |
+
+No product/source/toolchain/default/host changes, agents, staging, commit, push or
+goals. No release, CPU-floor, portability, supported-platform, installer rerun or
+milestone claim. Parent verification remains pending. After collection, remove
+only this new inactive OUT and its locator `/tmp/ns-cli-generic-guest-live-current`.
+
 ## Generic optimized ordinary live regression at `ef000c1` — t41 verifies
 
 **PASS: one actual invocation of unchanged `interop/cli-server.ts` default mode,
