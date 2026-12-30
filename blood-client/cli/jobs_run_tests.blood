@@ -558,6 +558,20 @@ test "serial runner interruption at either admission check suppresses start with
     }
 }
 
+test "serial runner stop in consumed poll still parses malformed tail and cleans earlier child" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"},{\"name\":7}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "json")
+        assert(std.sys.Clock.Test.reading() == 0)
+    }
+}
+
 @derive(Copy, Eq)
 priv enum HeartbeatReply { Success, Stale, Transport, Malformed }
 

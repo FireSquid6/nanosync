@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [ordinary live admission regression at `4553dca`](#ordinary-live-admission-regression-at-4553dca--t41).
+Current continuation: [destructive poll characterization at `832aeda`](#destructive-poll-characterization-at-832aeda--t41-no-production-change).
+Previous continuation: [ordinary live admission regression at `4553dca`](#ordinary-live-admission-regression-at-4553dca--t41).
 Previous continuation: [standalone Curl admission heartbeat at `903224c`](#standalone-curl-admission-heartbeat-at-903224c--t41).
 Previous continuation: [admission-heartbeat plan at `262edaa`](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change).
 Previous continuation: [paired production file triggers at `cf1ae73`](#paired-production-file-triggers-at-cf1ae73--t41).
@@ -2314,3 +2315,227 @@ This closes only the requested existing periodic-probe regression on the final
 shared fixture branch. No additional live cases, unit/native/workspace or platform
 matrices were run. Stuck I/O can still delay join/shutdown; no broader deadline,
 timer/backlog, concurrency or parity closure is claimed. **t41 verifies.**
+
+## Destructive poll characterization at `832aeda` — t41, no production change
+
+### Scope and decision
+
+Clean `parity-cli` started at pushed **`832aedad128620e10440d39c5a4302949553b675`**.
+`git fetch origin` succeeded; `git merge --ff-only origin/blood-rewrite` returned
+`Already up to date.` HEAD and fetched origin matched. Server code/tests were
+**read only**; no server milestone was started. Changes are this CLI backlog
+entry and **one** deterministic test in the existing actual-owner native fixture.
+No agents, goals, staging, commit/push, application network run, job command
+execution, production/transport/cancellation/wire/dependency/default changes.
+Parent **t41 independently verifies**; this is not a parity gate closure.
+
+**Decision: do not implement a poll worker by substituting the existing
+`join_job_worker`/heartbeat completion policy.** One joined Curl request can
+preserve normal ordered consumption and no replay, but that helper deliberately
+throws away a completion on owner-service failure and suppresses it on stop.
+For destructive poll, that can abandon a successfully received batch *before*
+its first admission where today's serial poll would attempt it. Exact existing
+stop/error/continuation semantics also differ between generic and Curl routes.
+The simultaneous requirements are not certified by the heartbeat proof.
+Leave poll serial pending the explicit decision below; this is not a claim that
+all possible joined-worker designs are impossible.
+
+### Durable source map and evidence strength
+
+Pointers below are at `832aeda` (new test found by its name, not shifted line numbers):
+
+- `cli/jobs_run.blood:57-85`: `JobRunnerIo.request` → Live → `job_request`;
+  `cli/jobs.blood:45-55`: one POST, 5000 ms, transport failure mapped to
+  `OPERATION_FAILED`, non-2xx code/exit 5, successful body UTF-8 conversion.
+- `cli/jobs_run.blood:305-387`: actual shared owner; `:275-300` selects Curl
+  admission or generic serial heartbeat; `:118-142` distinguishes `start_job`
+  (void early return) from `admit_job` (false unwinds caller). `:145-162` registers
+  an accepted child before diagnostic output. `:88-115` owns kill/reap/reporting.
+- `cli/jobs_run.blood:199-246`: shared unconditional join, fallible owner
+  reap/timer service, owner failure precedence, then stop-discard. Compare
+  `cli/jobs_heartbeat.blood:3-53` owned request, TLS restore and result decoding.
+- `server-storage/jobs.blood:39-114`, especially final selection/`kept`
+  assignment; `packages/server-core/src/jobs.ts:53-60,80-115` coordinator poll,
+  lease validation and HTTP wrapper. Both were inspected, not modified/run.
+- `packages/cli/src/jobs.ts:109-214`: old request/admission/stop/main loop;
+  `packages/cli/src/client.ts:24-46`: fetch and whole-body JSON parsing.
+  Git verifies these three TS sources byte-identical to `fe20891`.
+- `cli/native.c:18-36`: SIGINT/TERM only set the interruption flag;
+  `http-curl/http.c:26-56,189-247`: fd-based Curl cancellation preflight/progress,
+  response buffering and perform. Standalone job CLI does not install cancel/
+  peer fds. **Do not equate setting Native.interrupted with a Curl abort.**
+  Generic HTTP behavior depends on its supplied Native layer; no universal
+  cancellation promise follows from `JobRunnerIo`.
+- `cli/jobs.c:28-110,113-208`: native monotonic timeout watcher can kill a group
+  during blocked owner I/O already; owner reaping/reporting is separate. Thus
+  "serial poll blocks owner" does not mean timeouts cannot kill native jobs.
+
+**Injected actual-path**, not live server: existing `jobs_run_tests.blood` tests
+`serial runner services cron after synchronous poll...`, `serial runner polling
+waits one second...`, `serial runner main read failures...`, `serial runner
+interruption at either admission check...`; admission tests `admission stop held
+and completed...`, `admission stop drains held second item...`, `admission manual
+duplicate unknown and malformed tail...`. These call the real owner/admission
+code with scripted I/O; held workers are native with explicit barriers. They
+prove call order/ownership for injected outcomes, **not** server consumption or
+actual socket races. Earlier local held-state models and `job-blocked-io.ts`
+(scheduler-only) are not poll implementation evidence.
+
+**Server source + existing tests read, not rerun**:
+`server-storage/admin_tests.blood` queue/lease cases and
+`packages/server-core/tests/jobs.test.ts` offline/unmatched, takeover/expiry and
+HTTP queue cases establish intended destructive/filtering boundaries. Old client
+`packages/cli/tests/jobs.test.ts:85-113,140-201` covers mocked-fetch success,
+stop/timeout child cleanup and stale heartbeat, not a held destructive poll.
+
+**Historical live**, not rerun here: ordinary admission regression at `4553dca`
+above proves finite manual/cron and paired file success; socket-only endpoint
+attribution there is source-correlated. Latest `7c484a7` held-admission probe
+(committed `832aeda`) directly asserts trigger → claim → periodic HB → poll →
+held admission HB → release, and fresh approval refusal. It holds **HB 2 after
+poll**, not poll itself. The requested periodic follow-up holds **HB 3** and
+observes child reap before its release. Neither is a live held-poll, lost-poll-
+reply, pre-transmit-stop, or poll-worker proof. `interop/cli-server.ts:363-517`
+contains these opt-in barriers; unchanged here.
+
+### Consume/response/stop boundaries
+
+The server linearization point is its queue replacement, **before returning the
+reply**, not client body receipt, parsing, admission, child registration or exit.
+Both implementations validate lease/device/principal/vault/group first and
+select all advertised names in queue order, retaining unmatched names. Poll
+neither refreshes the 30-second lease nor acknowledges execution. Release,
+expiry and replacement claim do not put selected triggers back. Duplicate
+triggers remain separate attempts; clients ignore trigger IDs, not deduplicate
+by ID/name. "At-most-once" describes dequeue, not guaranteed execution or a
+single overlapping child per name. A normal server cannot return an unadvertised
+name in this fixed-claim run; injected unknown-name tests exercise robustness.
+
+| Supported observable boundary | `fe20891` Bun client (source unless noted) | Current Blood client (`832aeda`) |
+| --- | --- | --- |
+| Successful poll, no stop/error | Await complete JSON; iterate response order, find first configured matching name, await each admission HB; then one snapshot/diff and delay 1000 ms. Cron callbacks may execute during awaits. | Serial POST returns UTF-8 text; owner incrementally reads trigger names, admits in order (including duplicate attempts); then joined snapshot/diff. Next poll = final work completion + 1000 ms. Curl admission HBs join individually; generic admissions remain serial. During serial poll the owner cannot observe cron/reap; no replay of missed civil ticks. |
+| Request rejected before selection | Validation/stale lease failure means no successful dequeue; request error unwinds, release best effort. | Same server boundary; failure propagates, no retry/reclaim. Selected queue unchanged (expiry may remove runner). |
+| Server consumes, reply errors or never observed | Fetch/status/body-JSON failure cannot undo dequeue. Non-abort error propagates; signal-aborted catch suppresses it. No poll retry. | Curl/HTTP error, non-2xx, UTF-8 or later JSON failure cannot undo dequeue. Serial poll failure propagates even with interruption flag set; no blanket abort-error suppression. No retry. A timeout/disconnect alone does **not** reveal whether selection occurred. |
+| Stop before poll transmit | Real fetch receives combined abort/timeout signal; abort normally prevents/aborts it, but a mocked provider can ignore signal. Once bytes reach server, no non-consumption guarantee. | If stop is observed by periodic Curl HB join, no poll follows. A flag set **after** that check, before serial poll, has no new interruption guard: poll can still transmit/consume. Generic periodic HB has no post-HB stop check at all. Curl fd preflight prevents transmit only when its actual captured cancellation context says so, not merely from the CLI flag. |
+| Stop after consume with reply held | Abort listener immediately stops schedules/kills owned groups; in-flight fetch may reject, then finally awaits children and releases. If provider still returns a successful batch, execute checks suppress starts; tail traversal and snapshot can still occur. | Poll is owner-serial: no owner stop/reap/cron service during hold; signal sets flag. Native deadline watcher still works. On eventual error, propagate; on success, parse and enter admission. Curl admission does approval **before** interruption check, then false returns out of owner (no tail/snapshot). Generic start_job returns void on interruption, so tail parsing and snapshot still occur. Cleanup is after request unwinds, not immediate signal-driven child kill. |
+| Stop immediately after successful response | No dedicated post-poll check: first matching execute reads approval then checks active/aborted. Later valid candidates suppressed; snapshot still possible. Unknown-only batch has no execute stop check. | No post-poll check either. First matching candidate does fresh approval before checking interruption. Curl false abandons tail; generic continues tail. Empty/unknown-only list proceeds to snapshot (current snapshot worker then joins/discards on stop). A blanket post-join poll discard would change this observable approval/parse/error behavior. |
+| Malformed tail | Invalid JSON syntax rejects whole response before any admission. For valid JSON, `{name:7}` or missing name simply finds no job; `null`/invalid iterable can throw after earlier accepted children. On signal abort, catch suppresses errors. | Tested valid-JSON wrong-type `name:7` fails `as_str` after earlier starts; owned children cleaned then release. Do not generalize this test to all syntactically malformed JSON/cursor validation timing. Curl interruption at an earlier candidate can abandon tail before parsing it; generic interruption does not. |
+| Already-owned children | Abort kills groups immediately; close callbacks/timers can run during fetch; finally awaits tracked children before release. | Vector registered before output; normal serial poll delays owner reap/diagnostics/stop cleanup, not native deadline killing. On unwind cancel/report backlog best effort, kill all owned groups, blocking reap all, release once best effort. Accepted children survive in ownership even if later parsing/output/approval fails. An owned worker must join before this cleanup and before borrowed fd release/reuse. |
+
+These are externally meaningful distinctions, not new parity claims. In
+particular, "stop abandons consumed work" already exists, but it does **not**
+license silently changing which approval/parse error wins or whether a successful
+batch is discarded on a newly introduced owner-service failure.
+
+### Why a shared heartbeat-style join is insufficient; required decision
+
+Concrete counterexample, source-derived: one child is already owned; serial poll
+successfully consumes `[known]`. Today admission and its accepted start can occur
+before the next owner `reap_jobs` failure. With the proposed shared wait, owner
+`reap_jobs` can fail while that same reply is held; `join_job_worker` catches the
+error, joins, then throws **without exposing the successful batch**. That is a
+new local whole-batch abandonment, not unavoidable response loss. Diagnostic
+IoError and timer observation failure are additional fallible wait exits. Even
+an already-finished thread follows a different service path from a held one.
+There must be no assumption that such errors are impossible merely because a
+happy-path test never injects them.
+
+A post-join stop discard also masks a poll transport/UTF-8/JSON failure or skips
+first approval that serial poll would surface. Conversely dispatching after stop
+to save consumed triggers violates current no-new-start checks. Neither blind
+"always discard" nor "always dispatch" preserves the current semantics.
+
+**Exact decision for t41/user before implementation:** retain serial poll under
+these constraints (this slice's recommendation), or explicitly authorize a
+changed policy that successful consumed poll completions may be abandoned on
+newly observed owner-service failures, with stop/error precedence and trailing
+approval/parse behavior specified. Calling the existing protocol at-most-once
+alone is **not** that authorization. If no new avoidable loss remains mandatory,
+a future design must instead demonstrate retained completion plus deferred
+fallible owner-service errors at the original serial boundaries; it must explain
+how that deferral preserves safety/error precedence, not swallow the error. This
+is a separate reviewed policy/design, not reuse of the heartbeat bool seam.
+No client-only assumption can guarantee recovery of a reply lost after server
+selection. Such a stronger guarantee would require an acknowledgement protocol,
+which is explicitly outside this task; no retry/durable queue is proposed.
+
+### Minimal future seam and deterministic gate (conditional, not implemented)
+
+Keep the one lexical coordinator lane: periodic HB joins → exactly one poll →
+ordered manual admissions → snapshot → file admissions; no HB/claim/release or
+admission request in the poll wait. A private typed poll callback in the shared
+owner can leave the generic closure exactly `JobRunnerIo.request(... "poll" ...)`.
+Curl input owns remote/group/current lease + borrowed cancellation capture;
+worker saves/restores TLS and calls **the same `job_request` once**, returning
+owned text or exact Failure/Malformed. No JSON/job lookup/start/retry in worker,
+no eager decoding to an all-or-nothing job list, no resnapshot or stale child index.
+Owner consumes one completion/cursor once, retains all existing per-candidate
+approval/HB checks and post-work cadence. Spawn denial must not transmit or fall
+back. Its completion type must retain result separately from stop/owner failure;
+the shared heartbeat `Option<T>` discarding result is not an adequate contract.
+Always consume the join handle before cleanup, including failures/no wait; a
+stuck operation can still delay shutdown, not a bounded cancellation claim.
+
+After policy approval, use the **existing** owner/typed-worker fixture, not a
+second runner: explicit request-entered / selected-response-held / release /
+joined barriers, fake Clock.Test controlled only by owner, no sleeps/deadline
+assertions. Gate known/duplicate/unknown order and malformed-field tail; one
+pending + exact skipped recurring callbacks and independent one-shot; no dispatch
+or second request during hold; accepted earlier child live/exited/timed-out;
+owner reap/output/timer error versus successful consumed response; denied spawn;
+stop before transmit, after selection held, after completion and completion
+before first wait; exact error precedence, approval calls and tail/snapshot
+behavior; no retry/replay; kill/reap/release and fd lifetime after join. A real
+held-poll proxy would additionally need a directly observed server-200/body
+selection barrier; current held-HB evidence cannot substitute for it. No such
+worker, gate expansion or live probe was implemented/run here.
+
+### One new characterization, exact checks and cleanup
+
+Added only `serial runner stop in consumed poll still parses malformed tail and
+cleans earlier child` to `cli/jobs_run_tests.blood`. It reuses `runner_script`
+and the **actual `run_jobs_owner` path**, injecting one successful batch
+`[tick, tick, {name:7}]`: first candidate registers fake pid 11, second candidate
+observes stop at its first check, generic continuation still fails on the tail,
+then kills/reaps pid 11 before release. Trace excludes a second admission HB,
+start, snapshot or poll; fake clock remains exactly zero. This fills the
+stop-plus-malformed-tail ownership gap without duplicating the existing Curl
+admission stop/tail tests. It is not a network/server dequeue test and executes
+no job command; Native.start/kill/reap are replaced by the existing script.
+
+Linux x86-64, pinned Blood **0.0.23**, existing locked offline Nix shell. Private
+OUT: **`/tmp/ns-parity-cli-t41-poll.ylEvyA`**. All commands exited 0:
+
+| Check | Exact result | OUT log |
+| --- | --- | --- |
+| New test alone, native | 1 passed; 0 failed/skipped/refused | `new-native.log` |
+| All CLI tests, default engine | 101 passed; 0 failed/skipped/refused | `test.log` |
+| Owner/admission/backlog/timer, native | 58 passed; 0 failed/skipped/refused | `native.log` |
+| Full CLI check / lint | check passed / 0 lint findings | `check.log`, `lint.log` |
+| Full CLI build, never executed | passed | `build.log` |
+
+Reproduce from checkout root with a fresh private OUT:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+umask 077
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-poll.XXXXXX)
+cd blood-client
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood -k 'serial runner stop in consumed poll' --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" test cli
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_admission_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+```
+
+Codehygiene does not support Blood; used zero-finding Blood lint and scoped manual
+review. Scope/oracle/index/whitespace checks are in `scope.log`. Removed the
+private store and unexecuted binary; only inactive guide/check logs and final
+patch remain in OUT (`cleanup.log`). Native test workers joined; no server,
+listener, job process, dependency tree, checkout store or installed runtime was
+created by this slice. Parent may remove that exact OUT after verification.
+No TS differential, server tests, live HTTP, Curl/C cancellation rerun, release/
+install, full-workspace or non-Linux-x86-64 gate claimed. No other milestone or
+checklist changed. **t41 verifies the design decision and bounded evidence.**
