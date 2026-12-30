@@ -721,7 +721,8 @@ if (process.argv[2] === '--oracle') {
       '2262-04-11 24:00', '2026-06-01 09:00Z', '2026-06-01 09:00+0545', '2026-006-01 09:00',
       '2026/06/01 09:00']) dateCase(`${core} ${suffix}`, 'refused');
     for (const offset of ['+0545', '-0400', '+2400', '-2360']) {
-      dateCase(`2026-06-01 09:00 ${suffix}${offset}`, 'refused');
+      dateCase(`2026-06-01 09:00 ${suffix}${offset}`,
+        suffix === 'GMT' && (offset === '+0545' || offset === '-0400') ? undefined : 'refused');
     }
     for (const whitespace of ['\t', '\r', '\n', '\f', '\v', '\u00a0', '\u2028', '\u2029']) {
       for (const [position, expression] of [`2026-06-01${whitespace}09:00 ${suffix}`,
@@ -739,6 +740,53 @@ if (process.argv[2] === '--oracle') {
   for (const suffix of ['CET', 'Europe/London', 'Etc/UTC', 'UTCx', 'GMTx', 'ＵＴＣ']) {
     dateCase(`2026-06-01 09:00 ${suffix}`);
   }
+  for (const suffix of ['GMT+0545', 'GMT-0400', 'GMT+0000', 'GMT-0000', 'GMT+0015',
+    'GMT-0030', 'GMT+2359', 'GMT-2359', 'gmt+0545', 'gMt-0345']) {
+    for (const date of ['2026-06-01', '2026-6-1', '2026-6-01', '2026-06-1']) {
+      for (const clock of ['09:00', '09:00:15', '09:00:15.123456789', '24:00', '24:00:00.0000000000']) {
+        dateCase(`${date} ${clock} ${suffix}`);
+      }
+    }
+    for (const core of [' 2026-06-01  09:00 ', '2024-02-29 24:00', '1969-06-01 09:00:00.123',
+      '2026-03-08 02:30:15.125', '2026-11-01 01:30:15.125', '2011-12-30 12:30:15.125']) {
+      dateCase(`${core} ${suffix} `);
+    }
+  }
+  for (const suffix of ['GMT+0545', 'GMT-0400']) {
+    for (const core of ['2026-06-01T09:00', '2026-06-01t09:00', '2026-06-01 09:00.123',
+      '2026-06-01 09:00:00.', '2026-06-01 24:01', '2026-06-01 24:00:01',
+      '2026-00-01 09:00', '2026-13-01 09:00', '2026-01-00 09:00', '2026-01-32 09:00']) {
+      dateCase(`${core} ${suffix}`);
+    }
+    for (const core of ['2026-06-01 9:00', '2026-06-01 09:0', '2026-06-01 09:00:1',
+      '2026-06-01 24:00:00.0000000001', '2026-02-30 09:00', '2026-02-29 24:00',
+      '2026-04-31 09:00', '1900-02-29 09:00', '0000-06-01 09:00', '3000-06-01 09:00',
+      '1677-09-20 00:00', '2262-04-12 24:00', '2026-006-01 09:00', '2026/06/01 09:00',
+      '2026-06-01 09:00Z', '2026-06-01 09:00+0545']) dateCase(`${core} ${suffix}`, 'refused');
+    dateCase(`1677-09-22 00:00 ${suffix}`);
+    dateCase(`2262-04-11 23:47:16.854 ${suffix}`, suffix === 'GMT-0400' ? 'refused' : undefined);
+    for (const whitespace of ['\t', '\r', '\n', '\f', '\v', '\u00a0', '\u2028', '\u2029']) {
+      for (const [position, expression] of [`2026-06-01${whitespace}09:00 ${suffix}`,
+        `2026-06-01 09:00${whitespace}${suffix}`, `${whitespace}2026-06-01 09:00 ${suffix}`,
+        `2026-06-01 09:00 ${suffix}${whitespace}`].entries()) {
+        const rejectedByOracle = whitespace === '\u2028' || whitespace === '\u2029'
+          || (whitespace === '\v' && position === 1);
+        dateCase(expression, rejectedByOracle ? undefined : 'refused');
+      }
+    }
+  }
+  for (const suffix of ['GMT+2400', 'GMT-2360', 'GMT+05', 'GMT+545', 'GMT+05:45',
+    'GMT+0545 UTC', 'UTC+0545', 'UTC-0400', 'UT+0545', 'EST+0545', 'GMT +0545', 'GMT+0545 GMT']) {
+    dateCase(`2026-06-01 09:00 ${suffix}`, 'refused');
+  }
+  for (const suffix of ['GMT+05450', 'GMT+０５４５', 'GMT＋0545', 'GMT+05a5', 'GMT++0545', 'GMT+0545x']) {
+    dateCase(`2026-06-01 09:00 ${suffix}`);
+  }
+  dateCase('2026-06-01 09:00GMT+0545');
+  dateCase('2262-04-11 23:47:16.854 GMT+0000');
+  dateCase('2262-04-11 23:47:16.855 GMT+0000', 'refused');
+  dateCase('1677-09-21 00:12:43.146 GMT+0000');
+  dateCase('1677-09-21 00:12:43.145 GMT+0000', 'refused');
   const dateCases = cases.slice(dateStart);
   const utcRequests = cases.map(item => item.request);
   const utcOracle = await probe([process.execPath, import.meta.path, '--oracle'], utcRequests, 'UTC');

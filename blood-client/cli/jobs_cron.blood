@@ -99,14 +99,17 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
         let suffix = if tokens.len() == 3 { std.text.ascii_lower_str(tokens[2]) } else { "" }
-        if suffix == "utc" || suffix == "gmt" {
+        let gmt_offset = suffix.len() == 8 && suffix.starts_with("gmt") && (suffix.byte(3) == 43 || suffix.byte(3) == 45)
+        if suffix == "utc" || suffix == "gmt" || gmt_offset {
+            if gmt_offset { let _ = cron_number(suffix[4..8])? }
             for char in source.chars() {
-                if char < 32 || char > 126 { fail invalid_jobs("Named zero-offset dates require literal spaces") }
+                if char < 32 || char > 126 { fail invalid_jobs("Named offset dates require literal spaces") }
             }
             for char in tokens[1].chars() {
-                if (char < 48 || char > 57) && char != 58 && char != 46 { fail invalid_jobs("Named zero-offset dates require an unzoned clock") }
+                if (char < 48 || char > 57) && char != 58 && char != 46 { fail invalid_jobs("Named offset dates require an unzoned clock") }
             }
-            return parse_job_cron("${tokens[0]} ${tokens[1]}Z")?
+            let offset = if gmt_offset { suffix[3..8].clone() } else { "Z" }
+            return parse_job_cron("${tokens[0]} ${tokens[1]}${offset}")?
         }
         if tokens.len() == 2 {
             let date = tokens[0].split("-")
