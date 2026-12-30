@@ -99,11 +99,11 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
     for field in expression.split(" ") { fields.push(std.text.ascii_lower_str(field.replace("?", "*"))) }
     if text.contains(":") {
         let suffix = if tokens.len() == 3 { std.text.ascii_lower_str(tokens[2]) } else { "" }
-        let gmt_offset = (suffix.len() == 8 || (suffix.len() == 9 && suffix.byte(6) == 58))
+        let gmt_offset = (suffix.len() == 6 || suffix.len() == 8 || (suffix.len() == 9 && suffix.byte(6) == 58))
             && suffix.starts_with("gmt") && (suffix.byte(3) == 43 || suffix.byte(3) == 45)
         if suffix == "utc" || suffix == "gmt" || gmt_offset {
             if gmt_offset {
-                if suffix.len() == 8 { let _ = cron_number(suffix[4..8])? } else {
+                if suffix.len() == 6 || suffix.len() == 8 { let _ = cron_number(suffix[4..suffix.len()])? } else {
                     let _ = cron_number(suffix[4..6])?
                     let _ = cron_number(suffix[7..9])?
                 }
@@ -114,7 +114,8 @@ pub fn parse_job_cron(source: str) -> JobCron fails { Failure } {
             for char in tokens[1].chars() {
                 if (char < 48 || char > 57) && char != 58 && char != 46 { fail invalid_jobs("Named offset dates require an unzoned clock") }
             }
-            let offset = if gmt_offset { suffix[3..suffix.len()].clone() } else { "Z" }
+            let offset = if suffix.len() == 6 && gmt_offset { "${suffix[3..6]}:00" }
+                else if gmt_offset { suffix[3..suffix.len()].clone() } else { "Z" }
             return parse_job_cron("${tokens[0]} ${tokens[1]}${offset}")?
         }
         if tokens.len() == 2 {
