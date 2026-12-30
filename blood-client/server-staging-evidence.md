@@ -1,3 +1,84 @@
+# Controlled C writer interruption at publication from 2aae95d
+
+## Scope and exact boundary
+
+Started clean at `2aae95d55ae3704689e7285aaf269fd958a0e93d`; locally recorded `origin/blood-rewrite` matched, and `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch or remote-freshness claim. **t41 independently rebuilt the helper and preview and reran the complete staging fixture successfully.** Only this document, existing `interop/server-staging.ts`, and new 37-line `interop/server-staging-writer.c` change. No production source, dependency, pin, default, host/service, public-network or mobile change; no agent, goal, Git staging/commit/push. All broader parity/recovery gates stay open.
+
+Read the existing evidence and fixtures, real `server-storage/disk.c`, Blood storage FFI and serving lifetime, `daemon/ownership.blood`, and legacy `server.ts`, `server-ownership.ts` and `sync-lock.ts`. Ownership belongs to the caller of C disk operations. Blood `serve` acquires the compatible `.sync-owner` before private `serve_owned`; validated metadata/secrets precede staging recovery, then disk open/listener/readiness, and ownership outlasts serving teardown. Legacy likewise acquires before storage initialization and releases after runtime teardown. No lease semantics change.
+
+The helper links **unchanged real `disk.c` as a separate translation unit**, using only `-Wl,--wrap=linkat`. It calls `nanosync_server_disk_open(root)` then `nanosync_server_put(handle, "chunks/interrupted", bytes, length)` with the harmless fixed bytes `owned publication fixture`. Real put creates its random **own-PID-prefixed UUID** stage, fchmods 0600, writes all bytes, fsyncs and closes that file, then calls linkat. The wrapper calls `__real_linkat` first. Only success emits the fixed `ready\n` handshake, then waits on the stdin pipe; it **never returns to the following real stage unlink**. Any pipe release exits as failure. Publication/staging directory fsyncs after stage unlink have not happened: this is not power-loss durability evidence. There is no production hook, manufactured-link substitute or C implementation inclusion in this helper. The older constructed-residue cases remain separate and unchanged.
+
+The parent acquires normal `acquireServerStorage` ownership **before spawning** the single disposable controlled C writer, holds it while inspecting the boundary and killing/reaping that writer, and releases normally through the returned callback only after reaping/draining. The helper's PID namespace is checked against the parent's while alive. A Blood contender must exit 3/no URL under that parent lease; the lease inode/metadata/bytes and both object names remain unchanged. No lease is bypassed, edited, or manually removed. This delegates only the parent's isolated, cooperatively owned disk operation; it does not authorize direct unowned C use.
+
+## Observed assertions and results
+
+- New case first initializes its own private synthetic deployment with normal legacy startup/health/stop, then passes a clean Blood serving control. Staging must be empty and the fixed publication absent before spawning the C writer.
+- At readiness, staging contains **exactly one** canonical `<owned-writer-PID>-UUID` entry: effective-UID-owned regular file, mode 0600, nlink 2, exact fixed bytes. Publication is the **same device/inode**, mode, ownership, size and timestamps with the same bytes/nlink. The dedicated writer is live; only signal 0 and then SIGKILL target that owned PID.
+- After the ownership-contention preservation check, the fixture sends **SIGKILL only to that writer**, awaits exit **137 / SIGKILL**, drains exactly `ready\n` and empty stderr, and confirms ESRCH. The same stage and publication identities, bytes, mode, nlink 2 and stable metadata remain; the complete staging inventory and parent's lease are unchanged. No fixture unlink makes them recoverable.
+- After normal lease release, ordinary Blood `--disposable-existing` serving starts: one URL, HTTP health 200, staging empty **while serving**, publication exact device/inode/bytes/mode 0600/UID/GID retained and **nlink 1**, checked while serving and after stop. SIGTERM stop exits 0 with empty stderr, and its ownership is absent.
+- Existing four cases also pass unchanged assertions. Combined fixture: **14 healthy Blood starts, 1 live-stage refusal, 9 ownership refusals, 4 offline occupied-open refusals, 9 healthy legacy starts**. The two existing wait-only helpers exit 0/reap normally; the one new controlled writer exits by the asserted SIGKILL. Every owned child is awaited/drained. Final output includes:
+
+```text
+interrupted-publication: real C put/link checkpoint; owned writer killed/reaped; lease normally released; Blood healthy/staging removed; publication inode/bytes/0600/nlink 1 retained
+owned state removed; all awaited runtimes and helper children stopped/reaped
+```
+
+C warnings-as-errors, existing synthetic native guard executable, strict TypeScript and isolated runtime pass. Blood scoped tests pass **11/11**, including an explicit **native-engine** run, none skipped/refused; preview entry check/scoped lint and fresh preview build pass. Existing legacy restart unit passes **1 test / 4 expectations**. Codehygiene finds no squiggles in either changed fixture after one spacing/line-wrap pass; TypeScript/runtime/unit/hygiene rerun afterward. The fixed helper handshake is also validated before readiness resolves, not just after reaping. Codehygiene 0.5.0 advertises 0.8.0; no update/install. No failed test attempts occurred in this slice.
+
+## Exact commands, fixture/app ABI and cleanup
+
+Repository root. Actual temporary output was `/tmp/ns-server-interruption.1EPv37`; **all of it is removed after inspection**, including logs, ELFs, build store and scratch HOME. Runtime deployments live only in namespace-private `/tmp` and are removed/asserted absent by the fixture. No state, credentials, databases or object dumps are retained. Historical commands below predate the fixture's now-required helper argument; use this invocation for current source.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-server-interruption.XXXXXX)
+export OUT
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+mkdir -m 700 "$OUT/home"
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+(cd blood-client && nix develop --offline path:. --command bash -c 'command -v blood clang python3; python3 -c "import numpy"; blood --version; clang --version') > "$OUT/tools.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command bash -eu -c '
+clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c
+clang -std=c11 -Wall -Wextra -Werror interop/server-staging-writer.c server-storage/disk.c -Wl,--wrap=linkat -lcrypto -o "$OUT/staging-writer"
+clang -std=c11 -Wall -Wextra -Werror interop/server-staging-test.c -lcrypto -o "$OUT/staging-guards"
+') > "$OUT/c-build.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood) > "$OUT/blood-test.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test --engine native server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood) > "$OUT/blood-native-test.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main) > "$OUT/blood-check.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/server.blood server-storage/storage.blood server-preview/main.blood) > "$OUT/blood-lint.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview") > "$OUT/build-preview.log" 2>&1
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+    --chdir "$PWD" "$@"
+}
+sandbox "$OUT/staging-guards" > "$OUT/c-test.log" 2>&1
+sandbox /usr/bin/timeout --signal=TERM --kill-after=10s 120s "$BUN" blood-client/interop/server-staging.ts "$OUT/server-preview" "$OUT/staging-writer" > "$OUT/runtime.log" 2>&1
+sandbox "$BUN" test packages/server-object-storage/tests/local-filesystem.test.ts -t 'restart reclaims legacy staging and an interrupted publication hard link' > "$OUT/unit.log" 2>&1
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-staging.ts > "$OUT/tscheck.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/interop/server-staging.ts" "$PWD/interop/server-staging-writer.c" --json) > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/staging-writer" "$OUT/staging-guards"; readelf -l "$OUT/server-preview"; readelf -l "$OUT/staging-writer"; ldd "$OUT/server-preview"; ldd "$OUT/staging-writer"; sha256sum "$OUT/server-preview" "$OUT/staging-writer" blood-client/server-storage/disk.c; } > "$OUT/abi.txt" 2>&1
+git diff --exit-code -- blood-client/server-storage blood-client/daemon packages/cli/src/server-ownership.ts packages/cli/src/sync-lock.ts
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT"
+test ! -e "$OUT"
+rm -f -- /tmp/ns-server-interruption-current
+```
+
+All tools are cached pinned offline versions; flake/lock unchanged, no CPU/target override. Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix Clang **21.1.8**. Preview and C helper/guards are dynamic ELF64 PIE, SYSV x86-64, GNU/Linux 3.10.0 ABI note; preview stripped, C fixtures not stripped. All use `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Helper links glibc **2.44-25** and OpenSSL **3.5.8**; preview additionally links SQLite **3.53.3**, llhttp **9.4.3**, libunistring **1.4.2**, zlib **1.3.2** and glibc libm/dl/pthread. Helper C declarations match real `void *disk_open(const char *)`, `void disk_close(void *)`, and `int32_t put(void *, const char *, const unsigned char *, uint64_t)`; wrapper matches the five-argument libc linkat ABI. No Blood ABI/export/allowlist change. No CLI build/run, installed-service or portable/support-floor certification.
+
+SHA-256: preview `a4f8f85dc814e3ad05071185930e961930534ed6d61a743ac4448a70f7afc66a`; helper `7eb4bf149bec247e0e400d6a867f39a18e5bb389ae4df2f10a55aca09e60eafc`; unchanged `disk.c` `af725baa2fb14fc4ebf428aa80cff64b29f55033ea1c5329ce76503e2a8cfba8`.
+
+The outer timeout is only a safety guard, never a boundary selector or timing assertion. No sleep/polling/wall-clock correctness assertion. Sandboxes clear inherited environment, hide home, mount checkout/host read-only, and isolate network/PIDs/tmp; only owned output is writable outside. Failure cleanup kills/reaps only fixture-owned children; PID-namespace teardown contains guard expiry. No public listener, real deployment or credential access. Same-PID-namespace/private-owned-state/cooperative-exclusive-owner assumptions remain mandatory. This proves only the controlled real native writer's publication-to-stage-unlink process-interruption case and subsequent normal Blood serving recovery. **No HTTP upload interruption, whole-server crash, power loss, cross-namespace/PID-reuse safety, hostile mutation, symlink/race/exploit reproduction, crypto change/analysis or general recovery closure is claimed.**
+
+---
+
 # Startup-only normal PID-prefixed staging extension from c393535
 
 ## Scope, authority and supported limits

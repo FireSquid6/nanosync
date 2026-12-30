@@ -12,7 +12,9 @@ import { provisionSecret } from '../../packages/cli/src/security.ts';
 import { LocalFilesystem } from '../../packages/server-object-storage/src/index.ts';
 
 const binary = process.argv[2];
-assert(binary, 'usage: bun blood-client/interop/server-staging.ts BLOOD_SERVER_PREVIEW');
+const writerBinary = process.argv[3];
+assert(binary && writerBinary,
+  'usage: bun blood-client/interop/server-staging.ts BLOOD_SERVER_PREVIEW STAGING_WRITER');
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-staging-'));
 const content = Buffer.from('owned publication fixture');
 const checksum = createHash('sha256').update(content).digest('hex');
@@ -37,7 +39,7 @@ async function legacyStart(directory: string) {
   return runServer({ directory, host: '127.0.0.1', port: 7337, scanIntervalMs: 2_147_483_647 });
 }
 
-async function bloodStart(directory: string, expectedStatus = 0) {
+async function bloodStart(directory: string, expectedStatus = 0, verify?: () => void) {
   const child = Bun.spawn([resolve(binary!), '--disposable-existing', directory, '--port', '0'], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
@@ -66,6 +68,7 @@ async function bloodStart(directory: string, expectedStatus = 0) {
     assert(existsSync(join(directory, '.sync-owner')));
     await health(url);
     assert.deepEqual(readdirSync(join(directory, 'objects', '.nanosync-tmp')), []);
+    verify?.();
     child.kill('SIGTERM');
     assert.equal(await child.exited, 0, await errors);
     assert.equal(await output, `${url}\n`);
@@ -92,9 +95,9 @@ async function offlineRefuses(directory: string) {
   assert(!existsSync(join(directory, '.sync-owner')));
 }
 
-async function writerChild() {
-  const child = Bun.spawn([process.execPath, '-e',
-    'console.log("ready"); await new Response(Bun.stdin).text();'], {
+async function writerChild(command = [process.execPath, '-e',
+  'console.log("ready"); await new Response(Bun.stdin).text();']) {
+  const child = Bun.spawn(command, {
     stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
   });
   const errors = new Response(child.stderr).text();
@@ -103,7 +106,8 @@ async function writerChild() {
     let text = '';
     for await (const bytes of child.stdout) {
       text += new TextDecoder().decode(bytes);
-      if (text.endsWith('\n')) ready.resolve();
+      if (text === 'ready\n') ready.resolve();
+      else if (text.includes('\n')) ready.reject(new Error('unexpected helper handshake'));
     }
     return text;
   })();
@@ -135,6 +139,87 @@ async function stopWriter(helper: Awaited<ReturnType<typeof writerChild>>) {
 
 function confirmedAbsent(pid: number) {
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+}
+
+async function interruptedPublication() {
+  const directory = join(scratch, 'interrupted-publication');
+  mkdirSync(directory, { mode: 0o700 });
+  provisionSecret(join(directory, 'pepper.hex'));
+  const initial = await legacyStart(directory);
+  try { await health(initial.url); } finally { await initial.stop(); }
+  assert(!existsSync(join(directory, '.sync-owner')));
+  await bloodStart(directory);
+
+  const staging = join(directory, 'objects', '.nanosync-tmp');
+  const published = join(directory, 'objects', 'chunks', 'interrupted');
+  assert.deepEqual(readdirSync(staging), []);
+  assert(!existsSync(published));
+  // C disk operations require caller ownership; keep the parent's real lease through reaping.
+  const release = acquireServerStorage(directory);
+  let before: Stats;
+  try {
+    const owner = join(directory, '.sync-owner');
+    const ownerStat = lstatSync(owner);
+    const ownerBytes = readFileSync(owner);
+    const helper = await writerChild([resolve(writerBinary!), directory]);
+    try {
+      const names = readdirSync(staging);
+      assert.equal(names.length, 1);
+      const stagePattern = `^${helper.child.pid}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`;
+      assert.match(names[0]!, new RegExp(stagePattern));
+      const stage = join(staging, names[0]!);
+      const staged = lstatSync(stage);
+      before = lstatSync(published);
+
+      assert(staged.isFile() && before.isFile());
+      assert.equal(staged.uid, process.getuid!());
+      assert.equal(staged.mode & 0o7777, 0o600);
+      assert.equal(staged.nlink, 2);
+      assert.equal(before.dev, staged.dev);
+      assert.equal(before.ino, staged.ino);
+      retained(published, staged, content);
+      retained(stage, staged, content);
+      process.kill(helper.child.pid, 0);
+      await bloodStart(directory, 3);
+      retained(owner, ownerStat, ownerBytes);
+      retained(stage, staged, content);
+      retained(published, before, content);
+
+      helper.child.kill('SIGKILL');
+      assert.equal(await helper.child.exited, 137);
+      assert.equal(helper.child.signalCode, 'SIGKILL');
+      assert.equal(await helper.output, 'ready\n');
+      assert.equal(await helper.errors, '');
+      confirmedAbsent(helper.child.pid);
+      retained(stage, staged, content);
+      retained(published, before, content);
+      retained(owner, ownerStat, ownerBytes);
+      assert.deepEqual(readdirSync(staging), names);
+    } finally {
+      if (helper.child.exitCode === null) helper.child.kill('SIGKILL');
+      await helper.child.exited;
+      await helper.output;
+      await helper.errors;
+    }
+  } finally { release(); }
+  assert(!existsSync(join(directory, '.sync-owner')));
+
+  const preserved = () => {
+    const after = lstatSync(published);
+    assert.equal(after.dev, before.dev);
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mode, before.mode);
+    assert.equal(after.uid, before.uid);
+    assert.equal(after.gid, before.gid);
+    assert.equal(after.nlink, 1);
+    assert.deepEqual(readFileSync(published), content);
+    assert.deepEqual(readdirSync(staging), []);
+  };
+  await bloodStart(directory, 0, preserved);
+  preserved();
+  console.log('interrupted-publication: real C put/link checkpoint; owned writer killed/reaped;',
+    'lease normally released; Blood healthy/staging removed;',
+    'publication inode/bytes/0600/nlink 1 retained');
 }
 
 let live: Awaited<ReturnType<typeof writerChild>> | undefined;
@@ -254,6 +339,7 @@ try {
         : 'Blood refused/full batch preserved; stopped/reaped helper; Blood recovered same batch;',
       'legacy healthy; published inode retained; Blood healthy after recovery; owners released');
   }
+  await interruptedPublication();
 } finally {
   try { if (live) await stopWriter(live); }
   finally {
