@@ -575,6 +575,88 @@ if (process.argv[2] === '--oracle') {
     `jobs: {${Array.from({ length: 101 }, (_, index) => `!!int ${index}: []`).join(',')}}`,
   ]) cases.push({ label: `YAML integer replacement/validation ${source}`,
     request: { mode: 'config', source } });
+  // Standard float URIs normalize in Blood but disagree in Bun, even for safe N.0 keys.
+  const floatSpellings: [string, string | null, string | null][] = [
+    ['0.0', '0', '0.0'], ['1.0', '1', '1.0'], ['2.0', '2', '2.0'], ['10.0', '10', '10.0'],
+    ['4294967294.0', '4294967294', '4294967294.0'],
+    ['4294967295.0', '4294967295', '4294967295.0'],
+    ['9007199254740990.0', '9007199254740990', '9007199254740990.0'],
+    ['9007199254740991.0', '9007199254740991', '9007199254740991.0'],
+    ['9007199254740992.0', '9007199254740992', '9007199254740992.0'],
+    ['9007199254740993.0', '9007199254740992', '9007199254740993.0'],
+    ['18446744073709551616.0', '18446744073709552000', '18446744073709551616.0'],
+    ['00.0', '0', '00.0'], ['01.0', '1', '01.0'], ['+1.0', '1', null],
+    ['-1.0', null, null], ['-0.0', '0', null], ['1.5', '1.5', '1.5'],
+    ['0.5', '0.5', '0.5'], ['.5', '0.5', null], ['1.', '1', '1.'], ['1.00', '1', '1.00'],
+    ['1e2', '100', '1e2'], ['1.0e2', '100', '1.0e2'], ['1e-7', '1e-7', '1e-7'],
+    ['1e21', null, '1e21'], ['.nan', 'NaN', null], ['.NaN', 'NaN', null],
+    ['.inf', 'Infinity', null], ['-.inf', null, null], ['+.inf', 'Infinity', null],
+    ['1_000.0', '1_000.0', '1_000.0'], ['0x10', '16', '0x10'],
+    ['true', 'true', 'true'], ['null', 'null', 'null'], ['', 'null', null],
+    ['١.0', null, null], ['１２.0', null, null], ['[]', null, null], ['{}', null, null],
+  ];
+  for (const [prefix, tag, core] of [
+    ['', '!!float', true], ['', '!<tag:yaml.org,2002:float>', false],
+    ['', '!!%66loat', false], ['', '!<tag:yaml.org,2002:%66loat>', false],
+    ['%TAG !t! tag:yaml.org,2002:\n---\n', '!t!float', false],
+    ['%TAG !! tag:yaml.org,2002:\n---\n', '!!float', true],
+    ['%TAG ! tag:yaml.org,2002:\n---\n', '!float', true],
+  ] as const) {
+    for (const [spelling, numericKey, literalKey] of floatSpellings) {
+      for (const [style, key] of [spelling, `'${spelling}'`, JSON.stringify(spelling)].entries()) {
+        const plainLiteralKey = spelling === '' ? 'null' : literalKey;
+        const plainKey = core ? numericKey : plainLiteralKey;
+        const expectedKey = style === 0 ? plainKey : literalKey;
+        const source = `${prefix}jobs: {${tag} ${key}: []}`;
+        const request: Request = { mode: 'config', source };
+        const baseline = oracle(request);
+        assert.equal(baseline.accepted, expectedKey !== null, source);
+        assert.deepEqual(baseline.group_order, expectedKey === null ? [] : [expectedKey], source);
+        cases.push({ label: `YAML float remains refused ${prefix}${tag} ${key}`,
+          gap: expectedKey === null ? undefined : 'refused', request });
+      }
+    }
+  }
+  const floatControls: [string, string[] | null][] = [
+    ['jobs: {!!float 1.0: invalid, "1": []}', ['1']],
+    ['jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, "1": []}', null],
+    ['jobs: {"1": invalid, !!float 1.0: []}', ['1']],
+    ['jobs: {"1": invalid, !<tag:yaml.org,2002:float> 1.0: []}', null],
+    ['jobs: {!!float 1.0: invalid, "1.0": []}', null],
+    ['jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, "1.0": []}', ['1.0']],
+    ['jobs:\n  &key !!float 1.0: invalid\n  *key : []\n', ['1']],
+    ['jobs:\n  &key !<tag:yaml.org,2002:float> 1.0: invalid\n  *key : []\n', ['1.0']],
+    ['jobs: {<<: &base {!!float 1.0: []}, "1": []}', ['1']],
+    ['jobs: {<<: &base {!<tag:yaml.org,2002:float> 1.0: []}, "1": []}', ['1', '1.0']],
+    ['jobs: {!!float 1.0: [], <<: {"1": invalid}}', null],
+    ['jobs: {!!float -1.0: invalid, "-1.0": []}', null],
+    ['jobs: {!!float 1e21: invalid, "1e+21": []}', null],
+    ['jobs: {!!float 1.0: [{name: x, command: []}]}', null],
+    ['jobs: {!!float 1.0: [{name: x, command: [false]}]}', null],
+    ['jobs: {!!float 1.0: [{name: x, command: [never-executed]}, '
+      + '{name: x, command: [never-executed]}]}', null],
+    ['jobs: {!!float 1.0: [*missing]}', null],
+    ['jobs: {!float 1.0: []}', ['1']],
+    ['jobs: {!<tag:example.org,2002:float> 1.0: []}', ['1.0']],
+    ['%TAG !! tag:example.org,2002:\n---\njobs: {!!float 1.0: []}', ['1']],
+    ['jobs:\n  ? !!float |-\n    1.0\n  : []\n', ['1.0']],
+    ['jobs: {!!float "\\x31.0": []}', ['1.0']],
+    ['jobs: {dev: [], !!float 10.0: [], !!float 2.0: [], !!float 0.0: [], '
+      + '!!float 4294967295.0: []}', ['0', '2', '10', 'dev', '4294967295']],
+    ['jobs: {dev: [], !<tag:yaml.org,2002:float> 10.0: [], !<tag:yaml.org,2002:float> 2.0: [], '
+      + '!<tag:yaml.org,2002:float> 0.0: [], !<tag:yaml.org,2002:float> 4294967295.0: []}',
+    ['dev', '10.0', '2.0', '0.0', '4294967295.0']],
+    [`jobs: {${Array.from({ length: 101 }, () => '!!float 1.0: [], "1": []').join(',')}}`, ['1']],
+    [`jobs: {${Array.from({ length: 101 }, (_, index) => `!!float ${index}.0: []`).join(',')}}`, null],
+  ];
+  for (const [source, expectedKeys] of floatControls) {
+    const request: Request = { mode: 'config', source };
+    const baseline = oracle(request);
+    assert.equal(baseline.accepted, expectedKeys !== null, source);
+    assert.deepEqual(baseline.group_order, expectedKeys ?? [], source);
+    cases.push({ label: `YAML float identity replacement/validation ${source}`,
+      gap: expectedKeys === null ? undefined : 'refused', request });
+  }
   const dateStart = cases.length;
   const dateCase = (expression: string, gap?: Case['gap'], after?: string) => {
     cron(expression, after, gap);

@@ -260,6 +260,52 @@ test "job YAML integer tags preserve effective replacement enumeration validatio
     ] { assert((try parse_jobs(source)).is_err()) }
 } }
 
+test "job YAML float URI normalization cannot distinguish safe decimal key spellings" { provide { Native } {
+    for prefix in ["", "%TAG !t! tag:yaml.org,2002:\n---\n", "%TAG !! tag:yaml.org,2002:\n---\n", "%TAG ! tag:yaml.org,2002:\n---\n"] {
+        let tags: Vec<str> = if prefix.is_empty() { ["!!float", "!<tag:yaml.org,2002:float>", "!!%66loat", "!<tag:yaml.org,2002:%66loat>"] }
+            else if prefix.starts_with("%TAG !t!") { ["!t!float"] }
+            else if prefix.starts_with("%TAG !!") { ["!!float"] } else { ["!float"] }
+        for tag in tags {
+            let doc = yaml.parse("${prefix}$tag 1.0")?
+            let .Some(root) = doc.root_id() else { assert(false); return }
+            let .Some(uri) = doc.tag(root) else { assert(false); return }
+            assert(std.bytes.eq(uri, "tag:yaml.org,2002:float"))
+            assert(doc.kind(root) == .Scalar && doc.scalar_style(root) == .Plain)
+            assert(doc.as_str(root) == .Some("1.0") && doc.as_f64(root) == .Some(1.0))
+            for spelling in ["0.0", "1.0", "2.0", "10.0", "4294967294.0", "4294967295.0", "9007199254740990.0", "9007199254740991.0", "9007199254740992.0", "9007199254740993.0", "18446744073709551616.0", "00.0", "01.0", "+1.0", "-1.0", "-0.0", "1.5", "0.5", ".5", "1.", "1.00", "1e2", "1.0e2", "1e-7", "1e21", ".nan", ".NaN", ".inf", "-.inf", "+.inf", "1_000.0", "0x10", "true", "null", "", "١.0", "１２.0", "[]", "{}"] {
+                for key in [spelling.clone(), "'$spelling'", "\"$spelling\""] {
+                    assert((try parse_jobs("${prefix}jobs: {$tag $key: []}")).is_err())
+                }
+            }
+        }
+    }
+} }
+
+test "job YAML float keys stay refused through duplicates aliases merges and invalid groups" { provide { Native } {
+    for source in [
+        "jobs: {!!float 1.0: invalid, '1': []}",
+        "jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, '1': []}",
+        "jobs: {'1': invalid, !!float 1.0: []}",
+        "jobs: {'1': invalid, !<tag:yaml.org,2002:float> 1.0: []}",
+        "jobs: {!!float 1.0: invalid, '1.0': []}",
+        "jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, '1.0': []}",
+        "jobs:\n  &key !!float 1.0: invalid\n  *key : []\n",
+        "jobs:\n  &key !<tag:yaml.org,2002:float> 1.0: invalid\n  *key : []\n",
+        "jobs: {<<: &base {!!float 1.0: []}, '1': []}",
+        "jobs: {<<: &base {!<tag:yaml.org,2002:float> 1.0: []}, '1': []}",
+        "jobs: {!!float 1.0: [], <<: {'1': invalid}}",
+        "jobs: {!!float -1.0: invalid, '-1.0': []}",
+        "jobs: {!!float 1e21: invalid, '1e+21': []}",
+        "jobs: {!float 1.0: []}", "jobs: {!<tag:example.org,2002:float> 1.0: []}",
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!float 1.0: []}",
+        "jobs:\n  ? !!float |-\n    1.0\n  : []\n", "jobs: {!!float \"\\x31.0\": []}",
+        "jobs: {!!float 1.0: [{name: x, command: []}]}",
+        "jobs: {!!float 1.0: [{name: x, command: [false]}]}",
+        "jobs: {!!float 1.0: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!float 1.0: [*missing]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
 test "job identifiers and timeout boundaries are explicit" { provide { Native } {
     for valid in ["a", "1", "dev.build-1_x"] { assert(job_name(valid)) }
     for invalid in ["", ".hidden", "../outside", "group name", "x\n", "λ"] { assert(!job_name(invalid)) }
