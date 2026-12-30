@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 
 
 def verify(payload, ldd):
@@ -64,7 +65,20 @@ def verify(payload, ldd):
         print(json.dumps({"copied_sha256": fixture.digest(cli), "linked_paths": paths,
                           "closure_roots": closure["roots"], "closure_count": len(closure["closure"])}))
         assert not (home / "config").exists() and not (home / ".nanosync").exists()
-        fixture.exercise(payload / "first", payload / "second")
+        # Immutable payload paths must not turn the ordinary symlink case into a Nix target.
+        with tempfile.TemporaryDirectory(prefix="ns-cli-inputs-") as scratch:
+            inputs = Path(scratch).resolve()
+            assert not inputs.is_relative_to("/nix/store")
+            for name in ["first", "second"]:
+                staged = inputs / name
+                shutil.copyfile(payload / name, staged)
+                assert fixture.digest(staged) == fixture.digest(payload / name)
+            print(json.dumps({"staged_inputs": str(inputs),
+                              "first_sha256": fixture.digest(inputs / "first"),
+                              "second_sha256": fixture.digest(inputs / "second")}))
+            fixture.exercise(inputs / "first", inputs / "second")
+        assert not inputs.exists()
+        print(f"CLEANED INPUTS: {inputs}")
     finally:
         cli.unlink()
         prefix.rmdir()

@@ -43,7 +43,7 @@ let
       };
       systemd.services.cli-installed-verification = {
         wantedBy = [ "multi-user.target" ];
-        path = [ pkgs.coreutils pkgs.bash ];
+        path = [ pkgs.coreutils pkgs.bash pkgs.diffutils ];
         environment.HOME = "/home/verifier";
         serviceConfig = {
           Type = "oneshot";

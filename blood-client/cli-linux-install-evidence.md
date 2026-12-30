@@ -1,5 +1,318 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 current result — guest-owned artifact inputs at 6271f2e
+
+**Complete unchanged installer fixture passed in a fresh networkless guest.**
+This supersedes the partial-run verdict immediately below, not its observations
+or retained evidence. Same bounded slice and baseline
+`6271f2ead61cdc31f32e52bad4dd8daa2b174d0b`; parent independently verifies.
+No portable/release/GC/cross-source-version claim or milestone/checklist closure.
+
+### Guest-only correction, unchanged guards
+
+Follow-up instruction from `mac-mini/t41`: immutable VM payload paths should not
+change the fixture's ordinary-owned-file symlink case into a Nix-target case.
+Reading `cli-install.py:181-191` confirmed it separately checks unknown and
+Nix-looking PATH refusals, then symlinks the destination to its `second` argument
+and expects `Refusing symlink`. Neither this fixture nor the installer changed.
+
+In `cli-installed-vm.py` only, added a private `TemporaryDirectory` (0700 by Python's
+`mkdtemp`) outside `/nix/store`, copied `first` and `second` with `shutil.copyfile`,
+asserted each SHA-256 equals the immutable input, then passed these owned ordinary
+files to unchanged `fixture.exercise`. Its symlink target remains the real,
+byte-identical optimized ELF, not a mock or patched artifact. Input hashes/paths
+are logged; context cleanup and absence are asserted. Original copied-prefix smoke,
+loader checks, guest isolation and prior pinned guest diffutils addition remain.
+No relocation of libraries, installer guard bypass, changed expectation, host
+setting, dependency pin, credentials, runtime/default or installer change.
+
+### Complete observed results
+
+Fresh result: `/nix/store/1640zd6h51nzd6wd62vim3x0w1kqdsbf-nixos-vm`.
+Same immutable payload and captured **21-path application closure**, all contained
+in **447 guest store paths** along with the **29-path tool closure**. Same pinned
+Linux 6.18.54 / QEMU 11.1.1 TCG and no-host-store/networkless isolation assertions
+as the partial run. Dry-run and build were offline: nine generated VM/config
+outputs, no missing tools fetched or built, no host install/update/network use.
+
+| Complete check | Observed/asserted result |
+| --- | --- |
+| Copied-prefix runtime | Seven exact CLI checks: unsupported `--version` exit 2, exact root/client help and four noninteractive human/JSON errors; no fallback PATH/source checkout |
+| Linked closure | `ldd` and interpreter `--list` exit 0, identical resolved dependency sets, no missing libraries; all inside captured closure |
+| First install / owned rerun / distinct-build update | Synthetic v0.0.1 dev bytes, same-tag rerun, then v0.0.2 optimized bytes; exact receipts 0600 and destination 0755 after each success |
+| Runtime after each success, including final adoption | **24** exact help/error exit/stdout/stderr checks; no enrollment/network/live work |
+| Downgrade / invalid checksum | Exact refusals, installed bytes and receipt unchanged |
+| Tampered destination / malformed receipt / receipt with missing destination | Exact refusals even with supplied adoption/no-verify flags; protected bytes/absence preserved |
+| Unknown PATH / Nix-looking PATH | Both dedicated expectations and preservation assertions passed unchanged |
+| Destination symlink | Exact `Refusing symlink path: .../home/.local/bin/nanosync`; destination remains a symlink and ordinary optimized target bytes unchanged |
+| Receipt-less manual file | Default refusal; explicit adoption succeeds with unknown-previous-version warning; exact optimized bytes and receipt; final six runtime checks passed |
+| Offline retrieval allowlist/counts | Unchanged curl shim only; first ELF requested twice, second three times; final assertions passed |
+| Installer hygiene/state | No residual lock/stage paths after every call, no client config or `.nanosync` state |
+
+**13 installer invocations: four successes, nine expected refusals.**
+**46 subprocess records:** seven copied CLI, two loader inspections, twenty-four
+installed CLI, thirteen installer. **52 decoded JSON records** total. Full success
+markers were emitted, not inferred from shutdown:
+
+```text
+PASS: first install, owned rerun, distinct-build update, 24 installed help/error checks; downgrade/checksum/tamper/receipt/PATH/Nix-path/symlink/manual-adoption guards
+CLEANED: /tmp/ns-cli-install with spaces-5ty7ig2q
+CLEANED INPUTS: /tmp/ns-cli-inputs-ricniavn
+T41 PASS: copied-prefix version/help/errors/noninteractive and linked closure; unchanged offline installer fixture; owned guest files removed
+```
+
+### Exact inputs, hashes, commands and cleanup
+
+New private evidence: **`/tmp/ns-parity-cli-t41-staged.g7PfMn`**. Prior partial
+artifacts `/tmp/ns-parity-cli-t41-diffutils.Dp9Cx1` and original artifacts
+`/tmp/ns-parity-cli-t41-vm.u1yqPa` were not overwritten. Reused byte-identical
+ELFs and manifests validated below: dev SHA-256
+`811561ab15eb7deea38bd26c220ec2ae4bdbd0b9c00eedea17fb37159a9461d4`
+(11467760 bytes), optimized
+`4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa`
+(5376352 bytes). Guest staging records confirm both hashes. ABI remains the
+retained Blood 0.0.23 build's ELF64 LSB x86-64 PIE/System V, GNU/Linux 3.10.0
+note, x86-64-baseline property, dev unstripped / optimized stripped. Interpreter:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+No new compiler run, CPU/glibc certification or source-version upgrade.
+
+| Current evidence | SHA-256 |
+| --- | --- |
+| guest Python fixture | `338194724f4374221b9c747489348449ac8ff7d4daa58d1da2ea8adc2f45be40` |
+| unchanged installer fixture | `45dc9919cb176920e573d2e0a0deba530604b1726e09b91860b76ec80aca88da` |
+| unchanged installer | `ac49b2681e4bc4e22156852b9f795c907f59c601a8bdc57e7207fd038f3bbd64` |
+| launcher.sh | `669e9fc693bdeb73247e4e2a2c85706caa2394d709d5357f185c492c5d706750` |
+| guest-store-paths.txt | `7ad70f20df6e96ad4b0571baff7ce1da33465a083f7aa4014d55a493e52a652d` |
+| console.log | `5ed8fbab7706558177b575cb2b11c40eb069587e19618bc52a688f14b1260a21` |
+
+`closure.json`, `runtime-paths.json`, controller and unchanged input hashes are
+identical to the partial-run table. `current-hashes.txt` records current paths;
+copied `input-hashes.txt` deliberately retains prior-run paths as provenance.
+Retained exact fixture snapshots, both ABI logs/ELFs, tool preflight, dry-run/build
+logs, controller/launcher, console, `guest-records.json`, `summary.json`, cleanup,
+host-refusal and hygiene outputs allow independent review.
+
+Exact build/run commands after the guest-only correction, from checkout root:
+
+```sh
+export PATH=/nix/var/nix/profiles/default/bin:$PATH
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-staged.XXXXXX)
+# Actual OUT: /tmp/ns-parity-cli-t41-staged.g7PfMn
+OLD=/tmp/ns-parity-cli-t41-diffutils.Dp9Cx1
+cp "$OLD"/{nanosync-dev,nanosync-release,closure.json,runtime-paths.json,abi-dev.log,abi-release.log,run-vm.py,tool-paths.json,tool-preflight.json,input-hashes.txt} "$OUT/"
+timeout 180 nix build --offline --impure --dry-run --file blood-client/interop/cli-installed-vm.nix --argstr first "$OUT/nanosync-dev" --argstr second "$OUT/nanosync-release" --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result" > "$OUT/vm-dry-run.log" 2>&1
+timeout 180 nix build --offline --impure --file blood-client/interop/cli-installed-vm.nix --argstr first "$OUT/nanosync-dev" --argstr second "$OUT/nanosync-release" --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result" > "$OUT/vm-build.log" 2>&1
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+# Exit 0, with T41 PASS and both guest cleanup markers.
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-installed-vm.py --json > "$OUT/codehygiene.json" 2> "$OUT/codehygiene.stderr"
+python3 blood-client/interop/cli-installed-vm.py /absent /absent > "$OUT/host-refusal.log" 2>&1
+# Expected exit 1 at missing guest sentinel; no guest work on host.
+git diff --check
+git diff --cached --exit-code
+git diff --exit-code HEAD -- build .github packages blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock blood-client/interop/cli-install.py
+```
+
+Syntax (`ast.parse`), host refusal, diff/unchanged-scope checks passed. Offline
+codehygiene 0.5.0: no squiggles; advertised 0.8.0, no update installed. The staging
+loop is exercised by the full VM run with per-copy digest assertions and final
+removal assertion; no additional test dependency or generalized launcher added.
+
+Guest installer tree `/tmp/ns-cli-install with spaces-5ty7ig2q` and staged inputs
+`/tmp/ns-cli-inputs-ricniavn` removed with absence assertions; copied CLI, prefix
+and outside-source work directory removed before `T41 PASS`. Controller exit 0;
+QEMU PID **1400742** reaped, exit 0, no timeout; process absent, owned
+`runtime-pfx73n2l` removed and absence rechecked. No surviving owned QEMU/fixture
+process or runtime directory, no persistent disk/image. Only inactive evidence
+and local result link remain, not a supported installed package or GC policy.
+No agents, goals, staging, commit or push. Scope remains the guest Nix/Python
+fixture and this evidence. After parent collection, remove only this run's owned
+artifact directory:
+
+```sh
+rm -rf -- /tmp/ns-parity-cli-t41-staged.g7PfMn
+```
+
+Unverified: portable/supported release, GC retention, actual cross-source-version
+migration/rollback, other targets, PTY/full CLI/live workflows and broader
+milestone/default changes. The two build tags are synthetic transport tags for
+dev/optimized artifacts of the same source, not released source versions.
+
+## t41 follow-up — cached guest diffutils at 6271f2e
+
+**`cmp` prerequisite repaired; complete unchanged installer harness still blocked.**
+Stopped at its symlink diagnostic assertion, without bypassing either installer
+provenance guard. No `T41 PASS`, complete installer pass, or checklist closure.
+Parent independently verifies and integrates.
+
+Started with a clean worktree at
+`6271f2ead61cdc31f32e52bad4dd8daa2b174d0b`, also the locally recorded
+`origin/blood-rewrite`. No fetch/update was performed in this offline follow-up;
+`origin/HEAD` is a different branch, not the CLI baseline. No agents, goals,
+staging, commit or push. Only the guest service PATH in
+`interop/cli-installed-vm.nix` and this evidence changed. Guest Python,
+`interop/cli-install.py`, installer, runtime, pins, host settings and credentials
+are unchanged. No durable host launcher added: the existing retained controller
+was sufficient for this bounded run.
+
+### Offline preflight and exact change
+
+Nix was absent from the initial shell PATH, but the existing
+`/nix/var/nix/profiles/default/bin/nix` was available; used it without installing
+anything. Pinned Nixpkgs remains
+`c59305bab2065cfecc4944690d9eedbb56f3a9fa`. Evaluated these existing outputs offline:
+
+```text
+bash:      /nix/store/1mv3qz005gkbalxfghk4y3s8ayv4d2dl-bash-interactive-5.3p15
+coreutils: /nix/store/2gfxiwls9hbgwdwcy43mprchwsq36mg6-coreutils-9.11
+diffutils: /nix/store/1jhkxfbnx35m08gv5fyamp6ai5qhbjdh-diffutils-3.12
+python:    /nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7
+```
+
+Asserted all existing fixture tools (`bash uname sha256sum mkdir mktemp chmod mv
+rm cmp readlink`) and Python exist at those pinned paths. Queried their requisites
+with `nix-store --query --requisites`; **all 29 paths already present**. The final
+guest's `real_tools` record confirms actual resolution, including pinned `cmp`.
+Only change: `path = [ pkgs.coreutils pkgs.bash pkgs.diffutils ];` in the disposable
+guest service, not host/runtime PATH. Offline VM dry-run needed **nine generated
+service/configuration/closure/launcher derivations**, no missing tool build or
+fetch; actual offline build succeeded. No host install, Nix update, missing-tool
+build, privilege change or network operation.
+
+### Fresh guest observations and exact remaining blocker
+
+Fresh owned runtime/image; same Linux 6.18.54 / QEMU 11.1.1 TCG setup described
+below. Asserted loopback-only interfaces, no host home, no 9p/virtiofs, read-only
+store image; launcher has `-nic none`, no host-store mount, shares, persistent disk,
+SSH or Nix daemon. **447 enumerated guest store paths** contain all 21 application
+closure paths and all 29 preflight tool paths. Diffutils was already in the
+captured guest OS closure; this change exposes it only to the test service.
+
+| Check reached | Result |
+| --- | --- |
+| Copied optimized ELF, outside-source CWD, prefix-only runtime PATH | Exact SHA-256; unsupported `--version` exit 2 (not a version success); exact root/client help and four human/JSON noninteractive error checks passed |
+| Pinned `ldd` and interpreter `--list` | Both exit 0, no missing library, identical resolved dependency sets within captured closure; absent checkout RUNPATH not needed for these commands |
+| First install, synthetic v0.0.1 | Exact dev bytes, 0755 binary, exact destination/tag/SHA receipt 0600; six runtime checks passed |
+| Owned same-tag rerun | Exact bytes/receipt retained; six runtime checks passed |
+| Distinct-build update, synthetic v0.0.2 | Exact optimized bytes and new receipt; six runtime checks passed |
+| Downgrade / checksum negative | Exact expected refusals; binary and receipt preserved |
+| Modified destination / malformed receipt / missing destination | Exact expected refusals, protected bytes or absence preserved |
+| Unknown PATH / Nix-looking PATH | Exact expected refusals, destination/receipt/alternate executable preserved |
+| Destination symlink | Installer exit 1, **different valid provenance refusal than fixture expects**; assertion stopped the run |
+| Receipt-less manual refusal / explicit adoption / final retrieval counts / final six runtime checks | **Not reached** |
+
+The unchanged fixture passes `payload/second` as its second input. Inside this VM
+that is `/nix/store/zam0d9wm9d173azkv1rnawwac3sn8scm-nanosync-cli-installed-verification/second`.
+At `cli-install.py:190` it symlinks the destination to that real optimized ELF,
+then expects `Refusing symlink`. Actual installer command:
+
+```text
+/nix/store/1mv3qz005gkbalxfghk4y3s8ayv4d2dl-bash-interactive-5.3p15/bin/bash /nix/store/zam0d9wm9d173azkv1rnawwac3sn8scm-nanosync-cli-installed-verification/build/install.sh --adopt-existing
+exit 1; stdout empty
+stderr: nanosync installer: Package-managed nanosync detected. Update it using Nix or Homebrew.
+```
+
+`build/install.sh:118-121` classifies a `readlink` target under `/nix/*` before
+`safe_path "$destination"` at line 136 can report `Refusing symlink`. Failure is
+`cli-install.py:132`, `assert contains.encode() in result.stdout + result.stderr`.
+This is an exact harness/input-provenance mismatch, not missing `cmp`, an accepted
+symlink, or an installer success. Stopped affected work; no retry, relocation of
+inputs, weakened expected diagnostic, or guard change. The symlink/target
+preservation assertion after that call was **not reached**.
+
+Totals: **38 recorded subprocess invocations**: seven copied CLI checks, two
+loader inspections, eighteen installed CLI checks and eleven installer calls
+(three successes, seven expected refusals, one refusal with unexpected diagnostic).
+Not the historical complete 13-installer/24-runtime-check pass.
+
+### Artifact identity, ABI and retained evidence
+
+Private evidence: **`/tmp/ns-parity-cli-t41-diffutils.Dp9Cx1`**. Copied retained
+inputs from `/tmp/ns-parity-cli-t41-vm.u1yqPa`, not rebuilt: both hashes match the
+previous slice; `4012474..6271f2e` changes only the prior VM fixture/evidence, no
+runtime/build input changes. Full ABI logs are copies of the prior inspection and
+retain the original artifact path in their headers. Blood 0.0.23 provenance is the
+prior build's, not a new compiler run. ELF64 little-endian x86-64 PIE/System V,
+GNU/Linux ABI note 3.10.0, GNU property x86-64-baseline; dev unstripped, optimized
+stripped. Both retain interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`
+and Nix-backed RUNPATH/NEEDED dependencies detailed below. No CPU/glibc support
+certification, portable/release/GC or cross-source-version claim.
+
+| Input / evidence | Bytes where relevant | SHA-256 |
+| --- | ---: | --- |
+| dev ELF | 11467760 | `811561ab15eb7deea38bd26c220ec2ae4bdbd0b9c00eedea17fb37159a9461d4` |
+| optimized ELF | 5376352 | `4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa` |
+| unchanged installer | — | `ac49b2681e4bc4e22156852b9f795c907f59c601a8bdc57e7207fd038f3bbd64` |
+| unchanged installer fixture | — | `45dc9919cb176920e573d2e0a0deba530604b1726e09b91860b76ec80aca88da` |
+| help oracle | — | `32dd6bccae4c9c735e1bc80d097670e64de4f3dd9d905e1eef102ae8e897a403` |
+| closure.json | — | `f678889e27c4ba38163532820461ab5129344902f153f0820888612c2a359eb4` |
+| runtime-paths.json | — | `5e4cd7b575643b79bc2e021404d30757caf69d35cebc5150b812d8807fe3fc8c` |
+| unchanged run-vm.py controller | — | `10be6e3dbec98f7092f35284d64effc31c9991d03c4aa75f5a8d4fa93414be80` |
+| launcher.sh | — | `41f9129b1e4857759498ec78d3267f524ba22a7e06a9431e412be196bde58144` |
+| guest-store-paths.txt | — | `83962af0ca73ae96841805cac37d2557de7a345703c7b79820cb8f56d7b2ae84` |
+| console.log | — | `a7b97bae8df116cceec58e026fc7edbb4aeb93c6b78378a7677c2721b16f0592` |
+
+VM result: `/nix/store/4hryk9g7ya3mjw4kqjmssmzb9xdicyxv-nixos-vm`.
+Retained `tool-{paths,preflight}.json`, `input-{hashes.txt,source-validation.log}`,
+`vm-{dry-run,build}.log`, `controller.log`, `guest-records.json` (42 JSON records),
+`summary.json`, exact launcher/controller, binaries/ABI/closure, `host-refusal.log`
+and `cleanup.json` support parent verification.
+
+### Exact commands and cleanup
+
+From checkout root, after the offline cache preflight and the one-line guest PATH
+change. All Nix commands used the existing profile, never a host installation:
+
+```sh
+export PATH=/nix/var/nix/profiles/default/bin:$PATH
+nix eval --offline --impure --raw --expr 'let pkgs = (builtins.getFlake (toString ./blood-client)).inputs.nixpkgs.legacyPackages.x86_64-linux; in pkgs.diffutils.outPath'
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-diffutils.XXXXXX)
+# Actual OUT: /tmp/ns-parity-cli-t41-diffutils.Dp9Cx1
+nix eval --offline --impure --json --expr 'let p = (builtins.getFlake (toString ./blood-client)).inputs.nixpkgs.legacyPackages.x86_64-linux; in { coreutils = p.coreutils.outPath; bash = p.bash.outPath; diffutils = p.diffutils.outPath; python = p.python3.outPath; }' > "$OUT/tool-paths.json"
+# Python preflight asserted each named bin/tool exists, then queried these four
+# output roots with nix-store --query --requisites and asserted all 29 exist.
+OLD=/tmp/ns-parity-cli-t41-vm.u1yqPa
+cp "$OLD"/{nanosync-dev,nanosync-release,closure.json,runtime-paths.json,abi-dev.log,abi-release.log,run-vm.py} "$OUT/"
+git diff --exit-code 4012474 HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock build/install.sh blood-client/interop/cli-install.py blood-client/interop/cli-help.json > "$OUT/input-source-validation.log"
+sha256sum "$OUT"/nanosync-* build/install.sh blood-client/interop/cli-install.py blood-client/interop/cli-help.json "$OUT"/{closure.json,runtime-paths.json,run-vm.py} > "$OUT/input-hashes.txt"
+timeout 180 nix build --offline --impure --dry-run --file blood-client/interop/cli-installed-vm.nix --argstr first "$OUT/nanosync-dev" --argstr second "$OUT/nanosync-release" --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result" > "$OUT/vm-dry-run.log" 2>&1
+timeout 180 nix build --offline --impure --file blood-client/interop/cli-installed-vm.nix --argstr first "$OUT/nanosync-dev" --argstr second "$OUT/nanosync-release" --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result" > "$OUT/vm-build.log" 2>&1
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+# Exit 1, correctly: no T41 PASS marker. Do not count QEMU exit 0 as success.
+python3 blood-client/interop/cli-installed-vm.py /absent /absent > "$OUT/host-refusal.log" 2>&1
+# Exit 1 at absent guest sentinel, before any host-side guest work.
+git diff --check
+git diff --cached --exit-code
+```
+
+Controller owns a new process session, stdin `/dev/null`, private serial output,
+`TMPDIR=<owned runtime> USE_TMPDIR=1 QEMU_OPTS='-monitor none'`; same retained
+600-second safety cap and service 300-second cap, no elapsed-time correctness test.
+`cleanup.json`: QEMU PID **1399009**, exit **0**, no timeout, process absent;
+`runtime-4qjeb9us` removed and absence independently asserted. No surviving owned
+QEMU/fixture process in final process inspection. Guest `TemporaryDirectory` and
+copied-prefix `finally` unwound without secondary exception, but their final
+success-only cleanup assertions/markers were **not reached**; all guest filesystem
+state was subsequently destroyed with its ephemeral image/runtime. Installer
+lock/stage absence assertions passed after each completed prior invocation; no
+claim about the unexecuted symlink postconditions. Retained inactive evidence and
+result link only; no persistent guest disk. The small discovery pointer
+`/tmp/ns-parity-cli-t41-followup-path` was removed after use.
+
+Both Python fixtures parse with `ast.parse`; host-execution refusal and
+`git diff --check` pass. No Python logic changed; no new hygiene/full CLI/Blood
+suite claim. Installer/runtime/pins/guest Python remain unchanged; index empty.
+After parent collection, remove only the owned follow-up evidence directory:
+
+```sh
+rm -rf -- /tmp/ns-parity-cli-t41-diffutils.Dp9Cx1
+```
+
+**Still open:** complete unchanged guest installer harness (symlink expectation),
+manual-adoption tail, portable/supported release, GC retention, cross-version
+migration, other targets/full CLI/live workflows. Historical complete host fixture
+results below are not a substitute for this blocked guest run.
+
 ## t41 — networkless copied-prefix smoke at 4012474
 
 **Copied-prefix smoke and loader/closure checks succeeded; optional installer
