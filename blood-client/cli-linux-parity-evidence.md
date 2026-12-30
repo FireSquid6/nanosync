@@ -3895,6 +3895,33 @@ Not rerun: default CLI matrix, unrelated opt-ins, full workspace/native suites,
 PTY, installer, upgrade/release/hardware or non-Linux gates. No broader milestone
 or migration/DB/journal-preservation claim and no existing blocker waived.
 
+## Genesis-only vault deletion: one legacy success, paired run incomplete
+
+At `ee2c394`, one offline Linux x86-64 run used separate private, networkless
+`bwrap` tmpfs roots and pinned Bun 1.4.2 and Blood 0.0.23. The optimized
+`BLOOD_CPU=generic` Blood ELF was `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a`,
+a dynamically linked PIE using the captured Nix glibc 2.44 loader. The probe
+reused the PTY helper from `interop/cli-offline.py` without running that file's
+refusal fixture.
+
+Ordinary legacy initialization and two `server vaults create` calls produced
+only the two expected genesis manifest paths. The probe verified that scope
+by path, count and stat, without opening object or recovery files. One human
+PTY `server --server-dir <owned-root> vaults delete` selected the second vault
+with Down+Enter and typed `t41-beta-delete` at the exact-name prompt. It exited
+0, reported `Status: deleted` and `Cleanup: pending`. Normal JSON `vaults view`
+then listed only the first vault with its original name, UUID and sequence.
+This does not verify physical object cleanup.
+
+The Blood run stopped at the setup gate before any vault was created or
+deleted. The gate grouped three checks (exact init response, empty public
+listing, zero-object inventory) and discarded unvalidated output, so the
+failed check and exit status are unknown. This is neither a Blood deletion
+failure nor evidence of paired success. All fixture state and children were
+removed. Scratch reproduction scripts and safe observations from `bash
+build.sh`, `bash gates.sh`, and one `bash run.sh` are retained on `minibox-one`
+in `/tmp/ns-cli-delete-success.qizbUa` for a setup-only follow-up.
+
 ## Actual pipe EOF at normal entry — clean `88f853b`, t41 handoff
 
 Started clean at `88f853b24b501ba1e84fa40998d9dc20fc53f980`, equal to cached
