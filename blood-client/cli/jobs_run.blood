@@ -53,7 +53,7 @@ priv fn require_job_approval(directory: str, binding: nanosync_daemon.Binding, a
     if read_jobs(binding.root)? != approved { fail invalid_jobs("Job configuration changed; review it and run nanosync job approve again") }
 }
 
-// Coordinator and admission stay on the owner; standalone Curl heartbeats use a separate callback.
+// Coordinator and admission stay on the owner; only standalone Curl heartbeats cross threads.
 priv service JobRunnerIo {
     fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure }
     fn snapshot(root: str) -> Map<str, str> fails { Failure }
@@ -123,6 +123,26 @@ priv fn start_job(directory: str, binding: nanosync_daemon.Binding, remote: nano
     let _ = JobRunnerIo.request(remote, group, "heartbeat", ",\"lease\":${std.json.encode(lease)}")?
     JobRunnerIo.approval(directory, binding, approved)?
     if JobRunnerIo.interrupted() != 0 { return }
+    launch_job(binding, job, event, path, mut children, timer, machine)?
+}
+
+priv fn admit_job(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote, group: str, lease: str,
+    approved: str, job: Job, event: str, path: str, mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>,
+    mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool,
+    heartbeat: (nanosync_http.Remote, str, str, mut Vec<JobCronTimer>, mut Vec<JobCronBacklog>, mut Vec<RunningJob>, std.time.Timer, bool) -> bool fails E) -> bool
+    needs { JobRunnerIo, std.sys.Stdio, std.sys.Clock } fails { Failure, std.sys.IoError, std.Malformed, E } {
+    JobRunnerIo.approval(directory, binding, approved)?
+    if JobRunnerIo.interrupted() != 0 { return false }
+    if !heartbeat(remote, group, lease, mut schedules, mut backlogs, mut children, timer, machine)? { return false }
+    JobRunnerIo.approval(directory, binding, approved)?
+    if JobRunnerIo.interrupted() != 0 { return false }
+    launch_job(binding, job, event, path, mut children, timer, machine)?
+    true
+}
+
+priv fn launch_job(binding: nanosync_daemon.Binding, job: Job, event: str, path: str,
+    mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool)
+    needs { JobRunnerIo, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let argv = std.bytes.Bytes.new()
     for arg in job.argv { argv.push_str(arg); argv.push_byte(0) }
     let pid = provide { std.mem.Arena } {
@@ -264,7 +284,7 @@ priv fn run_curl_jobs(directory: str, binding: nanosync_daemon.Binding, remote: 
                 curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, json,
                     { move input => spawn_curl_heartbeat(move input)? },
                     { held, duration => let _ = held; std.time.sleep(duration) })?
-            })?
+            }, true)?
     }
 }
 
@@ -281,7 +301,8 @@ priv fn run_jobs_owner(directory: str, binding: nanosync_daemon.Binding, remote:
 
 priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding, remote: nanosync_http.Remote,
     group: str, approved: str, machine: bool,
-    heartbeat: (nanosync_http.Remote, str, str, mut Vec<JobCronTimer>, mut Vec<JobCronBacklog>, mut Vec<RunningJob>, std.time.Timer, bool) -> bool fails E)
+    heartbeat: (nanosync_http.Remote, str, str, mut Vec<JobCronTimer>, mut Vec<JobCronBacklog>, mut Vec<RunningJob>, std.time.Timer, bool) -> bool fails E,
+    admission_heartbeat: bool = false)
     needs { Native, JobRunnerIo, JobRunnerSnapshot, std.sys.Stdio, std.sys.Clock }
     fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed, E } {
     let groups = parse_jobs(approved)?
@@ -313,14 +334,18 @@ priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding
     }
     while JobRunnerIo.interrupted() == 0 {
         reap_jobs(mut children, timer.elapsed_ms(), machine)?
-        for schedule in mut schedules {
-            if take_job_cron(mut schedule, std.time.wall_ns(), timer.elapsed_ns())? {
-                queue_job_cron(mut backlogs[schedule.index])
+        for position in 0..schedules.len() {
+            let index = schedules[position].index
+            if take_job_cron(mut schedules[position], std.time.wall_ns(), timer.elapsed_ns())? {
+                queue_job_cron(mut backlogs[index])
             }
-            let batch = take_job_cron_batch(mut backlogs[schedule.index])
-            report_job_cron(jobs[schedule.index].name, batch, false, machine)?
+            let batch = take_job_cron_batch(mut backlogs[index])
+            report_job_cron(jobs[index].name, batch, false, machine)?
             if batch.pending {
-                start_job(directory, binding, remote, group, lease, approved, jobs[schedule.index], "cron", "", mut children, timer, machine)?
+                if admission_heartbeat {
+                    if !admit_job(directory, binding, remote, group, lease, approved, jobs[index], "cron", "",
+                        mut schedules, mut backlogs, mut children, timer, machine, heartbeat)? { return }
+                } else { start_job(directory, binding, remote, group, lease, approved, jobs[index], "cron", "", mut children, timer, machine)? }
             }
         }
         let now_ms = timer.elapsed_ms()
@@ -335,7 +360,12 @@ priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding
         while (triggers.next_elem()?) is .Some(trigger) {
             let name = trigger.field("name")?.as_str()?
             for job in jobs {
-                if job.name == name { start_job(directory, binding, remote, group, lease, approved, job, "manual", "", mut children, timer, machine)? }
+                if job.name == name {
+                    if admission_heartbeat {
+                        if !admit_job(directory, binding, remote, group, lease, approved, job, "manual", "",
+                            mut schedules, mut backlogs, mut children, timer, machine, heartbeat)? { return }
+                    } else { start_job(directory, binding, remote, group, lease, approved, job, "manual", "", mut children, timer, machine)? }
+                }
             }
         }
         let .Some(next) = JobRunnerSnapshot.read(binding.root, mut schedules, mut backlogs, mut children, timer, machine)? else { break }
@@ -343,7 +373,12 @@ priv fn run_jobs_with_heartbeat(directory: str, binding: nanosync_daemon.Binding
             for job in jobs {
                 if !job.events.contains(change.event) { continue }
                 if job.pattern is .Some(pattern) {
-                    if match_job_pattern(pattern, change.path)? { start_job(directory, binding, remote, group, lease, approved, job, change.event, change.path, mut children, timer, machine)? }
+                    if match_job_pattern(pattern, change.path)? {
+                        if admission_heartbeat {
+                            if !admit_job(directory, binding, remote, group, lease, approved, job, change.event, change.path,
+                                mut schedules, mut backlogs, mut children, timer, machine, heartbeat)? { return }
+                        } else { start_job(directory, binding, remote, group, lease, approved, job, change.event, change.path, mut children, timer, machine)? }
+                    }
                 }
             }
         }

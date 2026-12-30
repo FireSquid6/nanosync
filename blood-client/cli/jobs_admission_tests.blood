@@ -1,0 +1,262 @@
+namespace nanosync_cli
+
+priv const ADMISSION_FILE_YAML: str = "jobs:\n  dev:\n    - name: tick\n      command: [never-execute, 'literal; not a shell', '']\n      file: {pattern: '\\.ts$', events: [create, update]}\n    - name: file\n      command: [never-execute, 'literal; not a shell', '']\n      file: {pattern: '\\.ts$', events: [create, update]}\n"
+
+priv fn finish_admission_heartbeat(mut steps: Vec<RunnerStep>, advance_ns: i64 = 0) {
+    runner_append(mut steps, [RunnerStep { label: "interrupted" },
+        RunnerStep { label: "heartbeat-wait", status: 1, advance_ns }, RunnerStep { label: "interrupted" }])
+}
+
+priv fn admission_prefix(source: str, triggers: str = "{\"triggers\":[{\"name\":\"tick\"}]}") -> Vec<RunnerStep> {
+    let steps = heartbeat_startup()
+    finish_admission_heartbeat(mut steps, if source == "cron" { 1_000_000_000 } else { 0 })
+    steps.push(RunnerStep { label: "poll", text: if source == "manual" { triggers.clone() } else { "{\"triggers\":[]}" } })
+    if source != "manual" { steps.push(RunnerStep { label: "snapshot", text: if source == "file" { "changed" } else { "{}" } }) }
+    if source == "cron" { steps.push(RunnerStep { label: "interrupted" }) }
+    steps
+}
+
+priv fn open_admission(mut steps: Vec<RunnerStep>, reply: str = "{}") {
+    runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+        RunnerStep { label: "heartbeat-start", text: reply.clone() }])
+}
+
+priv fn accepted_admission(mut steps: Vec<RunnerStep>, source: str, pid: i32 = -1) {
+    runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+        RunnerStep { label: if source == "file" { "start:file:create:source.ts" } else { "start:tick:$source:" }, status: pid }])
+}
+
+priv fn quick_admission(mut steps: Vec<RunnerStep>, source: str, pid: i32 = -1) {
+    open_admission(mut steps)
+    finish_admission_heartbeat(mut steps)
+    accepted_admission(mut steps, source, pid)
+}
+
+test "admission each source holds actual callbacks without dispatch and drains only at normal cron turn" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for source in ["manual", "file", "cron"] {
+            let steps = admission_prefix(source)
+            open_admission(mut steps)
+            hold_heartbeat_callbacks(mut steps, true)
+            steps.push(RunnerStep { label: "interrupted" })
+            accepted_admission(mut steps, source)
+            if source == "cron" {
+                runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" }])
+                finish_admission_heartbeat(mut steps)
+                runner_append(mut steps, [RunnerStep { label: "poll", text: "{\"triggers\":[]}" }, RunnerStep { label: "snapshot" }])
+            } else if source == "manual" { steps.push(RunnerStep { label: "snapshot" }) }
+            steps.push(RunnerStep { label: "interrupted" })
+            quick_admission(mut steps, "cron")
+            runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+            heartbeat_runner(steps, "", .Success, 2, true)
+        }
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Job tick failed to start (errno 1)\nJob tick skipped 2 observed scheduled callbacks\nJob tick failed to start (errno 1)\nJob file failed to start (errno 1)\nJob tick skipped 2 observed scheduled callbacks\nJob tick failed to start (errno 1)\nJob tick failed to start (errno 1)\nJob tick skipped 2 observed scheduled callbacks\nJob tick failed to start (errno 1)\n")
+    }
+}
+
+test "admission stop held and completed abandons each consumed source without trailing item poll or snapshot" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for source in ["manual", "file", "cron"] {
+            for complete in [false, true] {
+                let steps = admission_prefix(source, "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}")
+                open_admission(mut steps)
+                hold_heartbeat_callbacks(mut steps, complete)
+                runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+                heartbeat_runner(steps, "", .Success, 2, true)
+            }
+        }
+        let expected = ""
+        for index in 0..6 { let _ = index; expected.push("Job tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\n") }
+        assert(std.sys.Stdio.Capture.stderr_text()? == expected)
+    }
+}
+
+test "admission stop drains held second item before killing accepted child and releasing without a trailing poll" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for complete in [false, true] {
+            let steps = admission_prefix("manual", "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"},{\"name\":\"tick\"}]}")
+            quick_admission(mut steps, "manual", 11)
+            open_admission(mut steps)
+            for index in 0..4 {
+                runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" },
+                    RunnerStep { label: "heartbeat-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 },
+                        status: if complete && index == 3 { 1 } else { 0 } }])
+            }
+            runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "kill:11" },
+                RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+            heartbeat_runner(steps, "", .Success, 2, true)
+        }
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nJob tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\nStarted job tick (manual)\nJob tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\n")
+    }
+}
+
+test "admission each source rejects fresh approval interruption stale transport and malformed without replay" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for source in ["manual", "file", "cron"] {
+            for boundary in 0..7 {
+                let steps = admission_prefix(source)
+                let failure = ""
+                let exit: u8 = 2
+                steps.push(RunnerStep { label: "approval", failed: boundary == 0 })
+                if boundary == 0 { failure = "scripted approval" }
+                else {
+                    steps.push(RunnerStep { label: "interrupted", status: if boundary == 1 { 1 } else { 0 } })
+                    if boundary > 1 {
+                        let reply = match boundary { 2 => "stale", 3 => "transport", 4 => "malformed", _ => "{}" }
+                        steps.push(RunnerStep { label: "heartbeat-start", text: reply })
+                        finish_admission_heartbeat(mut steps)
+                        if boundary == 2 { failure = "server 409: STALE_LEASE"; exit = 5 }
+                        if boundary == 3 { failure = "Job coordinator request failed" }
+                        if boundary == 4 { failure = "malformed:0" }
+                        if boundary >= 5 {
+                            steps.push(RunnerStep { label: "approval", failed: boundary == 5 })
+                            if boundary == 5 { failure = "scripted approval" }
+                            else { steps.push(RunnerStep { label: "interrupted", status: 1 }) }
+                        }
+                    }
+                }
+                steps.push(RunnerStep { label: "release" })
+                heartbeat_runner(steps, failure, .Success, exit, true)
+            }
+        }
+        assert(std.sys.Clock.Test.reading() == 7_000_000_000)
+    }
+}
+
+test "admission manual duplicate unknown and malformed tail retain exact destructive poll cursor and child ownership" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for malformed in [false, true] {
+            let steps = admission_prefix("manual", if malformed {
+                "{\"triggers\":[{\"name\":\"tick\"},{\"name\":7}]}"
+            } else { "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"},{\"name\":\"unknown\"},{\"name\":\"tick\"}]}" })
+            quick_admission(mut steps, "manual", 11)
+            if !malformed {
+                // Reap the first accepted child only while the second candidate waits.
+                open_admission(mut steps)
+                runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0", status: 1 },
+                    RunnerStep { label: "heartbeat-wait", status: 1 }, RunnerStep { label: "interrupted" }])
+                accepted_admission(mut steps, "manual")
+                quick_admission(mut steps, "manual")
+                runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", status: 1 }])
+            } else {
+                runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            heartbeat_runner(steps, if malformed { "json" } else { "" }, .Success, 2, true)
+        }
+        assert(std.sys.Clock.Test.reading() == 0)
+    }
+}
+
+test "admission file cursor keeps both jobs and captured changes once with identical snapshot and post work poll cadence" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" }])
+        finish_admission_heartbeat(mut steps)
+        runner_append(mut steps, [RunnerStep { label: "poll", text: "{\"triggers\":[]}" }, RunnerStep { label: "snapshot", text: "two" }])
+        for path in ["first.ts", "second.ts"] {
+            for name in ["tick", "file"] {
+                open_admission(mut steps)
+                finish_admission_heartbeat(mut steps, if path == "first.ts" && name == "tick" { 500_000_000 } else { 0 })
+                runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                    RunnerStep { label: "start:$name:create:$path", status: -1 }])
+            }
+        }
+        for scan in 0..2 {
+            for index in 0..40 {
+                steps.push(RunnerStep { label: "interrupted", at_ns: .Some(500_000_000 + scan * 1_000_000_000 + index * 25_000_000) })
+            }
+            runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(1_500_000_000 + scan * 1_000_000_000) },
+                RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" }])
+            finish_admission_heartbeat(mut steps)
+            runner_append(mut steps, [RunnerStep { label: "poll", text: "{\"triggers\":[]}" },
+                RunnerStep { label: "snapshot", text: if scan == 0 { "two" } else { "later" } }])
+        }
+        for name in ["tick", "file"] {
+            open_admission(mut steps)
+            finish_admission_heartbeat(mut steps)
+            runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                RunnerStep { label: "start:$name:update:first.ts", status: -1 }])
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        heartbeat_runner(steps, "", .Success, 2, true, ADMISSION_FILE_YAML)
+        assert(std.sys.Clock.Test.reading() == 2_500_000_000)
+    }
+}
+
+priv layer CheckedAdmissionApproval: JobRunnerIo needs { JobRunnerIo, RunnerScript, std.os.Libc, std.sys.Fs } {
+    fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure } {
+        let _ = runner_read("approval")?
+        require_job_approval(directory, binding, approved)?
+    }
+    fn snapshot(root: str) -> Map<str, str> fails { Failure } { JobRunnerIo.snapshot(root)? }
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed } {
+        JobRunnerIo.request(remote, group, action, fields)?
+    }
+    fn interrupted() -> i32 { JobRunnerIo.interrupted() }
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
+        JobRunnerIo.snapshot_wait(thread, duration)
+    }
+    fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 {
+        JobRunnerIo.start(root, name, event, path, arguments, machine, timeout_ms)
+    }
+    fn kill(pid: i32) -> i32 { JobRunnerIo.kill(pid) }
+    fn reap(pid: i32, wait: i32) -> i32 { JobRunnerIo.reap(pid, wait) }
+}
+
+test "admission joined heartbeat cannot authorize changed exact config or binding marker" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-admission")?
+        defer scratch.close_quiet()
+        let client = scratch.join("client")?
+        let root = scratch.join("root")?
+        std.sys.Fs.create_dir_mode(client, 0o700)?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let marker = std.path.join(root, ".nanosync")
+        let config = std.path.join(root, "nanosync-jobs.yaml")
+        let id = "123e4567-e89b-42d3-a456-426614174001"
+        let other = "123e4567-e89b-42d3-a456-426614174002"
+        let binding = nanosync_daemon.Binding { connection_id: id.clone(), root: root.clone(), server_id: other.clone(), vault_id: other.clone(), device_id: other.clone() }
+        for changed_binding in [false, true] {
+            {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker), .ReadWriteCreateTrunc, 0o600)?
+                defer std.os.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "{\"version\":1,\"connectionId\":\"$id\"}\n")?
+            }
+            std.sys.write_text(config, RUNNER_YAML)?
+            verify_admission_binding(client, binding, changed_binding) {
+                std.sys.write_text(if changed_binding { marker } else { config },
+                    if changed_binding { "{\"version\":1,\"connectionId\":\"$other\"}\n" } else { "$RUNNER_YAML# changed bytes\n" }) catch { _ => assert(false) }
+            }?
+        }
+    }
+}
+
+test "admission reporting failure after accepted child or stopped backlog cannot bypass cleanup" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let accepted = admission_prefix("manual")
+        quick_admission(mut accepted, "manual", 11)
+        accepted[accepted.len() - 1].machine = 0
+        runner_append(mut accepted, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        heartbeat_runner(accepted, "io", .Success, 2, true, RUNNER_YAML, false)
+        let stopped = admission_prefix("manual")
+        open_admission(mut stopped)
+        hold_heartbeat_callbacks(mut stopped, false)
+        runner_append(mut stopped, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        heartbeat_runner(stopped, "", .Success, 2, true, RUNNER_YAML, false)
+        assert(std.sys.Clock.Test.reading() == 3_000_000_000)
+    }
+}
+
+test "admission owner reap failure drains before owned child cleanup and preserves original owner error" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = admission_prefix("manual", "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}")
+        quick_admission(mut steps, "manual", 11)
+        open_admission(mut steps, "stale")
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0", status: -1, failed: true },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        heartbeat_runner(steps, "Could not reap local job process", .Success, 2, true)
+        assert(std.sys.Clock.Test.reading() == 0)
+    }
+}

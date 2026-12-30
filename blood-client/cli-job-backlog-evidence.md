@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [admission-heartbeat plan at `262edaa`](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change).
+Current continuation: [standalone Curl admission heartbeat at `903224c`](#standalone-curl-admission-heartbeat-at-903224c--t41).
+Previous continuation: [admission-heartbeat plan at `262edaa`](#admission-heartbeat-plan-at-262edaa--t41-no-runtime-change).
 Previous continuation: [paired production file triggers at `cf1ae73`](#paired-production-file-triggers-at-cf1ae73--t41).
 Previous continuation: [one held later periodic heartbeat at `7f72e21`](#one-held-later-periodic-heartbeat-at-7f72e21--t41).
 Previous continuation: [ordinary live file-trigger coverage at `52c9af7`](#ordinary-live-file-trigger-coverage-at-52c9af7--t41).
@@ -1722,3 +1723,170 @@ new compiler wiring, unit/native/build reruns, live admission overlap, full CLI 
 workspace/PTY/release matrices or other platforms. A future blocked worker may
 still delay drain, and lease fencing remains cooperative. **t41 parent verifies;
 no production-threading implementation or parity/checklist closure claimed.**
+
+## Standalone Curl admission heartbeat at `903224c` — t41
+
+### Baseline and compiler-first boundary
+
+Started clean at pushed `903224c` in isolated `parity-cli`. `git fetch origin
+blood-rewrite` succeeded; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date.` No agents, goals, staging, commit or push. Parent **t41
+independently verifies before push**; no parity/checklist closure is claimed.
+
+Read the preceding admission plan, cited runner/heartbeat/backlog/timer and native
+job/request/cancellation sources and tests, CLI instructions, Blood/ponytail and
+codehygiene skills, and pinned concurrency guide. Blood is **0.0.23**, compiler
+**304e45c1**, store **ce5d0f30**, Linux x86-64, existing pinned offline Nix shell.
+Private retained OUT: `/tmp/ns-parity-cli-t41-admission.HkBhGS`.
+
+Before adding admission tests, the **actual full CLI build** with the expanded
+seam passed (`seam-build.log`), producing an unexecuted binary. No authority
+annotation, suppression, toolchain/provider substitution or ownership bypass was
+needed. This is not merely a standalone toy callback proof.
+
+### Runtime change and ownership
+
+Only `cli/jobs_run.blood` changes production behavior. `run_curl_jobs` enables
+admission use of its existing typed heartbeat callback; public `run_jobs` and
+`job_command` signatures/effects remain unchanged, and their admission still
+calls the serial `start_job`. The private selector defaults to the old behavior.
+The generic route retains even its early-interruption continuation semantics;
+all existing serial tests remain unchanged, not rewritten to accept Curl behavior.
+
+`admit_job` retains its immutable job/event/path and the caller's current cursor
+on the owner stack. First exact approval/binding and interruption precede a fresh
+capture/request for this candidate's remote/group/current lease. The existing
+`curl_job_heartbeat` and `join_job_worker` perform spawn, owner timer/reap service,
+unconditional join, result decoding and post-join stop check. Second exact
+approval/binding and interruption precede the shared `launch_job` body. Negative
+start is consumed once; accepted child registration precedes diagnostics. Today's
+allow-overlap policy is unchanged, including same-name children; no capacity,
+reservation, stale child index or replay queue was introduced.
+
+The cron traversal now copies its index and ends each mutable schedule borrow
+before admission can service the whole vector. It preserves schedule order and
+consumes the already-taken batch exactly once. New callbacks observed during that
+admission remain pending for the next normal turn, never recursively drained.
+Manual dispatch resumes the same destructive poll cursor, including duplicate
+names, unknown names and incremental malformed-tail failure. File dispatch resumes
+the same captured ordered diff and job loop; it assigns captured `next` only after
+normal completion. No resnapshot/relookup/re-poll/requeue/retry is added. A stopped
+Curl admission returns out of the shared owner, abandoning all remaining local
+items before any later snapshot, poll or candidate. All existing defers still run.
+
+There is one lexical operation at a time: periodic HB joins before poll; each
+admission HB joins before the next item; snapshot joins before file dispatch.
+Claim, destructive poll, release, filesystem operations, approval and starts stay
+serial and owner-side. The unchanged wait only checks interruption, reaps/timeouts,
+observes actual timer callbacks into one pending per job, and parks. It cannot
+dispatch or perform another coordinator request. Skip reporting remains truthful
+observed-callback reporting, not reconstruction of missed civil ticks.
+
+The unchanged Curl worker saves/restores its TLS and transports owned request data
+plus a borrowed typed cancellation capture. Every owner stop/error consumes the
+join handle before backlog cancellation/reporting, child kill/blocking reap and
+lease release, hence before caller descriptor release/reuse. No production timeout,
+C/transport/provider/default/dependency/platform change or new runner was made.
+
+### Twelve new deterministic actual-path tests
+
+Nine tests in `cli/jobs_admission_tests.blood` and three in `cli/jobs_run_tests.blood`
+use the real shared owner/admission/join/wait/backlog paths. Existing test bodies
+are preserved. Small fixture extensions add per-worker scripted replies, two exact
+file maps, selectable approved source/machine mode, and an explicitly marked
+**during-wait** timeout kill; ordinary cleanup kills/releases still assert worker
+completion. Dedicated native workers use Shared/mutex barriers; only the owner
+advances `Clock.Test`. There are no sleeps or elapsed-time correctness deadlines.
+
+- Each of manual/file/cron independently holds three serviced recurring callbacks:
+  one pending plus exactly two skips, with no approval/start/poll/fs during hold.
+  Completion precedes fresh checks/start. Pending cron drains only at its normal
+  subsequent turn, never inside the held admission or replaying its taken batch.
+- Each source stops while held and immediately after completion: join/discard,
+  one cancellation report, no trailing item/start/poll/snapshot. A second held
+  manual item also proves an earlier accepted child is killed/reaped before
+  release while the remaining consumed tail is abandoned.
+- Each source rejects first approval, pre-HB interruption, stale 409, transport,
+  malformed UTF-8, second approval and final interruption without retry/start.
+  Failure message/code/exit and `Malformed.at == 0` are checked by the harness.
+- Manual `[known, same known, unknown, known]` produces exactly three ordered
+  admissions, with an earlier child reaped during the second. A malformed later
+  element instead fails after the first accepted child, then kills/reaps/releases.
+- Two file jobs and two captured paths retain exact argv/event/path and ordering.
+  Completion at fake 500 ms schedules the next poll at exactly 1500 ms. An identical
+  second map has zero duplicate starts; a later changed first path yields exactly
+  two ordered updates at 2500 ms. These are scripted exact maps, not live file
+  mutation or filesystem atomicity evidence.
+- A real temporary private marker/config and the actual `require_job_approval`
+  reject either changed exact YAML bytes or a changed binding marker after held
+  worker completion. This uses only an owned TempDir, closed on structured exit.
+- Independent recurring and one-shot schedules during actual admission retain
+  pending+2 and pending+0 respectively; one-shot exhausts. Same/different-name
+  children staying live, exiting, or timing out during the hold still allow one
+  candidate start using the live post-wait vector; accepted children are cleaned.
+- A worker explicitly completed before the first wait still observes post-join
+  interruption and final checks. Concrete denied spawn performs no request,
+  fallback or start. Owner reap failure wins over a worker's stale response and
+  joins before child cleanup. Broken output after registration or during stopped
+  backlog reporting cannot bypass cleanup/release.
+
+Fixture iteration corrected unsupported labeled arguments, layer defaults,
+file-private companion placement/service scope, explicit Vec typing, structured
+fd close on failure, and the fake distinction between in-wait timeout kill and
+post-join cleanup. Initial lint findings were fixed without suppressions. The
+intermediate numbered logs are retained, not reported as passes. Codehygiene does
+not support Blood; final Blood lint and manual small-diff review were used.
+
+### Exact final gates and reproduction
+
+| Gate | Exact final result | OUT log |
+| --- | --- | --- |
+| All CLI tests, default engine | **100 passed**, 0 failed/skipped/refused | `final-cli-test.log` |
+| Owner/admission/backlog/timer, native | **57 passed**, 0 failed/skipped/refused | `final-cli-native.log` |
+| Owner/admission native, three further repeats | **43 passed each**, 0 failed/skipped/refused | `repeat-native-{1,2,3}.log` |
+| Existing Curl cancellation/rejection, native | **3 passed**, 0 failed/skipped/refused | `final-curl-native.log` |
+| Existing C local-pipe cancellation matrix | Strict Clang C11/pthread build; all **5 executions exit 0** | `final-c-native.log` |
+| Full CLI check | Exit **0** | `final-cli-check.log` |
+| Full CLI lint | Exit **0**, **0 findings** | `final-cli-lint.log` |
+| Full CLI build, not executed/installed | Exit **0** | `final-build.log` |
+
+From checkout root, choose a fresh OUT:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-admission.XXXXXX)
+cd blood-client
+nix develop --offline path:. --command blood --db "$OUT/store" test cli
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_admission_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_admission_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" test http-curl/cancellation_tests.blood http-curl/http_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+nix develop --offline path:. --command bash -c '
+  set -eu
+  "$BLOOD_CC" -std=c11 -Wall -Wextra -Werror -pthread http-curl/cancellation_tests.c -lcurl -lcrypto -o "$1/cancellation-tests"
+  for iteration in 1 2 3 4 5; do "$1/cancellation-tests"; done
+' _ "$OUT"
+```
+
+### Cleanup and limits
+
+Retained only inactive logs and `final.patch` in OUT for t41. Removed the private
+Blood store, both unexecuted CLI binaries and C test executable. All test workers
+joined; the existing pipe matrix closes its borrowed descriptors after join;
+temporary marker/config fixtures are removed by TempDir cleanup. No checkout
+`.blood`, node_modules, installed prefix, listener, actual job or owned background
+runtime was created/left running. Scope/index/whitespace and unchanged public
+signatures/protected-source checks are recorded in `scope.log`; removal and
+process/scratch checks are in `cleanup.log`. Parent may remove the exact retained
+OUT after independent collection/verification.
+
+Only CLI runner/tests and this evidence/handoff change. No real network,
+credentials, host job, host service, dependency installation, transport/C edit,
+capacity policy or concurrency across coordinator calls. Curl primitive tests are
+regressions, not a new live admission network proof. Not run: full workspace, live
+admission/host-network tests, TS differential, installed/release/PTY matrices,
+Linux arm64 or macOS. A blocked I/O worker can still delay stop/join indefinitely;
+no bounded drain deadline or stronger lease fencing is promised.
