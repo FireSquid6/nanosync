@@ -15,9 +15,9 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
-  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe|--overlap-probe'
+  + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
   + '|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
-assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
+assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
   '--timeout-probe', '--overlap-probe', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
 assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
@@ -922,15 +922,20 @@ async function ordinaryFixture() {
     assert.deepEqual(pairedResults[0], pairedResults[1]);
 
     // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
-    if (['--held-heartbeat-probe', '--held-admission-probe'].includes(process.argv[4]!)) {
-      const admission = process.argv[4] === '--held-admission-probe';
+    if (['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe'].includes(process.argv[4]!)) {
+      const poll = process.argv[4] === '--held-poll-probe';
+      const admission = process.argv[4] !== '--held-heartbeat-probe';
       const candidate = 'fresh-approval-candidate';
       const candidateResult = join(files, 'fresh-approval-result');
+      const sentinel = 'fresh-poll-sentinel';
+      const sentinelResult = join(files, 'fresh-poll-result');
       assert(!existsSync(candidateResult));
+      if (poll) assert(!existsSync(sentinelResult));
       const pipe = join(scratch, 'heartbeat-release.pipe');
       const probeConfig = JSON.stringify({ jobs: {
         dev: admission
-          ? [{ name: candidate, command: [job, 'fresh-approval-result'] }]
+          ? [{ name: candidate, command: [job, 'fresh-approval-result'] },
+            ...(poll ? [{ name: sentinel, command: [job, 'fresh-poll-result'] }] : [])]
           : [{ name: 'pipe', command: [job, '--hold-pipe', pipe] }],
       } });
       writeFileSync(join(files, 'nanosync-jobs.yaml'), probeConfig);
@@ -944,6 +949,8 @@ async function ordinaryFixture() {
       const sequence: string[] = [];
       const barriers: string[] = [];
       let heartbeats = 0;
+      let fresh = false;
+      let freshPolls = 0;
       let responseHeld = false;
       let started = false;
       let observedReap = false;
@@ -961,11 +968,17 @@ async function ordinaryFixture() {
           const body = await response.arrayBuffer();
           if (path === '/v1/jobs/poll' && admission) {
             const polled = JSON.parse(new TextDecoder().decode(body));
-            assert.deepEqual(polled.triggers.map((trigger: { name: string }) => trigger.name), [candidate]);
+            const expected = fresh ? (freshPolls++ === 0 ? [sentinel] : []) : [candidate];
+            assert.deepEqual(polled.triggers.map((trigger: { name: string }) => trigger.name), expected);
           }
-          if (path === '/v1/jobs/heartbeat' && ++heartbeats === (admission ? 2 : 3)) {
-            // No cron/file sources: the second heartbeat admits the single destructively polled candidate.
-            if (admission) {
+          const holdHeartbeat = path === '/v1/jobs/heartbeat'
+            && ++heartbeats === (admission ? 2 : 3);
+          if ((poll && !fresh && path === '/v1/jobs/poll') || (!poll && holdHeartbeat)) {
+            // No cron/file sources: poll holds before admission; HB 2 holds after its first approval.
+            if (poll) {
+              assert.deepEqual(sequence, ['trigger', 'claim', 'heartbeat', 'poll']);
+              assert(!started && !existsSync(candidateResult));
+            } else if (admission) {
               assert.deepEqual(sequence, ['trigger', 'claim', 'heartbeat', 'poll', 'heartbeat']);
               assert(!started && !existsSync(candidateResult));
             } else {
@@ -974,7 +987,8 @@ async function ordinaryFixture() {
               assert(started && !observedReap);
             }
             responseHeld = true;
-            barriers.push(admission ? 'admission-200-buffered' : 'response-held-after-child-ready');
+            barriers.push(poll ? 'poll-200-candidate-buffered'
+              : admission ? 'admission-200-buffered' : 'response-held-after-child-ready');
             held.resolve();
             await release.promise;
             barriers.push('response-released');
@@ -1015,54 +1029,114 @@ async function ordinaryFixture() {
           return text;
         })();
         const probeOutput = new Response(probing.stdout).text();
-        const unexpectedExit = probing.exited.then(async code => {
-          throw new Error(`heartbeat runner exited ${code}: ${await probeErrors}`);
-        });
-        await Promise.race([held.promise, unexpectedExit]);
-        if (admission) {
-          assert(responseHeld);
-          writeFileSync(join(files, 'nanosync-jobs.yaml'), `${probeConfig}\n`);
-          assert.equal(readFileSync(join(files, 'nanosync-jobs.yaml'), 'utf8'), `${probeConfig}\n`);
-          assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), probeConfig);
-          barriers.push('approval-bytes-mutated');
-          release.resolve();
-          assert.equal(await probing.exited, 2);
-          const diagnostics = await probeErrors;
-          assert.equal(await probeOutput, '');
-          assert.equal(JSON.parse(diagnostics.trim().split('\n').at(-1)!).code, 'OPERATION_FAILED');
-          assert(diagnostics.includes('Job configuration changed'));
-          assert(!diagnostics.includes('Started job '));
-          assert(!existsSync(candidateResult));
-          assert.deepEqual(sequence, ['trigger', 'claim', 'heartbeat', 'poll', 'heartbeat', 'release']);
-          assert.equal(heartbeats, 2);
-          assert.deepEqual(barriers, ['admission-200-buffered', 'approval-bytes-mutated', 'response-released']);
-          console.log(JSON.stringify({ t41: 'held admission fresh approval', runner: probing.pid,
-            sequence, barriers, candidateAbsent: true, exit: 2, code: 'OPERATION_FAILED',
-            diagnostic: 'Job configuration changed', stdoutEmpty: true, streamsEOF: true }));
-        } else {
-          const descriptor = openSync(pipe,
-            constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-          try {
-            assert(fstatSync(descriptor).isFIFO());
-            assert.equal(writeSync(descriptor, 'x'), 1);
-            barriers.push('pipe-released');
-          } finally { closeSync(descriptor); }
-          await Promise.race([reaped.promise, unexpectedExit]);
-          assert(responseHeld && observedReap);
-          assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
-          release.resolve();
+        try {
+          const unexpectedExit = probing.exited.then(async code => {
+            throw new Error(`held-response runner exited ${code}: ${await probeErrors}`);
+          });
+          await Promise.race([held.promise, unexpectedExit]);
+          if (admission) {
+            assert(responseHeld);
+            writeFileSync(join(files, 'nanosync-jobs.yaml'), `${probeConfig}\n`);
+            assert.equal(readFileSync(join(files, 'nanosync-jobs.yaml'), 'utf8'), `${probeConfig}\n`);
+            assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), probeConfig);
+            barriers.push('approval-bytes-mutated');
+            release.resolve();
+            assert.equal(await probing.exited, 2);
+            const diagnostics = await probeErrors;
+            assert.equal(await probeOutput, '');
+            assert.equal(JSON.parse(diagnostics.trim().split('\n').at(-1)!).code, 'OPERATION_FAILED');
+            assert(diagnostics.includes('Job configuration changed'));
+            assert(!diagnostics.includes('Started job '));
+            assert(!existsSync(candidateResult));
+            assert.deepEqual(sequence, poll
+              ? ['trigger', 'claim', 'heartbeat', 'poll', 'release']
+              : ['trigger', 'claim', 'heartbeat', 'poll', 'heartbeat', 'release']);
+            assert.equal(heartbeats, poll ? 1 : 2);
+            assert.deepEqual(barriers, [poll ? 'poll-200-candidate-buffered' : 'admission-200-buffered',
+              'approval-bytes-mutated', 'response-released']);
+            assert(!existsSync(`/proc/${probing.pid}`), 'owner reaped before probe completion');
+            console.log(JSON.stringify({ t41: poll ? 'held destructive poll fresh approval'
+              : 'held admission fresh approval', runner: probing.pid,
+              sequence, barriers, candidateAbsent: true, exit: 2, code: 'OPERATION_FAILED',
+              diagnostic: 'Job configuration changed', stdoutEmpty: true, streamsEOF: true }));
+            if (poll) {
+              // Restore only after the consumed batch's owner has exited, released and drained both streams.
+              fresh = true;
+              sequence.length = 0;
+              writeFileSync(join(files, 'nanosync-jobs.yaml'), probeConfig);
+              assert.equal(readFileSync(join(files, 'nanosync-jobs.yaml'), 'utf8'), probeConfig);
+              assert.equal(readFileSync(join(client, 'job-approvals', `${binding.connectionId}.yaml`), 'utf8'), probeConfig);
+              await success(jobArgs(['trigger', sentinel, '--group', 'dev']));
+              const scanning = Bun.spawn([cli, ...args], {
+                cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+              });
+              children.push(scanning);
+              const completed = Promise.withResolvers<void>();
+              const scanErrors = (async () => {
+                let text = '';
+                for await (const bytes of scanning.stderr) {
+                  text += new TextDecoder().decode(bytes);
+                  if (text.includes(`Job ${sentinel} exited with code 0\n`)) completed.resolve();
+                }
+                return text;
+              })();
+              const scanOutput = new Response(scanning.stdout).text();
+              try {
+                await Promise.race([completed.promise, scanErrors.then(text => {
+                  throw new Error(`fresh poll runner stream ended before completion: ${text}`);
+                })]);
+                assert(freshPolls >= 1, 'real successful sentinel poll observed');
+                scanning.kill('SIGTERM');
+                assert.equal(await scanning.exited, 0, await scanErrors);
+                assert.equal(await scanOutput, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+                const diagnostics = (await scanErrors).trimEnd().split('\n');
+                assert.deepEqual([...diagnostics].sort(), [
+                  `Started job ${sentinel} (manual)`, `Job ${sentinel} exited with code 0`,
+                ].sort());
+                assert.equal(readFileSync(sentinelResult, 'utf8'), `${sentinel}:manual:`);
+                assert(!existsSync(candidateResult));
+                assert.equal(sequence.at(-1), 'release');
+                assert(!existsSync(`/proc/${scanning.pid}`));
+                console.log(JSON.stringify({ t41: 'fresh poll sentinel without consumed candidate',
+                  runner: scanning.pid, sequence, successfulPolls: freshPolls,
+                  firstPollNames: [sentinel], candidateAbsent: true, diagnostics,
+                  exit: 0, stopped: true, streamsEOF: true }));
+              } finally {
+                if (scanning.exitCode === null) scanning.kill('SIGTERM');
+                await scanning.exited;
+                await Promise.all([scanErrors, scanOutput]);
+              }
+            }
+          } else {
+            const descriptor = openSync(pipe,
+              constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+            try {
+              assert(fstatSync(descriptor).isFIFO());
+              assert.equal(writeSync(descriptor, 'x'), 1);
+              barriers.push('pipe-released');
+            } finally { closeSync(descriptor); }
+            await Promise.race([reaped.promise, unexpectedExit]);
+            assert(responseHeld && observedReap);
+            assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
+            release.resolve();
 
-          probing.kill('SIGTERM');
-          assert.equal(await probing.exited, 0, await probeErrors);
-          assert.deepEqual(JSON.parse(await probeOutput).data, { stopped: true });
-          const diagnostics = await probeErrors;
-          assert.equal(diagnostics.split('Job pipe exited with code 0\n').length - 1, 1);
-          assert.equal(sequence.at(-1), 'release');
-          assert.equal(heartbeats, 3);
-          assert.deepEqual(barriers, ['response-held-after-child-ready', 'pipe-released',
-            'owner-reap-diagnostic', 'response-released']);
-          console.log(JSON.stringify({ t41: 'held periodic Curl heartbeat', runner: probing.pid,
-            sequence, barriers, stopped: true }));
+            probing.kill('SIGTERM');
+            assert.equal(await probing.exited, 0, await probeErrors);
+            assert.deepEqual(JSON.parse(await probeOutput).data, { stopped: true });
+            const diagnostics = await probeErrors;
+            assert.equal(diagnostics.split('Job pipe exited with code 0\n').length - 1, 1);
+            assert.equal(sequence.at(-1), 'release');
+            assert.equal(heartbeats, 3);
+            assert.deepEqual(barriers, ['response-held-after-child-ready', 'pipe-released',
+              'owner-reap-diagnostic', 'response-released']);
+            console.log(JSON.stringify({ t41: 'held periodic Curl heartbeat', runner: probing.pid,
+              sequence, barriers, stopped: true }));
+          }
+        } finally {
+          release.resolve();
+          if (probing.exitCode === null) probing.kill('SIGTERM');
+          await probing.exited;
+          await Promise.all([probeErrors, probeOutput]);
         }
       } finally {
         release.resolve();

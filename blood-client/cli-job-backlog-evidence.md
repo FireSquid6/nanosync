@@ -4172,3 +4172,274 @@ unit/native/workspace/release/PTY/other-platform matrices or arbitrary detachmen
 No claim about all inherited env keys, all argument sizes, signal disposition,
 or blocked-I/O behavior. This is one bounded manual spawn observation; existing
 completion/cleanup semantics are unchanged. **Parent independently verifies.**
+
+## Live held destructive poll at `75df3c8` — t41 verifies
+
+**Initial verification PASS; redelivery was unverified at this point, superseded
+by the fresh-run follow-up below. No policy/parity/checklist closure.** Started clean on `parity-cli`.
+`git fetch origin` succeeded; `git merge --ff-only origin/blood-rewrite` returned
+`Already up to date.` HEAD and fetched origin/blood-rewrite both
+**`75df3c84cfcc304cc8562087b7fac5078f655780`** (there is no origin/parity-cli).
+Read the destructive-poll disposition committed at **`1894db3`**, held-admission
+probe/evidence, actual current `cli/jobs_run.blood` and current interop fixture.
+No agents, staging, commit, push or goals. Only **`interop/cli-server.ts`** and
+this backlog entry changed; no production, helper, dependency, pin or default edit.
+
+### Observed barrier and exact outcome
+
+New **`--held-poll-probe`** reuses the existing held-admission/periodic owned IPv4
+loopback forwarding listener, registration restore, buffered body, Promise gate,
+ordinary enrollment/binding/approval/trigger/run and stream collectors. The small
+shared change also joins the probe runner and drains both streams in an inner
+finally **before** stopping its forwarding listener/restoring registration.
+Existing held modes retain their assertions and were each rerun below. Default
+invocation remains unchanged. No sleep, latency assertion or synthetic timeout;
+production Curl's real **5000 ms** remains unchanged. The outer 120-second guard
+is stuck-run teardown only and did not fire.
+
+- Approve exact `probeConfig` bytes with only the harmless native helper job
+  **`fresh-approval-candidate`**, output **`fresh-approval-result`**; no cron/file
+  sources. Assert source and approval bytes exactly equal that config before run.
+- Through the proxy, ordinary `job trigger` queues that candidate. The real Blood
+  server handles claim, periodic heartbeat and the first destructive poll. Assert
+  every forwarded response **200**; fully buffer its real body, decode poll names
+  only, assert exactly **`[fresh-approval-candidate]`**, then hold that response.
+  This is direct successful selection evidence, not inference from a timeout,
+  absent result file or socket connection. No credentials/headers/body are logged.
+- Only after **`poll-200-candidate-buffered`** resolves, append exactly one LF to
+  the source YAML, assert exact changed bytes and unchanged approval bytes, then
+  release the buffered response. Exact barriers:
+  **`poll-200-candidate-buffered → approval-bytes-mutated → response-released`**.
+- Actual ordinary standalone Blood owner **313** exits **2**, stdout empty,
+  diagnostic includes **`Job configuration changed`**, final error JSON code
+  **`OPERATION_FAILED`**. Both streams reach EOF and `/proc/313` is absent before
+  probe completion. No `Started job ` diagnostic or candidate result file.
+- After exit/EOF, exact coordinator ledger is
+  **`trigger → claim → heartbeat → poll → release`**; heartbeat count **1**.
+  Thus no candidate admission heartbeat, later poll, reclaim, retry or response
+  replay in this run. Release itself reached the real server and returned 200.
+  Payload-free trace of this owner additionally asserts only one CLONE_THREAD
+  creation (**314**, periodic heartbeat), no fork/vfork/non-thread clone and exit
+  2. `held-poll-probe/owner-ledger.json` retains these assertions. Child launch is
+  on the owner in production `launch_job`; there is no candidate process to reap.
+
+This preserves the `1894db3` disposition: **poll stays serial**. Current
+`run_jobs_with_heartbeat` calls `JobRunnerIo.request(... "poll" ...)` once, then
+walks its returned cursor; matching candidates enter `admit_job`, whose first
+operation is fresh approval, before interruption and admission heartbeat.
+That approval failure unwinds directly to owned child cleanup and single
+best-effort release, not another loop/poll. The live ledger observes this exact
+boundary; it does not test a poll worker or authorize heartbeat-style completion
+discard. No intentional outage, response loss, cancellation or hard delivery/
+fencing guarantee is asserted.
+
+**Initially optional second run omitted (superseded below):** a fresh sentinel scanner would require another
+runner/gate/stream lifecycle, rather than a tiny addition to this single-use
+probe. Source plus the completed first-run ledger prove **no later poll by this
+owner**, not server redelivery behavior. Source YAML was not restored for a
+second runner; all owned fixture state was instead removed. **No fresh scan was
+performed, so non-redelivery/no-replay across fresh claims remains unverified.**
+In particular, candidate result absence alone is not evidence of delivery/loss.
+
+### Affected-mode regressions and disposable teardown
+
+Exactly **three** initial live fixture executions, all exit **0** on the initial
+held-poll source (the later poll-only follow-up below is a fourth execution):
+
+| Opt-in | Namespace owner | Exact coordinator order | Outcome |
+| --- | --- | --- | --- |
+| `--held-poll-probe` | 313 | trigger, claim, HB, poll, release | fresh approval refusal, exit 2, empty stdout, EOF |
+| `--held-admission-probe` | 312 | trigger, claim, HB, poll, HB, release | existing HB-2 barrier/refusal, exit 2, empty stdout, EOF |
+| `--held-heartbeat-probe` | 312 | claim, HB, poll, HB, HB, release | existing HB-3 barrier, pipe completion/reap while held, normal SIGTERM, exit 0/stopped |
+
+Periodic barriers remain exactly **`response-held-after-child-ready`,
+`pipe-released`, `owner-reap-diagnostic`, `response-released`**. Each invocation
+also passes existing ordinary manual/cron, paired Blood/Bun file event and
+unchanged/unmatched/group checks, approval-change cleanup, admin/enrollment and
+companion assertions. These regressions do not broaden their historical claims.
+
+Private **0700** OUT: **`/tmp/ns-cli-held-poll-t41.s3Dj1Q`**. Each mode subdirectory
+contains `verification.json`, `runtime-command.json`, `process.trace`,
+`cleanup.json`; refusal modes also have `owner-ledger.json`. Raw fixture stderr
+(**2151 bytes** in the poll case) is discarded in memory, not persisted; only
+allowlisted synthetic success summaries are retained. Trace includes only
+clone/fork/vfork/connect/wait/exit metadata, **no exec argv/env or payload I/O**.
+All **82 / 84 / 85** observed INET connects respectively target **127.0.0.1**;
+none IPv6/public. Runtime uses separate disposable network/PID namespaces,
+read-only host filesystem, private /tmp and writable owned OUT only. Collector
+clears environment, private HOME/XDG, PATH=/absent, TERM=dumb, TZ=UTC; fixture
+further uses owned-bin-only PATH. No real jobs, credentials, host services,
+personal state or targets; no external runtime network.
+
+Each `cleanup.json` asserts fixture scratch absent, child list empty and **no
+TCP/TCP6 LISTEN** in its namespace. PR_SET_CHILD_SUBREAPER collector blocking
+waitpid reaches ECHILD, reaping existing approval-change orphans and companion
+launchers: respectively **322/331**, **322/331**, **325/334** (raw statuses **9/0**).
+Probe inner finally waits for exit/EOF before listener stop; outer finally joins
+all tracked subprocesses and removes scratch. Namespace destruction disposes of
+sockets/state. `artifact-cleanup.json` records removal of owned private Blood
+store, CLI/helper binaries, all per-mode HOME/XDG and exact OUT pointer. Only
+inactive collector, metadata traces and safe logs remain for **t41 verification**;
+preexisting node_modules preserved. No process/listener/application installed.
+
+### Exact commands, checks and ABI
+
+From checkout root; tools already cached, no install/download:
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-held-poll-t41.XXXXXX)
+# Build, typecheck, hygiene and ABI commands used this network-disabled prefix:
+# /usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev /dev -- ...
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command clang -Wall -Wextra -Werror -O2 blood-client/interop/job-fixture.c -o "$OUT/job-fixture"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+# Copy retained run.py to fresh OUT; it derives OUT from its path.
+for mode in held-poll-probe held-admission-probe held-heartbeat-probe; do
+  /usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+    nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+    --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+    --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    -- /usr/bin/python3 "$OUT/run.py" "$mode" || exit 1
+done
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+sha256sum "$OUT/nanosync" "$OUT/job-fixture" "$BUN" blood-client/interop/cli-server.ts blood-client/interop/job-fixture.c blood-client/flake.lock bun.lock "$OUT/run.py"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/interop/job-fixture.c
+git diff --cached --exit-code
+git diff --check
+```
+
+Build, strict helper compile, strict interop TS, all three live runs, ABI,
+protected scope, empty index and whitespace checks exit **0**. Hygiene exits 0
+with dense-line/nesting/layout findings retained in `hygiene.json`; this is not
+a warning-free score. Kept the shared fixture's explicit safety assertions and
+surrounding structure rather than widening this slice for heuristic refactors.
+Installed hygiene **0.5.0** advertises **0.8.0**; no update performed. No failed
+live run, assertion weakening or guard expiry.
+
+Linux **x86_64**; Blood **0.0.23 #304e45c1**, store **#ce5d0f30**; Clang
+**21.1.8**, Bun **1.4.2**. CLI/helper dynamic ELF64 x86-64 PIE, GNU/Linux
+**3.10.0** ABI, CLI stripped/helper unstripped. Bun dynamic EXEC, GNU/Linux
+**3.2.0** ABI. All interpreters are
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+ldd has no missing libraries (`abi.log`). Nix host preview, not portable release.
+SHA-256 (`sha256.log` also records source/lock/collector hashes):
+
+- CLI: **`72923f0fb53a36ac2978761accb4104e6fe0df3fb65e9ea35d05e4aa060e89a7`**.
+- Helper: **`3469c43e8c0fa72cfe18d4b965a2f491e6370d18b49f10db86e234896193cee4`**.
+- Bun: **`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`**.
+- Final interop fixture: **`8d65c5944ab0ff902681a7339701420ef5cc14d911e9dc19c3fa4bb98c448a72`**.
+
+Not rerun: standalone default-without-option, other opt-ins, Blood unit/check/lint,
+full workspace/native suites, release/install/PTY or non-Linux-x86-64 matrices.
+No redelivery, lost-response/stop race, broader cron/file race, new worker,
+cancellation, bounded shutdown or hard delivery guarantee. Production serial
+poll and best-effort cleanup remain unchanged. **t41 independently verifies.**
+
+### Requested fresh-run sentinel follow-up — final held-poll source
+
+At **mac-mini/t41**'s explicit request, completed the optional real scan with a
+poll-only addition inside the same shared fixture. This **supersedes the initial
+unverified-redelivery limit above for this one fresh claim/scan only**. No new
+fixture, runtime change, sleeps, timing assertion or complex gate. Existing
+admission/periodic branches have the same configuration, hold and outcome behavior;
+they were not rerun for this poll-only follow-up. Their earlier two passing runs
+remain regression evidence for the shared initial refactor, not executions of
+this final source. No additional agents, staging, commit, push or goals.
+
+- Only poll mode adds **`fresh-poll-sentinel`** to the **original** approved config,
+  beside **`fresh-approval-candidate`**. Both use the harmless owned native helper,
+  with distinct result files. Initial held poll still must contain exactly the
+  candidate; adding the sentinel does not enqueue it or alter the first barrier.
+- First owner **313** still passes the complete refusal case: exact buffered
+  successful candidate poll, LF mutation, fresh approval failure, exit **2**,
+  empty stdout, both streams EOF, exact **trigger → claim → HB → poll → release**,
+  one heartbeat, no child process and `/proc/313` absent. Release returned **200**.
+- **Only after those exit/EOF/release assertions**, restore the source to exact
+  original `probeConfig` bytes, reread exact equality with both source and the
+  unchanged approval record, and enqueue **only the sentinel**. No re-approval,
+  reclaim by the prior runner, replay or requeue of the consumed candidate.
+- Launch fresh ordinary standalone Blood owner **316**, same approved root/group.
+  Through the same owned listener, forward its real claim/periodic heartbeat and
+  poll, assert status **200**, buffer body and assert poll names exactly
+  **`[fresh-poll-sentinel]`**, **not** the consumed candidate. This run observed
+  **one** successful fresh poll. The fixture also permits later ordinary empty
+  scans under scheduler load, but requires their names exactly empty; it neither
+  treats an absent poll as success nor requires a wall-clock deadline.
+- Use the existing spawn/stderr event pattern to await exact sentinel completion,
+  then SIGTERM. Assert exact diagnostic line multiset (observed order below),
+  sentinel output bytes **`fresh-poll-sentinel:manual:`**, former candidate result
+  still absent, owner exit **0**, stopped JSON exactly, both streams EOF, final
+  real-server release **200**, and `/proc/316` absent. Observed request order:
+  **trigger → claim → HB → poll → admission HB → release**.
+
+```text
+Started job fresh-poll-sentinel (manual)
+Job fresh-poll-sentinel exited with code 0
+```
+
+The exact diagnostic multiset excludes any former-candidate start/completion or
+repeat sentinel start. Payload-free trace further shows only one child process
+**319** of fresh owner 316, child exit **0**, successful `wait4(319)` by owner,
+then owner exit **0**. `fresh-ledger.json` assert-checks this and first owner exit
+before fresh owner spawn; initial `owner-ledger.json` still proves no initial
+child. This is a **positive real scan** demonstrating no redelivery of that
+consumed candidate on this fresh claim, not an inference from a missing output
+file and not a universal delivery/durability/fencing guarantee.
+
+Exactly **one** final-source `--held-poll-probe` invocation, fixture exit **0**,
+including existing ordinary and paired cases. Private 0700 OUT:
+**`/tmp/ns-cli-held-poll-fresh-t41.xSeKPK`**. `held-poll.log` and
+`held-poll-probe/verification.json` retain both refusal and fresh-run summaries;
+`runtime-command.json`, metadata-only `process.trace`, both owner ledgers and
+`cleanup.json` retain command/lifecycle evidence. Collector allowlist includes
+only the new fixed synthetic sentinel summary in addition to previous shapes;
+raw stderr remains discarded in memory. All **94** observed INET connects target
+**127.0.0.1**, none IPv6/public. Same network/PID namespaces, read-only host,
+private /tmp, cleared environment, private HOME/XDG, owned-bin PATH and subreaper
+as above. No real jobs/credentials/host services/targets or external runtime network.
+
+Fresh build, strict helper compile, strict interop TS, final held-poll invocation,
+hygiene, ABI and scope/index/whitespace checks all exit **0**. Same exact pinned
+build/typecheck/hygiene/ABI/hash commands above, with this fresh OUT; runtime:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-cli-held-poll-fresh-t41.xSeKPK
+# Reproduction: use a fresh OUT, build as above, and copy this OUT's retained run.py.
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py" held-poll-probe
+```
+
+No failed live run/guard expiry or weakened assertion. Hygiene retains surrounding
+nesting/dense-line findings (`hygiene.json`); installed 0.5.0 advertises 0.8.0,
+no update. ABI reconfirmed: Linux x86_64, Blood **0.0.23 #304e45c1**, store
+**#ce5d0f30**, Clang **21.1.8**, Bun **1.4.2**; CLI/helper ELF64 PIE GNU/Linux
+3.10.0, Bun EXEC GNU/Linux 3.2.0; same Nix glibc interpreter above, no missing
+libraries (`abi.log`). CLI, helper and Bun hashes unchanged from the initial
+entry. Final fixture SHA-256:
+**`e2d6917898a0c818c0051b2319f0c7c0449f7a909e27c463c58aac0e87cb6821`**;
+collector **`bcdc73e0440cb313a4596d6a4d5e5865aecbb9f185c8840ee10131790dae5563`**.
+Other source/lock/artifact hashes in `sha256.log`. No production/helper/pin edit.
+
+`cleanup.json`: scratch absent, children empty, no TCP/TCP6 LISTEN; blocking
+subreaper wait reaches ECHILD after reaping existing approval-change orphan
+**328 (9)** and companion **337 (0)**. Both probe owners exit and both streams
+drain before shared listener stop/registration restore; outer fixture finally
+joins all tracked subprocesses/removes scratch. `artifact-cleanup.json` records
+removal of private store, CLI/helper binaries and HOME/XDG. Only inactive safe
+logs/metadata/collector remain for t41; preexisting node_modules preserved.
+
+Still unverified: broader redelivery/expiry/restart or lost-response races,
+other final-source opt-ins, standalone default, unit/check/lint/native/workspace,
+release/install/PTY/platform matrices. Serial poll, 5000 ms timeout and existing
+best-effort cleanup remain unchanged; no hard guarantee or parity closure.
+**t41 independently verifies final fixture and both evidence OUTs.**
