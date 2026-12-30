@@ -2659,3 +2659,141 @@ Retained private OUT: `/tmp/ns-parity-cli-date.rfTmsm`; owned store/pointer remo
 pre-existing dependencies unchanged. No configured jobs, host clock/settings,
 network, real secrets, default/dependency/native ABI changes, agents or Git writes
 to the index/history. No other milestone is claimed; t41/parent verifies independently.
+
+## Current command-surface regression at 98042f1 — t41 verifies independently
+
+Started clean on Linux x86-64 in `parity-cli`, HEAD and locally recorded
+`origin/blood-rewrite` both `98042f129a8b314502d751a8fff0bf237403a843`.
+`git merge --ff-only origin/blood-rewrite` confirmed already up to date (after
+execution, before this append); no fetch or remote freshness claim. Read the CLI
+checklist/baseline, existing 2,551-case evidence, unchanged matrix/help and ordinary
+offline/PTY helpers. Only this document changes; no expectations, fixtures, source,
+checklist closures, dependencies, host configuration/defaults, agents, goals,
+staging, commits or pushes. t41 independently verifies this evidence.
+
+Private retained OUT: `/tmp/ns-parity-cli-98042f1-matrix.QJckMf` (inactive ELF/logs).
+Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix
+**2.35.6**, locked local shell, offline ordinary `nanosync_cli.main` build with a
+fresh private store. Existing workspace node_modules were used without install or
+removal. `packages` and `bun.lock` remain byte-identical to
+`fe20891c9c5551b153da3fdd904d50fd6e42a62d`.
+
+| Executed gate | Exact result / retained log |
+| --- | --- |
+| Ordinary CLI build | Exit **0**, `build-cached.log` |
+| Unchanged complete command matrix | Exit **0**, **2,551 driver cases**, zero mismatches; `matrix.log`, `matrix-exit.log` |
+| Matrix total breakdown | **2,473 paired** exit/stdout/stderr comparisons + **78 native-only** recorded-help checks (39 paths × two flags); not 2,551 paired workflows |
+| Unchanged ordinary offline suite | Exit **0**, **28 paired** command comparisons + **2 native-only** help checks; `offline.log`, `offline-exit.log` |
+| Same-artifact ordinary PTYs | **12 cancellation runs** (3 prompts × 2 output modes × 2 implementations), **36 suppression runs** (same × noninteractive/dumb/redirected presentation); included in `offline.log`, not additional paired byte comparisons |
+| Scope / cleanup | Unchanged source/oracle/pins/index, whitespace clean; identical dependency and fixture-scratch listings; `scope.log`, `cleanup-before.log`, `cleanup.log` |
+
+The complete matrix exercises group/nested help, inherited/scoped flags, unknown
+commands/flags, missing operands, equals/duplicates, JSON/error streams and exit
+bytes with stdin ignored and stdout/stderr captured. Its own copied executable and
+working directory are under `/tmp/ns-cli-matrix-*`, outside the checkout; PATH
+contains only that CLI, legacy path is absent. **The helper's actual layout is a
+plain private bin, not a prefix-with-spaces installation test.** The ordinary
+Python suite separately copies the same ELF to `installed prefix with spaces/bin`
+and runs from `outside checkout`, with its own disposable HOME/XDG. The matrix
+replaces HOME with its private scratch and inherits the outer disposable XDG paths.
+The Bun oracle is invoked by absolute path from unchanged checkout sources; neither
+suite hides checkout availability or the Nix library closure.
+
+Checked help returns **0**, ordinary missing-input/unavailable errors **2**, and
+all 12 ordinary Ctrl-C runs **130** with empty separately captured pipes and the
+expected final `INTERRUPTED` human/JSON error on the presentation PTY. JSON error
+fields/message match the unchanged assertions; the 36 suppressed cases return **2**
+and `INPUT_REQUIRED` without prompting. No matrix mismatch needs an expectation
+change. **Existing PTY presentation differences remain:** for the first server
+prompt, Bun emits `? Server directory (--server-dir)` plus cursor-control escapes;
+Blood emits `Server directory (--server-dir): ^C`. Both end with
+`Error [INTERRUPTED]: User force closed the prompt with SIGINT\r\n` (or the asserted
+JSON envelope). URL/group prompts show the same styling distinction. The suite
+checks the suffix/routing, not equality of entire PTY transcripts or restoration
+of terminal settings. These are observations, not approved differences.
+
+### Reproduction, hashes and ABI
+
+From the checkout root, use a fresh OUT; redirect build/matrix/offline output to the
+logs named above and record each exit separately. No install/fetch is needed with
+the existing pinned dependency caches and workspace dependencies:
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-98042f1-matrix.XXXXXX)
+chmod 700 "$OUT"
+mkdir -m 700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+  "$NIX" develop --offline path:. --command env HOME="$OUT/home" \
+  XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" XDG_DATA_HOME="$OUT/data" \
+  XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  "$BLOOD" --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+env -i HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC \
+  "$BUN" blood-client/interop/cli-matrix.ts "$OUT/nanosync"
+env -i HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 blood-client/interop/cli-offline.py \
+  "$OUT/nanosync" "$BUN"
+file "$OUT/nanosync"
+sha256sum "$OUT/nanosync"
+readelf -h -l -d "$OUT/nanosync"
+ldd "$OUT/nanosync"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet 98042f1 -- blood-client/cli blood-client/interop blood-client/flake.nix blood-client/flake.lock blood-client/package.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Initial isolated-HOME build failed before compilation because the package-cache
+provenance receipt for `abi` was unavailable (`build.log`). Copied the existing
+75 MB Blood package cache to owned OUT and explicitly set `BLOOD_PKG_CACHE`; the
+next build passed, with no dependency fetching, lock edits or tool substitution.
+An attempted `unshare -Urn true` availability check failed with `Operation not
+permitted`; no network-namespace isolation is claimed. Reviewed fixture paths use
+no public application network, accounts, credentials, server/daemon/service start
+or live fixture. Nix/Blood build resolution was offline; runtime environments were
+cleared with `env -i`.
+
+ELF SHA-256: `79a38b4945f2814fb54a2e068ff76435eb4b6778eab2d9d0266c395c3bea8b17`,
+confirmed again by the copied-prefix Python suite. ELF64 little-endian x86-64,
+SYSV ABI, stripped PIE, GNU/Linux 3.10.0 tag; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` records all NEEDED/RUNPATH/ldd entries: llhttp 9.4, pthread, crypto 3,
+SQLite, Curl 4, unistring 5 and libc resolve to Nix store libraries, no missing
+libraries. RUNPATH also contains the absent checkout `blood-client/outputs/out/lib`
+path; no library resolved there. This is a Nix-backed preview, not a portable
+supported release or GC-rooted closure.
+
+`refs.log` records pins and helper hashes: unchanged matrix
+`da6dc113dde6fad02ee420a451112c45ea7768c4ea6697ff96074fc8170973e7`, help JSON
+`32dd6bccae4c9c735e1bc80d097670e64de4f3dd9d905e1eef102ae8e897a403`, offline helper
+`28511cb2be0d041dc2c1782f1c5a2b69d8e7ac25ece4fee3498cd1fad61dbd07`.
+
+### Cleanup and not run
+
+Both unchanged helpers completed normally and removed their owned copied prefixes,
+working state and HOME. Before/after fixture listings match; the unrelated
+pre-existing `/tmp/ns-cli-matrix-MNYpzP` was untouched. Process inspection found no
+surviving matrix/offline child. Removed only this run's private store, copied
+package cache, HOME/XDG directories and temporary OUT-pointer file; retained logs
+and inactive ELF for t41. Existing workspace dependencies remain unchanged.
+Reproduce private cleanup with:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" \
+  "$OUT/data" "$OUT/state" "$OUT/runtime"
+# After independent review, remove only the identified owned OUT above.
+```
+
+**Not run:** held probes, live client/server/jobs/fixtures, public/hidden prompt
+helper modes, real secret entry, EOF/SIGTERM/terminal-restoration checks, successful
+business workflows, exits 3/4/5, full workspace tests/check/lint, installer/update,
+service activation, migration/rollback, non-Linux or other architectures. No new
+user/product decision, prompt parity approval, checklist closure, release
+certification or other milestone is claimed.
