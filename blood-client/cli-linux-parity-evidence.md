@@ -2797,3 +2797,237 @@ business workflows, exits 3/4/5, full workspace tests/check/lint, installer/upda
 service activation, migration/rollback, non-Linux or other architectures. No new
 user/product decision, prompt parity approval, checklist closure, release
 certification or other milestone is claimed.
+
+## Bounded `server init --password-file` at b11d54d — t41 handoff
+
+Started clean on ordinary Linux x86-64 at
+`b11d54db375a6426a9ccc009b5e95b1cbb7f2872`. `git fetch origin` confirmed this
+is latest `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite`
+reported already up to date. An initial ff-only attempt against `origin/main`
+refused divergence without changing HEAD or the tree; it was not an update/pass.
+All `packages` and `bun.lock` remain byte-identical to `fe20891`.
+
+Read `packages/cli/src/{main,security,prompts,server,output}.ts`, native CLI
+prompts/server dispatch/file guards, the existing offline and hidden-input helpers,
+and relevant Linux evidence. Changes are **test-only opt-in `--password-file` in
+`interop/cli-offline.py` and this evidence**. Existing helper modes are unchanged;
+no runtime, installer, defaults, policy, guard, pins, authorization, other milestone,
+agent, goal, staging, commit or push change. Parent t41 verifies independently.
+
+### Exact bounded results and differences
+
+**16 runs passed**: Bun/native × human/JSON × four cases. These are individual
+command runs, not 16 paired byte-equality comparisons. Every invocation uses ordinary
+`server init --server-dir <fresh-owned-0700-directory> --non-interactive`, with
+`--password-file <scratch-input>` except in the missing case. Stdin is `/dev/null`;
+TERM is dumb. This proves exact no-prompt output in that script context, not a
+separate controlling-PTY suppression test.
+
+| Case (four runs each) | Status / code | State and stream result |
+| --- | --- | --- |
+| Owned single-link regular 0600 input | **0 / OK** | Exact success envelope or human output; owner existence true |
+| Fresh owned regular input set to 0640 before writing | **2 / OPERATION_FAILED** | Refused; server directory entirely empty |
+| Symlink to own synthetic regular 0600 input | **2 / OPERATION_FAILED** | Refused; server directory entirely empty |
+| No password flag or credential environment variable | **2 / INPUT_REQUIRED** | Refused, no prompt bytes; server directory entirely empty |
+
+Input is created with `O_CREAT | O_EXCL` mode 0600 inside the private 0700 scratch
+parent, then assigned its exact fixture mode (0600 or 0640) via `os.fchmod` on that
+fresh descriptor **before writing**. This is independent of the caller's umask;
+no existing file or application permission is touched. The symlink points only at
+the fixture's own synthetic file, not a sensitive/third-party target. No races,
+replacement attempts, ownership/authorization experiments, special targets or
+additional size/boundary cases were exercised.
+
+Exact JSON success on stdout, empty stderr (LF terminator):
+
+```text
+{"ok":true,"code":"OK","data":{"initialized":true,"serverDirectory":"<own-server>"}}
+```
+
+Human success on stdout, empty stderr:
+
+```text
+Server initialized.
+Initialized: true
+Server directory: <own-server>
+```
+
+**Bun additionally prefixes `Initializing server…\n`; Blood does not.** Each
+implementation's full bytes are asserted, not normalized into equality.
+Refusal JSON is exactly `{"ok":false,"code":"<code>","message":"<message>","exitCode":2}\n`
+on stderr with empty stdout; human refusal is exactly
+`Error [<code>]: <message>\n` on stdout with empty stderr. Expected messages:
+
+| Case | Bun 1.4.2 unchanged oracle | Blood ordinary CLI |
+| --- | --- | --- |
+| Unsafe mode | `secret file must be owned, regular, mode 0600 and bounded` | `Secret input must be an owned regular mode-0600 file, at most 4096 bytes.` |
+| Symlink | `ELOOP: too many symbolic links encountered, open '<own-link-path>'` | Same generic protected-file message above |
+| Missing | `Owner password is required; set NANOSYNC_PASSWORD or supply --password-file <file>.` | Identical |
+
+Thus statuses, JSON field structure, routing, success data and the tested refusal
+outcomes agree; **guard-message bytes and human progress do not**. These are
+recorded differences, not policy changes or an approval of complete CLI parity.
+
+### Disclosure, state and failure boundaries
+
+Each case generates a fresh random synthetic value in memory, writes it only to
+its disposable input file (one trailing LF), and never passes the value in argv,
+environment, logs or retained raw artifacts. Before inspecting status or formatting,
+both captured streams are checked for that value, including child timeout output.
+Assertions use fixed safe messages; the opt-in mode suppresses exception tracebacks
+and discards streams on any failure. Its deliberate disclosure-diagnostic self-check
+passes. No captured stream is printed or retained by the final fixture. Logs contain
+only implementation/mode/case/status/code and boolean check results.
+
+Success state inspection is only read-only SQLite `PRAGMA query_only=ON` followed
+by `SELECT EXISTS(SELECT 1 FROM accounts WHERE singleton=1)`; only the boolean is
+used. No credential columns, DB contents/copies/dumps/hashes or credential decoding
+are accessed. Refusals assert **the entire fresh server directory is empty**; there
+is no metadata, owner, pepper or usable initialized state. No authentication,
+enrollment, password verification, server run, daemon, socket/listener, networking
+or service activity was invoked by the proof. Local initialization/hashing itself
+is the requested workflow, not an authentication experiment.
+
+Two preliminary runs stopped at a wrong test expectation for Bun's ELOOP wording
+(after two successful checks each), not a guard failure. The first sanitized log is
+`initial-expectation.log`; the second emitted only a disclosure-checked error message
+with scratch path replaced, to the terminal, not a raw artifact. Only the expected
+Bun error literal was corrected; that temporary diagnostic was removed. The final
+`password-file.log` is a complete **16-run pass**, exit 0, with no expectation
+weakening or production edit. TemporaryDirectory/finally cleanup applies to those
+failed attempts too.
+
+### Pinned offline build, commands and ABI
+
+Private retained OUT: `/tmp/ns-parity-cli-b11d54d-password-file.LtnkRa` (0700).
+Ordinary `nanosync_cli.main`, no hooks or target/CPU override; Blood **0.0.23**
+(`#304e45c1`, store vintage `#ce5d0f30`), Bun **1.4.2**, Nix **2.35.6**. Existing
+workspace dependencies were used without install/removal. Build used the locked
+local Nix shell, copied existing package cache, fresh private Blood store and
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0`; no package resolution over network.
+
+From checkout root, choosing a fresh OUT on reproduction:
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+git fetch origin
+git merge --ff-only origin/blood-rewrite
+git rev-parse HEAD origin/blood-rewrite
+OUT=$(mktemp -d /tmp/ns-parity-cli-b11d54d-password-file.XXXXXX)
+mkdir -m 700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+find . -name node_modules -prune -print > "$OUT/dependencies-before.log"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+  "$NIX" develop --offline path:. --command env HOME="$OUT/home" \
+  XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" XDG_DATA_HOME="$OUT/data" \
+  XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  "$BLOOD" --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build.log" 2>&1
+env -i HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 blood-client/interop/cli-offline.py \
+  "$OUT/nanosync" "$BUN" --password-file > "$OUT/password-file.log" 2>&1
+/usr/bin/python3 -m py_compile blood-client/interop/cli-offline.py
+"$NIX" develop --offline path:./blood-client --command python3 \
+  /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py --json \
+  > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+file "$OUT/nanosync"
+readelf -h -l -d "$OUT/nanosync"
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" blood-client/{flake.nix,flake.lock,package.lock} bun.lock
+"$BLOOD" --version; "$BUN" --version; "$NIX" --version; uname -sm
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet b11d54d -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+`build.log` and `abi.log` retain build/ABI/version/pin details. ELF SHA-256:
+`79a38b4945f2814fb54a2e068ff76435eb4b6778eab2d9d0266c395c3bea8b17`.
+Stripped ELF64 little-endian x86-64 SYSV PIE, GNU/Linux 3.10.0 tag; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+All llhttp/pthread/crypto/SQLite/curl/unistring/libc and transitive dependencies
+resolve to Nix store libraries. RUNPATH retains the absent checkout output-lib
+entry, with nothing resolving there. This is an ordinary **Nix-backed host preview**,
+not portable-release/generic-x64/installer evidence or a GC-rooted closure.
+
+The helper copies that ELF mode 0700 into a disposable prefix **with spaces**,
+launches outside the checkout, and constructs a fresh HOME/XDG/environment. Native
+PATH contains only its copied CLI; legacy fallback is absent. Bun is separately
+invoked by absolute pinned path against unchanged source. Nix library and checkout
+availability are not hidden. Python syntax check and whitespace/scope/index checks
+passed. Codehygiene ran offline: explicit nested test-matrix/layout warnings remain,
+including preexisting warnings; **not a clean-hygiene claim**. Preview 0.5.0 advertises
+0.8.0; no update or checker-driven refactor was performed.
+
+### Teardown and limits
+
+Every child is captured/reaped by subprocess.run (timeout kills/waits). Per-case
+finally unlinks input/link, and TemporaryDirectory removes all inputs, successful
+credential state, refusal directories, prefix, CWD and HOME/XDG on success or exception.
+Independent `/tmp/ns-cli-offline-*` listing found no leftover fixture directory;
+process inspection found no surviving fixture child. No user-owned application
+state, permission or unrelated temporary directory was touched. Workspace dependency
+before/after listings match. Only inactive ELF and sanitized logs remain in OUT.
+Private copied build cache/store/HOME/XDG and the generated Python bytecode were
+removed after verification; exact cleanup:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" \
+  "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- blood-client/interop/__pycache__/cli-offline.cpython-314.pyc
+rmdir -- blood-client/interop/__pycache__  # only if empty
+rm -- /tmp/ns-parity-cli-password-file-path
+# After parent collects evidence, remove only this run's identified OUT.
+```
+
+The chmod is owner-write restoration solely for deleting this run's copied build
+cache/store, never input/state or application permission relaxation. Not run: size
+boundaries, races, unsafe targets, authorization/authentication, interactive password
+entry, other PTY cases, full command/workspace suite, installer/update/services,
+non-Linux or other architectures. No other milestone or parity gate is closed.
+
+### t41 follow-up: deterministic fixture modes under outer umask 077
+
+Before integration, t41 identified that `os.open(..., 0640)` alone was umask-sensitive:
+an outer 077 would silently produce 0600, invalidating the negative fixture.
+Changed only the new fixture setup to open with `O_EXCL` and mode 0600, then
+`os.fchmod(stream.fileno(), mode)` **before writing any value**. The descriptor can
+only refer to this newly created fixture inside private scratch; no existing path,
+application state or policy is changed. Existing exact metadata assertions remain.
+
+A separate final run with **outer `umask 077` passed all 16 cases**, exit 0, on the
+same unchanged ordinary ELF. `password-file-umask077.log` records `outer umask: 0077`,
+16 sanitized case summaries, disclosure self-check success and the unchanged ELF
+hash. This includes all four unsafe-mode refusals with actual mode 0640 (asserted),
+all four private-file successes at 0600, exact streams/messages/envelopes, absent
+values in both streams, and empty refusal state. All disposable files/state/prefixes
+were removed on exit; the independent cleanup check found no fixture directory or
+child. No CLI rebuild, install, runtime change, stage, commit or push.
+
+Exact follow-up commands from checkout root, using the retained OUT above:
+
+```sh
+OUT=/tmp/ns-parity-cli-b11d54d-password-file.LtnkRa
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+(umask 077; printf 'outer umask: '; umask
+ env -i HOME=/absent PATH=/absent TERM=dumb TZ=UTC /usr/bin/python3 \
+   blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --password-file
+) > "$OUT/password-file-umask077.log" 2>&1
+/usr/bin/python3 -c 'from pathlib import Path; compile(Path("blood-client/interop/cli-offline.py").read_bytes(), "blood-client/interop/cli-offline.py", "exec")'
+/nix/var/nix/profiles/default/bin/nix develop --offline path:./blood-client --command python3 \
+  /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-offline.py --json \
+  > "$OUT/hygiene-umask077.json" 2> "$OUT/hygiene-umask077.stderr"
+find /tmp -maxdepth 1 -type d -name 'ns-cli-offline-*' -print
+ps -eo pid,args | grep -E '[/]tmp/ns-cli-offline-|[c]li-offline.py' || true
+git diff --check
+git diff --cached --exit-code
+```
+
+Syntax/whitespace/empty-index checks passed. Hygiene retains explicit-matrix warnings;
+0.5.0's available-0.8.0 notice remains informational, no update. The compile check
+creates no bytecode or new cleanup obligation. Only the existing two test/evidence
+files remain modified. Prior scope limits and message/progress differences remain;
+parent t41 independently verifies before integration.

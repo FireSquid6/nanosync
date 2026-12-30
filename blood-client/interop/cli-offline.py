@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import pty
+import secrets
 import select
+import sqlite3
 import shutil
 import signal
 import subprocess
@@ -16,7 +18,10 @@ import termios
 
 binary, bun = map(Path, sys.argv[1:3])
 server_selection = sys.argv[3:] == ["--server-selection"]
-prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not server_selection else None
+password_file = sys.argv[3:] == ["--password-file"]
+prompt_probe = Path(sys.argv[3]) if len(sys.argv) > 3 and not (
+    server_selection or password_file
+) else None
 repository = Path(__file__).resolve().parents[2]
 
 
@@ -80,6 +85,105 @@ def terminal(command, arguments, environment, work, label=None, redirected=False
         finally:
             os.close(master)
     return process.returncode, stdout or b"", stderr or b"", transcript
+
+
+def require_private(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def no_file_disclosure(outputs, value):
+    require_private(all(value not in output for output in outputs),
+                    "secret disclosure detected; captured streams discarded")
+
+
+def verify_password_files(commands, environment, work, root):
+    # Failure diagnostics must never interpolate captured streams or secret values.
+    try:
+        no_file_disclosure([b"disclosure-self-check"], b"disclosure-self-check")
+    except AssertionError as error:
+        require_private("disclosure-self-check" not in str(error), "unsafe disclosure diagnostic")
+    else:
+        raise AssertionError("disclosure self-check did not refuse")
+
+    checked = 0
+    for implementation, command in zip(["bun", "native"], commands):
+        for machine in [False, True]:
+            for case in ["private", "unsafe-mode", "symlink", "missing"]:
+                server = root / f"{implementation}-{machine}-{case}-server"
+                server.mkdir(mode=0o700)
+                value = secrets.token_hex(32).encode()
+                source = root / "synthetic-input"
+                link = root / "synthetic-link"
+                # Set exact modes despite umask, only on our freshly O_EXCL-created file.
+                mode = 0o640 if case == "unsafe-mode" else 0o600
+                with os.fdopen(os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                       0o600), "wb") as stream:
+                    os.fchmod(stream.fileno(), mode)
+                    stream.write(value + b"\n")
+                try:
+                    metadata = source.stat()
+                    require_private(metadata.st_uid == os.getuid() and
+                                    metadata.st_mode & 0o777 == mode and metadata.st_nlink == 1,
+                                    "input fixture metadata differs")
+                    arguments = ["server", "init", "--server-dir", str(server),
+                                 "--non-interactive"]
+                    if machine:
+                        arguments.append("--json")
+                    if case == "symlink":
+                        link.symlink_to(source)
+                    if case != "missing":
+                        arguments += ["--password-file", str(link if case == "symlink" else source)]
+                    try:
+                        result = run(command, arguments, environment, work)
+                    except subprocess.TimeoutExpired as error:
+                        no_file_disclosure([error.stdout or b"", error.stderr or b""], value)
+                        raise AssertionError("password-file child hit hang guard") from None
+                    no_file_disclosure([result.stdout, result.stderr], value)
+                    success = case == "private"
+                    require_private(result.returncode == (0 if success else 2), "exit status differs")
+                    if success:
+                        envelope = {"ok": True, "code": "OK", "data": {
+                            "initialized": True, "serverDirectory": str(server)}}
+                        human = f"Server initialized.\nInitialized: true\nServer directory: {server}\n"
+                        if implementation == "bun":
+                            human = "Initializing server…\n" + human
+                        database_path = server / "metadata.sqlite"
+                        require_private(database_path.is_file(), "successful init has no metadata")
+                        with sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True) as database:
+                            database.execute("PRAGMA query_only=ON")
+                            owner = database.execute(
+                                "SELECT EXISTS(SELECT 1 FROM accounts WHERE singleton=1)"
+                            ).fetchone() == (1,)
+                        require_private(owner, "successful init has no owner")
+                    else:
+                        code = "INPUT_REQUIRED" if case == "missing" else "OPERATION_FAILED"
+                        message = "Owner password is required; set NANOSYNC_PASSWORD or supply --password-file <file>."
+                        if case != "missing":
+                            message = "Secret input must be an owned regular mode-0600 file, at most 4096 bytes."
+                            if implementation == "bun":
+                                message = "secret file must be owned, regular, mode 0600 and bounded"
+                                if case == "symlink":
+                                    message = f"ELOOP: too many symbolic links encountered, open '{link}'"
+                        envelope = {"ok": False, "code": code, "message": message, "exitCode": 2}
+                        human = f"Error [{code}]: {message}\n"
+                        require_private(not list(server.iterdir()), "refusal left server state")
+                    expected = (json.dumps(envelope, separators=(",", ":")) + "\n").encode()
+                    if not machine:
+                        expected = human.encode()
+                    stdout, stderr = (b"", expected) if machine and not success else (expected, b"")
+                    require_private((result.stdout, result.stderr) == (stdout, stderr),
+                                    "exact stream/envelope differs")
+                    print(json.dumps({"implementation": implementation, "json": machine,
+                                      "case": case, "status": result.returncode,
+                                      "code": envelope["code"], "owner": success,
+                                      "refusalDirectoryEmpty": not success,
+                                      "noDisclosure": True, "exactStreams": True}))
+                    checked += 1
+                finally:
+                    link.unlink(missing_ok=True)
+                    source.unlink(missing_ok=True)
+    print(f"Password-file checks: {checked}; disclosure diagnostic self-check passed.")
 
 
 def verify_server_selection(commands, environment, work, root):
@@ -174,6 +278,14 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         "NANOSYNC_LEGACY_CLI": "/absent/legacy-nanosync", "NO_COLOR": "1",
     }
     commands = [[str(bun.resolve()), str(repository / "packages/cli/src/main.ts")], [str(cli)]]
+    if password_file:
+        try:
+            verify_password_files(commands, environment, work, root)
+        except Exception:
+            raise SystemExit("Password-file verification failed; captured output discarded.") from None
+        print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
+        print("Private input/server/HOME/XDG/prefix scratch removed on exit; no listener/auth activity.")
+        sys.exit(0)
     if server_selection:
         verify_server_selection(commands, environment, work, root)
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
