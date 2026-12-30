@@ -5387,3 +5387,185 @@ batch based only on SIGTERM/EINTR. Release **200** is not queue redelivery, dura
 state or lease-recovery proof; none was read back here. No broader parity,
 unit/native/workspace/held-mode regression, PTY/install/release/platform or
 persistence matrix rerun. **t41 independently verifies before push.**
+
+## Unchanged Bun held-poll stop baseline at `5d9e61e` — t41 independently verifies
+
+Started clean at **`5d9e61e79b0c946cca2a2ff8b0bc430748b8b30d`**. Explicit
+`git fetch --no-tags origin blood-rewrite` succeeded; `git merge --ff-only
+origin/blood-rewrite` returned `Already up to date.` HEAD and origin matched.
+Read `e802450`/`5d9e61e`, the retained
+`/tmp/ns-cli-poll-stop-cont-t41.nRGAs4` probes/collector and the numeric Curl
+held/control evidence. **Only this backlog evidence changes durably.** No
+runtime/provider/fixture, timeout/system wiring, dependencies, defaults,
+milestones, agents, goals, staging, commit or push changes. **Independent t41
+verification remains pending; no parity gate closes.**
+
+### One owned baseline execution, not a new runtime result
+
+Private **0700 OUT `/tmp/ns-cli-bun-held-t41.irK8xN`**. Reused the retained
+scratch-only forwarding/event/drain collector, mounted read-only over
+`blood-client/interop/cli-server.ts` **inside the namespace only**. Trimmed the
+ordinary prerequisites to normal owned server init/vault creation, real pending
+registration → owner approval → real approved registration, one connection and
+one approved manual candidate. No ordinary paired/file/cron/sentinel runs.
+Built the unchanged Blood CLI solely to host/setup the same normal server and
+built the unchanged helper as the approved candidate command; the **only runner
+under characterization is pinned Bun running actual `packages/cli/src/main.ts`**.
+`git diff --quiet fe20891 -- packages bun.lock` passes, including unchanged
+`main.ts`, `jobs.ts`, client and registration/auth code.
+
+Original real synthetic registration token/device/server identity is preserved;
+only that disposable registration's base URL is temporarily directed to the
+owned IPv4 loopback forwarding listener, then restored in `finally`. Headers and
+body are forwarded unchanged to the real authenticated server, redirect disabled.
+An in-memory boolean assertion checks every forwarded Authorization value equals
+that real registration's token; no synthetic bypass token, auth/provider patch or
+credential logging. Exact source YAML and approval bytes are asserted before
+signal and after EOF. There are no cron/file sources or already-running jobs.
+
+Exactly **one live invocation**, fixture/collector **exit 0**, safety guard not
+reached. Before signaling, the real server has returned **200**, its complete
+body has been buffered and checked in memory to contain exactly
+`[fresh-approval-candidate]`; its reply is deliberately withheld. Require the
+tracer to have exactly one child, verify `/proc/OWNER/exe` equals pinned Bun and
+verify its entire expected baseline command in memory without logging argv.
+Send **SIGTERM only to owned owner 60**, not tracer **57**, server or any process
+group. Owner-only, no-`-f`, payload-free strace remains:
+
+```text
+/usr/bin/strace --kill-on-exit -ttt -T -o <private-scratch>/poll-stop.trace \
+  -e trace=rt_sigreturn,clone,clone3,fork,vfork,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait \
+  -e signal=SIGTERM -- <pinned-bun> <unchanged-main.ts> <existing-job-run-arguments>
+```
+
+No exec/read/write/send/recv/headers/environment/body capture, preload, fault
+injection or new sleeps. The runner-exit race is nonthrowing after the buffer
+barrier; collection does **not** assert that release must wait for fixture
+handoff. The withheld response is released only after runner exit. Always join
+runner, both stream EOFs and handler handoff before final terminal assertions.
+Only exact allowlisted terminal strings escape fixture memory; other content
+would be byte counts and a failed characterization, not guessed output.
+
+### Exact observed outcome and order
+
+- Request arrival: **trigger → claim → heartbeat → poll → release**. All five
+  real upstream statuses **200**, fully buffered. Trigger runs separately before
+  the traced owner. No second poll or heartbeat, no child start diagnostic.
+- Event order: **poll 200/candidate buffered → SIGTERM send → release arrival →
+  release 200 buffered → release fixture handoff → signal observer completion →
+  owner exit observed while poll still withheld → poll fixture handoff → exit
+  and both streams EOF**. `releaseBeforeHandoff=true`, `heldAtObservation=true`.
+  No poll-only post-signal assertion discarded the early release/exit evidence.
+- Trace explicitly records `SIGTERM`, `SI_USER`, sender **fixture pid 3**, then
+  `rt_sigreturn = -1 EINTR`, and **`+++ exited with 0 +++`**. Six owner-created
+  clones are all **CLONE_THREAD**; no owner fork/vfork/nonthread clone. This is
+  kernel signal delivery/trampoline return, **not direct observation of the JS
+  abort listener or precise fetch cancellation internals**. No speed/latency
+  threshold, ordering-by-duration assertion or timing guarantee is claimed.
+- Exact owner **exit 0**, stdout exactly
+  **`{"ok":true,"code":"OK","data":{"stopped":true}}\n`**, stderr **empty**,
+  both EOF. Candidate and sentinel result paths absent (sentinel not configured),
+  no start diagnostic; exact config/approval bytes unchanged. Owner/tracer absent
+  after reap. Fixture stderr **533 bytes** discarded, no assertion errors,
+  source locations or unexpected stdout lines; this is not runner stderr.
+
+`verification.json`, `wait.trace`, `cleanup.json` retain the full safe result.
+Offline `verify.py` asserts exact terminal/status, signal metadata, event order,
+all five 200s, thread-only creation and cleanup, and compares historical terminal
+outcomes. Collection/verification pass; no fixture guard failure was observed.
+
+| Bounded observation | Poll reply disposition | Exact owner result |
+| --- | --- | --- |
+| **This unchanged Bun baseline** | Buffered through exit; release before handoff | **0**, exact stopped JSON, empty stderr |
+| **Previously recorded Blood held (`5d9e61e` evidence)** | Buffered through exit; release before handoff; measured native poll **28** | **2**, empty stdout, exact `{"ok":false,"code":"OPERATION_FAILED","message":"Job coordinator request failed","exitCode":2}\n` stderr |
+| **Previously recorded Blood control** | Handoff after observed signal return; measured native poll **0** | **0**, same stopped JSON and empty stderr as Bun |
+
+The two Blood rows are **historical, not rerun or changed by this task**; their
+native numbers are measured only in those prior instrumented executions. No Curl
+number applies to this Bun run. Source corroboration: unchanged Bun `runJobs`
+passes the signal into the poll, suppresses its caught error when the signal is
+aborted, then stops/joins children and attempts release without that signal.
+This supports the observed stop-dominant terminal path, **not** an observation of
+the precise rejected fetch error, abort mechanism or universal error suppression
+policy. There were no live children here, so no new kill/reap-under-load proof.
+
+A **held successful upstream response** is not an unsolicited lost-response
+experiment: this fixture deliberately withheld handoff until after exit. Its
+post-exit Response construction is not evidence that the owner received or
+accepted the batch. Server-side successful selection/consumption and candidate
+absence are observed; durable queue state, redelivery after error, restart
+recovery and lease persistence were **not read back or proved**. In particular,
+release **200** does not prove any of those properties. No retry/replay was made.
+
+### Exact offline workflow, ABI and cleanup
+
+Fresh offline standalone/helper builds, strict namespace-mounted TypeScript
+check, Python syntax checks, one live invocation, offline exact verifier,
+ABI/linkage collection, shell syntax and protected-source/index/whitespace checks
+all exit **0**. No installs or new tools. `reproduce.sh` retains the exact build,
+mount, typecheck, runtime and ABI commands, pinned paths and revision guard;
+**syntax checked, not executed as another live run**. To reproduce separately at
+this revision from the same checkout (requires retained historical evidence):
+
+```sh
+umask 077
+BASE=/tmp/ns-cli-bun-held-t41.irK8xN
+OUT=$(mktemp -d /tmp/ns-cli-bun-held-t41.XXXXXX)
+/bin/bash "$BASE/reproduce.sh" "$OUT"
+# Only after reviewing that new result:
+cp "$BASE/cleanup.py" "$OUT/cleanup.py"
+/usr/bin/python3 "$OUT/cleanup.py"
+```
+
+Build commands use network-disabled bwrap and `nix develop --offline path:.`
+inside `blood-client`: `blood --db "$OUT/store" build nanosync_cli.main -o
+"$OUT/nanosync"` and `clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o
+"$OUT/job-fixture"`. Runtime uses `nix develop --offline path:./blood-client` →
+bwrap **private PID/network namespaces, read-only host filesystem, private /tmp,
+only OUT writable**, loopback IFF_UP asserted, cleared application environment,
+private HOME/all XDG and PATH=/absent; child PATH contains only owned binaries.
+The **120 s TERM / 15 s KILL** outer cap is a bounded safety guard, not a latency
+assertion, and did not fire. No host interfaces/settings/services or public app
+networking. Git fetch above was source metadata only.
+
+ABI: Linux **x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**, Clang
+**21.1.8**, Bun **1.4.2**, strace **6.19**, no target/CPU override. CLI/helper
+are dynamic ELF64 **PIE**, GNU/Linux **3.10.0** (CLI stripped, helper unstripped);
+Bun is dynamic ELF64 **EXEC**, GNU/Linux **3.2.0**, unstripped, build ID
+`5afca2666bfab8605a934f1b6231dacae0518a5f`. Interpreter for all three:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+ldd has no missing libraries. **Nix-host preview, not portable release ABI.**
+CLI/helper hashes remain respectively
+`9a11287ac3e413620f1a87e71350df5aa73de7ff1f28e9edfa695a0cbe2babe3` /
+`b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`;
+pinned Bun SHA256
+`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+Source/probe/script hashes and full ABI are in `sha256.log`,
+`scripts-sha256.log`, `abi.log`.
+
+Collector reaches **ECHILD**, no adopted children, forced kills, remaining
+children/listeners or fixture scratch. Namespace teardown completed. Host
+`/proc/*/exe` check found no live OUT executable. `cleanup.py` removed private
+store, HOME/XDG, CLI/helper binaries; `artifact-cleanup.json` records it. Retain
+only inert scripts, safe summaries/traces and check/hash logs for t41; remove
+this exact OUT after independent review with
+`rm -rf -- /tmp/ns-cli-bun-held-t41.irK8xN`. Earlier retained evidence untouched.
+Codehygiene JSON exits 0; reused scratch density/nesting and verifier layout
+findings reviewed, not a zero-findings claim or reason to rewrite this probe.
+Hygiene 0.5.0 advertises 0.8.0; no tool update.
+
+**Precise pending user decision:** should a signal-interrupted destructive poll
+use Bun's clean stop acknowledgment **even when the server has already consumed
+the batch but no response was accepted**, explicitly accepting that uncertain/
+discarded delivery, or retain Blood's visible transport failure in that case?
+Separately specify the disposition and parse/fresh-approval precedence for a
+successful reply actually accepted after stop. This evidence supplies the
+baseline comparison, **not authorization to implement either policy**. Recommend
+keeping current semantics until that bounded ownership/error-precedence decision
+is explicit; any approved change must distinguish cancellation-related failure
+from unrelated transport/parse/approval failures, preserve joins/child cleanup
+and one deferred release, and specify exact outputs. **Do not blanket-suppress
+post-signal errors or retry/replay a destructively consumed batch.** No provider,
+timeout or system fix is implied. Broader unit/native/workspace, original held
+modes, PTY/install/release/platform and persistence matrices were not rerun.
+**t41 independently verifies; no runtime change or milestone closure claimed.**
