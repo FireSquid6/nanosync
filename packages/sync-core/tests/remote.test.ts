@@ -7,7 +7,10 @@ import { CHUNK_SIZE, canonicalizePersistedRevisionEnvelope, parsePersistedRevisi
 import { ObjectCatalogRepository, RevisionRepository, ServerMetadataDatabase } from "../../server-metadata/src/index.ts";
 import { LocalFilesystem } from "../../server-object-storage/src/index.ts";
 import { createServerHandler, objectKey } from "../../server-core/src/index.ts";
-import { encryptChunk, encryptManifest, HttpRemote, referenceSetMac, RemoteError, type ChunkJournal, type RemoteOptions } from "../src/index.ts";
+import {
+  encryptChunk, encryptManifest, HttpRemote, referenceSetMac, RemoteError,
+  type ChunkJournal, type EncryptedObject, type RemoteOptions,
+} from "../src/index.ts";
 
 const vaultId = "123e4567-e89b-42d3-a456-426614174000";
 const deviceId = "123e4567-e89b-42d3-a456-426614174002";
@@ -55,6 +58,31 @@ async function setup() {
   });
   const manifest = (id = nextId) => ({ ...genesisManifest, revisionId: id, parents: [genesisId] });
   return { database, remote, transport, handle, calls, manifest, genesis, filesystem, revoke: () => { revoked = true; } };
+}
+
+function manifestWithChunks(manifest: Awaited<ReturnType<typeof setup>>["manifest"], frames: EncryptedObject[]) {
+  const root = manifest();
+  return { ...root, entries: [...root.entries, ...frames.map(({ reference }, index) => ({
+    id: `123e4567-e89b-42d3-a456-4266141741${String(index).padStart(2, "0")}`,
+    parentId: rootId, name: `file-${index}`, kind: "file" as const,
+    size: reference.ciphertextLength - 96, executable: false, sha256: "a".repeat(64),
+    chunks: [{ objectId: reference.objectId, length: reference.ciphertextLength - 96 }],
+  }))] };
+}
+
+function frameResponse({ reference, frame }: EncryptedObject) {
+  return new Response(new Uint8Array(frame), { headers: {
+    "content-type": "application/octet-stream", "content-length": String(frame.byteLength),
+    "x-nanosync-protocol-version": "1", "x-nanosync-object-format-version": "1",
+    "x-nanosync-object-type": "chunk", "x-nanosync-ciphertext-sha256": reference.ciphertextChecksum,
+  } });
+}
+
+function waitForAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
 }
 
 test("request deadlines remain active while reading bodies and external cancellation reaches fetch", async () => {
@@ -138,7 +166,7 @@ test("retries truncated frame at chunk boundary, journals only verified bytes, a
   expect(reads).toBe(2);
   expect(await Array.fromAsync(client.downloadChunks([chunk.reference], master, vaultId))).toEqual([new Uint8Array([1, 2, 3])]);
   expect(reads).toBe(2);
-  saved.set(chunk.reference.ciphertextChecksum, new Uint8Array([4]));
+  saved.set(chunk.reference.ciphertextChecksum, new Uint8Array([4, 4, 4]));
   expect(await Array.fromAsync(client.downloadChunks([chunk.reference], master, vaultId))).toEqual([new Uint8Array([1, 2, 3])]);
   expect(reads).toBe(3);
   const corrupted: RemoteOptions["fetch"] = async (input, init) => {
@@ -155,7 +183,7 @@ test("retries truncated frame at chunk boundary, journals only verified bytes, a
 
 test("cached journal bytes cannot change after authentication starts, including mutable reference and master", async () => {
   const env = await setup(); const chunk = await encryptChunk(new Uint8Array([1, 2, 3]), master, vaultId);
-  const cached = new Uint8Array([1, 2, 3]), mutableMaster = master.slice(), reference = { ...chunk.reference };
+  const cached = Buffer.from([1, 2, 3]), mutableMaster = master.slice(), reference = { ...chunk.reference };
   const journal: ChunkJournal = {
     get: async () => cached,
     put: async () => { throw new Error("verified cached bytes should not require download"); },
@@ -222,6 +250,103 @@ test("download snapshots reference and master before negotiation and retains the
   unblock();
   expect(await downloading).toEqual(new Uint8Array([7, 8]));
   expect(gets).toBe(2);
+});
+
+for (const { limit, length } of [{ limit: 4, length: 1 }, { limit: 2, length: CHUNK_SIZE }]) {
+  test(`downloads respect the ${limit}-chunk window at ${length} bytes and journal in order`, async () => {
+    const env = await setup();
+    const frames = await Promise.all(Array.from({ length: limit + 1 }, (_, index) =>
+      encryptChunk(new Uint8Array(length).fill(index + 1), master, vaultId)));
+    const first = frames[0]!.reference.objectId;
+    const releaseFirst = Promise.withResolvers<void>(), laterTransferred = Promise.withResolvers<void>();
+    const requested: string[] = [], journaled: string[] = [];
+    let transferred = 0;
+    const client = new HttpRemote({ baseUrl: "http://local", token,
+      journal: { get: async () => null, put: async (_, ref) => { journaled.push(ref.objectId); } },
+      onTransfer: () => { if (++transferred === limit - 1) laterTransferred.resolve(); },
+      fetch: async (input, init) => {
+        const id = String(input).split("/").pop()!;
+        if (!String(input).includes("/objects/chunk/")) return env.transport(input, init);
+        requested.push(id);
+        if (id === first) await releaseFirst.promise;
+        return frameResponse(frames.find(frame => frame.reference.objectId === id)!);
+      },
+    });
+    const chunks = client.downloadChunks(frames.map(frame => frame.reference), master, vaultId);
+    const head = chunks.next();
+    try {
+      await laterTransferred.promise;
+      expect(requested).toEqual(frames.slice(0, limit).map(frame => frame.reference.objectId));
+      expect(journaled).toEqual([]);
+    } finally { releaseFirst.resolve(); }
+    expect((await head).value).toEqual(new Uint8Array(length).fill(1));
+    expect(journaled).toEqual([first]);
+    const rest = await Array.fromAsync(chunks);
+    expect(rest.map(bytes => bytes[0])).toEqual(frames.slice(1).map((_, index) => index + 2));
+    expect(journaled).toEqual(frames.map(frame => frame.reference.objectId));
+    expect(env.calls.filter(call => call === "GET /v1/capabilities")).toHaveLength(1);
+  });
+}
+
+for (const close of ["return", "abort"] as const) {
+  test(`download ${close} cancels prefetched requests without retries or journal writes`, async () => {
+    const env = await setup();
+    const first = await encryptChunk(new Uint8Array([1]), master, vaultId);
+    const held = await encryptChunk(new Uint8Array([2]), master, vaultId);
+    const started = Promise.withResolvers<AbortSignal>();
+    const controller = new AbortController();
+    let heldRequests = 0, writes = 0;
+    const client = new HttpRemote({ baseUrl: "http://local", token, signal: controller.signal,
+      journal: { get: async () => null, put: async () => { writes++; } },
+      fetch: async (input, init) => {
+        if (!String(input).includes("/objects/chunk/")) return env.transport(input, init);
+        if (String(input).endsWith(first.reference.objectId)) return frameResponse(first);
+        heldRequests++;
+        started.resolve(init!.signal!);
+        return waitForAbort(init!.signal!);
+      },
+    });
+    const chunks = client.downloadChunks([first.reference, held.reference], master, vaultId);
+    expect((await chunks.next()).value).toEqual(new Uint8Array([1]));
+    const signal = await started.promise;
+    if (close === "return") expect((await chunks.return(undefined)).done).toBe(true);
+    else {
+      const pending = chunks.next();
+      controller.abort(new TypeError("cancelled by owner"));
+      await expect(pending).rejects.toThrow("cancelled by owner");
+    }
+    expect(signal.aborted).toBe(true);
+    expect(heldRequests).toBe(1);
+    expect(writes).toBe(1);
+  });
+}
+
+test("a corrupt prefetched frame is never journaled, retried or yielded ahead of its predecessor", async () => {
+  const env = await setup();
+  const first = await encryptChunk(new Uint8Array([1]), master, vaultId);
+  const second = await encryptChunk(new Uint8Array([2]), master, vaultId);
+  second.frame[second.frame.length - 1]! ^= 1;
+  const transfer = Promise.withResolvers<void>();
+  const journaled: string[] = [];
+  let badReads = 0;
+  const client = new HttpRemote({ baseUrl: "http://local", token,
+    journal: { get: async () => null, put: async (_, ref) => { journaled.push(ref.objectId); } },
+    onTransfer: () => transfer.resolve(),
+    fetch: async (input, init) => {
+      if (!String(input).includes("/objects/chunk/")) return env.transport(input, init);
+      if (String(input).endsWith(first.reference.objectId)) {
+        await transfer.promise;
+        return frameResponse(first);
+      }
+      badReads++;
+      return frameResponse(second);
+    },
+  });
+  const chunks = client.downloadChunks([first.reference, second.reference], master, vaultId);
+  expect((await chunks.next()).value).toEqual(new Uint8Array([1]));
+  await expect(chunks.next()).rejects.toThrow("download authentication failed");
+  expect(journaled).toEqual([first.reference.objectId]);
+  expect(badReads).toBe(1);
 });
 
 test("rejects strict authorization errors and never retries revocation", async () => {
@@ -317,6 +442,79 @@ test("publishes file-order streamed frames with descending pseudorandom IDs with
   expect(published.map(ref => ref.objectId)).toEqual(frames.map(frame => frame.reference.objectId).reverse());
   expect(env.calls.filter(call => call === "POST /v1/objects/presence")).toHaveLength(2);
   expect(env.calls.filter(call => call.startsWith("PUT /v1/objects/chunk/"))).toHaveLength(2);
+});
+
+for (const { limit, length } of [{ limit: 4, length: 1 }, { limit: 2, length: CHUNK_SIZE }]) {
+  test(`uploads overlap up to ${limit} frames at ${length} bytes without advancing early`, async () => {
+    const env = await setup();
+    const frames = await Promise.all(Array.from({ length: limit + 1 }, (_, index) =>
+      encryptChunk(new Uint8Array(length).fill(index + 1), master, vaultId)));
+    const first = frames[0]!.reference.objectId;
+    const ready = Promise.withResolvers<void>(), releaseFirst = Promise.withResolvers<void>();
+    const uploadedOthers = Promise.withResolvers<void>();
+    const keys: string[] = [];
+    let produced = 0, started = 0, stored = 0;
+    async function* source() {
+      for (const frame of frames) { produced++; yield frame; }
+    }
+    const client = new HttpRemote({ baseUrl: "http://local", token,
+      onTransfer: direction => { if (direction === "upload" && ++stored === limit - 1) uploadedOthers.resolve(); },
+      fetch: async (input, init) => {
+        if (init?.method !== "PUT" || !String(input).includes("/objects/chunk/")) return env.transport(input, init);
+        if (++started === limit) ready.resolve();
+        if (!String(input).endsWith(first)) return env.transport(input, init);
+        keys.push(new Headers(init.headers).get("idempotency-key")!);
+        if (keys.length !== 1) return env.transport(input, init);
+        await releaseFirst.promise;
+        const response = await env.transport(input, init);
+        await response.arrayBuffer();
+        expect(response.status).toBe(201);
+        throw new TypeError("lost successful upload response");
+      },
+    });
+    const publishing = client.publish(manifestWithChunks(env.manifest, frames), [], source(),
+      master, genesisId, "2026-01-02T00:00:00.000Z");
+    try {
+      await ready.promise;
+      await uploadedOthers.promise;
+      expect(produced).toBe(limit);
+      expect(started).toBe(limit);
+      expect(env.calls.some(call => /head\/advance|PUT .*\/manifest\//.test(call))).toBe(false);
+    } finally { releaseFirst.resolve(); }
+    expect((await publishing).status).toBe("accepted");
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(keys[1]);
+    expect(produced).toBe(limit + 1);
+  });
+}
+
+test("a failed chunk upload cancels sibling requests, closes the producer and never advances", async () => {
+  const env = await setup();
+  const frames = await Promise.all([1, 2, 3, 4, 5].map(value => encryptChunk(new Uint8Array([value]), master, vaultId)));
+  const fail = Promise.withResolvers<void>();
+  const siblings: AbortSignal[] = [];
+  let produced = 0, closed = false;
+  async function* source() {
+    try { for (const frame of frames) { produced++; yield frame; } }
+    finally { closed = true; }
+  }
+  const client = env.remote(async (input, init) => {
+    if (init?.method !== "PUT" || !String(input).includes("/objects/chunk/")) return env.transport(input, init);
+    if (String(input).endsWith(frames[0]!.reference.objectId)) {
+      await fail.promise;
+      throw new Error("chunk rejected");
+    }
+    siblings.push(init.signal!);
+    if (siblings.length === 3) fail.resolve();
+    return waitForAbort(init.signal!);
+  });
+  await expect(client.publish(manifestWithChunks(env.manifest, frames), [], source(),
+    master, genesisId, "2026-01-02T00:00:00.000Z")).rejects.toThrow("chunk rejected");
+  expect(siblings).toHaveLength(3);
+  expect(siblings.every(signal => signal.aborted)).toBe(true);
+  expect(produced).toBe(4);
+  expect(closed).toBe(true);
+  expect(env.calls.some(call => /head\/advance|PUT .*\/manifest\//.test(call))).toBe(false);
 });
 
 test("rejects an advertised idempotency key limit below 128-bit hex keys", async () => {

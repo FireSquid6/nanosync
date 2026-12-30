@@ -22,12 +22,22 @@ export async function history(remote: HttpRemote, head: string, master: Uint8Arr
 export function manifestPaths(input: ManifestV1): Map<string, ManifestEntry> {
   const manifest = parseManifest(input), byId = new Map(manifest.entries.map(e => [e.id, e]));
   const paths = new Map<string, ManifestEntry>();
-  function visit(entry: ManifestEntry): string {
-    if (entry.parentId === null) return "";
-    const parent = byId.get(entry.parentId)!;
-    return [visit(parent), entry.name].filter(Boolean).join("/");
+  const resolved = new Map<string, string>();
+  for (const entry of manifest.entries) {
+    let parent = entry;
+    const pending: ManifestEntry[] = [];
+    while (parent.parentId !== null && !resolved.has(parent.id)) {
+      pending.push(parent);
+      parent = byId.get(parent.parentId)!;
+    }
+    let path = resolved.get(parent.id) ?? "";
+    while (pending.length) {
+      const child = pending.pop()!;
+      path = path ? `${path}/${child.name}` : child.name;
+      resolved.set(child.id, path);
+    }
+    paths.set(path, entry);
   }
-  for (const entry of manifest.entries) paths.set(visit(entry), entry);
   return paths;
 }
 

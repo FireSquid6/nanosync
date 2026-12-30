@@ -44,6 +44,30 @@ export class ServerMaintenance {
     if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join("; "));
   }
 
+  /** Starts with restart recovery, then polls for tombstones from other processes. */
+  startDeletedCleanup(onError: (error: unknown) => void): () => Promise<void> {
+    const idleIntervalMs = 10_000;
+    const retryIntervalMs = 1_000;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let flight: Promise<void>;
+    const run = () => {
+      let delay = idleIntervalMs;
+      flight = this.cleanupDeleted().catch(error => {
+        delay = retryIntervalMs;
+        try { onError(error); } catch { /* Monitoring must not prevent cleanup retries. */ }
+      }).finally(() => {
+        if (!stopped) timer = setTimeout(run, delay);
+      });
+    };
+    run();
+    return async () => {
+      stopped = true;
+      clearTimeout(timer);
+      await flight;
+    };
+  }
+
   /** Full ciphertext frame SHA-256; never buffers the entire object. */
   async scan(nowMs: number, signal?: AbortSignal): Promise<ScanCounts> {
     assertTime(nowMs);

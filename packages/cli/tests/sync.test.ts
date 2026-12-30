@@ -1,4 +1,5 @@
 import { afterEach, expect, test, spyOn } from "bun:test";
+import { mock } from "node:test";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { chmodSync, statSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -545,6 +546,8 @@ test("continuous sync reports an offline failure then retries until connected", 
 
 
 test("deleted vault stops watch without changing plaintext or stored keys", async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ["setTimeout"] });
   const f = await fixture();
   writeFileSync(join(f.firstFiles, "precious.txt"), "offline unsynced work");
   const { ServerMetadataDatabase, VaultRepository, MaintenanceRepository } = await import('@nanosync/server-metadata');
@@ -567,6 +570,7 @@ test("deleted vault stops watch without changing plaintext or stored keys", asyn
   expect(Buffer.from(f.a.masterKey).toString('hex')).toBe(f.first.masterKey);
   const inspection = new ServerMetadataDatabase(join(f.serverDir, 'metadata.sqlite'));
   try {
+    timers.tick(10_000);
     await cleaned.promise;
     expect(new VaultRepository(inspection).deletions()[0]?.cleanupState).toBe('complete');
   } finally { inspection.close(); cleanup.mockRestore(); }

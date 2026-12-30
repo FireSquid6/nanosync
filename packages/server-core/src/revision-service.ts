@@ -15,12 +15,35 @@ export interface RevisionServiceOptions {
   clock?: () => number;
 }
 
-const STORAGE_BATCH = 1_000;
 export const REVISION_STAT_CONCURRENCY = 32;
 
 export class RevisionService {
   private readonly clock: () => number;
+  private readonly waiting = new Map<string, Set<() => void>>();
+  private waitingCount = 0;
   constructor(private readonly options: RevisionServiceOptions) { this.clock = options.clock ?? Date.now; }
+
+  waitForChange(context: AuthorizationContext, sequence: string, signal: AbortSignal): Promise<void> {
+    const { vaultId } = context;
+    const listeners = this.waiting.get(vaultId) ?? new Set<() => void>();
+    if (signal.aborted || this.waitingCount >= 1024 || listeners.size >= 128 ||
+        String(this.repositoryCall(() => this.options.revisions.head(vaultId)).sequence) !== sequence) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        if (!listeners.delete(finish)) return;
+        this.waitingCount--;
+        if (!listeners.size) this.waiting.delete(vaultId);
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 20_000);
+      listeners.add(finish);
+      this.waiting.set(vaultId, listeners);
+      this.waitingCount++;
+      signal.addEventListener("abort", finish, { once: true });
+    });
+  }
 
   head(context: AuthorizationContext): Response {
     const head = this.repositoryCall(() => this.options.revisions.head(context.vaultId));
@@ -75,6 +98,7 @@ export class RevisionService {
       canonicalEnvelopeJson: canonicalizeRevisionEnvelope(request.proposedRevision),
       nowMs: this.clock(),
     }));
+    if (result.status === "accepted") this.waiting.get(context.vaultId)?.forEach(notify => notify());
     return json(result);
   }
 
@@ -94,30 +118,34 @@ export class RevisionService {
   }
 }
 
-export async function verifyReferenceStorage(filesystem: Filesystem, candidates: readonly { objectId: ObjectId; objectType: "chunk" | "manifest" | "revision-private"; ciphertextLength: number }[], vaultId?: string): Promise<ObjectId[]> {
+export async function verifyReferenceStorage(
+  filesystem: Filesystem,
+  candidates: readonly {
+    objectId: ObjectId;
+    objectType: "chunk" | "manifest" | "revision-private";
+    ciphertextLength: number;
+  }[],
+  vaultId?: string,
+): Promise<ObjectId[]> {
   const missing = new Set<ObjectId>();
-  for (let offset = 0; offset < candidates.length; offset += STORAGE_BATCH) {
-      const batch = candidates.slice(offset, offset + STORAGE_BATCH);
-      const keys = batch.map((reference) => objectKey(reference.objectType, reference.objectId, vaultId));
-      const exists = await filesystem.existsBatch(keys);
-      if (exists.length !== batch.length) throw new ApiError(500, "INTERNAL", "Request failed");
-      await forEachBounded(batch, REVISION_STAT_CONCURRENCY, async (reference, index) => {
-        if (!exists[index]) { missing.add(reference.objectId); return; }
-        try {
-          const stat = await filesystem.stat(keys[index]!);
-          if (stat.size !== reference.ciphertextLength) missing.add(reference.objectId);
-        } catch (error) {
-          if (error instanceof ObjectStorageError && error.code === "NOT_FOUND") { missing.add(reference.objectId); return; }
-          throw error;
-        }
-      });
+  await forEachBounded(candidates, REVISION_STAT_CONCURRENCY, async (reference) => {
+    const key = objectKey(reference.objectType, reference.objectId, vaultId);
+    try {
+      const stat = await filesystem.stat(key);
+      if (stat.size !== reference.ciphertextLength) missing.add(reference.objectId);
+    } catch (error) {
+      if (!(error instanceof ObjectStorageError && error.code === "NOT_FOUND")) throw error;
+      missing.add(reference.objectId);
     }
+  });
   return [...missing].sort();
 }
 
 function invalid(reasonCode: string): AdvanceHeadResult { return { status: "invalidRevision", reasonCode }; }
 
-async function forEachBounded<T>(items: readonly T[], concurrency: number, callback: (item: T, index: number) => Promise<void>): Promise<void> {
+async function forEachBounded<T>(
+  items: readonly T[], concurrency: number, callback: (item: T) => Promise<void>,
+): Promise<void> {
   let next = 0;
   let failed = false;
   let failure: unknown;
@@ -125,7 +153,7 @@ async function forEachBounded<T>(items: readonly T[], concurrency: number, callb
     while (!failed) {
       const index = next++;
       if (index >= items.length) return;
-      try { await callback(items[index]!, index); }
+      try { await callback(items[index]!); }
       catch (error) { failed = true; failure = error; }
     }
   };

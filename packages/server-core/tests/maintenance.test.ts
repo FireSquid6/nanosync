@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { mock } from "node:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile, chmod, mkdir, copyFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,6 +22,57 @@ function frame(id: string, vaultId = vault): Uint8Array {
   view.setBigUint64(64, 1n); view.setBigUint64(72, 1n);
   return bytes;
 }
+
+test("deletion cleanup polls less often while idle, retries failures, and drains on stop", async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ["setTimeout"] });
+  const root = await mkdtemp(join(tmpdir(), "nanosync-deletion-schedule-"));
+  const db = new ServerMetadataDatabase(":memory:");
+  const storage = new LocalFilesystem(root);
+  const service = new ServerMaintenance(new MaintenanceRepository(db), storage);
+  const startup = Promise.withResolvers<void>(), retry = Promise.withResolvers<void>();
+  const failure = new Error("disk unavailable"), failures: unknown[] = [];
+  let passes = 0;
+  service.cleanupDeleted = async () => {
+    passes++;
+    if (passes === 1) await startup.promise;
+    if (passes === 2) throw failure;
+    if (passes === 3) await retry.promise;
+  };
+  const stop = service.startDeletedCleanup(error => failures.push(error));
+  try {
+    await storage.existsBatch([]);
+    expect(passes).toBe(1);
+    timers.tick(20_000);
+    expect(passes).toBe(1);
+    startup.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    timers.tick(9_999);
+    expect(passes).toBe(1);
+    timers.tick(1);
+    expect(passes).toBe(2);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(failures).toEqual([failure]);
+    timers.tick(999);
+    expect(passes).toBe(2);
+    timers.tick(1);
+    expect(passes).toBe(3);
+    let stopped = false;
+    const stopping = stop().then(() => { stopped = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    retry.resolve();
+    await stopping;
+    timers.tick(20_000);
+    expect(passes).toBe(3);
+  } finally {
+    startup.resolve();
+    retry.resolve();
+    await stop();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("catalog pagination, integrity, and offline GC isolate vaults with the same object ID", async () => {
   const root = await mkdtemp(join(tmpdir(), "nanosync-multi-maintenance-"));

@@ -81,30 +81,6 @@ actor VaultFiles {
         self.storage = storage
     }
 
-    func journal(_ method: String, _ input: String) throws -> String {
-        guard !closed else { throw CancellationError() }
-        let path = storage.appending(component: "journal")
-        if method == "journalRead" {
-            // A crash before rename can leave an unreferenced copy consuming the next run's capacity.
-            let replacement = storage.appending(component: "replacement")
-            if unlink(replacement.path) != 0 && errno != ENOENT { throw Failure("Cannot clean replacement") }
-            let saved = try Data(contentsOf: path)
-            return "{\"ok\":true,\"value\":" + String(decoding: saved, as: UTF8.self) + "}"
-        }
-        // Preserve JavaScript insertion order: the journal uses it for FIFO eviction.
-        let prefix = "{\"state\":"
-        guard method == "journalWrite", input.hasPrefix(prefix), input.hasSuffix("}"),
-            let state = try object(input)["state"] as? JSON, state["version"] as? Int == 1
-        else { throw Failure("Invalid journal") }
-        let temporary = storage.appending(component: "checkpoint")
-        try Data(input.utf8.dropFirst(prefix.utf8.count).dropLast()).write(to: temporary)
-        let handle = try FileHandle(forWritingTo: temporary)
-        try handle.synchronize()
-        try handle.close()
-        _ = try checked(rename(temporary.path, path.path))
-        return "{\"ok\":true,\"value\":{}}"
-    }
-
     func perform(_ method: String, _ text: String) throws -> String {
         guard !closed else { throw CancellationError() }
         let args = try object(text)
@@ -249,16 +225,46 @@ actor VaultFiles {
             return [:]
         }
         if method == "stageWrite" {
-            guard let offset = args["offset"] as? UInt64, let encoded = args["dataBase64"] as? String,
-                let bytes = Data(base64Encoded: encoded), bytes.count <= chunk
-            else { throw Failure("Invalid stage write") }
+            guard let offset = args["offset"] as? UInt64 else { throw Failure("Invalid stage offset") }
+            let source: FileHandle?
+            let length: Int
+            let bytes: Data?
+            if let id = args["sourceId"] as? String {
+                let path = try stageURL(["id": id])
+                guard path != url, let count = args["length"] as? Int, (1...chunk).contains(count) else {
+                    throw Failure("Invalid cached chunk")
+                }
+                let input = try checked(open(path.path, O_RDONLY | O_NOFOLLOW))
+                source = FileHandle(fileDescriptor: input, closeOnDealloc: true)
+                guard try source?.seekToEnd() == UInt64(count) else { throw Failure("Invalid cached chunk size") }
+                try source?.seek(toOffset: 0)
+                length = count
+                bytes = nil
+            } else {
+                guard let encoded = args["dataBase64"] as? String, let data = Data(base64Encoded: encoded), data.count <= chunk
+                else { throw Failure("Invalid stage write") }
+                bytes = data
+                length = data.count
+                source = nil
+            }
             let descriptor = try checked(open(url.path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0o600))
             let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             defer { try? file.close() }
             guard try file.seekToEnd() >= offset else { throw Failure("Missing stage data") }
             try file.truncate(atOffset: offset)
             try file.seek(toOffset: offset)
-            try file.write(contentsOf: bytes)
+            if let bytes { try file.write(contentsOf: bytes) }
+            if let source {
+                var remaining = length
+                while remaining > 0 {
+                    try Task.checkCancellation()
+                    guard let data = try source.read(upToCount: min(remaining, 256 * 1024)), !data.isEmpty else {
+                        throw Failure("Short cached chunk")
+                    }
+                    try file.write(contentsOf: data)
+                    remaining -= data.count
+                }
+            }
             try file.synchronize()
             return [:]
         }

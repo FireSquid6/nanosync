@@ -322,6 +322,28 @@ public final class FolderAccess {
         return new JSONObject().put("sha256", hex.toString()).put("size", size);
     }
 
+    void copyChunk(String id, long offset, String sourceId, int length) throws Exception {
+        if (offset < 0 || length < 1 || length > MAX_CHUNK || sourceId.equals(id)) throw new IOException("Invalid chunk range");
+        File source = stage(sourceId);
+        BasicFileAttributes before = attrs(source);
+        if (!before.isRegularFile() || before.size() != length) throw new IOException("Invalid cached chunk");
+        try (FileInputStream in = openRead(source); RandomAccessFile out = new RandomAccessFile(stage(id), "rw")) {
+            if (out.length() < offset) throw new IOException("Stage writes cannot leave holes");
+            out.setLength(offset);
+            out.seek(offset);
+            byte[] buffer = new byte[Math.min(length, 64 * 1024)];
+            for (int remaining = length; remaining > 0;) {
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Cancelled");
+                int count = in.read(buffer, 0, Math.min(remaining, buffer.length));
+                if (count <= 0) throw new IOException("Short cached chunk");
+                out.write(buffer, 0, count);
+                remaining -= count;
+            }
+            if (!same(before, attrs(source))) throw new IOException("Cached chunk changed during copy");
+            out.getFD().sync();
+        }
+    }
+
     public void stageWrite(String id, long offset, String encoded) throws Exception {
         if (offset < 0 || encoded.length() > ((MAX_CHUNK + 2) / 3) * 4) throw new IOException("Invalid stage range");
         byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);

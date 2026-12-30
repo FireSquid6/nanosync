@@ -10,6 +10,7 @@ import {
 import { join } from 'node:path';
 import { enrollmentVerificationCode, parseVaultId } from '@nanosync/protocol';
 import { HttpRemote, RemoteError } from '@nanosync/sync-core';
+import { ScanContentCache } from '@nanosync/linux-client';
 import { api, withClientSignal } from './client.ts';
 import {
   connectRegisteredVault,
@@ -52,8 +53,8 @@ export async function startDaemon({
     release = acquireSyncLock(state);
   const watchers = new Map<string, FSWatcher>();
   const runners = new Map<string, SyncRunner>();
+  const scanCaches = new Map<string, ScanContentCache>();
   const controllers = new Set<AbortController>();
-  const headChecks = new AbortController();
   const progress = new Map<string, Set<(message: string) => void>>();
   let scheduler: SyncScheduler | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -81,10 +82,10 @@ export async function startDaemon({
     scheduler = new SyncScheduler({
       store: fileSyncScheduleStore(root),
       cancel: (connectionId) => runners.get(connectionId)?.stop(),
-      head: (connectionId) => {
+      head: (connectionId, signal, sequence) => {
         const { binding, info } = target(connectionId);
         return new HttpRemote({ baseUrl: info.baseUrl, token: info.token, vaultId: binding.vaultId,
-          fetch, signal: headChecks.signal }).head();
+          fetch, signal }).head(sequence);
       },
       run: async (connectionId) => {
         const { binding, info } = target(connectionId);
@@ -94,6 +95,7 @@ export async function startDaemon({
             'INPUT_REQUIRED',
             'vault key is missing; reconnect to unlock',
           );
+        const scanCache = scanCaches.get(connectionId) ?? new ScanContentCache();
         let runner: SyncRunner;
         try {
           runner = withConnectionRegistry(root, () => {
@@ -116,6 +118,7 @@ export async function startDaemon({
               masterKey: master,
               baseUrl: info.baseUrl,
               token: info.token,
+              scanCache,
               onProgress: (message) => {
                 for (const listener of progress.get(connectionId) ?? [])
                   listener(message);
@@ -125,6 +128,7 @@ export async function startDaemon({
         } finally {
           master.fill(0);
         }
+        scanCaches.set(connectionId, scanCache);
         runners.set(connectionId, runner);
         try {
           return await runner.syncOnce();
@@ -221,6 +225,7 @@ export async function startDaemon({
             for (const point of attached) {
               watchers.get(point.connectionId)?.close();
               watchers.delete(point.connectionId);
+              scanCaches.delete(point.connectionId);
             }
             return {
               serverId: info.serverId,
@@ -299,6 +304,7 @@ export async function startDaemon({
             );
             watchers.get(point.connectionId)?.close();
             watchers.delete(point.connectionId);
+            scanCaches.delete(point.connectionId);
             return {
               connectionId: point.connectionId,
               disconnected: true,
@@ -431,7 +437,6 @@ export async function startDaemon({
       stop() {
         return (stopping ??= (async () => {
           stopped = true;
-          headChecks.abort();
           clearInterval(timer);
           for (const watcher of watchers.values()) watcher.close();
           for (const controller of controllers) controller.abort();
@@ -445,6 +450,7 @@ export async function startDaemon({
             await drained;
             await closed;
           } finally {
+            scanCaches.clear();
             if (existsSync(socketPath)) {
               const current = lstatSync(socketPath);
               if (
@@ -459,10 +465,10 @@ export async function startDaemon({
       },
     };
   } catch (error) {
-    headChecks.abort();
     clearInterval(timer);
     for (const watcher of watchers.values()) watcher.close();
     await scheduler?.stop();
+    scanCaches.clear();
     running.close();
     release();
     throw error;

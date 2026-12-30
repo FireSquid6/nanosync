@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { ClientLocal } from "@nanosync/client-local";
-import { applyNewFiles, hydrateFile, LinuxScanner, LinuxWatcher, type ScanOptions } from "@nanosync/linux-client";
+import {
+  applyNewFiles, hydrateFile, LinuxScanner, LinuxWatcher, type ScanContentCache, type ScanOptions,
+} from "@nanosync/linux-client";
 import { HttpRemote, RemoteError, SyncEngine, type SyncResult, type RemoteOptions } from "@nanosync/sync-core";
 import { parseDeviceId, parseVaultId } from "@nanosync/protocol";
 import { acquireSyncLock } from "./sync-lock.ts";
@@ -20,6 +22,7 @@ export interface SyncOptions {
   fetch?: RemoteOptions["fetch"];
   pollMs?: number;
   scan?: ScanOptions;
+  scanCache?: ScanContentCache;
   onProgress?: (message: string) => void;
 }
 
@@ -51,7 +54,7 @@ export class SyncRunner {
     this.local = new ClientLocal(options.clientDirectory, this.vault, this.device);
     this.key = Uint8Array.from(options.masterKey);
     try {
-      this.scanner = new LinuxScanner(options.syncDirectory, this.local, options.scan);
+      this.scanner = new LinuxScanner(options.syncDirectory, this.local, options.scan, options.scanCache);
       const remote = new HttpRemote({ baseUrl: options.baseUrl, token: options.token, vaultId: this.vault,
         fetch: options.fetch ?? fetch, journal: this.local, signal: this.cancellation.signal,
         onTransfer: (direction, bytes) => {

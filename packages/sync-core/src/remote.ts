@@ -22,6 +22,11 @@ const encoder = new TextEncoder();
 const MAX_RESPONSE_JSON = MAX_JSON_METADATA_BYTES;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_FRAME = CHUNK_SIZE + 108;
+const MAX_CHUNK_FRAME = CHUNK_SIZE + 96;
+const CHUNK_TRANSFER_SLOTS = 4;
+// Per operation: bound retained frames and reserve ciphertext-sized space for each
+// pending download, even if it has already become plaintext. Crypto uses bounded scratch per slot.
+const CHUNK_TRANSFER_BYTES = 2 * MAX_CHUNK_FRAME;
 class RetryableDownloadError extends Error {}
 
 export class RemoteError extends Error {
@@ -148,7 +153,7 @@ function validateReference(reference: VisibleObjectReference): void {
   parseObjectId(reference.objectId); parseCiphertextChecksum(reference.ciphertextChecksum);
   if (reference.objectFormatVersion !== 1 || !["chunk", "manifest", "revision-private"].includes(reference.objectType) ||
       !Number.isSafeInteger(reference.ciphertextLength) || reference.ciphertextLength < (reference.objectType === "chunk" ? 97 : 109) ||
-      (reference.objectType === "chunk" && reference.ciphertextLength > CHUNK_SIZE + 96)) throw new Error("invalid object reference");
+      (reference.objectType === "chunk" && reference.ciphertextLength > MAX_CHUNK_FRAME)) throw new Error("invalid object reference");
 }
 
 function validateFrame(frame: Uint8Array, reference: VisibleObjectReference, vaultId: string): void {
@@ -159,14 +164,25 @@ function validateFrame(frame: Uint8Array, reference: VisibleObjectReference, vau
       header.objectType !== reference.objectType) throw new Error("frame identity mismatch");
 }
 
+function snapshotFrame(source: Uint8Array, reference: VisibleObjectReference, vaultId: string): Uint8Array<ArrayBuffer> {
+  const length = reference.ciphertextLength;
+  if (!(source instanceof Uint8Array) || source.byteLength !== length || length > MAX_FRAME)
+    throw new Error("invalid frame size");
+  const frame = new Uint8Array(length);
+  frame.set(source);
+  validateFrame(frame, reference, vaultId);
+  return frame;
+}
+
 /** A fresh bounded stream is constructed on each retry; do not pass an entire file here. */
 function frameStream(frame: Uint8Array): ReadableStream<Uint8Array> {
   let offset = 0;
   return new ReadableStream({
     pull(controller) {
       if (offset === frame.length) { controller.close(); return; }
-      controller.enqueue(frame.subarray(offset, Math.min(offset + 64 * 1024, frame.length)));
-      offset = Math.min(offset + 64 * 1024, frame.length);
+      const end = Math.min(offset + 64 * 1024, frame.length);
+      controller.enqueue(frame.slice(offset, end));
+      offset = end;
     },
   });
 }
@@ -207,8 +223,10 @@ export class HttpRemote {
     return json(response);
   }
 
-  async capabilities(): Promise<CapabilityResponse> {
-    const caps = parseCapabilityResponse(await this.body(await this.request("/v1/capabilities", {}, false)));
+  async capabilities(): Promise<CapabilityResponse> { return this.loadCapabilities(); }
+
+  private async loadCapabilities(signal?: AbortSignal): Promise<CapabilityResponse> {
+    const caps = parseCapabilityResponse(await this.body(await this.request("/v1/capabilities", { signal }, false)));
     if (!caps.objectTypes.includes("chunk") || !caps.objectTypes.includes("manifest") ||
         caps.limits.maximumObjectCiphertextBytes < CHUNK_SIZE + 108 || caps.limits.maximumReferencesPerRevision < 1 ||
         caps.limits.maximumPresenceQuery < 1 || caps.limits.maximumIdempotencyKeyLength < 32)
@@ -217,7 +235,9 @@ export class HttpRemote {
     return caps;
   }
 
-  private async negotiated(): Promise<CapabilityResponse> { return this.capabilitiesCache ?? this.capabilities(); }
+  private async negotiated(signal?: AbortSignal): Promise<CapabilityResponse> {
+    return this.capabilitiesCache ?? (signal ? this.loadCapabilities(signal) : this.capabilities());
+  }
 
   async presence(type: ObjectType, ids: string[]): Promise<Set<string>> {
     const caps = await this.negotiated();
@@ -240,10 +260,20 @@ export class HttpRemote {
     return missing;
   }
 
-  private async retry<T>(operation: () => Promise<T>): Promise<T> {
+  private checkCancellation(signal?: AbortSignal): void {
+    const aborted = this.options.signal?.aborted ? this.options.signal : signal;
+    if (aborted?.aborted) throw aborted.reason ?? new DOMException("The operation was aborted", "AbortError");
+  }
+
+  private async retry<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      try { return await operation(); }
-      catch (error) {
+      this.checkCancellation(signal);
+      try {
+        const result = await operation();
+        this.checkCancellation(signal);
+        return result;
+      } catch (error) {
+        this.checkCancellation(signal);
         if (attempt >= this.retries || !(error instanceof RetryableDownloadError || error instanceof TypeError ||
           error instanceof RemoteError && ["RATE_LIMITED", "UNAVAILABLE"].includes(error.code))) throw error;
       }
@@ -251,23 +281,28 @@ export class HttpRemote {
   }
 
   async upload(object: EncryptedObject, vaultIdInput: string, key: string): Promise<"stored" | "alreadyPresent"> {
-    // Snapshot both metadata and bytes before the first suspension. Retries use the
-    // same immutable frame even if the producer reuses or mutates its buffer.
+    this.checkCancellation();
     const vaultId = parseVaultId(vaultIdInput), idempotencyKey = parseIdempotencyKey(key);
-    const ref = { ...object.reference }, frame = object.frame.slice();
-    validateFrame(frame, ref, vaultId);
-    const caps = await this.negotiated();
+    const reference = { ...object.reference };
+    const frame = snapshotFrame(object.frame, reference, vaultId);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", frame.buffer));
+    const checksum = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+    if (checksum !== reference.ciphertextChecksum) throw new Error("upload checksum mismatch");
+    return this.uploadFrame({ reference, frame }, vaultId, idempotencyKey);
+  }
+
+  private async uploadFrame({ reference: ref, frame }: EncryptedObject, vaultId: string, idempotencyKey: string,
+    signal?: AbortSignal): Promise<"stored" | "alreadyPresent"> {
+    const caps = await this.negotiated(signal);
     if (!caps.objectTypes.includes(ref.objectType) || ref.ciphertextLength > caps.limits.maximumObjectCiphertextBytes ||
         idempotencyKey.length > caps.limits.maximumIdempotencyKeyLength) throw new Error("object exceeds negotiated limits");
-    const hash = await crypto.subtle.digest("SHA-256", frame.buffer);
-    if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("") !== ref.ciphertextChecksum) throw new Error("upload checksum mismatch");
     const status = await this.retry(async () => {
       const response = await this.request(`/v1/objects/${ref.objectType}/${ref.objectId}`, {
         method: "PUT", headers: {
           "content-length": String(ref.ciphertextLength), "x-nanosync-protocol-version": "1",
           "x-nanosync-object-format-version": "1", "x-nanosync-ciphertext-sha256": ref.ciphertextChecksum,
           "idempotency-key": idempotencyKey,
-        }, body: frameStream(frame),
+        }, body: frameStream(frame), signal,
         // Node fetch requires duplex for streams; browsers ignore the extra property.
         duplex: "half",
       } as RequestInit);
@@ -275,19 +310,19 @@ export class HttpRemote {
       if (result.protocolVersion !== 1 || (result.status !== "stored" && result.status !== "alreadyPresent") ||
           (response.status === 201 && result.status !== "stored")) throw new Error("invalid upload response");
       return result.status;
-    });
+    }, signal);
     this.options.onTransfer?.("upload", ref.ciphertextLength);
     return status;
   }
 
-  private async downloadFrame(reference: VisibleObjectReference, vaultIdInput: string): Promise<Uint8Array> {
+  private async downloadFrame(reference: VisibleObjectReference, vaultIdInput: string, signal?: AbortSignal): Promise<Uint8Array> {
     const vaultId = parseVaultId(vaultIdInput), stableReference = { ...reference };
     validateReference(stableReference);
-    const caps = await this.negotiated();
+    const caps = await this.negotiated(signal);
     if (!caps.objectTypes.includes(stableReference.objectType) || stableReference.ciphertextLength > caps.limits.maximumObjectCiphertextBytes ||
         stableReference.ciphertextLength > MAX_FRAME) throw new Error("object exceeds bounded decrypt limit");
     const frame = await this.retry(async () => {
-      const response = await this.request(`/v1/objects/${stableReference.objectType}/${stableReference.objectId}`);
+      const response = await this.request(`/v1/objects/${stableReference.objectType}/${stableReference.objectId}`, { signal });
       if (response.status !== 200) { await this.body(response); throw new Error("unexpected object status"); }
       const headers = response.headers;
       // Bun serves streaming responses with transfer-encoding: chunked even when
@@ -313,7 +348,7 @@ export class HttpRemote {
       try { validateFrame(frame, stableReference, vaultId); }
       catch { throw new IntegrityError("download frame identity mismatch"); }
       return frame;
-    });
+    }, signal);
     this.options.onTransfer?.("download", frame.byteLength);
     return frame;
   }
@@ -321,10 +356,18 @@ export class HttpRemote {
   async download(reference: VisibleObjectReference, master: Uint8Array, vaultIdInput: string): Promise<Uint8Array> {
     if (reference.objectType !== "chunk") throw new Error("use authenticated manifest fetch for manifest objects");
     if (!(master instanceof Uint8Array) || master.byteLength !== 32) throw new Error("invalid master key");
-    const stableMaster = master.slice(), stableReference = { ...reference };
-    const frame = await this.downloadFrame(stableReference, vaultIdInput);
-    try { return await decryptObject(frame, stableMaster, vaultIdInput, stableReference); }
-    catch { throw new IntegrityError("download authentication failed"); }
+    return this.downloadChunk({ ...reference }, new Uint8Array(master), vaultIdInput);
+  }
+
+  private async downloadChunk(reference: VisibleObjectReference, master: Uint8Array, vaultId: string,
+    signal?: AbortSignal): Promise<Uint8Array> {
+    this.checkCancellation(signal);
+    const frame = await this.downloadFrame(reference, vaultId, signal);
+    const plaintext = await decryptObject(frame, master, vaultId, reference).catch(() => {
+      throw new IntegrityError("download authentication failed");
+    });
+    this.checkCancellation(signal);
+    return plaintext;
   }
 
   /** MAC-authenticate the envelope before downloading its manifest frame; bind the plaintext to the envelope. */
@@ -341,29 +384,67 @@ export class HttpRemote {
   async *downloadChunks(references: readonly VisibleObjectReference[], master: Uint8Array, vaultIdInput: string): AsyncGenerator<Uint8Array> {
     const vaultId = parseVaultId(vaultIdInput);
     if (!(master instanceof Uint8Array) || master.byteLength !== 32) throw new Error("invalid master key");
-    const stableMaster = master.slice(), stableReferences = references.map(reference => ({ ...reference }));
+    this.checkCancellation();
+    const stableMaster = new Uint8Array(master);
+    const stableReferences = references.map(reference => ({ ...reference }));
     for (const reference of stableReferences) {
       validateReference(reference);
       if (reference.objectType !== "chunk") throw new Error("expected chunk reference");
-      let plaintext: Uint8Array | null = null;
-      const cached = await this.options.journal?.get(vaultId, { ...reference });
-      if (cached) {
-        // Journal memory may be mutated while Web Crypto verifies it. Never yield
-        // its original buffer after an asynchronous verification.
-        const snapshot = cached.slice();
-        const recomputed = await encryptChunk(snapshot, stableMaster, vaultId);
-        if (sameReference(recomputed.reference, reference)) plaintext = snapshot;
+    }
+
+    const controller = new AbortController(), { signal } = controller;
+    const journal = this.options.journal;
+    let negotiation: Promise<CapabilityResponse> | undefined;
+    const read = async (reference: VisibleObjectReference) => {
+      const cached = await this.cachedChunk(reference, stableMaster, vaultId, signal);
+      this.checkCancellation(signal);
+      if (cached) return { plaintext: cached, cached: true };
+      await (negotiation ??= this.negotiated(signal));
+      return { plaintext: await this.downloadChunk(reference, stableMaster, vaultId, signal), cached: false };
+    };
+    const pending: ReturnType<typeof read>[] = [];
+    let next = 0, reserved = 0, failed = false;
+    try {
+      for (const reference of stableReferences) {
+        this.checkCancellation(signal);
+        while (!failed && next < stableReferences.length && pending.length < CHUNK_TRANSFER_SLOTS) {
+          const candidate = stableReferences[next]!;
+          if (candidate.ciphertextLength > CHUNK_TRANSFER_BYTES - reserved) break;
+          reserved += candidate.ciphertextLength;
+          next++;
+          const task = read(candidate);
+          // Observe failures promptly, but report them only after earlier chunks.
+          void task.catch(() => { failed = true; });
+          pending.push(task);
+        }
+        const { plaintext, cached } = await pending[0]!;
+        this.checkCancellation(signal);
+        if (!cached) await journal?.put(vaultId, { ...reference }, plaintext.slice());
+        this.checkCancellation(signal);
+        yield plaintext;
+        pending.shift();
+        reserved -= reference.ciphertextLength;
       }
-      if (!plaintext) {
-        plaintext = await this.download(reference, stableMaster, vaultId);
-        await this.options.journal?.put(vaultId, { ...reference }, plaintext.slice());
-      }
-      yield plaintext;
+    } finally {
+      controller.abort();
+      await Promise.allSettled(pending);
     }
   }
 
-  async head(): Promise<{ revisionId: string | null; sequence: number }> {
-    const result = exact(await this.body(await this.request("/v1/head")), ["protocolVersion", "status", "revisionId", "sequence"]);
+  private async cachedChunk(reference: VisibleObjectReference, master: Uint8Array, vaultId: string,
+    signal: AbortSignal): Promise<Uint8Array | null> {
+    const cached = await this.options.journal?.get(vaultId, { ...reference });
+    this.checkCancellation(signal);
+    if (!(cached instanceof Uint8Array) || cached.byteLength !== reference.ciphertextLength - 96) return null;
+    // Journal bytes aren't owned by this operation, even when backed by a Node Buffer.
+    const snapshot = new Uint8Array(cached);
+    const recomputed = await encryptChunk(snapshot, master, vaultId);
+    return sameReference(recomputed.reference, reference) ? snapshot : null;
+  }
+
+  async head(waitForChangeFrom?: number): Promise<{ revisionId: string | null; sequence: number }> {
+    const init = waitForChangeFrom === undefined ? {} : { headers: { "x-nanosync-wait-sequence": String(waitForChangeFrom) } };
+    const result = exact(await this.body(await this.request("/v1/head", init)), ["protocolVersion", "status", "revisionId", "sequence"]);
     if (result.protocolVersion !== 1 || !Number.isSafeInteger(result.sequence) ||
         !(result.status === "head" && (result.sequence as number) > 0 && parseRevisionId(result.revisionId) ||
           result.status === "initializedWithoutHead" && result.revisionId === null && result.sequence === 0)) throw new Error("invalid head response");
@@ -397,7 +478,10 @@ export class HttpRemote {
     newChunks: AsyncIterable<EncryptedObject> | Iterable<EncryptedObject>, master: Uint8Array,
     expectedRevisionId: string, createdAt: string,
     beforeAdvance?: (request: AdvanceHeadRequest, encryptedManifestFrame: Uint8Array) => void | Promise<void>): Promise<AdvanceHeadResult> {
+    this.checkCancellation();
     const manifest = parseManifest(manifestInput), expected = parseRevisionId(expectedRevisionId);
+    if (!(master instanceof Uint8Array) || master.byteLength !== 32) throw new Error("invalid master key");
+    const stableMaster = new Uint8Array(master);
     if (!manifest.parents.includes(expected)) throw new Error("expected head must be a manifest parent");
     const required = new Map<string, number>();
     for (const entry of manifest.entries) for (const chunk of entry.chunks ?? []) {
@@ -416,44 +500,53 @@ export class HttpRemote {
       seen.add(ref.objectId); chunkReferences.push(ref);
     }
     const knownById = new Map(chunkReferences.map(ref => [ref.objectId, ref]));
-    const unavailable = await this.presence("chunk", chunkReferences.map(ref => ref.objectId));
+    // Query all IDs in protocol-sized batches, independently of the smaller frame budget.
+    const unavailable = await this.presence("chunk", [...required.keys()]);
 
-    // Limit the in-flight frames as well as network round trips. A single batch is
-    // at most 16 bounded frames (64 MiB), independent of total file size.
-    const batchSize = Math.min(16, caps.limits.maximumPresenceQuery);
-    let batch: EncryptedObject[] = [];
+    const batch: EncryptedObject[] = [];
     const streamed = new Set<string>();
+    let batchBytes = 0;
     const flush = async () => {
       if (!batch.length) return;
-      const missing = await this.presence("chunk", batch.filter(item => !knownById.has(item.reference.objectId)).map(item => item.reference.objectId));
-      for (const object of batch) if (missing.has(object.reference.objectId))
-        await this.upload(object, manifest.vaultId, uploadKey(caps.limits.maximumIdempotencyKeyLength));
-      for (const object of batch) if (unavailable.has(object.reference.objectId)) {
-        await this.upload(object, manifest.vaultId, uploadKey(caps.limits.maximumIdempotencyKeyLength));
-        unavailable.delete(object.reference.objectId);
+      const controller = new AbortController();
+      const uploads = batch.map(object => this.uploadFrame(object, manifest.vaultId,
+          uploadKey(caps.limits.maximumIdempotencyKeyLength), controller.signal));
+      try { await Promise.all(uploads); }
+      catch (error) {
+        controller.abort(error);
+        await Promise.allSettled(uploads);
+        throw error;
       }
-      batch = [];
+      batch.length = 0;
+      batchBytes = 0;
     };
+    this.checkCancellation();
     for await (const input of newChunks) {
-      const object: EncryptedObject = { frame: input.frame.slice(), reference: { ...input.reference } };
-      const ref = object.reference;
-      validateFrame(object.frame, ref, manifest.vaultId);
+      this.checkCancellation();
+      const ref = { ...input.reference };
       const reused = knownById.get(ref.objectId);
       if (ref.objectType !== "chunk" || streamed.has(ref.objectId) ||
           (reused ? !unavailable.has(ref.objectId) || !sameReference(reused, ref) : seen.has(ref.objectId)) ||
           required.get(ref.objectId) !== ref.ciphertextLength - 96) throw new Error("duplicate, extra or mismatched chunk frame");
       // The producer may supply an internally consistent checksum for a corrupt
       // frame; authenticate GCM and the keyed plaintext chunk ID before publishing.
-      await decryptObject(object.frame, master, manifest.vaultId, ref);
+      const frame = snapshotFrame(input.frame, ref, manifest.vaultId);
+      await decryptObject(frame, stableMaster, manifest.vaultId, ref);
+      this.checkCancellation();
       if (!reused) { seen.add(ref.objectId); chunkReferences.push(ref); }
       streamed.add(ref.objectId);
-      batch.push(object);
-      if (batch.length === batchSize) await flush();
+      if (!unavailable.delete(ref.objectId)) continue;
+      batch.push({ frame, reference: ref });
+      batchBytes += frame.byteLength;
+      // Reserve a maximum-size frame before pulling from a producer of unknown lengths.
+      if (batch.length === CHUNK_TRANSFER_SLOTS || batchBytes + MAX_CHUNK_FRAME > CHUNK_TRANSFER_BYTES) await flush();
+      this.checkCancellation();
     }
     if (required.size !== seen.size) throw new Error("missing chunk frames");
     await flush();
     if (unavailable.size) throw new Error("reused chunk is absent remotely; provide its verified frame to repair it");
-    const encrypted = await encryptManifest(manifest, master);
+    this.checkCancellation();
+    const encrypted = await encryptManifest(manifest, stableMaster);
     const references = [...chunkReferences, encrypted.reference].sort((a, b) => a.objectId < b.objectId ? -1 : a.objectId > b.objectId ? 1 : 0);
     const unsigned = {
       protocolVersion: 1, revisionFormatVersion: 1, vaultId: parseVaultId(manifest.vaultId),
@@ -462,7 +555,7 @@ export class HttpRemote {
       references, referenceSetMac: "0".repeat(64),
     } as RevisionEnvelope;
     validateManifestReferences(manifest, unsigned);
-    const proposedRevision = { ...unsigned, referenceSetMac: await referenceSetMac(unsigned, master) } as RevisionEnvelope;
+    const proposedRevision = { ...unsigned, referenceSetMac: await referenceSetMac(unsigned, stableMaster) } as RevisionEnvelope;
     if ((await this.presence("manifest", [encrypted.reference.objectId])).has(encrypted.reference.objectId))
       await this.upload(encrypted, manifest.vaultId, uploadKey(caps.limits.maximumIdempotencyKeyLength));
     // Stable across retries of this exact envelope; never generate a second proposal on a lost response.
@@ -470,6 +563,7 @@ export class HttpRemote {
     const key = Array.from(keyBytes, byte => byte.toString(16).padStart(2, "0")).join("").slice(0, caps.limits.maximumIdempotencyKeyLength);
     const request = parseAdvanceHeadRequest({ protocolVersion: 1, vaultId: manifest.vaultId,
       expectedRevisionId: expected, proposedRevision, idempotencyKey: key });
+    this.checkCancellation();
     await beforeAdvance?.(request, encrypted.frame.slice());
     return this.advance(request);
   }

@@ -77,7 +77,9 @@ export interface SyncEngineOptions {
 const MAX_ANCESTRY_NODES = 16_384;
 type Verified = { manifest: ManifestV1; revision: RevisionEnvelope; sequence: number | null };
 function sameTree(a: ManifestV1, b: ManifestV1): boolean {
-  return JSON.stringify(a.entries) === JSON.stringify(b.entries);
+  // Parsed entries have deterministic order. Stop at the first change without serializing two trees.
+  return a.entries.length === b.entries.length && a.entries.every((entry, index) =>
+    JSON.stringify(entry) === JSON.stringify(b.entries[index]));
 }
 function refs(revision: RevisionEnvelope): VisibleObjectReference[] {
   return revision.references.filter(ref => ref.objectType === "chunk");
@@ -106,7 +108,15 @@ export class SyncEngine {
   private autoMergedFiles = 0;
   private conflictCopies = 0;
 
+  // Keep only the applied and remote tips, not the entire ancestry of an offline device.
+  private readonly accepted = new Map<string, Verified>();
+
   async syncOnce(): Promise<SyncResult> {
+    try { return await this.converge(); }
+    finally { this.accepted.clear(); }
+  }
+
+  private async converge(): Promise<SyncResult> {
     this.autoMergedFiles = this.conflictCopies = 0;
     // A concurrent publisher may advance the head between the first pass and its
     // final observation. Retry a bounded number of times rather than claim success.
@@ -129,9 +139,16 @@ export class SyncEngine {
   }
 
   private async verified(id: string): Promise<Verified> {
+    const cached = this.accepted.get(id);
+    if (cached) return cached;
     const result = await this.remote.manifest(id, this.key);
     if (result.manifest.vaultId !== this.vault || result.revision.vaultId !== this.vault ||
         result.manifest.creatingDeviceId !== result.revision.creatingDeviceId) throw new IntegrityError("vault or device binding mismatch");
+    // Prepared revisions can become accepted within this same pass.
+    if (result.sequence !== null) {
+      if (this.accepted.size >= 2) this.accepted.delete(this.accepted.keys().next().value!);
+      this.accepted.set(id, result);
+    }
     return result;
   }
   private async recoverHydration() {

@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { request } from "node:http";
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
+import { mock } from 'node:test';
+import { MaintenanceRepository } from '@nanosync/server-metadata';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,7 +19,15 @@ async function cli(root: string, args: string[]) {
 }
 
 test('runtime excludes separate-process provisioning and duplicate runtimes without blocking metadata administration', async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ['setTimeout'] });
   const root = mkdtempSync(join(tmpdir(), 'server-ownership-'));
+  const cleaned = Promise.withResolvers<void>();
+  const finish = MaintenanceRepository.prototype.finishDeletion;
+  const cleanup = spyOn(MaintenanceRepository.prototype, 'finishDeletion').mockImplementation(function (this: MaintenanceRepository, id) {
+    finish.call(this, id);
+    cleaned.resolve();
+  });
   let running: Awaited<ReturnType<typeof runServer>> | undefined;
   try {
     expect((await cli(root, ['server','init'])).code).toBe(0);
@@ -39,8 +49,8 @@ test('runtime excludes separate-process provisioning and duplicate runtimes with
     expect((await cli(root, ['server','vaults','rename','--vault',id,'--name','renamed'])).code).toBe(0);
     expect((await cli(root, ['server','vaults','delete','--vault',id,'--confirm-delete',id])).code).toBe(0);
     const objectFiles = () => readdirSync(join(root,'objects'), {recursive:true}).filter(name => statSync(join(root,'objects',String(name))).isFile());
-    const deadline = Date.now() + 4000;
-    while (objectFiles().length && Date.now() < deadline) await Bun.sleep(20);
+    timers.tick(10_000);
+    await cleaned.promise;
     expect(objectFiles()).toHaveLength(0);
     // Even a delivered/complete replay cannot late-write after deletion/cleanup.
     expect((await cli(root, create)).code).toBe(2);
@@ -50,7 +60,7 @@ test('runtime excludes separate-process provisioning and duplicate runtimes with
     await running.stop(); running = undefined;
     running = await runServer({directory:root, port:7570});
     await running.stop(); running = undefined;
-  } finally { await running?.stop(); rmSync(root,{recursive:true,force:true}); }
+  } finally { cleanup.mockRestore(); await running?.stop(); rmSync(root,{recursive:true,force:true}); }
 }, 30000);
 
 test('provisioning owns storage before recovery delivery and releases it on failure for safe retry', async () => {

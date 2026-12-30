@@ -7,6 +7,8 @@ import android.net.NetworkCapabilities;
 import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.AtomicFile;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -23,12 +25,14 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -57,6 +61,7 @@ public final class EngineRuntime {
     private static final String CSP = "default-src 'none'; script-src 'self'; frame-src 'none'; connect-src 'none'; "
         + "object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'";
     private static final int MAX_METADATA = 64 * 1024 * 1024;
+    private static final int MAX_JOURNAL_PATCH = 256 * 1024 + 128;
     private final Context context;
     private final File journalDirectory;
     private final JSONObject server;
@@ -259,31 +264,53 @@ public final class EngineRuntime {
         catch (Exception impossible) { throw new AssertionError(impossible); }
     }
 
+    private static String readJournal(AtomicFile file, int limit, String missing) throws IOException {
+        File base = file.getBaseFile();
+        if (Files.notExists(base.toPath()) && Files.notExists(new File(base + ".bak").toPath())) return missing;
+        try (InputStream in = file.openRead()) {
+            return new String(readBounded(in, limit), StandardCharsets.UTF_8);
+        }
+    }
+
+    private String journalRequest(String method, String json) throws Exception {
+        File snapshot = journal.getBaseFile();
+        File directory = snapshot.getParentFile();
+        File patch = new File(directory, "state.patch");
+        File temporary = new File(directory, "state.checkpoint");
+        if ("journalRead".equals(method)) {
+            Files.deleteIfExists(temporary.toPath());
+            String saved = readJournal(journal, MAX_METADATA, "{}");
+            String updates = readJournal(new AtomicFile(patch), MAX_JOURNAL_PATCH, "null");
+            return "{\"ok\":true,\"value\":{\"snapshot\":" + saved + ",\"patch\":" + updates + "}}";
+        }
+        boolean isPatch = "journalPatch".equals(method);
+        if (!isPatch && !"journalSnapshot".equals(method)) throw new IOException("Unknown journal method");
+        int limit = isPatch ? MAX_JOURNAL_PATCH : MAX_METADATA;
+        if (json == null || json.length() > limit) throw new IOException("Journal request too large");
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > limit) throw new IOException("Journal request too large");
+        JSONObject input = new JSONObject(json);
+        if (!(input.opt("checkpoint") instanceof String) || (isPatch ? input.optJSONArray("updates") == null
+                : input.optInt("version") != 2 || input.getJSONObject("state").optInt("version") != 1)) {
+            throw new IOException("Invalid journal checkpoint");
+        }
+        // AtomicFile.finishWrite logs rename failures rather than propagating them.
+        try (FileOutputStream out = new FileOutputStream(temporary)) {
+            out.write(bytes);
+            out.getFD().sync();
+        }
+        Os.rename(temporary.getPath(), (isPatch ? patch : snapshot).getPath());
+        FileDescriptor parent = Os.open(directory.getPath(), OsConstants.O_RDONLY | OsConstants.O_CLOEXEC, 0);
+        try { Os.fsync(parent); } finally { Os.close(parent); }
+        return "{\"ok\":true,\"value\":null}";
+    }
+
     public final class Bridge {
         @JavascriptInterface public String sync(String method, String json) {
             try {
-                if (closed.get() || journal == null) return failure("Runtime is closed or not ready").toString();
-                if (json == null || json.length() > MAX_METADATA + 1024) throw new IOException("Journal request too large");
-                JSONObject input = new JSONObject(json);
                 synchronized (journalLock) {
-                    if (closed.get()) return failure("Runtime is closed").toString();
-                    if ("journalRead".equals(method)) {
-                        if (!journal.getBaseFile().exists() && !new File(journal.getBaseFile() + ".bak").exists())
-                            return ok(new JSONObject()).toString();
-                        try (InputStream in = journal.openRead()) {
-                            return ok(new JSONObject(new String(readBounded(in, MAX_METADATA), StandardCharsets.UTF_8))).toString();
-                        }
-                    }
-                    if ("journalWrite".equals(method)) {
-                        byte[] bytes = input.getJSONObject("state").toString().getBytes(StandardCharsets.UTF_8);
-                        if (bytes.length > MAX_METADATA) throw new IOException("Journal too large");
-                        FileOutputStream out = null;
-                        try {
-                            out = journal.startWrite(); out.write(bytes); out.getFD().sync(); journal.finishWrite(out);
-                        } catch (Exception e) { if (out != null) journal.failWrite(out); throw e; }
-                        return ok(JSONObject.NULL).toString();
-                    }
-                    return failure("Unknown synchronous method").toString();
+                    if (closed.get() || journal == null) return failure("Runtime is closed or not ready").toString();
+                    return journalRequest(method, json);
                 }
             } catch (Exception e) { return failure(safeError(e)).toString(); }
         }
@@ -326,9 +353,11 @@ public final class EngineRuntime {
     }
 
     private void complete(String requestId, JSONObject response) {
+        if (closed.get()) return;
+        String script = "window.NanosyncBridge.complete(" + quote(requestId)
+            + ",JSON.parse(" + quote(response.toString()) + "))";
         main.post(() -> {
-            if (!closed.get() && webView != null) webView.evaluateJavascript(
-                "window.NanosyncBridge.complete(" + quote(requestId) + ",JSON.parse(" + quote(response.toString()) + "))", null);
+            if (!closed.get() && webView != null) webView.evaluateJavascript(script, null);
         });
     }
 
@@ -345,7 +374,11 @@ public final class EngineRuntime {
             case "mkdir": folder.mkdir(input.getString("path")); break;
             case "stageRead": return folder.stageRead(input.getString("id"), input.getLong("offset"), input.getInt("length"));
             case "stageDigest": return folder.stageDigest(input.getString("id"));
-            case "stageWrite": folder.stageWrite(input.getString("id"), input.getLong("offset"), input.getString("dataBase64")); break;
+            case "stageWrite":
+                if (input.has("sourceId")) folder.copyChunk(input.getString("id"), input.getLong("offset"),
+                        input.getString("sourceId"), input.getInt("length"));
+                else folder.stageWrite(input.getString("id"), input.getLong("offset"), input.getString("dataBase64"));
+                break;
             case "stageCommit": folder.stageCommit(input.getString("id"), input.getString("path"), input.optJSONObject("expected")); break;
             case "stageDelete": folder.stageDelete(input.getString("id")); break;
             case "remove": folder.remove(input.getString("path"), input.optJSONObject("expected")); break;

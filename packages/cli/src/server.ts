@@ -117,25 +117,20 @@ async function startOwnedServer(options: RunServerOptions, directory: string): P
       authorizeBootstrap,
       config,
     });
-    // Cleanup is mandatory even when an integrity scan fails. Each pass is single-flight.
-    let cleanupFlight: Promise<void> | undefined;
-    const cleanup = () => {
-      if (!cleanupFlight) cleanupFlight = maintenance.cleanupDeleted()
-        .catch(() => output().warning("vault deletion cleanup failed; will retry"))
-        .finally(() => { cleanupFlight = undefined; });
-    };
-    cleanup();
-    const cleanupTimer = setInterval(cleanup, 1_000);
+    const stopCleanup = maintenance.startDeletedCleanup(() => {
+      output().warning("vault deletion cleanup failed; will retry");
+    });
     scanner.start();
     return {
       url: server.url.href,
       stop: async () => {
-        clearInterval(cleanupTimer);
+        const cleanupStopped = stopCleanup();
         try {
           await server.stop(true);
-          await cleanupFlight;
-          await scanner.stop();
-        } finally { database.close(); }
+        } finally {
+          try { await Promise.all([cleanupStopped, scanner.stop()]); }
+          finally { database.close(); }
+        }
       },
     };
   } catch (error) {

@@ -203,6 +203,19 @@ public final class FolderAccessTest {
         }
     }
 
+    @Test public void cachedChunksAppendAndReplaceOnlyTheUncommittedSuffix() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String source = UUID.randomUUID().toString(), target = UUID.randomUUID().toString();
+            f.access.stageWrite(source, 0, "YWJj");
+            f.access.copyChunk(target, 0, source, 3);
+            f.access.copyChunk(target, 3, source, 3);
+            f.access.copyChunk(target, 3, source, 3);
+            assertEquals("YWJjYWJj", f.access.stageRead(target, 0, 6).getString("dataBase64"));
+            assertThrows(IOException.class, () -> f.access.copyChunk(target, 0, source, 2));
+            assertThrows(IOException.class, () -> f.access.copyChunk(target, 0, target, 6));
+        }
+    }
+
     @Test public void stagesPersistAndMissingGuardPreservesUntrackedFile() throws Exception {
         try (Fixture f = new Fixture()) {
             String id = UUID.randomUUID().toString();

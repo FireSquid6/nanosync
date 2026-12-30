@@ -14,16 +14,29 @@ export class TestHost implements NativeHost {
   calls: { method: string; args: any }[] = [];
   failure?: (method: string, args: any) => void;
   result: any; error?: string; availableBytes = 1e12;
+  // Interop fixtures inspect the legacy full state file directly.
+  incrementalJournal = false;
   constructor(readonly root: string, readonly privateRoot: string, readonly http: (request: Request) => Promise<Response>, readonly baseUrl = "http://local") {
     mkdirSync(root, { recursive: true }); mkdirSync(privateRoot, { recursive: true });
     this.runtime = install(this, this.target);
   }
   sync(method: string, json: string): string {
     try {
-      const args = JSON.parse(json); let value;
-      if (method === "journalRead") value = existsSync(join(this.privateRoot, "state")) ? JSON.parse(readFileSync(join(this.privateRoot, "state"), "utf8")) : {};
-      else if (method === "journalWrite") { writeFileSync(join(this.privateRoot, "state.tmp"), JSON.stringify(args.state)); renameSync(join(this.privateRoot, "state.tmp"), join(this.privateRoot, "state")); value = {}; }
-      else throw new Error(`unknown sync method ${method}`);
+      const args = JSON.parse(json);
+      this.failure?.(method, args);
+      let value: unknown = null;
+      if (method === "journalRead") {
+        const read = (name: string, missing: unknown) => {
+          const path = join(this.privateRoot, name);
+          return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : missing;
+        };
+        const snapshot = read("state", {});
+        value = this.incrementalJournal ? { snapshot, patch: read("state.patch", null) } : snapshot;
+      } else if (method === "journalWrite" || this.incrementalJournal && ["journalSnapshot", "journalPatch"].includes(method)) {
+        const temporary = join(this.privateRoot, "state.tmp");
+        writeFileSync(temporary, method === "journalWrite" ? JSON.stringify(args.state) : json);
+        renameSync(temporary, join(this.privateRoot, method === "journalPatch" ? "state.patch" : "state"));
+      } else throw new Error(`unknown sync method ${method}`);
       return JSON.stringify({ ok: true, value });
     } catch (e) { return JSON.stringify({ ok: false, error: String(e) }); }
   }
@@ -73,8 +86,11 @@ export class TestHost implements NativeHost {
       case "stageDigest": return this.digest(stage);
       case "stageWrite": {
         const fd = openSync(stage, existsSync(stage) ? "r+" : "w+");
-        try { writeSync(fd, Buffer.from(a.dataBase64, "base64"), 0, Buffer.from(a.dataBase64, "base64").length, a.offset); }
-        finally { closeSync(fd); } return {};
+        try {
+          const bytes = a.sourceId ? readFileSync(join(this.privateRoot, a.sourceId)) : Buffer.from(a.dataBase64, 'base64');
+          if (a.sourceId && bytes.length !== a.length) throw new Error('invalid cached chunk');
+          writeSync(fd, bytes, 0, bytes.length, a.offset);
+        } finally { closeSync(fd); } return {};
       }
       case "stageCommit": this.checkExpected(a.path, a.expected); copyFileSync(stage, path); return {};
       case "stageDelete": if (existsSync(stage)) unlinkSync(stage); return {};

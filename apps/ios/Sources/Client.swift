@@ -1,4 +1,5 @@
 import BackgroundTasks
+import CoreFoundation
 import Security
 import SwiftUI
 import UserNotifications
@@ -87,6 +88,40 @@ struct Settings: Codable {
     var pinnedVaultID: UUID?
 }
 
+struct IdleSyncSchedule {
+    private static let firstPollInterval: Duration = .seconds(10)
+    // shortcut: Files providers can miss change notifications; keep a bounded full rescan.
+    private static let scanInterval: Duration = .seconds(120)
+    private static let maxPollInterval: Duration = .seconds(40)
+    private let revision: String
+    private let sequence: Int
+    let scanAt: ContinuousClock.Instant
+    private(set) var pollAt: ContinuousClock.Instant
+    private var interval = Self.firstPollInterval
+
+    init(revision: String, sequence: Int, now: ContinuousClock.Instant) {
+        self.revision = revision
+        self.sequence = sequence
+        scanAt = now + Self.scanInterval
+        pollAt = now + Self.firstPollInterval
+    }
+
+    mutating func acceptHead(_ head: JSON?, now: ContinuousClock.Instant) -> Bool {
+        guard now < scanAt, let head, head.count == 4, Self.matches(head["protocolVersion"], 1),
+            head["status"] as? String == "head", head["revisionId"] as? String == revision,
+            Self.matches(head["sequence"], sequence)
+        else { return false }
+        interval = min(Self.maxPollInterval, interval * 2)
+        pollAt = min(scanAt, now + interval)
+        return true
+    }
+
+    private static func matches(_ value: Any?, _ expected: Int) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return number as? Int == expected
+    }
+}
+
 @MainActor @Observable
 final class Client {
     static let backgroundID = Bundle.main.bundleIdentifier! + ".sync"
@@ -99,6 +134,10 @@ final class Client {
     private(set) var unavailable = false
     private var engines: [UUID: Engine] = [:]
     private var backgroundRuns = Set<UUID>()
+    @ObservationIgnored var idleNow: () -> ContinuousClock.Instant = { .now }
+    private var idleSchedules: [UUID: IdleSyncSchedule] = [:]
+    private var retryAt: [UUID: ContinuousClock.Instant] = [:]
+    private var headChecks: [UUID: Transport] = [:]
     private var pendingTransport: Transport?
     private var unlocking: Engine?
 
@@ -159,6 +198,9 @@ final class Client {
         guard let index = settings.vaults.firstIndex(where: { $0.id == vault.id }) else { return }
         configure { edit(&$0.vaults[index]) }
         let changed = settings.vaults[index]
+        if changed.paused != vault.paused || changed.policy != vault.policy {
+            resetIdle(vault.id)
+        }
         if changed.paused || changed.policy != vault.policy || (!changed.background && backgroundRuns.contains(vault.id)) {
             engines[vault.id]?.stop()
         }
@@ -296,11 +338,55 @@ final class Client {
         return vault.id
     }
 
-    func sync(_ id: UUID, once: Bool = false, override: Bool = false, background: Bool = false) async {
-        guard engines[id] == nil, let vault = settings.vaults.first(where: { $0.id == id }), !vault.deleted,
+    private func resetIdle(_ id: UUID) {
+        idleSchedules[id] = nil
+        retryAt[id] = nil
+        headChecks.removeValue(forKey: id)?.cancel()
+    }
+
+    private func skipIdlePass(_ vault: Vault, server: Server) async -> Bool {
+        let id = vault.id, now = idleNow()
+        guard var schedule = idleSchedules[id], now < schedule.scanAt else { return false }
+        if now < schedule.pollAt || headChecks[id] != nil { return true }
+        let transport: Transport
+        do { transport = try network(server.origin, policy: vault.policy) } catch { return false }
+        headChecks[id] = transport
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            transport.cancel()
+        }
+        defer { timeout.cancel() }
+        var head: JSON?
+        do {
+            let response = try await transport.engineRequest(encode([
+                "path": "/v1/head", "method": "GET",
+                "headers": ["authorization": "Bearer " + (try Secrets.load(server.id)),
+                            "x-nanosync-vault-id": vault.remote.id],
+            ]))
+            if response["status"] as? Int == 200, let body = response["bodyBase64"] as? String,
+                let data = Data(base64Encoded: body)
+            {
+                head = try JSONSerialization.jsonObject(with: data) as? JSON
+            }
+        } catch { /* The full pass owns user-visible errors and deletion handling. */ }
+        guard headChecks[id] === transport else { return true }
+        headChecks[id] = nil
+        guard !Task.isCancelled else { return true }
+        guard schedule.acceptHead(head, now: idleNow()) else { return false }
+        idleSchedules[id] = schedule
+        return true
+    }
+
+    func sync(_ id: UUID, once: Bool = false, override: Bool = false, background: Bool = false, poll: Bool = false) async {
+        guard !Task.isCancelled, engines[id] == nil, let vault = settings.vaults.first(where: { $0.id == id }), !vault.deleted,
             once || !vault.paused, !background || vault.background,
             let server = settings.servers.first(where: { $0.id == vault.serverID })
         else { return }
+        if poll, !once, !background {
+            if let retry = retryAt[id], idleNow() < retry { return }
+            if await skipIdlePass(vault, server: server) { return }
+        }
+        resetIdle(id)
         progress[id] = SyncProgress("Starting…")
         if background { backgroundRuns.insert(id) }
         defer {
@@ -326,7 +412,11 @@ final class Client {
             let result = try await engine.run(context(server, vault.remote, ["masterKeyHex": Secrets.load(id)]))
             guard let index = settings.vaults.firstIndex(where: { $0.id == id }) else { return }
             let deleted = result["terminal"] as? String == "vault-deleted"
-            guard deleted || result["sequence"] is Int else { throw Failure("No verified sync result") }
+            let revision = result["revisionId"] as? String
+            let sequence = result["sequence"] as? Int
+            guard deleted || (revision.flatMap(UUID.init(uuidString:)) != nil && (sequence ?? 0) > 0) else {
+                throw Failure("No verified sync result")
+            }
             try update {
                 $0.vaults[index].deleted = deleted
                 $0.vaults[index].error = nil
@@ -335,8 +425,12 @@ final class Client {
                     $0.vaults[index].conflicts = result["conflicts"] as? [String] ?? []
                 }
             }
+            if !deleted, let revision, let sequence {
+                idleSchedules[id] = IdleSyncSchedule(revision: revision, sequence: sequence, now: idleNow())
+            }
         } catch {
             if let index = settings.vaults.firstIndex(where: { $0.id == id }) {
+                retryAt[id] = idleNow() + .seconds(60)
                 let reason = error is CancellationError ? "Interrupted. Resume to continue." : error.localizedDescription
                 do { try update { $0.vaults[index].error = reason } } catch { message = error.localizedDescription }
             }
@@ -354,21 +448,35 @@ final class Client {
         }
     }
 
-    func syncAll(background: Bool = false) async {
+    func syncAll(background: Bool = false, poll: Bool = false) async {
         let ids = settings.vaults.filter { !$0.deleted && !$0.paused && (!background || $0.background) }.map(\.id)
         // Limit WebKit memory while allowing a healthy vault past a blocked one.
         await withTaskGroup(of: Void.self) { group in
             for (index, id) in ids.enumerated() {
                 if index >= 2 { await group.next() }
                 if Task.isCancelled { break }
-                group.addTask { await self.sync(id, background: background) }
+                group.addTask { await self.sync(id, background: background, poll: poll) }
             }
         }
+    }
+
+    func nextForegroundDelay() -> Duration {
+        let now = idleNow()
+        let pending = settings.vaults.compactMap { vault -> ContinuousClock.Instant? in
+            guard !vault.paused, !vault.deleted, engines[vault.id] == nil else { return nil }
+            return idleSchedules[vault.id]?.pollAt ?? retryAt[vault.id] ?? now
+        }.min()
+        guard let pending else { return .seconds(60) }
+        return max(.seconds(1), min(.seconds(60), now.duration(to: pending)))
     }
 
     func stopForeground(all: Bool = false) {
         pendingTransport?.cancel()
         unlocking?.stop()
+        idleSchedules.removeAll()
+        retryAt.removeAll()
+        for transport in headChecks.values { transport.cancel() }
+        headChecks.removeAll()
         for (id, engine) in engines where all || !backgroundRuns.contains(id) { engine.stop() }
     }
 
@@ -395,6 +503,7 @@ final class Client {
             $0.vaults.removeAll { ids.contains($0.id) }
             $0.cleanup.append(contentsOf: ids)
         }
+        for id in ids { resetIdle(id) }
         schedule()
         try cleanup()
     }

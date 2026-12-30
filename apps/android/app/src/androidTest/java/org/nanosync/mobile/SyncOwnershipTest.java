@@ -11,8 +11,13 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import static org.junit.Assert.*;
 
 /** Public command/lifecycle tests at the injected native execution boundary. No real transfers. */
@@ -38,6 +43,8 @@ public final class SyncOwnershipTest {
         final List<String> ids = new ArrayList<>();
         final ConcurrentHashMap<String, FakeRun> runs = new ConcurrentHashMap<>();
         final SyncCoordinator coordinator;
+        final AtomicLong now = new AtomicLong();
+        final AtomicReference<Consumer<JSONObject>> headCheck = new AtomicReference<>();
         final java.util.concurrent.atomic.AtomicInteger cleanupFailures = new java.util.concurrent.atomic.AtomicInteger();
         Fixture(int count, long budget) throws Exception {
             JSONArray vaults = new JSONArray();
@@ -60,6 +67,10 @@ public final class SyncOwnershipTest {
                 @Override long budgetMillis(int previousYields) { return previousYields == 0 ? budget : 60_000; }
                 @Override boolean networkAllowed(Context ignored, boolean mobile) { return true; }
                 @Override File validateRoot(String path) { return new File(path); }
+                @Override long elapsedRealtime() { return now.get(); }
+                @Override void checkHead(ExecutorService io, Callable<JSONObject> read, Consumer<JSONObject> complete) {
+                    assertTrue(headCheck.compareAndSet(null, complete));
+                }
                 @Override SyncCoordinator.RuntimeHandle create(Context c, File journal, JSONObject s, JSONObject vault,
                         boolean http, boolean override, EngineRuntime.Listener listener) {
                     FakeRun run = new FakeRun(listener); runs.put(vault.optString("id"), run); return run;
@@ -130,6 +141,51 @@ public final class SyncOwnershipTest {
             InstrumentationRegistry.getInstrumentation().waitForIdleSync();
             assertTrue(f.vault(0).optBoolean("initialSyncComplete"));
             assertEquals("All non-ignored files verified locally", f.vault(0).optString("progress"));
+        }
+    }
+
+    @Test public void idleProbeDoesNotBlockManualOrTheNextLocalScan() throws Exception {
+        try (Fixture f = new Fixture(1, 60_000)) {
+            var instrumentation = InstrumentationRegistry.getInstrumentation();
+            String id = f.ids.get(0), revision = UUID.randomUUID().toString();
+            JSONObject full = new JSONObject().put("revisionId", revision).put("sequence", 1)
+                    .put("pendingUploads", 0).put("pendingDownloads", 0);
+            JSONObject head = new JSONObject().put("revisionId", revision).put("sequence", 1)
+                    .put("protocolVersion", 1).put("status", "head");
+            f.coordinator.serviceStarted(new Object());
+            instrumentation.waitForIdleSync();
+            FakeRun initial = f.runs.get(id);
+            initial.listener.onFinished(full);
+            instrumentation.waitForIdleSync();
+            String lastSuccess = f.vault(0).getString("lastSuccess");
+
+            f.now.set(5_000);
+            f.coordinator.tick();
+            instrumentation.waitForIdleSync();
+            f.headCheck.getAndSet(null).accept(head);
+            instrumentation.waitForIdleSync();
+            assertSame(initial, f.runs.get(id));
+            assertEquals(lastSuccess, f.vault(0).getString("lastSuccess"));
+
+            f.now.set(15_000);
+            f.coordinator.tick();
+            instrumentation.waitForIdleSync();
+            assertNotNull(f.headCheck.get());
+            f.coordinator.syncNow(id, false);
+            instrumentation.waitForIdleSync();
+            FakeRun manual = f.runs.get(id);
+            assertNotSame(initial, manual);
+            manual.listener.onFinished(full);
+            instrumentation.waitForIdleSync();
+            f.headCheck.getAndSet(null).accept(null);
+            instrumentation.waitForIdleSync();
+            assertSame(manual, f.runs.get(id));
+
+            f.now.set(35_000);
+            f.coordinator.tick();
+            instrumentation.waitForIdleSync();
+            assertNotSame(manual, f.runs.get(id));
+            assertTrue(f.vault(0).optBoolean("running"));
         }
     }
 

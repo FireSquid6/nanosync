@@ -16,7 +16,6 @@ import {
 } from "./database.ts";
 import {
   MAX_SQLITE_TIMESTAMP_MS,
-  type ObjectCatalogRow,
   type RevisionObjectRow,
   type RevisionParentRow,
   type RevisionRow,
@@ -59,7 +58,8 @@ export interface AdvanceRevisionInput {
 
 const OPERATION = "advance-head-v1";
 const operation = (vaultId: VaultId) => `${OPERATION}.${vaultId}`;
-const QUERY_CHUNK = 350;
+// Seven bindings per inserted reference, below SQLite's legacy 999-parameter limit.
+const QUERY_CHUNK = 128;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export class RevisionRepository {
@@ -140,27 +140,7 @@ export class RevisionRepository {
     envelope: RevisionEnvelope,
   ): ObjectId[] {
     requireVaultReader(this.database, vaultId);
-    const missing: ObjectId[] = [];
-    for (
-      let offset = 0;
-      offset < envelope.references.length;
-      offset += QUERY_CHUNK
-    ) {
-      const references = envelope.references.slice(
-        offset,
-        offset + QUERY_CHUNK,
-      );
-      const placeholders = references.map(() => "?").join(",");
-      const rows = this.database.all<ObjectCatalogRow>(
-        `SELECT * FROM object_catalog WHERE vault_id = ? AND object_id IN (${placeholders})`,
-        [vaultId, ...references.map((item) => item.objectId)],
-      );
-      const byId = new Map(rows.map((row) => [row.object_id, row]));
-      for (const reference of references)
-        if (!catalogMatches(byId.get(reference.objectId), reference))
-          missing.push(reference.objectId);
-    }
-    return [...new Set(missing)].sort();
+    return missingCatalog(this.database, vaultId, envelope);
   }
 
   idempotency(identity: RevisionIdentity): AdvanceHeadResult | null {
@@ -198,7 +178,7 @@ export class RevisionRepository {
           ? { ...replay, status: "alreadyAccepted" }
           : replay;
 
-      const missing = missingCatalogInTransaction(
+      const missing = missingCatalog(
         tx,
         input.identity.vaultId,
         input.envelope,
@@ -314,22 +294,12 @@ function requireVault(tx: MetadataTransaction, vaultId: VaultId): void {
       "Authenticated vault does not match server vault",
     );
 }
-function catalogMatches(
-  row: ObjectCatalogRow | undefined,
-  reference: RevisionEnvelope["references"][number],
-): boolean {
-  return (
-    !!row &&
-    row.object_type === reference.objectType &&
-    row.ciphertext_checksum === reference.ciphertextChecksum &&
-    row.ciphertext_length === reference.ciphertextLength &&
-    row.object_format_version === reference.objectFormatVersion &&
-    row.integrity_status !== "missing" &&
-    row.integrity_status !== "corrupt"
-  );
+function referenceValues(ref: RevisionEnvelope["references"][number]) {
+  return [ref.objectId, ref.objectType, ref.ciphertextChecksum, ref.ciphertextLength, ref.objectFormatVersion];
 }
-function missingCatalogInTransaction(
-  tx: MetadataTransaction,
+
+function missingCatalog(
+  tx: Pick<MetadataTransaction, "all">,
   vaultId: VaultId,
   envelope: RevisionEnvelope,
 ): ObjectId[] {
@@ -339,16 +309,20 @@ function missingCatalogInTransaction(
     offset < envelope.references.length;
     offset += QUERY_CHUNK
   ) {
-    const refs = envelope.references.slice(offset, offset + QUERY_CHUNK),
-      placeholders = refs.map(() => "?").join(",");
-    const rows = tx.all<ObjectCatalogRow>(
-      `SELECT * FROM object_catalog WHERE vault_id = ? AND object_id IN (${placeholders})`,
-      [vaultId, ...refs.map((r) => r.objectId)],
+    const refs = envelope.references.slice(offset, offset + QUERY_CHUNK);
+    // Only mismatches cross the SQLite boundary, both at preflight and inside the commit.
+    const rows = tx.all<{ id: ObjectId }>(
+      `SELECT column1 AS id FROM (VALUES ${refs.map(() => "(?,?,?,?,?)").join(",")}) AS expected
+       WHERE NOT EXISTS (
+         SELECT 1 FROM object_catalog AS stored
+         WHERE stored.vault_id = ? AND stored.object_id = expected.column1
+           AND stored.object_type = expected.column2 AND stored.ciphertext_checksum = expected.column3
+           AND stored.ciphertext_length = expected.column4 AND stored.object_format_version = expected.column5
+           AND stored.integrity_status NOT IN ('missing','corrupt')
+       )`,
+      [...refs.flatMap(referenceValues), vaultId],
     );
-    const map = new Map(rows.map((row) => [row.object_id, row]));
-    for (const ref of refs)
-      if (!catalogMatches(map.get(ref.objectId), ref))
-        missing.push(ref.objectId);
+    for (const row of rows) missing.push(row.id);
   }
   return [...new Set(missing)].sort();
 }
@@ -392,19 +366,14 @@ function insertRevision(
       [e.vaultId, e.revisionId, position, parent],
     ),
   );
-  for (const ref of e.references)
+  for (let offset = 0; offset < e.references.length; offset += QUERY_CHUNK) {
+    const refs = e.references.slice(offset, offset + QUERY_CHUNK);
     tx.run(
-      `INSERT INTO revision_objects(vault_id, revision_id, object_id, object_type, ciphertext_checksum, ciphertext_length, object_format_version) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [
-        e.vaultId,
-        e.revisionId,
-        ref.objectId,
-        ref.objectType,
-        ref.ciphertextChecksum,
-        ref.ciphertextLength,
-        ref.objectFormatVersion,
-      ],
+      `INSERT INTO revision_objects(vault_id, revision_id, object_id, object_type, ciphertext_checksum,
+        ciphertext_length, object_format_version) VALUES ${refs.map(() => "(?,?,?,?,?,?,?)").join(",")}`,
+      refs.flatMap(ref => [e.vaultId, e.revisionId, ...referenceValues(ref)]),
     );
+  }
 }
 function samePersistedRevision(
   tx: MetadataTransaction,

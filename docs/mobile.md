@@ -102,8 +102,9 @@ notify about actionable errors/conflicts without repeated notification spam.
 ## Background execution is best-effort
 
 Native scheduling drives reconciliation; it must not rely on hidden WebView
-interval timers. Periodic scans recover missed external-save events; stable-save
-sync targets a few seconds when execution and connectivity permit.
+interval timers. After a successful sync the Android foreground service probes the remote head after five seconds, then backs off and performs a full local scan after 20 seconds. While open, iOS checks after 10 seconds, doubles the interval up to 40 seconds and rescans after 120 seconds. These are scheduling targets, not guarantees: the OS can defer execution. Local edits can wait for the next scan even when the remote head is unchanged. Manual sync, first runs, and recovery still run full passes.
+
+Mobile journals migrate from a single state file to a generation-tagged snapshot and bounded patch on the next write. Both files belong to the same checkpoint; never copy, restore, or delete one independently. Older app builds cannot read the new format. Finish pending syncs and back up local files before downgrading.
 
 A configured background preference is not evidence that work is currently
 running. Android can deny starts, stop the process or restrict networking. Modern

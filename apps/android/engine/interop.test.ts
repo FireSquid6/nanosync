@@ -47,6 +47,19 @@ async function fixture() {
     deleteVault: () => withLocalOwner(serverDir, owner => owner.markVaultDeleted(localOwner, created.vaultId)) };
 }
 
+test("unchanged sync fetches one verified manifest per pass and still checks the final head", async () => {
+  const { host, context } = await fixture();
+  const initial = await host.run(context);
+  for (let pass = 0; pass < 2; pass++) {
+    host.calls.length = 0;
+    expect((await host.run(context)).revisionId).toBe(initial.revisionId);
+    const paths = host.calls.filter(call => call.method === 'http').map(call => call.args.path);
+    expect(paths.filter(path => path.startsWith('/v1/objects/manifest/'))).toHaveLength(1);
+    expect(paths.at(-1)).toBe('/v1/head');
+    expect(host.calls.filter(call => call.method === 'listDirectory')).toHaveLength(1);
+  }
+});
+
 test("Android populated-folder import interoperates both ways with CLI; exclusions and rename identity survive", async () => {
   const e = await fixture();
   writeFileSync(join(e.cliFiles, "desktop"), "from CLI"); await e.cli();
@@ -66,6 +79,9 @@ test("Android populated-folder import interoperates both ways with CLI; exclusio
   expect(result.exclusionsActive).toBe(true); expect(result.pendingDownloads).toBe(0);
   expect(readFileSync(join(e.androidFiles, "desktop"), "utf8")).toBe("from CLI");
   expect(e.host.calls.some(c => c.args.path === "ignored" && c.method === "listDirectory")).toBe(false);
+  const copy = e.host.calls.find(call => call.method === 'stageWrite' && call.args.sourceId);
+  expect(copy?.args.length).toBe(8);
+  expect(copy?.args.dataBase64).toBeUndefined();
   await e.cli(); expect(readFileSync(join(e.cliFiles, "phone"), "utf8")).toBe("from Android");
   const initial = await e.remote.manifest(result.revisionId, Buffer.from(e.context.vault.masterKeyHex!, "hex"));
   const id = initial.manifest.entries.find(e => e.name === "phone")!.id;

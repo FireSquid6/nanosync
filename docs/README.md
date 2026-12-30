@@ -32,6 +32,7 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 
 - [Requirements and scope](requirements.md)
 - [System architecture](architecture.md)
+- [Sync benchmarks and energy checks](performance.md)
 - [Data model and sync protocol](sync-protocol.md)
 - [Security and trust model](security.md)
 - [Version 1 formats and protocol contract](formats.md)

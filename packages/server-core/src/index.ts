@@ -142,7 +142,13 @@ export function createServerHandler(dependencies: ServerDependencies): (request:
         return await handleObjectRoute(request, pathname, context, service);
       }
       if (pathname === "/v1/head" || pathname.startsWith("/v1/head/") || pathname === "/v1/revisions" || pathname.startsWith("/v1/revisions/")) {
-        const context = await authorizeRequest(dependencies, request);
+        let context = await authorizeRequest(dependencies, request);
+        const sequence = request.headers.get("x-nanosync-wait-sequence");
+        if (pathname === "/v1/head" && request.method === "GET" && sequence !== null) {
+          await revisionService.waitForChange(context, sequence, request.signal);
+          // A device may have been revoked while this request was parked.
+          context = await authorizeRequest(dependencies, request);
+        }
         return await handleRevisionRoute(request, pathname, context, revisionService);
       }
       throw new ApiError(404, "NOT_FOUND", "Route not found");
@@ -196,7 +202,10 @@ export function startServer(dependencies: ServerDependencies): ReturnType<typeof
   const config = dependencies.config ?? createServerConfig();
   let server: ReturnType<typeof Bun.serve>;
   const handler = createServerHandler({ ...dependencies, config, peerAddress: request => server.requestIP(request)?.address ?? null });
-  server = Bun.serve({ hostname: config.hostname, port: config.port, fetch: handler });
+  server = Bun.serve({ hostname: config.hostname, port: config.port, fetch(request, runtime) {
+    if (request.headers.has("x-nanosync-wait-sequence") && new URL(request.url).pathname === "/v1/head") runtime.timeout(request, 25);
+    return handler(request);
+  } });
   return server;
 }
 export * from "./owner-operations.ts";

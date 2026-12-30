@@ -20,10 +20,26 @@ type Stats = BigIntStats;
 const lstat = (path: string) => lstatSync(path, { bigint: true });
 const fstat = (fd: number) => fstatSync(fd, { bigint: true });
 type Content = { size: number; sha256: string; chunks: { objectId: string; length: number }[] };
-type CachedContent = { stamp: string; context: string; content: Content };
+type CachedContent = { stamp: string; content: Content };
+type CachedScan = { context: string; files: Map<string, CachedContent> };
+const contentCaches = new WeakMap<ScanContentCache, CachedScan>();
+
+/** In-memory file metadata only; safe to retain after closing the replica journal. */
+export class ScanContentCache {
+  clear() { contentCaches.delete(this); }
+}
+
+const MAX_STAGED_BYTES = 16 * 1024 * 1024;
+const MAX_STAGED_CHUNKS = 4096;
 type Identity = { entryId: string; device: string; inode: string };
 type Found = { path: string; kind: "file" | "directory"; stat: Stats; identity: string };
-export interface ScanOptions { debounceMs?: number; stabilityMs?: number; maxBatch?: number; maxConcurrent?: number }
+export interface ScanOptions {
+  debounceMs?: number;
+  stabilityMs?: number;
+  maxBatch?: number;
+  maxConcurrent?: number;
+  maxStagedBytes?: number;
+}
 export type { ScanPlan } from "@nanosync/sync-core";
 function validName(name: string): void {
   if (!name || name === "." || name === ".." || name.normalize("NFC") !== name || Buffer.byteLength(name) > 255 ||
@@ -127,15 +143,16 @@ async function* readChunks(root: string, file: Found): AsyncGenerator<Uint8Array
 export class LinuxScanner {
   readonly root: string;
   private readonly options: Required<ScanOptions>;
-  // shortcut: trust filesystem change stamps; use forced content verification for filesystems without reliable timestamps.
-  private contentCache = new Map<string, CachedContent>();
-  constructor(root: string, private readonly local: ClientLocal, options: ScanOptions = {}) {
+  constructor(root: string, private readonly local: ClientLocal, options: ScanOptions = {},
+    private readonly contentCache = new ScanContentCache()) {
     if (process.platform !== "linux") throw new Error("Linux scanner requires Linux");
     this.root = checkedRoot(root);
     this.options = { debounceMs: options.debounceMs ?? 250, stabilityMs: options.stabilityMs ?? 500,
-      maxBatch: options.maxBatch ?? 256, maxConcurrent: options.maxConcurrent ?? 2 };
+      maxBatch: options.maxBatch ?? 256, maxConcurrent: options.maxConcurrent ?? 2,
+      maxStagedBytes: options.maxStagedBytes ?? MAX_STAGED_BYTES };
     if (Object.values(this.options).some(v => !Number.isSafeInteger(v) || v < 0) || !this.options.maxBatch ||
-        this.options.maxConcurrent < 1 || this.options.maxConcurrent > 8) throw new Error("invalid scanner options");
+        this.options.maxConcurrent < 1 || this.options.maxConcurrent > 8 ||
+        this.options.maxStagedBytes > MAX_STAGED_BYTES) throw new Error("invalid scanner options");
   }
   rules() { checkedRoot(this.root); return new IgnoreRules(this.root); }
   snapshot() { const rules = this.rules(); return inventory(this.root, rules); }
@@ -171,12 +188,16 @@ export class LinuxScanner {
     const prior = parseManifest(priorInput), revision = parseRevisionId(revisionId), device = parseDeviceId(deviceId);
     parseVaultId(prior.vaultId);
     if (revision === prior.revisionId || !(master instanceof Uint8Array) || master.length !== 32) throw new Error("invalid scan context");
-    const key = master.slice();
-    const context = `${prior.vaultId}:${createHash("sha256").update(key).digest("hex")}`;
+    const key = Uint8Array.from(master);
     const rules = this.rules();
     const localEntries = this.local.entries();
     this.local.markIgnored(localEntries.filter(e => e.path && rules.ignores(e.path, e.kind === "directory")).map(e => e.id));
     const files = this.snapshot();
+    const context = JSON.stringify([this.root, files[0]!.identity, prior.vaultId, device,
+      createHash("sha256").update(key).digest("hex")]);
+    const cached = contentCaches.get(this.contentCache);
+    // shortcut: trust filesystem change stamps; use forced content verification where timestamps are unreliable.
+    const previousCache = cached?.context === context ? cached.files : undefined;
     const old = new Map(prior.entries.map(e => [e.id, e]));
     const priorPath = new Map<string, ManifestEntry>();
     function index(e: ManifestEntry): string {
@@ -232,37 +253,58 @@ export class LinuxScanner {
     const entries: ManifestEntry[] = [], updates: Entry[] = [], identities: Identity[] = [], suppressed: string[] = [];
     const planned = new Map<string, Found>();
     const operationId = randomUUID();
-    const fileResults = new Map<string, Content>();
     const nextCache = new Map<string, CachedContent>();
+    const staged = new Map<string, { encrypted: EncryptedObject; plaintextDigest: string }>();
+    let remaining = this.options.maxStagedBytes;
+    let priorChunks: Set<string> | undefined;
+    function stage(encrypted: EncryptedObject, bytes: Uint8Array) {
+      const { objectId } = encrypted.reference;
+      if (staged.size >= MAX_STAGED_CHUNKS || encrypted.frame.byteLength > remaining || staged.has(objectId)) return;
+      // Prior chunks usually need no upload; a repair can regenerate them on demand.
+      priorChunks ??= new Set(prior.entries.flatMap(entry => entry.chunks?.map(chunk => chunk.objectId) ?? []));
+      if (priorChunks.has(objectId)) return;
+      const plaintextDigest = createHash("sha256").update(bytes).digest("hex");
+      staged.set(objectId, { encrypted, plaintextDigest });
+      remaining -= encrypted.frame.byteLength;
+    }
+
     let cursor = 0;
-    await Promise.all(Array.from({ length: Math.min(this.options.maxConcurrent, files.length) }, async () => {
-      while (cursor < files.length) {
+    let failed = false;
+    const workers = Array.from({ length: Math.min(this.options.maxConcurrent, files.length) }, async () => {
+      while (!failed && cursor < files.length) {
         const file = files[cursor++]!;
         if (file.kind !== "file") continue;
-        const cached = this.contentCache.get(file.path);
-        if (cached?.stamp === stamp(file.stat) && cached.context === context) {
-          fileResults.set(file.path, cached.content);
+        const fileStamp = stamp(file.stat);
+        const cached = previousCache?.get(file.path);
+        if (cached?.stamp === fileStamp) {
           nextCache.set(file.path, cached);
           continue;
         }
         const hash = createHash("sha256");
         const chunks = [];
         for await (const bytes of readChunks(this.root, file)) {
+          if (failed) return;
           hash.update(bytes);
           const encrypted = await encryptChunk(bytes, key, prior.vaultId);
           chunks.push({ objectId: encrypted.reference.objectId, length: bytes.length });
+          stage(encrypted, bytes);
         }
         const content = { size: Number(file.stat.size), sha256: hash.digest("hex"), chunks };
-        fileResults.set(file.path, content);
-        nextCache.set(file.path, { stamp: stamp(file.stat), context, content });
+        nextCache.set(file.path, { stamp: fileStamp, content });
       }
-    }));
+    });
+    try { await Promise.all(workers); }
+    catch (error) {
+      failed = true;
+      await Promise.allSettled(workers);
+      throw error;
+    }
     const after = this.snapshot();
     if (this.rules().signature !== rules.signature) throw new Error(".nanosyncignore changed during scan");
     if (after.length !== files.length || after.some((file, i) => file.path !== files[i]!.path || !same(file.stat, files[i]!.stat)))
       throw new Error("directory changed during scan");
     for (const file of files) if (file.path && this.local.wasIgnored(assigned.get(file.path)!) &&
-      (file.kind === "file" && fileResults.get(file.path)?.sha256 !== priorPath.get(file.path)?.sha256 ||
+      (file.kind === "file" && nextCache.get(file.path)?.content.sha256 !== priorPath.get(file.path)?.sha256 ||
         !priorPath.has(file.path)))
       throw new Error(`previously ignored local path requires manual reconciliation: ${file.path}`);
     for (const file of files) {
@@ -274,7 +316,7 @@ export class LinuxScanner {
         name: file.path ? file.path.slice(parentPath ? parentPath.length + 1 : 0) : "", kind: file.kind };
       if (old.get(id)?.conflict) entry.conflict = old.get(id)!.conflict;
       if (file.kind === "file") {
-        const content = fileResults.get(file.path)!;
+        const content = nextCache.get(file.path)!.content;
         Object.assign(entry, { ...content, chunks: content.chunks.map(chunk => ({ ...chunk })), executable: !!(file.stat.mode & 0o100n) });
         planned.set(id, file);
         if (this.local.matchesSuppression(file.path, entry.sha256!)) suppressed.push(file.path);
@@ -358,7 +400,7 @@ export class LinuxScanner {
       creatingDeviceId: device,
       entries,
     });
-    this.contentCache = nextCache;
+    contentCaches.set(this.contentCache, { context, files: nextCache });
     const scanner = this;
     function checkSnapshot() {
       const current = scanner.snapshot();
@@ -401,16 +443,27 @@ export class LinuxScanner {
             finally { closeSync(fd); }
             continue;
           }
+          const original = nextCache.get(file.path)!.content.chunks;
           const digest = createHash("sha256"); let index = 0;
           for await (const bytes of readChunks(scanner.root, file)) {
             digest.update(bytes);
-            const expected = entry.chunks![index++];
+            const expected = entry.chunks![index];
+            const objectId = original[index++]?.objectId;
             if (expected && (knownObjectIds.has(expected.objectId) || yielded.has(expected.objectId))) continue;
-            const encrypted = await encryptChunk(bytes, key, manifest.vaultId);
-            if (encrypted.reference.objectId !== expected?.objectId) throw new Error("file changed before publication");
-            if (!knownObjectIds.has(encrypted.reference.objectId) && !yielded.has(encrypted.reference.objectId)) {
-              yielded.add(encrypted.reference.objectId); yield encrypted;
+            const saved = objectId && manifest.vaultId === prior.vaultId ? staged.get(objectId) : undefined;
+            let encrypted: EncryptedObject;
+            if (saved) {
+              const plaintextDigest = createHash("sha256").update(bytes).digest("hex");
+              if (plaintextDigest !== saved.plaintextDigest) throw new Error("file changed before publication");
+              const { frame, reference } = saved.encrypted;
+              encrypted = { frame: frame.slice(), reference: { ...reference } };
+            } else {
+              encrypted = await encryptChunk(bytes, key, manifest.vaultId);
             }
+            if (encrypted.reference.objectId !== expected?.objectId) throw new Error("file changed before publication");
+            if (knownObjectIds.has(encrypted.reference.objectId)) continue;
+            yielded.add(encrypted.reference.objectId);
+            yield encrypted;
           }
           if (index !== entry.chunks!.length || digest.digest("hex") !== entry.sha256) throw new Error("file changed before publication");
         }

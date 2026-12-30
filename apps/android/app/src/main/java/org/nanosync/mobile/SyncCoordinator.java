@@ -13,6 +13,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -32,6 +33,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -89,6 +91,15 @@ public final class SyncCoordinator implements UiActions {
             return capabilities != null && (mobile || NetworkPolicy.isWifi(capabilities));
         }
         File validateRoot(String path) throws IOException { return checkedRoot(path); }
+        long elapsedRealtime() { return SystemClock.elapsedRealtime(); }
+        void checkHead(ExecutorService io, Callable<JSONObject> read, Consumer<JSONObject> complete) {
+            io.execute(() -> {
+                JSONObject head = null;
+                try { head = read.call(); }
+                catch (Exception ignored) { /* The full pass reports authentication, deletion and transport errors. */ }
+                complete.accept(head);
+            });
+        }
     }
 
     static SyncCoordinator forService(Context context) {
@@ -291,11 +302,20 @@ public final class SyncCoordinator implements UiActions {
         });
     }
 
-    void serviceStarted(Object owner) { state.main.post(() -> { state.serviceOwner = owner; state.serviceRunning = true; state.reconcile(); }); }
+    void serviceStarted(Object owner) {
+        state.main.post(() -> {
+            if (state.serviceOwner != owner) state.idleSchedules.clear();
+            state.serviceOwner = owner;
+            state.serviceRunning = true;
+            state.reconcile();
+        });
+    }
     void serviceStopped(Object owner, String reason) {
         state.main.post(() -> {
             if (state.serviceOwner != null && state.serviceOwner != owner) return;
-            state.serviceOwner = null; state.serviceRunning = false; state.backgroundUnavailable(reason);
+            state.serviceOwner = null; state.serviceRunning = false;
+            state.idleSchedules.clear();
+            state.backgroundUnavailable(reason);
             if (state.hasBackground()) state.environment.scheduleResume(state.context);
         });
     }
@@ -357,6 +377,8 @@ public final class SyncCoordinator implements UiActions {
         final Map<String, Run> runs = new HashMap<>();
         final java.util.LinkedHashMap<String, StartRequest> queued = new java.util.LinkedHashMap<>();
         final Map<String, Long> next = new HashMap<>();
+        final Map<String, IdleSyncSchedule> idleSchedules = new HashMap<>();
+        final Set<String> checkingHeads = new HashSet<>();
         final Map<String, Integer> failures = new HashMap<>();
         final Map<String, String> policyValues = new HashMap<>();
         final Map<String, Long> generations = new HashMap<>();
@@ -474,7 +496,10 @@ public final class SyncCoordinator implements UiActions {
                 for (int j = 0; j < vaults.length(); j++) {
                     JSONObject vault = vaults.optJSONObject(j); String id = vault.optString("id");
                     String stamp = policyStamp(config, vault), old = policyValues.put(id, stamp);
-                    if (old != null && !old.equals(stamp)) generations.put(id, generations.getOrDefault(id, 0L) + 1);
+                    if (old != null && !old.equals(stamp)) {
+                        idleSchedules.remove(id);
+                        generations.put(id, generations.getOrDefault(id, 0L) + 1);
+                    }
                 }
             }
         }
@@ -548,6 +573,7 @@ public final class SyncCoordinator implements UiActions {
                     || !manual && (vault.optBoolean("paused") || !vault.optBoolean("background")
                     || (lease == null ? !serviceRunning : job != lease || lease.stopping))) { skipped(lease, id); return; }
             refreshPolicies(config);
+            idleSchedules.remove(id);
             // Repeatedly slow passes may use three slots, never all four. The reserved
             // fresh-pass slot keeps healthy/new vaults responsive while large scans get
             // progressively longer windows without monopolizing every execution slot.
@@ -652,7 +678,7 @@ public final class SyncCoordinator implements UiActions {
             }
             if (run.cancelled) {
                 vaultState(id, vault -> vault.put("running", false).put("status", vault.optBoolean("paused") ? "Paused" : "Stopped"));
-                next.put(id, System.currentTimeMillis() + 3000);
+                next.put(id, environment.elapsedRealtime() + 3000);
                 return;
             }
             if (error == null && result != null && "vault-deleted".equals(result.optString("terminal"))) {
@@ -673,14 +699,15 @@ public final class SyncCoordinator implements UiActions {
                 } else {
                     vaultState(id, vault -> vault.put("running", false).put("status", "Retry waiting").put("error", safe));
                     int attempt = Math.min(8, failures.getOrDefault(id, 0) + 1); failures.put(id, attempt);
-                    next.put(id, System.currentTimeMillis() + Math.min(300_000, 3000L << attempt));
+                    next.put(id, environment.elapsedRealtime() + Math.min(300_000, 3000L << attempt));
                     String lower = safe.toLowerCase(java.util.Locale.ROOT);
                     if (lower.contains("permission") || lower.contains("storage") || lower.contains("revoked") || lower.contains("401") || lower.contains("403")) notifyAction(id, safe);
                 }
                 return;
             }
             failures.remove(id);
-            next.put(id, System.currentTimeMillis() + 5000);
+            long now = environment.elapsedRealtime();
+            next.put(id, now + 5000);
             if (recovery != null) {
                 vaultState(id, vault -> vault.put("masterKeyHex", result.getString("masterKeyHex")).put("running", false).put("status", "Ready").put("error", ""));
                 ensureBackground();
@@ -693,6 +720,7 @@ public final class SyncCoordinator implements UiActions {
                         .put("conflictCount", result.optJSONArray("conflicts") == null ? 0 : result.optJSONArray("conflicts").length())
                         .put("exclusionsActive", result.optBoolean("exclusionsActive"))
                         .put("pendingUploads", result.optInt("pendingUploads")).put("pendingDownloads", result.optInt("pendingDownloads")));
+                idleSchedules.put(id, new IdleSyncSchedule(result.optString("revisionId"), result.optLong("sequence"), now));
                 if (result.optJSONArray("conflicts") != null && result.optJSONArray("conflicts").length() > 0) notifyAction(id, "Conflicts need review. Open Nanosync for details.");
             } else {
                 vaultState(id, vault -> vault.put("running", false).put("status", "Incomplete").put("error", "Sync did not return a completed revision. Retry sync."));
@@ -724,7 +752,7 @@ public final class SyncCoordinator implements UiActions {
             Run run = runs.get(id);
             if (run != null) { run.remove = true; cancel(id, run); }
             mutate(config -> removeConnection(config, id));
-            next.remove(id); failures.remove(id);
+            next.remove(id); failures.remove(id); idleSchedules.remove(id);
             if (run == null) cleanupJournal(id);
         }
         boolean hasBackground() {
@@ -761,10 +789,37 @@ public final class SyncCoordinator implements UiActions {
             for (int i = 0; i < servers.length(); i++) {
                 JSONArray vaults = servers.optJSONObject(i).optJSONArray("vaults");
                 for (int j = 0; j < vaults.length(); j++) {
-                    JSONObject vault = vaults.optJSONObject(j); String id = vault.optString("id");
-                    if (System.currentTimeMillis() >= next.getOrDefault(id, 0L)) start(id, false, false, null);
+                    scheduleAutomatic(config, vaults.optJSONObject(j));
                 }
             }
+        }
+        void scheduleAutomatic(JSONObject config, JSONObject vault) {
+            String id = vault.optString("id");
+            if (!serviceRunning || vault.optBoolean("paused") || !vault.optBoolean("background")) {
+                idleSchedules.remove(id);
+                return;
+            }
+            long now = environment.elapsedRealtime();
+            if (runs.containsKey(id) || queued.containsKey(id) || now < next.getOrDefault(id, 0L)) return;
+            IdleSyncSchedule schedule = idleSchedules.get(id);
+            boolean mobile = effectiveMobileAllowed(config, vault, false);
+            // The scan deadline is independent of the probe: nested edits need no directory notification.
+            if (schedule == null || schedule.scanDue(now) || !networkAllowed(mobile)) {
+                start(id, false, false, null);
+                return;
+            }
+            if (!schedule.pollDue(now) || checkingHeads.size() >= 4 || !checkingHeads.add(id)) return;
+            environment.checkHead(io, () -> readHead(id), observed -> main.post(() -> {
+                checkingHeads.remove(id);
+                if (idleSchedules.get(id) != schedule) return;
+                if (!schedule.acceptHead(observed, environment.elapsedRealtime())) start(id, false, false, null);
+            }));
+        }
+        JSONObject readHead(String id) throws Exception {
+            JSONObject config = store.snapshot(), vault = findVault(config, id), server = serverForVault(config, id);
+            if (vault == null || vault.optBoolean("paused") || !vault.optBoolean("background")) return null;
+            return request(server.getString("baseUrl"), "/v1/head", server.getString("token"), null,
+                    vault.getString("vaultId"), effectiveMobileAllowed(config, vault, false));
         }
         String policy(JSONObject config, JSONObject vault, boolean override) {
             // Pausing a manual one-pass run already paused is allowed; changing pause cancels it.
@@ -818,16 +873,33 @@ public final class SyncCoordinator implements UiActions {
             throw last;
         }
         JSONObject request(String base, String path, String token, JSONObject body) throws Exception {
+            return request(base, path, token, body, null, true);
+        }
+        JSONObject request(String base, String path, String token, JSONObject body, String vaultId, boolean mobile) throws Exception {
             // Recheck global transport policy for EVERY request, not merely at enrollment start.
             String canonical = canonicalServerUrl(base, store.snapshot().optBoolean("allowHttp"));
-            if (!networkAllowed(true)) throw new IOException("Network unavailable. Reconnect and retry.");
-            HttpURLConnection connection = (HttpURLConnection) new URI(canonical + path).toURL().openConnection();
-            connection.setInstanceFollowRedirects(false); connection.setConnectTimeout(15_000); connection.setReadTimeout(20_000);
+            java.net.URL url = new URI(canonical + path).toURL();
+            HttpURLConnection connection;
+            if (vaultId != null) {
+                ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                Network active = manager.getActiveNetwork();
+                NetworkCapabilities capabilities = active == null ? null : manager.getNetworkCapabilities(active);
+                if (capabilities == null || !mobile && !NetworkPolicy.isWifi(capabilities)) throw new IOException("No permitted network.");
+                connection = (HttpURLConnection) active.openConnection(url);
+                connection.setRequestProperty("x-nanosync-vault-id", vaultId);
+                connection.setUseCaches(false);
+            } else {
+                if (!networkAllowed(true)) throw new IOException("Network unavailable. Reconnect and retry.");
+                connection = (HttpURLConnection) url.openConnection();
+            }
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(vaultId == null ? 15_000 : 5_000);
+            connection.setReadTimeout(vaultId == null ? 20_000 : 5_000);
             requests.add(connection);
             java.util.concurrent.atomic.AtomicBoolean expired = new java.util.concurrent.atomic.AtomicBoolean();
             java.util.concurrent.ScheduledFuture<?> timeout = deadlines.schedule(() -> {
                 expired.set(true); connection.disconnect();
-            }, 30, java.util.concurrent.TimeUnit.SECONDS);
+            }, vaultId == null ? 30 : 5, java.util.concurrent.TimeUnit.SECONDS);
             try {
                 canonicalServerUrl(base, store.snapshot().optBoolean("allowHttp"));
                 if (token != null) connection.setRequestProperty("Authorization", "Bearer " + token);

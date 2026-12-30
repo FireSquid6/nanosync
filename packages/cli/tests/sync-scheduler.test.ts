@@ -113,6 +113,33 @@ test("poll and local edit hints schedule only enabled points; pause drops automa
   await scheduler.stop();
 });
 
+test("a long poll stays idle and never delays local edits or shutdown", async () => {
+  let now = 0, runs = 0;
+  const checks: AbortSignal[] = [];
+  const scheduler = new SyncScheduler({ now: () => now,
+    store: { load: () => ({}), save() {} },
+    run: async () => result(++runs),
+    head: (_id, signal, sequence) => {
+      expect(sequence).toBe(runs);
+      checks.push(signal);
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    },
+  });
+  scheduler.add('point');
+  scheduler.resume('point');
+  await Promise.resolve();
+  now += 5000;
+  scheduler.tick();
+  expect(scheduler.status('point').running).toBe(false);
+  scheduler.changed('point');
+  expect(checks[0]?.aborted).toBe(true);
+  expect(await scheduler.syncNow('point')).toEqual(result(2));
+  now += 5000;
+  scheduler.tick();
+  await scheduler.stop();
+  expect(checks[1]?.aborted).toBe(true);
+});
+
 test("idle head checks skip full scans until the recovery scan is due or the server advances", async () => {
   let now = 100;
   let remoteHead = result(1);

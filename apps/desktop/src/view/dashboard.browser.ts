@@ -61,6 +61,14 @@ export async function checkDashboard(artifacts: string) {
     page.on("dialog", async dialog => { errors.push("unexpected-script-dialog"); await dialog.dismiss(); });
     await page.goto(`http://127.0.0.1:${server.port}`);
     await expect(page.getByRole("heading", { name: "Your sync points" })).toBeVisible();
+    await page.evaluate(() => {
+      const state = (window as unknown as { state: { servers: { alias: string }[] } }).state;
+      state.servers[0]!.alias = 'Updated by daemon';
+      window.dispatchEvent(new Event('scheduleChanged'));
+    });
+    await expect(page.getByText('Updated by daemon', { exact: true }).first()).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Your sync points" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Work <img src=x onerror=alert(1)>" })).toBeVisible();
     await expect(page.locator("img")).toHaveCount(0);
     await expect(page.getByText("123-456")).toBeVisible();

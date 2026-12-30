@@ -86,6 +86,7 @@ export interface Filesystem {
     expectedChecksum: string,
   ): Promise<PutResult>;
   open(key: string, range?: ByteRange): Promise<OpenObject>;
+  /** Returns metadata for a safe regular object, or throws NOT_FOUND if absent. */
   stat(key: string): Promise<ObjectStat>;
   existsBatch(keys: readonly string[]): Promise<boolean[]>;
   delete(key: string): Promise<{ deleted: boolean }>;
@@ -231,7 +232,7 @@ export class LocalFilesystem implements Filesystem {
 
   async open(key: string, requestedRange?: ByteRange): Promise<OpenObject> {
     await this.ready;
-    const path = await this.existingObjectPath(key);
+    const { path } = await this.inspectExistingObject(key);
     const handle = await openFile(path, constants.O_RDONLY | noFollowFlag());
     try {
       const stats = await handle.stat();
@@ -250,34 +251,21 @@ export class LocalFilesystem implements Filesystem {
 
   async stat(key: string): Promise<ObjectStat> {
     await this.ready;
-    const path = await this.existingObjectPath(key);
-    const handle = await openFile(path, constants.O_RDONLY | noFollowFlag());
-    try {
-      const stats = await handle.stat();
-      validateObject(stats, key, this.isPublishing(path));
-      return { size: stats.size, modifiedAtMs: stats.mtimeMs };
-    } finally {
-      await handle.close();
-    }
+    const { stats } = await this.inspectExistingObject(key);
+    return { size: stats.size, modifiedAtMs: stats.mtimeMs };
   }
 
   async existsBatch(keys: readonly string[]): Promise<boolean[]> {
     await this.ready;
-    return Promise.all(
-      keys.map(async (key) => {
-        const parts = validateKey(key);
-        const path = join(this.root, ...parts);
-        try {
-          await this.assertSafePath(parts, key);
-          const stats = await lstat(path);
-          validateObject(stats, key, this.isPublishing(path));
-          return true;
-        } catch (error) {
-          if (hasCode(error, "ENOENT")) return false;
-          throw error;
-        }
-      }),
-    );
+    return Promise.all(keys.map(async (key) => {
+      try {
+        await this.inspectExistingObject(key);
+        return true;
+      } catch (error) {
+        if (error instanceof ObjectStorageError && error.code === "NOT_FOUND") return false;
+        throw error;
+      }
+    }));
   }
 
   async delete(key: string): Promise<{ deleted: boolean }> {
@@ -285,7 +273,7 @@ export class LocalFilesystem implements Filesystem {
     const parts = validateKey(key);
     const path = join(this.root, ...parts);
     try {
-      await this.assertSafePath(parts, key);
+      await this.assertSafeParents(parts, key);
       const stats = await lstat(path);
       validateObject(stats, key, this.isPublishing(path));
       await unlink(path);
@@ -406,24 +394,24 @@ export class LocalFilesystem implements Filesystem {
     }
   }
 
-  private async assertSafePath(parts: string[], key: string): Promise<void> {
+  private async assertSafeParents(parts: string[], key: string): Promise<void> {
     let current = this.root;
-    for (const [index, part] of parts.entries()) {
+    for (const part of parts.slice(0, -1)) {
       current = join(current, part);
       const stats = await lstat(current);
       if (stats.isSymbolicLink()) throw symlinkError(key);
-      if (index < parts.length - 1) validateDirectory(stats, key);
+      validateDirectory(stats, key);
     }
   }
 
-  private async existingObjectPath(key: string): Promise<string> {
+  private async inspectExistingObject(key: string): Promise<{ path: string; stats: Stats }> {
     const parts = validateKey(key);
     const path = join(this.root, ...parts);
     try {
-      await this.assertSafePath(parts, key);
+      await this.assertSafeParents(parts, key);
       const stats = await lstat(path);
       validateObject(stats, key, this.isPublishing(path));
-      return path;
+      return { path, stats };
     } catch (error) {
       if (hasCode(error, "ENOENT"))
         throw new ObjectStorageError(

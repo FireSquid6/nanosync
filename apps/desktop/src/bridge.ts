@@ -2,7 +2,9 @@ import { Electroview } from 'electrobun/view';
 import type { DesktopRPC, DesktopBridge, DaemonCall, DaemonResult } from './rpc.ts';
 
 export function createBridge(): DesktopBridge {
-  const rpc = Electroview.defineRPC<DesktopRPC>({ maxRequestTime: 300_000, handlers: {} });
+  const rpc = Electroview.defineRPC<DesktopRPC>({ maxRequestTime: 300_000, handlers: {
+    messages: { scheduleChanged: () => { window.dispatchEvent(new Event('scheduleChanged')); } },
+  } });
   new Electroview({ rpc });
   return {
     async request(method, params) {

@@ -144,6 +144,8 @@ Possible results:
 
 These camelCase names are the exact JSON wire spellings. General failures use the versioned error envelope and stable code vocabulary in [formats.md](formats.md).
 
+An authenticated `GET /v1/head` may include `X-Nanosync-Wait-Sequence` with the last applied decimal sequence. If it still matches, the server can hold the request for up to 20 seconds, waking it on a successful advance in the same vault. It rechecks authorization before returning the normal head response. The server may respond immediately, including when at capacity (128 waiting requests per vault, 1,024 total). Older servers can ignore the header. A wait is a hint only; it never replaces local recovery, manifest authentication or the final head check. Proxies should allow at least 25 seconds for a response.
+
 The protected endpoints are `GET /v1/head`, `GET /v1/revisions/{revisionId}`, and `POST /v1/head/advance`. Revision retrieval includes the immutable normalized public envelope and a separate accepted sequence (or null for a prepared stale proposal), leaving MAC-covered fields unchanged. The normal advance endpoint never creates genesis. It retains valid stale proposals so a later two-parent merge can name both the current head and stale proposal; it does not perform the client-side merge.
 
 ## Concurrent edit reconciliation

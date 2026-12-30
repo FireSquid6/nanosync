@@ -47,9 +47,10 @@ struct NanosyncApp: App {
                         }
                         return
                     }
+                    await client.syncAll()
                     while !Task.isCancelled {
-                        await client.syncAll()
-                        do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                        do { try await Task.sleep(for: client.nextForegroundDelay()) } catch { return }
+                        await client.syncAll(poll: true)
                     }
                 }
         }

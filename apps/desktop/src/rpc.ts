@@ -15,7 +15,7 @@ export type DesktopRPC = {
     };
     messages: {};
   };
-  webview: { requests: {}; messages: {} };
+  webview: { requests: {}; messages: { scheduleChanged: {} } };
 };
 
 export interface DesktopBridge {

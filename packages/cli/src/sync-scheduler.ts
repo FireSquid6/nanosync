@@ -59,13 +59,14 @@ interface Point extends SavedSyncSchedule {
   nextPoll: number;
   lastFull?: SyncResult;
   active?: Request;
+  checking?: AbortController;
   queued?: Request;
   removing: boolean;
 }
 export interface SyncSchedulerOptions {
   store: SyncScheduleStore;
   run(connectionId: string): Promise<SyncResult>;
-  head?(connectionId: string): Promise<Head>;
+  head?(connectionId: string, signal: AbortSignal, waitForChangeFrom?: number): Promise<Head>;
   cancel?(connectionId: string): void | Promise<void>;
   now?: () => number;
   pollMs?: number;
@@ -109,9 +110,10 @@ export class SyncScheduler {
 
   status(connectionId: string): SyncPointStatus {
     const point = this.point(connectionId);
+    const running = !!point.active && !point.checking;
     return { connectionId, paused: point.paused, lastSuccess: point.lastSuccess,
-      running: !!point.active, error: point.error,
-      status: point.active ? "running" : point.paused ? "paused" : point.error ? "error" : "idle" };
+      running, error: point.error,
+      status: running ? "running" : point.paused ? "paused" : point.error ? "error" : "idle" };
   }
 
   list(): SyncPointStatus[] { return [...this.points.keys()].map(id => this.status(id)); }
@@ -120,6 +122,7 @@ export class SyncScheduler {
     const point = this.available(connectionId);
     this.persist({ ...point, paused: true });
     point.paused = true;
+    point.checking?.abort();
     if (point.queued && !point.queued.manual) this.cancelQueued(point, "sync point paused");
     return this.status(connectionId);
   }
@@ -160,6 +163,7 @@ export class SyncScheduler {
     const points = ids.map(id => this.available(id));
     for (const point of points) {
       point.removing = true;
+      point.checking?.abort();
       this.cancelQueued(point, "sync point being removed");
     }
     try {
@@ -180,7 +184,10 @@ export class SyncScheduler {
   async stop(): Promise<void> {
     this.stopped = true;
     const points = [...this.points.values()];
-    for (const point of points) this.cancelQueued(point, "sync scheduler stopped");
+    for (const point of points) {
+      point.checking?.abort();
+      this.cancelQueued(point, "sync scheduler stopped");
+    }
     const cancellations = await Promise.allSettled(points.filter(point => point.active).map(async point => {
       await this.options.cancel?.(point.connectionId);
     }));
@@ -212,6 +219,7 @@ export class SyncScheduler {
     if (point.active) {
       point.queued ??= request(manual);
       point.queued.manual ||= manual;
+      point.checking?.abort();
       return point.queued.promise;
     }
     const pending = request(manual);
@@ -225,14 +233,26 @@ export class SyncScheduler {
   }
 
   private async execute(point: Point, pending: Request): Promise<void> {
+    const started = this.now();
+    let idle = false;
     try {
       const previous = point.lastFull;
       // Only a completed pass in this daemon can authorize skipping journal recovery.
       const scanDue = point.lastSuccess === null || this.now() - point.lastSuccess >= FULL_SCAN_MS;
       if (pending.poll && previous && this.options.head && !scanDue) {
-        const head = await this.options.head(point.connectionId);
+        const check = point.checking = new AbortController();
+        const remaining = FULL_SCAN_MS - (started - point.lastSuccess!);
+        let head: Head;
+        try {
+          head = await this.options.head(point.connectionId, check.signal, remaining >= 20_000 ? previous.sequence : undefined);
+        } catch (error) {
+          if (!check.signal.aborted) throw error;
+          pending.resolve(previous);
+          return;
+        } finally { point.checking = undefined; }
         const unchanged = head.revisionId === previous.revisionId && head.sequence === previous.sequence;
-        if (unchanged || this.stopped || point.paused || point.removing) {
+        idle = unchanged;
+        if (unchanged || check.signal.aborted || this.stopped || point.paused || point.removing) {
           if (unchanged) point.error = null;
           pending.resolve(previous);
           return;
@@ -251,7 +271,8 @@ export class SyncScheduler {
       point.error = "Synchronization failed; check the connection and retry.";
       pending.reject(error);
     } finally {
-      point.nextPoll = this.now() + this.pollMs;
+      // A long poll already spent the interval waiting. Older servers answer immediately.
+      point.nextPoll = (idle ? started : this.now()) + this.pollMs;
       point.active = undefined;
       const queued = point.queued;
       point.queued = undefined;

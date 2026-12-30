@@ -10,11 +10,73 @@ struct SyncProgress {
     }
 }
 
+private actor EngineJournal {
+    private let directory: URL
+    private var closed = false
+    private let snapshotLimit = 64 * 1024 * 1024
+    private let patchLimit = 256 * 1024 + 128
+
+    init(_ directory: URL) { self.directory = directory }
+
+    func close() { closed = true }
+
+    private func check(_ result: Int32) throws {
+        guard result >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private func read(_ path: URL, limit: Int) throws -> String {
+        let data = try Data(contentsOf: path, options: .mappedIfSafe)
+        guard data.count <= limit, let text = String(data: data, encoding: .utf8) else {
+            throw Failure("Invalid or oversized journal")
+        }
+        return text
+    }
+
+    func request(_ method: String, _ input: String) throws -> String {
+        guard !closed else { throw CancellationError() }
+        let snapshot = directory.appending(component: "journal")
+        let patch = directory.appending(component: "journal.patch")
+        let temporary = directory.appending(component: "checkpoint")
+        if method == "journalRead" {
+            for path in [temporary, directory.appending(component: "replacement")] {
+                if unlink(path.path) != 0 && errno != ENOENT { throw Failure("Cannot clean incomplete checkpoint") }
+            }
+            let saved = try read(snapshot, limit: snapshotLimit)
+            let updates: String
+            do { updates = try read(patch, limit: patchLimit) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                updates = "null"
+            }
+            return "{\"ok\":true,\"value\":{\"snapshot\":\(saved),\"patch\":\(updates)}}"
+        }
+        let isPatch = method == "journalPatch"
+        guard (isPatch || method == "journalSnapshot"), input.utf8.count <= (isPatch ? patchLimit : snapshotLimit) else {
+            throw Failure("Unknown or oversized journal request")
+        }
+        let record = try object(input)
+        let valid = isPatch ? record["updates"] is [Any]
+            : record["version"] as? Int == 2 && (record["state"] as? JSON)?["version"] as? Int == 1
+        guard valid, record["checkpoint"] is String else { throw Failure("Invalid journal checkpoint") }
+        // Write the original JSON, not a Foundation dictionary that can reorder the chunk cache.
+        try Data(input.utf8).write(to: temporary)
+        let handle = try FileHandle(forWritingTo: temporary)
+        try handle.synchronize()
+        try handle.close()
+        try check(rename(temporary.path, (isPatch ? patch : snapshot).path))
+        let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try check(parent)
+        defer { Darwin.close(parent) }
+        try check(fsync(parent))
+        return "{\"ok\":true,\"value\":null}"
+    }
+}
+
 @MainActor
 final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     private let page = Bundle.main.url(forResource: "engine", withExtension: "html", subdirectory: "Engine")!
     private let transport: Transport
     private let files: VaultFiles?
+    private let journal: EngineJournal?
     private let progress: (SyncProgress) -> Void
     private var view: WKWebView?
     private var context: JSON = [:]
@@ -30,6 +92,7 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
     init(_ transport: Transport, files: VaultFiles?, progress: @escaping (SyncProgress) -> Void) {
         self.transport = transport
         self.files = files
+        journal = files.map { EngineJournal($0.storage) }
         self.progress = progress
     }
 
@@ -66,6 +129,7 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
             outcome = .success(value)
         } catch { outcome = .failure(error) }
         // Drain any coordinated write before releasing the folder or admitting another run.
+        await journal?.close()
         await files?.closeRun()
         let result = try object(outcome.get())
         if let error = result["error"] as? String { throw Failure(error) }
@@ -111,13 +175,8 @@ final class Engine: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessag
         _ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
         initiatedByFrame frame: WKFrameInfo
     ) async -> String? {
-        guard trusted(frame), let files, let defaultText else { return nil }
-        #if DEBUG
-            let operation = prompt == "journalRead" ? "journal read" : "journal write"
-            trace("Begin \(operation)")
-            defer { trace("End \(operation)") }
-        #endif
-        do { return try await files.journal(prompt, defaultText) } catch {
+        guard trusted(frame), let journal, let defaultText else { return nil }
+        do { return try await journal.request(prompt, defaultText) } catch {
             stop(error)
             return nil
         }

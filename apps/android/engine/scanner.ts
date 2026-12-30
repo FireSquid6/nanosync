@@ -1,7 +1,25 @@
 import { randomUUID } from "./compatibility.ts";
-import { encryptFileChunks, IgnoreMatcher, manifestPaths, parseManifest, type ManifestEntry, type ManifestV1, type ScanPlan, type SyncScanner, type EncryptedObject } from "../../../packages/sync-core/src/index.ts";
+import { AES_GCM_TAG_BYTES, CHUNK_SIZE, OBJECT_FRAME_HEADER_BYTES } from "@nanosync/protocol";
+import {
+  encryptChunk, encryptFileChunks, IgnoreMatcher, manifestPaths, parseManifest,
+  type EncryptedObject, type ManifestEntry, type ManifestV1, type ScanPlan, type SyncScanner,
+} from "../../../packages/sync-core/src/index.ts";
 import { Bridge, fromBase64 } from "./bridge.ts";
 import { Journal, type Metadata } from "./journal.ts";
+
+const CHUNK_OVERHEAD = OBJECT_FRAME_HEADER_BYTES + AES_GCM_TAG_BYTES;
+const STAGED_FRAME_BUDGET = 2 * (CHUNK_SIZE + CHUNK_OVERHEAD);
+
+function indexCandidate(index: Map<string, Set<ManifestEntry>>, key: string, entry: ManifestEntry) {
+  const candidates = index.get(key);
+  if (candidates) candidates.add(entry);
+  else index.set(key, new Set([entry]));
+}
+
+function uniqueCandidate(candidates?: Set<ManifestEntry>): ManifestEntry | undefined {
+  if (candidates?.size === 1) return candidates.values().next().value;
+}
+
 export function sameMetadata(a: Pick<Metadata, "size" | "modified" | "fileKey">, b: Pick<Metadata, "size" | "modified" | "fileKey">): boolean {
   return a.size === b.size && a.modified === b.modified && (!a.fileKey || !b.fileKey || a.fileKey === b.fileKey);
 }
@@ -18,6 +36,7 @@ export function safeInventory(input: Metadata[]): Metadata[] {
 }
 export class Scanner implements SyncScanner {
   private inventory: Metadata[] = [];
+  private directories = new Set<string>();
   matcher = new IgnoreMatcher("");
   exclusionsActive = false;
   private ignoreText = "";
@@ -50,8 +69,10 @@ export class Scanner implements SyncScanner {
     };
     await walk("", children);
     this.inventory = safeInventory(inventory);
+    this.directories = new Set(inventory.filter(item => item.directory).map(item => item.path));
   }
-  snapshot() { return this.inventory.filter(e => !this.matcher.ignores(e.path, e.directory)); }
+  hasDirectory(path: string) { return this.directories.has(path); }
+  snapshot() { return this.inventory.slice(); }
   policySignature() { return this.ignoreText; }
   async verifyPolicy(expected: string) {
     const meta = await this.bridge.call<Metadata | { missing: true }>("stat", { path: ".nanosyncignore" });
@@ -74,39 +95,79 @@ export class Scanner implements SyncScanner {
     let offset = 0;
     return new ReadableStream({ pull: async controller => {
       if (offset === meta.size) { controller.close(); return; }
-      const read = await this.bridge.call<{ dataBase64: string; size: number; modified: number }>("read", { path: meta.path, offset, length: Math.min(4194304, meta.size - offset) });
+      const length = Math.min(CHUNK_SIZE, meta.size - offset);
+      const read = await this.bridge.call<{ dataBase64: string; size: number; modified: number }>(
+        "read", { path: meta.path, offset, length },
+      );
       const bytes = fromBase64(read.dataBase64);
       if (!sameMetadata(meta, read) || !bytes.length || bytes.length > meta.size - offset) throw new Error(`unstable source: ${meta.path}`);
       offset += bytes.length; controller.enqueue(bytes);
     } });
   }
+  private async *stageFile(meta: Metadata, sha: string, key: Uint8Array, vaultId: string) {
+    const stableKey = key.slice();
+    const bytes = new Uint8Array(meta.size), reader = this.source(meta).getReader();
+    try {
+      let offset = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes.set(value, offset); offset += value.length;
+      }
+    } finally { reader.releaseLock(); }
+    // Verify the exact captured bytes, even if the original content returned before the next native digest.
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const actual = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+    if (actual !== sha) throw new Error(`file content changed while staging: ${meta.path}`);
+    for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE)
+      yield await encryptChunk(bytes.subarray(offset, offset + CHUNK_SIZE), stableKey, vaultId);
+  }
   async plan(prior: ManifestV1, revisionId: string, deviceId: string, key: Uint8Array, hints?: ManifestV1): Promise<ScanPlan> {
     await this.refresh();
-    const oldPaths = manifestPaths(prior), hintsPaths = hints ? manifestPaths(hints) : new Map<string, ManifestEntry>();
-    const old = [...oldPaths].filter(([, e]) => e.kind !== "tombstone"), used = new Set<string>();
-    const entries: ManifestEntry[] = [], paths = new Map<string, string>(), sources = new Map<string, { meta: Metadata; sha: string }>();
+    const oldPaths = manifestPaths(prior), hintsPaths = hints && manifestPaths(hints);
+    const byOldId = new Map([...oldPaths.values()].map(e => [e.id, e]));
+    const used = new Set<string>(), currentPaths = new Set(this.inventory.map(meta => meta.path));
+    const byFileKey = new Map<string, Set<ManifestEntry>>(), missingByDigest = new Map<string, Set<ManifestEntry>>();
+    const fileKeys = new Map<string, string>();
+    for (const [path, entry] of oldPaths) {
+      if (entry.kind === "tombstone") continue;
+      const fileKey = this.journal.entry(entry.id)?.metadata?.fileKey;
+      if (fileKey) {
+        const candidateKey = `${entry.kind}:${fileKey}`;
+        fileKeys.set(entry.id, candidateKey);
+        indexCandidate(byFileKey, candidateKey, entry);
+      }
+      if (entry.sha256 && !currentPaths.has(path)) indexCandidate(missingByDigest, entry.sha256, entry);
+    }
+
+    const entries: ManifestEntry[] = [], paths = new Map<string, string>();
+    const sources = new Map<string, { meta: Metadata; sha: string }>();
+    const staged = new Map<string, EncryptedObject[]>();
+    let remainingStageBytes = STAGED_FRAME_BUDGET;
     const root = prior.entries.find(e => e.parentId === null)!;
-    const included = this.inventory.filter(e => !this.matcher.ignores(e.path, e.directory)).sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path));
+    const included = this.snapshot().sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path));
+    const digests = new Map<string, string>(), digestCounts = new Map<string, number>();
     for (const meta of included) {
-      const kind = meta.directory ? "directory" : "file", sha = meta.directory ? undefined : await this.digest(meta);
+      if (meta.directory) continue;
+      const sha = await this.digest(meta), digestKey = `${meta.size}:${sha}`;
+      digests.set(meta.path, sha);
+      digestCounts.set(digestKey, (digestCounts.get(digestKey) ?? 0) + 1);
+    }
+
+    for (const meta of included) {
+      const kind = meta.directory ? "directory" : "file", sha = digests.get(meta.path);
       let match: ManifestEntry | undefined;
       if (!meta.path) match = root;
-      if (!match && meta.fileKey) {
-        const candidates = old.filter(([, e]) => e.kind === kind && !used.has(e.id) && this.journal.entry(e.id)?.metadata?.fileKey === meta.fileKey);
-        if (candidates.length === 1) match = candidates[0]![1];
-      }
+      if (!match && meta.fileKey) match = uniqueCandidate(byFileKey.get(`${kind}:${meta.fileKey}`));
       if (!match) { const e = oldPaths.get(meta.path); if (e?.kind === kind && !used.has(e.id)) match = e; }
-      if (!match && sha) {
-        const candidates = old.filter(([p, e]) => e.kind === "file" && e.sha256 === sha && !used.has(e.id) && !this.inventory.some(m => m.path === p));
-        if (candidates.length === 1 && included.filter(m => !m.directory && m.size === meta.size).length >= 1) {
-          // Disallow ambiguous duplicate digest renames on the new side as well.
-          let count = 0; for (const other of included.filter(m => !m.directory && m.size === meta.size)) if (await this.digest(other) === sha) count++;
-          if (count === 1) match = candidates[0]![1];
-        }
-      }
-      const hinted = hintsPaths.get(meta.path);
+      if (!match && sha && digestCounts.get(`${meta.size}:${sha}`) === 1)
+        match = uniqueCandidate(missingByDigest.get(sha));
+      const hinted = hintsPaths?.get(meta.path);
       const id = match?.id ?? (hinted?.kind === kind && !used.has(hinted.id) ? hinted.id : randomUUID());
       used.add(id); paths.set(meta.path, id);
+      const old = byOldId.get(id), oldFileKey = fileKeys.get(id);
+      if (old && oldFileKey) byFileKey.get(oldFileKey)?.delete(old);
+      if (old?.sha256) missingByDigest.get(old.sha256)?.delete(old);
       const parentPath = meta.path.includes("/") ? meta.path.slice(0, meta.path.lastIndexOf("/")) : "";
       const entry: ManifestEntry = { id, parentId: meta.path ? paths.get(parentPath)! : null, name: meta.path.split("/").pop()!, kind };
       if (match?.conflict) entry.conflict = match.conflict;
@@ -116,8 +177,21 @@ export class Scanner implements SyncScanner {
         // reusing its canonical chunk IDs, even after a rename/inode replacement.
         const chunks: { objectId: string; length: number }[] = unchanged && match ? match.chunks!.map(chunk => ({ ...chunk })) : [];
         if (!unchanged) {
-          for await (const object of encryptFileChunks(this.source(meta), key, prior.vaultId)) chunks.push({ objectId: object.reference.objectId, length: Math.min(4194304, meta.size - chunks.length * 4194304) });
+          const frameBytes = meta.size + Math.ceil(meta.size / CHUNK_SIZE) * CHUNK_OVERHEAD;
+          const frames: EncryptedObject[] | undefined = frameBytes > 0 && frameBytes <= remainingStageBytes ? [] : undefined;
+          const objects = frames
+            ? this.stageFile(meta, sha!, key, prior.vaultId)
+            : encryptFileChunks(this.source(meta), key, prior.vaultId);
+          for await (const object of objects) {
+            const length = Math.min(CHUNK_SIZE, meta.size - chunks.length * CHUNK_SIZE);
+            chunks.push({ objectId: object.reference.objectId, length });
+            frames?.push(object);
+          }
           if (await this.digest(meta) !== sha) throw new Error("file content changed while chunking");
+          if (frames) {
+            staged.set(id, frames);
+            remainingStageBytes -= frameBytes;
+          }
         }
         Object.assign(entry, { size: meta.size, sha256: sha, executable: match?.executable ?? false, chunks }); sources.set(id, { meta, sha: sha! });
       }
@@ -132,11 +206,18 @@ export class Scanner implements SyncScanner {
     }
     // Tombstones cannot remain under deleted directories or occupy a live name.
     const liveDirectories = new Set(entries.filter(e => e.kind === "directory").map(e => e.id));
-    const byOldId = new Map(prior.entries.map(e => [e.id, e]));
+    const relocatedParents = new Map<string, string>();
     const occupied = new Set(entries.filter(e => e.kind !== "tombstone" && e.parentId !== null).map(e => `${e.parentId}/${e.name.toLowerCase()}`));
     for (const tombstone of entries.filter(e => e.kind === "tombstone").sort((a, b) => a.id.localeCompare(b.id))) {
       let parentId = tombstone.parentId!;
-      while (!liveDirectories.has(parentId)) parentId = byOldId.get(parentId)?.parentId ?? root.id;
+      const deletedParents: string[] = [];
+      while (!liveDirectories.has(parentId)) {
+        const cached = relocatedParents.get(parentId);
+        if (cached) { parentId = cached; break; }
+        deletedParents.push(parentId);
+        parentId = byOldId.get(parentId)?.parentId ?? root.id;
+      }
+      for (const deleted of deletedParents) relocatedParents.set(deleted, parentId);
       const relocated = parentId !== tombstone.parentId; tombstone.parentId = parentId;
       if (relocated || occupied.has(`${parentId}/${tombstone.name.toLowerCase()}`)) {
         let chosen: string | undefined;
@@ -164,18 +245,20 @@ export class Scanner implements SyncScanner {
       for (const source of sources.values()) if (await this.digest(source.meta) !== source.sha) throw new Error(`local content changed before scan commit: ${source.meta.path}`);
       await this.verifyPolicy(ignoreText);
       this.journal.commitEntries(manifest, this.inventory);
+      staged.clear();
     },
       async *chunks(known = new Set<string>()): AsyncGenerator<EncryptedObject> {
         const yielded = new Set<string>();
         for (const entry of manifest.entries) {
           const source = sources.get(entry.id); if (!source) continue;
-          // Known refs already have authenticated remote bytes. Commit still
-          // rechecks every local source; missing-ref repair takes the full guarded
-          // reopen/encrypt path below and verifies all generated chunk IDs.
+          // Known refs already have authenticated remote bytes; commit still rechecks every local source.
           if (entry.chunks!.every(chunk => known.has(chunk.objectId))) continue;
           if (await scanner.digest(source.meta) !== source.sha) throw new Error("source changed before publication");
+          const frames = staged.get(entry.id);
+          staged.delete(entry.id); // Yielded frames belong to the caller; retries use the guarded reopen path.
+          const objects = frames ?? encryptFileChunks(scanner.source(source.meta), key, prior.vaultId);
           let index = 0;
-          for await (const object of encryptFileChunks(scanner.source(source.meta), key, prior.vaultId)) {
+          for await (const object of objects) {
             if (entry.chunks?.[index++]?.objectId !== object.reference.objectId) throw new Error("source chunks changed");
             if (!known.has(object.reference.objectId) && !yielded.has(object.reference.objectId)) { yielded.add(object.reference.objectId); yield object; }
           }

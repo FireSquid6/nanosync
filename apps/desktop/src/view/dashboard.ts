@@ -403,13 +403,19 @@ export function mountDashboard(root: HTMLElement, bridge: ViewBridge) {
   }
 
   void reload();
-  const interval = setInterval(() => { if (!root.querySelector("dialog")) void reload(); }, 5000);
-  const onFocus = () => { if (!root.querySelector("dialog")) void reload(); };
-  window.addEventListener("focus", onFocus);
+  const refreshVisible = () => {
+    if (!document.hidden && !root.querySelector("dialog")) void reload();
+  };
+  const interval = setInterval(refreshVisible, 60_000);
+  window.addEventListener("scheduleChanged", refreshVisible);
+  window.addEventListener("focus", refreshVisible);
+  document.addEventListener("visibilitychange", refreshVisible);
   return { refresh: reload, dispose() {
     disposed = true;
     clearInterval(interval);
-    window.removeEventListener("focus", onFocus);
+    window.removeEventListener("scheduleChanged", refreshVisible);
+    window.removeEventListener("focus", refreshVisible);
+    document.removeEventListener("visibilitychange", refreshVisible);
     root.querySelectorAll("dialog").forEach(modal => { modal.close(); modal.remove(); });
     root.replaceChildren();
   } };

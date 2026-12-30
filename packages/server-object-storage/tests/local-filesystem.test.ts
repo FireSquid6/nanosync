@@ -55,6 +55,9 @@ describe("LocalFilesystem", () => {
     });
 
     expect(await filesystem.stat("chunks/aa/hello")).toMatchObject({ size: 5 });
+    await expect(filesystem.stat("chunks/missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(filesystem.stat("missing/object")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(filesystem.stat("chunks/aa")).rejects.toMatchObject({ code: "NOT_REGULAR_FILE" });
     expect(await filesystem.existsBatch(["chunks/aa/hello", "chunks/missing"])).toEqual([true, false]);
     expect(await text((await filesystem.open("chunks/aa/hello")).stream)).toBe("hello");
 
@@ -161,7 +164,10 @@ describe("LocalFilesystem", () => {
     await symlink(outside, join(root, "escape"));
     await expect(filesystem.putIfAbsent("escape/object", stream("hello"), helloChecksum)).rejects.toMatchObject({ code: "SYMLINK" });
     await expect(filesystem.open("escape/object")).rejects.toMatchObject({ code: "SYMLINK" });
+    await expect(filesystem.stat("escape/object")).rejects.toMatchObject({ code: "SYMLINK" });
     await expect(filesystem.existsBatch(["escape/object"])).rejects.toMatchObject({ code: "SYMLINK" });
+    await symlink("missing", join(root, "dangling"));
+    await expect(filesystem.stat("dangling")).rejects.toMatchObject({ code: "SYMLINK" });
     await expect(filesystem.delete("escape/object")).rejects.toMatchObject({ code: "SYMLINK" });
   });
 
@@ -358,20 +364,20 @@ describe("LocalFilesystem", () => {
     await mkdir(join(unsafeDirectoryRoot, "unsafe"), { mode: 0o700 });
     await chmod(join(unsafeDirectoryRoot, "unsafe"), 0o755);
     const directoryFilesystem = new LocalFilesystem(unsafeDirectoryRoot);
-    await expect(directoryFilesystem.existsBatch(["unsafe/object"])).rejects.toMatchObject({ code: "UNSAFE_PATH" });
+    await expect(directoryFilesystem.stat("unsafe/object")).rejects.toMatchObject({ code: "UNSAFE_PATH" });
 
     const unsafeFileRoot = await mkdtemp(join(tmpdir(), "nanosync-unsafe-file-"));
     roots.push(unsafeFileRoot);
     const fileFilesystem = new LocalFilesystem(unsafeFileRoot);
     await writeFile(join(unsafeFileRoot, "object"), "hello", { mode: 0o644 });
-    await expect(fileFilesystem.existsBatch(["object"])).rejects.toMatchObject({ code: "UNSAFE_PATH" });
+    await expect(fileFilesystem.stat("object")).rejects.toMatchObject({ code: "UNSAFE_PATH" });
 
     const hardLinkRoot = await mkdtemp(join(tmpdir(), "nanosync-hard-link-"));
     roots.push(hardLinkRoot);
     const hardLinkFilesystem = new LocalFilesystem(hardLinkRoot);
     await writeFile(join(hardLinkRoot, "object"), "hello", { mode: 0o600 });
     await link(join(hardLinkRoot, "object"), join(hardLinkRoot, "alias"));
-    await expect(hardLinkFilesystem.existsBatch(["object"])).rejects.toMatchObject({ code: "UNSAFE_PATH" });
+    await expect(hardLinkFilesystem.stat("object")).rejects.toMatchObject({ code: "UNSAFE_PATH" });
   });
 });
 

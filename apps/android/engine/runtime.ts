@@ -18,7 +18,6 @@ function hex(bytes: Uint8Array) { return Array.from(bytes, b => b.toString(16).p
 export function install(
   host: NativeHost,
   target: { Nanosync?: unknown; NanosyncBridge?: unknown },
-  { scanOnDemand = false } = {},
 ) {
   const bridge = new Bridge(host); let running = false;
   target.NanosyncBridge = { complete: (id: string, result: Parameters<Bridge["complete"]>[1]) => bridge.complete(id, result) };
@@ -57,7 +56,7 @@ export function install(
       // First sync needs a snapshot before planning; recovery keeps the preflight before replay.
       const needsPreflight = !journal.head("applied").revisionId || journal.state.applies.length ||
         journal.state.proposal || journal.state.reconciliation;
-      if (!scanOnDemand || needsPreflight) {
+      if (needsPreflight) {
         bridge.progress("scanning", "Scanning local files…");
         await scanner.refresh();
       }
@@ -68,9 +67,7 @@ export function install(
         apply: (manifest, sequence, borrowedKey) => applier.apply(manifest, sequence, borrowedKey),
         hydrate: async () => { throw new Error("Android hydration intents unsupported"); },
       });
-      bridge.progress("reconciling", scanOnDemand
-        ? "Comparing local files with the server…"
-        : "Comparing with the server and uploading local changes…");
+      bridge.progress("reconciling", "Comparing local files with the server…");
       const result = await engine.syncOnce();
       host.finish(JSON.stringify({ ...result, conflicts: journal.state.conflicts, exclusionsActive: scanner.exclusionsActive, pendingUploads: 0, pendingDownloads: 0 }));
     } catch (error) {

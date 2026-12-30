@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { TestHost } from "../android/engine/host.test-helper.ts";
+import { Bridge } from "../android/engine/bridge.ts";
+import { Journal } from "../android/engine/journal.ts";
 import {
   OWNER_GENESIS_AUTHOR_ID, parsePersistedRevisionEnvelope, enrollmentVerificationCode,
 } from "../../packages/protocol/src/index.ts";
@@ -170,6 +172,12 @@ async function exercise(peerOrigin: string, origin: string) {
   assert.equal(readFileSync(join(other.root, "phone"), "utf8"), "local");
   assert(!existsSync(join(other.root, "skip")));
 
+  const idle = await step("idle");
+  assert.equal(idle.trace.match(/Sync started/g)?.length, 2, "an unchanged head must skip WebKit until the scan deadline");
+  await other.sync();
+  assert.equal(readFileSync(join(other.root, "idle-check", "nested"), "utf8"), "local edit");
+  rmSync(join(local, "idle-check"), { recursive: true });
+
   renameSync(join(local, "phone"), join(local, "renamed"));
   await step("pause");
   assert.equal(widget().status, "Paused");
@@ -211,7 +219,17 @@ async function exercise(peerOrigin: string, origin: string) {
   await other.sync();
 
   const storage = join(home, "Library/Application Support", isolated.vaults[0].id);
-  const journal = () => JSON.parse(readFileSync(join(storage, "journal"), "utf8"));
+  const unexpected = () => { throw new Error('read-only journal inspection'); };
+  const journal = () => new Journal(new Bridge({
+    sync(method) {
+      assert.equal(method, 'journalRead');
+      const snapshot = JSON.parse(readFileSync(join(storage, 'journal'), 'utf8'));
+      const path = join(storage, 'journal.patch');
+      const patch = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+      return JSON.stringify({ ok: true, value: { snapshot, patch } });
+    },
+    request: unexpected, event: unexpected, finish: unexpected, fail: unexpected,
+  })).state;
   async function interrupt(method: string) {
     const applied = journal().heads.applied;
     console.log(`iOS: interrupt after ${method}`);
@@ -222,7 +240,7 @@ async function exercise(peerOrigin: string, origin: string) {
   }
   await interrupt("chunk");
   const intent = journal().applies[0];
-  assert(Object.values(intent.files).some(file => (file as { offset: number }).offset === 4194304));
+  assert(intent && Object.values(intent.files).some(file => file.offset === 4194304));
   assert(!existsSync(join(local, "sub", "large")));
   await interrupt("stageCommit");
   assert(readFileSync(join(local, "sub", "large")).equals(large));
@@ -234,7 +252,7 @@ async function exercise(peerOrigin: string, origin: string) {
   const upload = randomBytes(4194304 + 5);
   writeFileSync(join(local, "upload"), upload);
   await interrupt("publish");
-  assert.equal(journal().proposal.state, "prepared");
+  assert.equal(journal().proposal?.state, "prepared");
   await step("sync");
   assert.equal(journal().proposal, null);
   await other.sync();

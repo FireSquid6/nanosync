@@ -1,6 +1,6 @@
 import { BrowserWindow, BrowserView, Utils } from 'electrobun/main';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -36,6 +36,23 @@ const instance = await claimDesktopWindow(join(instanceDirectory, 'window.sock')
 });
 if (!instance.primary) process.exit(0);
 
+let scheduleWatcher: FSWatcher | undefined;
+function watchSchedule() {
+  if (scheduleWatcher) return;
+  try {
+    scheduleWatcher = watch(directory, (_event, file) => {
+      if (!file || file === 'sync-schedule.json') rpc.send.scheduleChanged({});
+    });
+    scheduleWatcher.on('error', () => {
+      scheduleWatcher?.close();
+      scheduleWatcher = undefined;
+    });
+  } catch {
+    // The view also refreshes on focus and periodically if watches are unavailable.
+    console.warn('Cannot watch sync status; using periodic refresh');
+  }
+}
+
 const rpc = BrowserView.defineRPC<DesktopRPC>({
   maxRequestTime: 300_000,
   handlers: {
@@ -43,7 +60,9 @@ const rpc = BrowserView.defineRPC<DesktopRPC>({
       async daemon(call) {
         try {
           const parsed = parseDaemonRequest({ version: 1, ...call });
-          return { ok: true, result: await daemonRequest(directory, parsed.method, parsed.params) };
+          const result = await daemonRequest(directory, parsed.method, parsed.params);
+          if (parsed.method === 'status') watchSchedule();
+          return { ok: true, result };
         } catch (error) {
           const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
           return {
@@ -95,6 +114,7 @@ ready.resolve(window);
 console.log('NANOSYNC_DESKTOP_READY');
 window.webview.on('dom-ready', () => console.log('NANOSYNC_DESKTOP_VIEW_READY'));
 window.on('close', () => {
+  scheduleWatcher?.close();
   void instance.close().catch(error => console.error('Desktop cleanup failed:', error.message));
 });
 process.once('exit', () => { void instance.close(); });

@@ -23,6 +23,8 @@ Build the app for [Android](installation.md#android-validation-build) or [iOS](i
 
 ## Sync and check progress
 
+When a vault is idle, the app checks for server changes without rereading every local file. Local edits may wait for the next full scan: about 20 seconds while the Android sync service runs, or up to two minutes while iOS is open. The OS can delay background work. Use **Sync now** before switching devices if you need an edit to arrive sooner.
+
 | Control | Behavior |
 | --- | --- |
 | **Sync now** | Runs once without changing pause or background settings. Check progress on the vault screen. |

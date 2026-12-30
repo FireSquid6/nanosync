@@ -44,6 +44,7 @@
                         }
                         switch action {
                         case "pin": try update { $0.pinnedVaultID = vault.id }
+                        case "idle": try await checkIdleScheduling(vault)
                         case "once": await sync(vault.id, once: true, override: true)
                         case "wifi": await sync(vault.id, once: true)
                         case "background":
@@ -59,6 +60,25 @@
                 try? JSONEncoder().encode(["failure": error.localizedDescription]).write(to: report, options: .atomic)
             }
             exit(0)
+        }
+
+        private func checkIdleScheduling(_ vault: Vault) async throws {
+            var now = ContinuousClock.now
+            idleNow = { now }
+            await sync(vault.id)
+            guard nextForegroundDelay() == .seconds(10) else { throw Failure("Expected a first head poll") }
+            now = now + .seconds(10)
+            let previous = settings.vaults.first?.lastSync
+            await sync(vault.id, poll: true)
+            guard nextForegroundDelay() == .seconds(20), settings.vaults.first?.lastSync == previous else {
+                throw Failure("An unchanged head must back off without recording a success")
+            }
+            // A nested edit does not move the server head. It must still be discovered by the scan deadline.
+            let folder = try vault.folder.resolve().appending(component: "idle-check")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("local edit".utf8).write(to: folder.appending(component: "nested"))
+            now = now + .seconds(110)
+            await sync(vault.id, poll: true)
         }
     }
 #endif

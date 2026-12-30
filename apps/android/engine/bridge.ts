@@ -1,4 +1,3 @@
-import { randomUUID } from "./compatibility.ts";
 export interface NativeHost {
   validatePaths?(paths: string[]): void;
   sync(method: string, json: string): string;
@@ -13,15 +12,17 @@ function unwrap(result: Result): unknown {
   return result.value;
 }
 export class Bridge {
+  private nextId = 0;
   private pending = new Map<string, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   constructor(readonly host: NativeHost, private timeout = 120_000) {}
   progress(phase: string, progress: string, downloadFraction?: number): void {
     this.host.event(JSON.stringify({ phase, progress, downloadFraction }));
   }
-  sync<T>(method: string, args: unknown = {}): T { return unwrap(JSON.parse(this.host.sync(method, JSON.stringify(args)))) as T; }
+  sync<T>(method: string, args: unknown = {}): T { return this.syncJson<T>(method, JSON.stringify(args)); }
+  syncJson<T>(method: string, json: string): T { return unwrap(JSON.parse(this.host.sync(method, json))) as T; }
   call<T>(method: string, args: unknown = {}): Promise<T> {
     if (this.pending.size >= 16) return Promise.reject(new Error("too many native requests"));
-    const id = randomUUID();
+    const id = String(++this.nextId);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`native ${method} timed out`)); }, this.timeout);
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer });
@@ -39,13 +40,19 @@ export class Bridge {
 export const MAX_HTTP_BYTES = 8 * 1024 * 1024;
 export function toBase64(bytes: Uint8Array): string {
   if (bytes.length > MAX_HTTP_BYTES) throw new Error("binary frame too large");
+  const native = (Uint8Array.prototype as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (native) return native.call(bytes);
   let text = "";
   for (let offset = 0; offset < bytes.length; offset += 16384) text += String.fromCharCode(...bytes.subarray(offset, offset + 16384));
   return btoa(text);
 }
-export function fromBase64(text: string): Uint8Array {
+export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
   if (typeof text !== "string" || text.length > Math.ceil(MAX_HTTP_BYTES / 3) * 4) throw new Error("binary frame too large");
-  const decoded = atob(text); return Uint8Array.from(decoded, c => c.charCodeAt(0));
+  const native = (Uint8Array as typeof Uint8Array & { fromBase64?: (text: string) => Uint8Array<ArrayBuffer> }).fromBase64;
+  if (native) return native(text);
+  const decoded = atob(text), bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index);
+  return bytes;
 }
 async function boundedBody(body: ReadableStream<Uint8Array> | null): Promise<Uint8Array> {
   if (!body) return new Uint8Array();
@@ -119,7 +126,7 @@ export function nativeFetch(bridge: Bridge, baseUrl: string): (input: RequestInf
       });
       if (signal?.aborted) throw reason();
       if (response.status >= 300 && response.status < 400) throw new Error("redirect refused");
-      return new Response([204, 205, 304].includes(response.status) ? null : new Uint8Array(fromBase64(response.bodyBase64 ?? "")).buffer, { status: response.status, headers: response.headers });
+      return new Response([204, 205, 304].includes(response.status) ? null : fromBase64(response.bodyBase64 ?? "").buffer, { status: response.status, headers: response.headers });
     };
     try { return await Promise.race([operation(), aborted]); }
     finally { if (signal && onAbort) signal.removeEventListener("abort", onAbort); }

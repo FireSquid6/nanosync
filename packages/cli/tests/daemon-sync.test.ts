@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
+import * as fs from 'node:fs';
 import {
   mkdirSync,
   mkdtempSync,
@@ -12,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDaemon } from '../src/daemon.ts';
 import { daemonRequest } from '../src/daemon-rpc.ts';
+import { acquireSyncLock } from '../src/sync-lock.ts';
 import {
   initializeServerOwner,
   approveLocalDevice,
@@ -145,7 +147,22 @@ test('headless daemon automatically converges two folders, persists pause and is
     writeFileSync(join(first, 'manual.txt'), 'manual while paused', {
       mode: 0o600,
     });
-    await daemonRequest(directory, 'sync', { path: first });
+    const opens = spyOn(fs, 'openSync');
+    const openedManualFile = () =>
+      opens.mock.calls.some(([path]) => String(path).endsWith('/manual.txt'));
+    try {
+      await daemonRequest(directory, 'sync', { path: first });
+      expect(openedManualFile()).toBe(true);
+      const release = acquireSyncLock(join(directory, 'replicas', a.connectionId));
+      try {
+        await expect(daemonRequest(directory, 'sync', { path: first })).rejects.toThrow(
+          'another live process owns the sync ownership lock',
+        );
+      } finally { release(); }
+      opens.mockClear();
+      await daemonRequest(directory, 'sync', { path: first });
+      expect(openedManualFile()).toBe(false);
+    } finally { opens.mockRestore(); }
     await daemonRequest(directory, 'sync', { path: second });
     expect(readFileSync(join(second, 'manual.txt'), 'utf8')).toBe(
       'manual while paused',

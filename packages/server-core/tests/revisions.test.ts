@@ -84,6 +84,19 @@ function request(envelope: RevisionEnvelope, expectedRevisionId: string | null, 
 async function body(response: Response): Promise<any> { return response.json(); }
 
 describe("revision head HTTP", () => {
+  test("waiting clients receive the accepted head and reauthorize before reading it", async () => {
+    let checks = 0;
+    const env = await setup(':memory:', async () => { checks++; return { vaultId, deviceId, principalId }; });
+    await bootstrap(env);
+    const next = await proposal(env, 1, [genesisId]);
+    const wait = () => env.handle(new Request('http://local/v1/head', { headers: { 'x-nanosync-wait-sequence': '1' } }));
+    const pending = wait();
+    expect((await body(await env.handle(request(next, genesisId, 'publish')))).status).toBe('accepted');
+    expect((await body(await pending)).revisionId).toBe(next.revisionId);
+    expect(checks).toBe(3);
+    expect((await body(await wait())).sequence).toBe(2);
+  });
+
   test("reports initialized state, accepts once, replays, and retrieves canonical immutable data", async () => {
     const env = await setup();
     expect(await body(await env.handle(new Request("http://local/v1/head")))).toEqual({ protocolVersion: 1, status: "initializedWithoutHead", revisionId: null, sequence: 0 });
@@ -133,20 +146,34 @@ describe("revision head HTTP", () => {
     expect(result.status).toBe("accepted");
   });
 
-  test("bounds stat concurrency separately from storage existence batches", async () => {
+  test("stats each reference once with bounded concurrency and no existence pass", async () => {
     const env = await setup(); await bootstrap(env); const next = await proposal(env, 20, [genesisId]);
     const references = [...next.references];
-    for (let index = 0; index < REVISION_STAT_CONCURRENCY + 8; index++) references.push(await addObject(env, objectId(1_000 + index), "chunk") as any);
+    // Cross both the storage concurrency limit and the 128-row catalog batch boundary.
+    for (let index = 0; index < 130; index++) references.push(await addObject(env, objectId(1_000 + index), "chunk") as any);
     next.references = references.sort((a, b) => a.objectId.localeCompare(b.objectId));
-    let active = 0, maximum = 0;
+    const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+    const keys: string[] = [];
+    let active = 0, maximum = 0, existenceCalls = 0;
     const filesystem = withStat(env.filesystem, async (key) => {
+      keys.push(key);
       active++; maximum = Math.max(maximum, active);
-      try { await Bun.sleep(2); return await env.filesystem.stat(key); }
+      entered.resolve();
+      try { await gate.promise; return await env.filesystem.stat(key); }
       finally { active--; }
     });
-    expect((await body(await handlerWith(env, filesystem)(request(next, genesisId, "bounded")))).status).toBe("accepted");
-    expect(maximum).toBeLessThanOrEqual(REVISION_STAT_CONCURRENCY);
-    expect(maximum).toBeGreaterThan(1);
+    filesystem.existsBatch = async keys => { existenceCalls++; return env.filesystem.existsBatch(keys); };
+    const pending = handlerWith(env, filesystem)(request(next, genesisId, "bounded"));
+    await entered.promise;
+    const firstWave = active;
+    gate.resolve();
+    expect((await body(await pending)).status).toBe("accepted");
+    const stored = await body(await env.handle(new Request(`http://local/v1/revisions/${next.revisionId}`)));
+    expect(stored.revision.references).toEqual(references);
+    expect(firstWave).toBe(REVISION_STAT_CONCURRENCY);
+    expect(maximum).toBe(REVISION_STAT_CONCURRENCY);
+    expect(existenceCalls).toBe(0);
+    expect(keys.sort()).toEqual(references.map(ref => objectKey(ref.objectType, ref.objectId)).sort());
   });
 
   test("classifies only NOT_FOUND stat races as missing and hides other storage failures", async () => {
@@ -299,19 +326,15 @@ test('publication paused in storage cannot commit after tombstone and reclamatio
   env.database.close();
 });
 
-test.each(['stat', 'existsBatch'] as const)('publication %s missing-storage race after deletion returns terminal deletion', async method => {
+test('publication stat missing-storage race after deletion returns terminal deletion', async () => {
   const env = await setup(); await bootstrap(env);
   const next = await proposal(env, 51, [genesisId]);
   let enter!: () => void, release!: () => void;
   const entered = new Promise<void>(resolve => { enter = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const filesystem = withStat(env.filesystem, env.filesystem.stat.bind(env.filesystem));
-  if (method === 'stat') filesystem.stat = async key => {
+  const filesystem = withStat(env.filesystem, async key => {
     enter(); await gate; return env.filesystem.stat(key);
-  };
-  else filesystem.existsBatch = async keys => {
-    enter(); await gate; return env.filesystem.existsBatch(keys);
-  };
+  });
   const handle = handlerWith(env, filesystem);
   const publishing = handle(request(next, genesisId, 'deleted-missing-storage'));
   await entered;

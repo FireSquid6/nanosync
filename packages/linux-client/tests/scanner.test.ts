@@ -5,21 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ClientLocal } from "@nanosync/client-local";
-import { LinuxScanner, LinuxWatcher } from "../src/index.ts";
-import type { ManifestV1 } from "@nanosync/sync-core";
+import { AES_GCM_TAG_BYTES, OBJECT_FRAME_HEADER_BYTES } from "@nanosync/protocol";
+import { LinuxScanner, LinuxWatcher, ScanContentCache, type ScanOptions } from "../src/index.ts";
+import { decryptObject, type ManifestV1 } from "@nanosync/sync-core";
 
 const vault = randomUUID(), device = randomUUID(), key = new Uint8Array(32);
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function setup() {
+function setup(options?: ScanOptions, cache?: ScanContentCache) {
   const root = mkdtempSync(join(tmpdir(), "nanosync-linux-")); roots.push(root);
   const folder = join(root, "data"), state = join(root, "state");
   mkdirSync(folder, { mode: 0o700 }); mkdirSync(state, { mode: 0o700 });
   const local = new ClientLocal(state, vault, device);
   const prior: ManifestV1 = { version: 1, vaultId: vault, revisionId: randomUUID(), parents: [], creatingDeviceId: device,
     entries: [{ id: randomUUID(), parentId: null, name: "", kind: "directory" }] };
-  const scanner = new LinuxScanner(folder, local);
-  return { root, folder, local, prior, scanner };
+  const scanner = new LinuxScanner(folder, local, options, cache);
+  return { root, folder, state, local, prior, scanner };
 }
 function entry(plan: Awaited<ReturnType<LinuxScanner["plan"]>>, name: string) { return plan.manifest.entries.find(e => e.name === name)!; }
 test("root connection marker is never scanned or published", async () => {
@@ -214,7 +215,7 @@ test("idle plans reuse content without file reads or crypto, including known pub
   } finally { reads.mockRestore(); encrypts.mockRestore(); digests.mockRestore(); local.close(); }
 });
 
-test("a small edit publishes only unknown chunks without reencrypting known chunks", async () => {
+test("a small edit publishes only unknown chunks without repeating encryption", async () => {
   const { folder, local, prior, scanner } = setup();
   const encrypts = spyOn(crypto.subtle, "encrypt");
   try {
@@ -229,8 +230,54 @@ test("a small edit publishes only unknown chunks without reencrypting known chun
     const frames = []; for await (const frame of edited.chunks(known)) frames.push(frame);
     expect(frames).toHaveLength(1);
     expect(String(frames[0]!.reference.objectId)).toBe(entry(edited, "large").chunks![1]!.objectId);
-    expect(encrypts).toHaveBeenCalledTimes(1);
+    expect(encrypts).toHaveBeenCalledTimes(0);
   } finally { encrypts.mockRestore(); local.close(); }
+});
+
+test("ciphertext staging caps frame bytes and falls back in manifest order", async () => {
+  const frameBytes = OBJECT_FRAME_HEADER_BYTES + AES_GCM_TAG_BYTES + 4;
+  const { folder, local, prior, scanner } = setup({ maxStagedBytes: frameBytes, maxConcurrent: 1 });
+  const encrypts = spyOn(crypto.subtle, "encrypt");
+  try {
+    writeFileSync(join(folder, "a"), "keep");
+    writeFileSync(join(folder, "duplicate"), "keep");
+    writeFileSync(join(folder, "overflow"), "read");
+    const plan = await scanner.plan(prior, randomUUID(), device, key);
+    expect(encrypts).toHaveBeenCalledTimes(3);
+    encrypts.mockClear();
+    const frames = []; for await (const frame of plan.chunks()) frames.push(frame);
+    const manifestOrder = new Set(plan.manifest.entries.flatMap(item => item.chunks?.map(chunk => chunk.objectId) ?? []));
+    expect(frames.map(frame => String(frame.reference.objectId))).toEqual([...manifestOrder]);
+    expect(encrypts).toHaveBeenCalledTimes(1);
+    const stagedId = entry(plan, "a").chunks![0]!.objectId;
+    const emitted = frames.find(frame => frame.reference.objectId === stagedId)!;
+    emitted.frame.fill(0);
+    emitted.reference.ciphertextLength = 0;
+    const repeated = []; for await (const frame of plan.chunks()) repeated.push(frame);
+    const saved = repeated.find(frame => frame.reference.objectId === stagedId)!;
+    expect(saved.frame.byteLength).toBe(frameBytes);
+    expect(Buffer.from(await decryptObject(saved.frame, key, vault, saved.reference)).toString()).toBe("keep");
+  } finally { encrypts.mockRestore(); local.close(); }
+});
+
+test("staged ciphertext still verifies the bytes reread for publication before yielding", async () => {
+  const { folder, local, prior, scanner } = setup();
+  try {
+    writeFileSync(join(folder, "a"), "valid");
+    const plan = await scanner.plan(prior, randomUUID(), device, key);
+    const original = fs.readSync;
+    const reads = spyOn(fs, "readSync").mockImplementation((fd, buffer,
+      offset?: number | fs.ReadOptions, length?: number, position?: fs.ReadPosition | null) => {
+      if (typeof offset !== "number") return original(fd, buffer, offset);
+      const count = original(fd, buffer, offset, length!, position ?? null);
+      const destination = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      if (count) destination[offset] = destination[offset]! ^ 1;
+      return count;
+    });
+    try {
+      await expect(plan.chunks().next()).rejects.toThrow(/file changed before publication/);
+    } finally { reads.mockRestore(); }
+  } finally { local.close(); }
 });
 
 test("known-chunk shortcuts still reject edits, replacements and symlinks after planning", async () => {
@@ -250,15 +297,36 @@ test("known-chunk shortcuts still reject edits, replacements and symlinks after 
   } finally { local.close(); }
 });
 
-test("cached chunk identities are isolated by master bytes, vault and scanner instance", async () => {
-  const { folder, local, prior, scanner } = setup();
+test("metadata cache survives reopening the replica but does not cross devices", async () => {
+  const cache = new ScanContentCache();
+  const { folder, local, state, prior, scanner } = setup({}, cache);
+  let manifest: ManifestV1;
+  try {
+    writeFileSync(join(folder, "a"), "isolated");
+    const first = await scanner.plan(prior, randomUUID(), device, key);
+    first.commit();
+    manifest = first.manifest;
+  } finally { local.close(); }
+
+  const reopened = new ClientLocal(state, vault, device);
+  const reads = spyOn(fs, "readSync");
+  try {
+    const next = new LinuxScanner(folder, reopened, {}, cache);
+    await next.plan(manifest, randomUUID(), device, key.slice());
+    expect(reads).toHaveBeenCalledTimes(0);
+    await next.plan(manifest, randomUUID(), randomUUID(), key);
+    expect(reads.mock.calls.length).toBeGreaterThan(0);
+  } finally { reads.mockRestore(); reopened.close(); }
+});
+
+test("cache entries do not cross keys, vaults, roots or independent scanners", async () => {
+  const cache = new ScanContentCache();
+  const { folder, local, prior, root, scanner } = setup({}, cache);
   const reads = spyOn(fs, "readSync");
   try {
     writeFileSync(join(folder, "a"), "isolated");
     const first = await scanner.plan(prior, randomUUID(), device, key); first.commit();
     reads.mockClear();
-    await scanner.plan(first.manifest, randomUUID(), device, key.slice());
-    expect(reads).toHaveBeenCalledTimes(0);
     const otherKey = key.slice(); otherKey[0] = 1;
     const rekeyed = await scanner.plan(first.manifest, randomUUID(), device, otherKey);
     expect(reads.mock.calls.length).toBeGreaterThan(0);
@@ -269,6 +337,12 @@ test("cached chunk identities are isolated by master bytes, vault and scanner in
     expect(entry(moved, "a").chunks![0]!.objectId).not.toBe(entry(rekeyed, "a").chunks![0]!.objectId);
     reads.mockClear();
     await new LinuxScanner(folder, local).plan(first.manifest, randomUUID(), device, key);
+    expect(reads.mock.calls.length).toBeGreaterThan(0);
+    await scanner.plan(first.manifest, randomUUID(), device, key);
+    const relocated = join(root, "relocated");
+    renameSync(folder, relocated);
+    reads.mockClear();
+    await new LinuxScanner(relocated, local, {}, cache).plan(first.manifest, randomUUID(), device, key);
     expect(reads.mock.calls.length).toBeGreaterThan(0);
   } finally { reads.mockRestore(); local.close(); }
 });

@@ -7,6 +7,7 @@
   "workspaces": ["packages/*", "apps/android/engine", "apps/site", "apps/desktop"],
   "scripts": {
     "test": "bun test",
+    "bench:sync": "bun build/bench-sync.ts",
     "typecheck": "bun run --filter '*' typecheck && tsc -p tsconfig.tools.json --noEmit",
     "build:binary": "bash build/binary.sh",
     "build:desktop": "bun run --cwd apps/desktop build",
