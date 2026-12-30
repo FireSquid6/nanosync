@@ -1,5 +1,175 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Bounded generic-CPU full installer smoke at `19389cc`
+
+**PASS in one fresh networkless SandyBridge-v1 guest: 13 installer calls
+(four successes, nine refusals), 24 exact installed CLI checks, separately seven
+copied-prefix and two linker checks. No guest blocker/failure. Implementing-agent
+evidence; t41 independently verifies commands, ABI and cleanup before acceptance.**
+This extends the generic copied-prefix success below to the existing Linux CLI
+installer fixture only, not a production or broader milestone claim.
+
+Started with clean worktree/index at
+`19389cc2a7270632710c22c622ba397504fc3387`, identical to supplied local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned
+`Already up to date`. No fetch/public networking: latest origin means that supplied
+local ref, not an independently refreshed remote. Read the preceding generic
+SandyBridge success and complete networkless installer evidence, including the
+guest-owned input staging requirement. Only this evidence document changes.
+
+### Retained optimized input plus one distinct generic dev build
+
+Private retained OUT: **`/tmp/ns-cli-generic-installer.jM6cJX22`** (0700);
+locator `/tmp/ns-cli-generic-installer-current`. All entries in retained
+`/tmp/ns-cli-cpu-portability.Yag1c4p0/hashes.txt` passed before reuse. Diff from
+its `aa2c1e9` source baseline to starting HEAD contains only this evidence file.
+A SHA-256 snapshot of every tracked file except this evidence document passed
+after the dev build, before launch and after the run. Runtime, installer, full
+`cli-installed-vm.{nix,py}`, `cli-install.py`, help fixtures, manifests and pins
+are unchanged. Payload and actual store-resident guest harness bytes were also
+compared with checkout; both payload ELFs match their retained inputs exactly.
+
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Generic optimized / second, identical validated retained ELF | 5409120 | `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a` |
+| New generic dev / first, same protected source | 10760384 | `61700c1574e312bd6028212e0da5a6783ceb126e5c844095f0fbf43a1b0a5a50` |
+
+The optimized input retains its exact documented optimized profile below; no
+rebuild or substituted ordinary-CPU artifact. Built only the dev counterpart,
+with pinned Blood **0.0.23 #304e45c1**, store vintage **#ce5d0f30**, unchanged
+cached project shell/Clang **21.1.8**, supported per-command `BLOOD_CPU=generic`
+and **`--dev`**. No target/optimization/LTO/linker flags, default or pin changes.
+Actual build command from checkout root (exit 0):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+OUT=/tmp/ns-cli-generic-installer.jM6cJX22
+/usr/bin/bwrap --unshare-net --die-with-parent --new-session --bind / / \
+  --proc /proc --dev /dev -- /bin/bash -c '
+  set -eu
+  blood --version
+  cd blood-client
+  BLOOD_CPU=generic nix develop --offline path:. --command \
+    blood build nanosync_cli.main --dev -o "$1/nanosync-generic-dev"
+  ' bash "$OUT" > "$OUT/build-dev.log" 2>&1
+```
+
+Fresh cached readelf `-h -l -d -n -V` inventories for both inputs: ELF64
+little-endian x86-64 PIE, Linux ABI note **3.10.0**, GNU ISA property
+**x86-64-baseline**. Direct GLIBC versions reach **2.34 dev / 2.42 optimized**;
+these metadata do not establish minimum ISA/kernel/libc compatibility. Both retain
+PT_INTERP `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`,
+the checkout/Nix RUNPATH and existing native NEEDED libraries. Host interpreter
+inventories for both resolve entirely within the unchanged captured **21-path**
+application closure. Not static, FHS-portable or independent of the Nix closure.
+The preceding generic compiler/source-policy limits still apply: not every linked
+byte or precompiled dependency is rebuilt by `BLOOD_CPU`.
+
+### Unchanged full fixture, one fresh guest
+
+Used repository `interop/cli-installed-vm.nix` directly, not the preceding
+copy-prefix-only scratch expression or shortened Python. Dry-run and build ran
+inside the same bwrap `--unshare-net` wrapper as the dev build, with cached Nix
+on PATH. Exact inner commands (both exit 0):
+
+```sh
+nix build --offline --impure --dry-run --file blood-client/interop/cli-installed-vm.nix \
+  --argstr first "$OUT/nanosync-generic-dev" --argstr second "$OUT/nanosync-generic" \
+  --arg runtimePaths "builtins.fromJSON (builtins.readFile $OUT/runtime-paths.json)" \
+  --argstr closureManifest "$OUT/closure.json" --out-link "$OUT/result"
+# Identical command without --dry-run builds the VM.
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+```
+
+Only ten local payload/configuration/launcher derivations built offline, no new
+tool/dependency fetch. VM `/nix/store/rvipnni8v61dkq16azly5k7i8l8n30ya-nixos-vm`;
+payload `/nix/store/n7bd4n6yis6pvb9nyi771gpkg0x97qyy-nanosync-cli-installed-verification`.
+All **447 guest store paths** and pinned Blood/readelf/QEMU passed
+`nix-store --verify-path` before launch. Existing controller/shim reused
+byte-identically from the preceding generic experiment. They replace exactly one
+`-machine accel=kvm:tcg -cpu max` sequence only in the scratch launcher.
+
+One actual launch, QEMU **11.1.1**, **`-machine accel=tcg -cpu SandyBridge-v1
+-nic none`**, 2048 MiB, two CPUs, nographic, monitor none. Expanded final argv is
+retained in `qemu-argv.json` and `actual-argv.sh.txt`; no duplicate CPU option or
+feature masking. Launcher bwrap `--unshare-net`, stdin `/dev/null`. Both observed
+CPU flag lists agree: **AVX present, AVX2 absent**, not inferred from the model.
+Guest UID 1000, sentinel, loopback-only, absent host home, no 9p/virtiofs and
+read-only captured EROFS store assertions passed. No shares beyond the captured
+store image, persistent disk, public runtime networking, auth or real secrets.
+
+### Exact checks and guard outcomes
+
+**46 child records = 13 installer + 24 installed CLI + 7 copied-prefix CLI + 2
+linker inspections**; 53 decoded JSON records including CPU/isolation metadata.
+The actual unchanged `build/install.sh` ran using the existing file-only curl
+substitute: synthetic v0.0.1/dev and v0.0.2/optimized tags, not public downloads.
+First asset requested twice, second three times; retrieval allowlist/counts pass.
+
+| Case | Observed and asserted |
+| --- | --- |
+| First install, owned rerun, distinct-build update | Exit 0, correct dev/dev/optimized bytes, exact three-line receipt (destination, tag, digest), receipt 0600, installed ELF 0755 |
+| Runtime after those successes and adoption | Four sets of six exact help/error/noninteractive exit/stdout/stderr checks: **24**, exercising both distinct generic ELFs |
+| Downgrade; invalid checksum | Exit 1, dedicated diagnostics, prior bytes/receipt preserved |
+| Tampered destination; malformed receipt | Exit 1 even with adoption/no-verify flags, respective tampered state preserved |
+| Receipt with missing destination | Exit 1, absence and receipt preserved |
+| Unknown PATH; Nix-looking PATH | Exit 1, dedicated provenance/Nix diagnostics, existing files/receipt preserved |
+| Destination symlink | Exit 1, exact symlink diagnostic, link and ordinary optimized target bytes preserved |
+| Receipt-less manual file | Default exit 1 with ownership diagnostic; explicit adoption exit 0, unknown-previous-version warning, exact optimized receipt/bytes/modes and six runtime checks |
+
+All nine refusals have **empty stdout and exact dedicated stderr**, rechecked
+against captured records in `verify-results.py`/`final-verification.json`.
+Unchanged fixture assertions also check no installer locks/stages after every
+call, exact receipt and binary state, no client config or `.nanosync` state.
+Receipts are asserted in-guest, not independently recovered after teardown.
+Copied-prefix `--version` returns expected unsupported-option exit 2 (not a
+version-support claim); six further exact CLI checks pass with prefix-only PATH,
+disposable HOME/XDG, absent fallback and outside-source CWD. `ldd` and explicit
+interpreter `--list` exit 0, identical resolved sets within the captured closure,
+no missing libraries. No live server/client/sync/state migration workflow.
+
+### Teardown, collection and independent-review boundary
+
+Full fixture emitted `PASS`, `CLEANED: /tmp/ns-cli-install with spaces-o3doz_8g`,
+`CLEANED INPUTS: /tmp/ns-cli-inputs-65iajk_9`, then final `T41 PASS` with copied
+CLI/prefix/work removed. Guest powered off. Controller child **1616323** exited
+**0**, waited/reaped, `/proc/1616323` absent, no timeout. Entire owned
+`runtime-wozi3c3s`, including disks/store image, removed and absence asserted;
+zero owned runtime directories and scoped QEMU survivors. OUT-local result link
+removed; no persistent installation/profile/GC policy or host permissions/services
+changed. Inactive ordinary build caches/Nix outputs remain.
+
+Initial host-side collection failed an overbroad `runtime-*` absence assertion:
+it matched retained **`runtime-paths.json`**, not a runtime directory. A saved
+rerun reproduced that collection-only assertion; corrected the scratch collector
+to test directories, then collection passed. No second guest, guest guard change
+or installer retry. No guest blocker/failure was observed. Scratch syntax and
+assert-based collector checks passed. Codehygiene was run only on the scratch
+collector; wrapped its long lines, retained two layout findings on ordinary
+comprehension indentation rather than adding abstractions. Installed 0.5.0
+advertises 0.8.0; no update installed. This is not a broader test/lint claim.
+
+Retained source snapshot, provenance/hash verification, build/VM logs, input ELFs,
+ABI/loader inventories, unchanged fixture snapshots, controller/shim, actual argv,
+console/decoded records/CPU flags, cleanup and final verification are covered by
+OUT `hashes.txt` for **t41's independent command/ABI/cleanup review**, not a claim
+that review has already occurred. Prior retained experiment remains untouched.
+No agents, goals, staging, commit or push; no dependencies/tools/pins, runtime,
+installer, production/default build flag or host configuration edits.
+
+**Not established:** portable release artifacts, user CPU policy, qemu64/Nehalem
+success, minimum ABI/CPU, AVX2 fault cause, actual hardware/distro compatibility,
+cross-version real state, other platforms or production readiness. This is only
+Nix-backed generic Linux CLI installer evidence; synthetic tags distinguish build
+profiles of unchanged source, not released versions. No broad suite run.
+
+After t41 collection, remove only this inactive OUT and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-generic-installer.jM6cJX22
+rm -- /tmp/ns-cli-generic-installer-current
+```
+
 ## Bounded documented generic-CPU experiment at `aa2c1e9`
 
 **Scratch optimized CLI passed seven copied-prefix checks and two loader checks
