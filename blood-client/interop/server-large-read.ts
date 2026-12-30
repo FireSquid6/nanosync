@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync, unlinkSync, writeSync,
+  chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, rmSync, unlinkSync, writeSync,
 } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
@@ -15,15 +17,93 @@ import {
 } from '../../packages/sync-core/src/index.ts';
 
 assert.equal(Bun.version, '1.4.2', 'use the pinned baseline Bun');
-assert(process.argv[2], 'usage: bun blood-client/interop/server-large-read.ts BLOOD_SERVER_PREVIEW');
+assert(process.argv[2], 'usage: bun server-large-read.ts BINARY [--cli-server-run]');
+assert(process.argv.length === 3 ||
+  (process.argv.length === 4 && process.argv[3] === '--cli-server-run'));
+const cliServerRun = process.argv[3] === '--cli-server-run';
 const binary = resolve(process.argv[2]!);
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-large-read-'));
 const directory = join(scratch, 'server');
 let legacy: Awaited<ReturnType<typeof runServer>> | undefined;
 let preview: Awaited<ReturnType<typeof startPreview>> | undefined;
 let stage = 'setup';
+let cliBinary = '';
+let cliEnvironment: Record<string, string> = {};
+
+async function startCli(integrityFailures: boolean) {
+  // The second handoff exercises JSON without changing the read comparison.
+  const machine = integrityFailures;
+  const port = machine ? 7339 : 7338;
+  const url = `http://127.0.0.1:${port}`;
+  const listening = `Server listening at ${url}/\n`;
+  const child = Bun.spawn([cliBinary, 'server', 'run', '--server-dir', directory,
+    '--non-interactive', '--host', '127.0.0.1', '--port', String(port),
+    ...(machine ? ['--json'] : [])], {
+    cwd: join(scratch, 'outside checkout'), env: cliEnvironment,
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  const ready = Promise.withResolvers<void>();
+  async function capture(stream: ReadableStream<Uint8Array>, readiness: boolean) {
+    let text = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of stream) {
+      text += decoder.decode(bytes, { stream: true });
+      if (readiness && text.includes(listening)) ready.resolve();
+    }
+    return text + decoder.decode();
+  }
+  const output = capture(child.stdout, !machine);
+  const errors = capture(child.stderr, machine);
+  try {
+    await Promise.race([ready.promise,
+      child.exited.then(() => { throw Error('CLI exited before readiness'); })]);
+    // As in cli-offline.py --server-run: complete HTTP before any signal.
+    const barrier = await fetch(new URL('/v1/capabilities', url));
+    assert.equal(barrier.status, 200);
+    await barrier.arrayBuffer();
+    return { url, async stop() {
+      child.kill('SIGTERM');
+      const status = await child.exited;
+      const stdout = await output;
+      const stderr = await errors;
+      assert.equal(status, 0);
+
+      const result = machine ? '{"ok":true,"code":"OK","data":{"stopped":true}}\n'
+        : 'Server stopped.\nStopped: true\n';
+      assert(stdout === (machine ? result : `Starting server…\n${listening}${result}`),
+        'unexpected CLI stdout (not printed)');
+
+      const diagnostic = machine ? listening : '';
+      assert(stderr.startsWith(diagnostic), 'missing CLI listening diagnostic (not printed)');
+      const warnings = stderr.slice(diagnostic.length);
+      const lines = warnings.split('\n');
+      assert(integrityFailures
+        ? lines.pop() === '' && lines.length > 0 &&
+          lines.every(line => line === 'Integrity failures: missing=1, corrupt=1')
+        : warnings === '', 'unexpected CLI stderr (not printed)');
+
+      await new Promise<void>((accept, reject) => {
+        const socket = connect({ host: '127.0.0.1', port });
+        socket.once('connect', () => { socket.destroy(); reject(Error('listener still reachable')); });
+        socket.once('error', error => {
+          if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') accept();
+          else reject(Error('unexpected listener probe failure'));
+        });
+      });
+      console.log(`ordinary CLI ${machine ? 'JSON' : 'human'} streams exact; ` +
+        'capabilities barrier 200; SIGTERM exit 0; listener released');
+    } };
+  } catch (error) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+    await output;
+    await errors;
+    throw error;
+  }
+}
 
 async function startPreview(integrityFailures = false) {
+  if (cliServerRun) return startCli(integrityFailures);
   const child = Bun.spawn([binary, '--disposable-existing', directory, '--port', '0'], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
@@ -142,6 +222,32 @@ function objectPath(object: EncryptedObject) {
 try {
   mkdirSync(directory, { mode: 0o700 });
   provisionSecret(join(directory, 'pepper.hex'));
+  if (cliServerRun) {
+    const bin = join(scratch, 'copied prefix with spaces', 'bin');
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    cliBinary = join(bin, 'nanosync');
+    copyFileSync(binary, cliBinary);
+    chmodSync(cliBinary, 0o700);
+    const home = join(scratch, 'home');
+    mkdirSync(home, { mode: 0o700 });
+    mkdirSync(join(scratch, 'outside checkout'), { mode: 0o700 });
+    cliEnvironment = {
+      HOME: home, PATH: bin, TERM: 'dumb', NO_COLOR: '1',
+      NANOSYNC_LEGACY_CLI: '/absent/legacy-nanosync',
+      XDG_CONFIG_HOME: join(home, 'config'), XDG_STATE_HOME: join(home, 'state'),
+      XDG_CACHE_HOME: join(home, 'cache'), XDG_RUNTIME_DIR: join(home, 'runtime'),
+      XDG_DATA_HOME: join(home, 'data'),
+    };
+    const refused = Bun.spawnSync([cliBinary, 'server', 'run', '--server-dir', directory,
+      '--host', '127.0.0.1', '--port', '0', '--non-interactive', '--json'], {
+      cwd: join(scratch, 'outside checkout'), env: cliEnvironment, stdin: 'ignore',
+    });
+    assert.equal(refused.exitCode, 2, 'CLI must reject port zero');
+    assert.equal(refused.stdout.length, 0);
+    assert.equal(JSON.parse(refused.stderr.toString()).code, 'OPERATION_FAILED');
+    assert(!existsSync(join(directory, '.sync-owner')));
+    console.log('ordinary CLI rejects port 0; fixed namespace ports 7337/7338/7339');
+  }
   // Run only in a fresh network namespace; legacy config rejects port 0.
   legacy = await runServer({ directory, host: '127.0.0.1', port: 7337, scanIntervalMs: 2_147_483_647 });
   await healthy(legacy.url);

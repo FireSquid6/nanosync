@@ -77,6 +77,8 @@ Bounded [startup-only staging recovery extended from c393535](server-staging-evi
 
 Bounded [oversized object read implementation/comparison](server-large-read-evidence.md), starting at `9614658`: exact full/range bytes now agree for the 9 MiB opaque manifest, small control, 8 MiB, 8 MiB + 1 and 64 MiB boundaries. Blood refuses 64 MiB + 1 with 503; missing/corrupt and 416 behavior are checked separately. Upload/framing/request caps and capability advertisement are unchanged. Opaque framing/checksum evidence is not large-object decryption, concurrency, release or general transfer parity. The isolated comparison and native checks were independently rerun; the object-size gate remains open.
 
+Bounded [ordinary CLI SERVING verification at `3839fdf`](server-large-read-evidence.md#ordinary-cli-serving-verification-at-3839fdf--t41-independently-verifies): the same large-read assertions pass through a fresh offline-built CLI copied into a private prefix, with no legacy fallback and cwd outside checkout. Human/JSON start/progress/stopped streams, completed 200 capabilities barriers, health, fixed isolated loopback ports, SIGTERM exit 0, listener/ownership release and scratch removal are checked. Both CLI and default preview modes were independently rebuilt and rerun. Not a genuine installer, browser/TLS/service/release, 64 GiB or general concurrency result; all server gates remain open.
+
 Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md), [staging recovery evidence, startup-only implementation and limits](server-staging-evidence.md).
 
 ## Client daemon

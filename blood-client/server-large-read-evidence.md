@@ -1,3 +1,73 @@
+# Ordinary CLI SERVING verification at 3839fdf — t41 independently verifies
+
+Started clean at `3839fdf83063d7ef052a8a00f68a094396fe7f2a`, matching the locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. Read the existing large-read fixture/evidence and the ordinary `cli-offline.py --server-run` contract, including its completed capabilities-response barrier. This is one bounded ordinary CLI serving slice, not an installer or deployment result. **t41 independently rebuilt both CLI and preview and reran both runtime modes successfully.** No agents, goals, installs/dependencies, staging, commit or push.
+
+Only `interop/server-large-read.ts`, this evidence and the server checklist annotation change. The fixture now accepts the explicit opt-in `BINARY --cli-server-run`. Without that flag the existing preview launcher remains the default. The shared `compare`, opaque construction, legacy ownership/bootstrap/enrollment/HTTP uploads, exact-byte assertions, cap comparison, offline missing/corrupt mutation under the normal lease, health, handoff and teardown assertions are unchanged. No server/transport/CLI production source, default, pin or toolchain changes. The implementing run used only CLI mode; the coordinator reran the default preview mode too. Shared changes are limited to argument validation and opt-in dispatch.
+
+## Executed scope and observations
+
+Fresh pinned offline `nanosync_cli.main` build in a fresh private build store, then a fresh namespace-private 0700 scratch directory. The fixture copies that ELF to `copied prefix with spaces/bin/nanosync` (0700), sets PATH to only that bin, sets `NANOSYNC_LEGACY_CLI=/absent/legacy-nanosync`, supplies only disposable HOME/XDG state and launches from `outside checkout`. This is a **copied prefix**, not a genuine installation, installer receipt, portable binary or service claim. The unchanged legacy provisioning/upload oracle still runs from imported source, not as a CLI fallback.
+
+Fixed disjoint loopback ports inside the owned network/PID namespace: legacy **7337**, CLI human **7338**, CLI JSON **7339**. Legacy's known rejection of port 0 is preserved; an explicit ordinary CLI `server run --port 0 --json --non-interactive` check additionally returned exit 2, empty stdout, `OPERATION_FAILED` JSON and no ownership file. No reservation/rebind allocator or behavior workaround.
+
+The ordinary human CLI takes the healthy-object handoff; JSON takes the subsequent missing/corrupt handoff, exactly where the preview already restarted. Both wait for the exact ordinary listening diagnostic, complete one `/v1/capabilities` response with **200**, consume/discard its body, and only later signal SIGTERM. There are no retry loops, sleeps, inner timing assertions or per-operation hang guards; only the outer timeout. Both ordinary launches also pass the existing health checks (200 / protocolVersion 1 / status ok).
+
+| Object bytes | Legacy full / valid ranges | Ordinary Blood CLI full / valid ranges |
+| ---: | --- | --- |
+| 99 | 200 / 206, every byte equal | 200 / 206, every byte equal |
+| 8,388,608 | 200 / 206, every byte equal | 200 / 206, every byte equal |
+| 8,388,609 | 200 / 206, every byte equal | 200 / 206, every byte equal |
+| 9,437,292 | 200 / 206, every byte equal | 200 / 206, every byte equal |
+| 67,108,864 | 200 / 206, every byte equal | 200 / 206, every byte equal |
+| 67,108,865 | 200 / 206, every byte equal | 503 / 503, exact UNAVAILABLE JSON |
+
+The unchanged comparison covers full, `bytes=80-95`, final-byte open and suffix ranges, and a 20-byte 65,536-boundary crossing where applicable; every readable object also checks unsatisfiable 416/Content-Range. Content-Length/checksum/Accept-Ranges assertions retain their existing semantics, including legacy's absent wire Content-Length. The missing 8 MiB+1 and same-length corrupt 9 MiB fixtures each return 503/exact 69-byte UNAVAILABLE JSON for full and all valid ranges, without Content-Range. Opaque large frames remain **framing/checksum only, not AEAD/decryption evidence**.
+
+Exact streams (literal `\n` denotes newline):
+
+- Human stdout: `Starting server…\nServer listening at http://127.0.0.1:7338/\nServer stopped.\nStopped: true\n`; stderr empty.
+- JSON stdout: `{"ok":true,"code":"OK","data":{"stopped":true}}\n`; no progress. Stderr begins exactly `Server listening at http://127.0.0.1:7339/\n`, followed only by the existing aggregate `Integrity failures: missing=1, corrupt=1\n`. As with the default preview, repeated identical scan warnings are allowed, not time-dependent warning-count assertions; this execution observed one.
+
+Both children exit **0** on SIGTERM; stdout/stderr are drained and awaited. A post-exit connection probe requires **ECONNREFUSED**, not immediate rebinding (TIME_WAIT is allowed). Existing `.sync-owner` absence assertions pass after every handoff/stop. All fixture runtimes are stopped/reaped; owned server, disposable client, HOME/XDG and copied prefix are removed, with scratch absence asserted. Captured raw child streams stay in memory and are never printed/saved; fixture errors report only the fixed stage. No disposable credentials, object IDs, metadata or real private state are logged or placed in argv/environment. Only disposable test client state is used, inside the namespace.
+
+Fresh CLI build, final ordinary-CLI runtime and strict TypeScript pass. An initial runtime also passed before tightening streaming UTF-8 decoding and separating warning validation from the exact readiness diagnostic; no product failure or behavioral workaround. Scoped offline codehygiene ran; layout-only phase spacing was applied. No Blood/native suites or broad CLI offline suite were rerun; no production or shared read assertions changed.
+
+## Commands, ABI, cleanup and remaining blocks
+
+From repository root; actual owned OUT was `/tmp/ns-cli-serving.BsyQlQ`. Existing cached pinned tools only; no target/CPU override. The sandbox hides home, clears inherited environment, mounts host/checkout read-only, owns network/PIDs and private `/tmp`, and exposes only owned OUT writable. The timeout is an outer safety guard, never a correctness deadline. No browser/TLS/service/public-network/real deployment testing.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-cli-serving.XXXXXX)
+chmod 700 "$OUT"
+mkdir -m 700 "$OUT/home"
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build.log" 2>&1
+/usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+  --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+  --chdir "$PWD" /usr/bin/timeout --signal=TERM --kill-after=10s 180s \
+  "$BUN" blood-client/interop/server-large-read.ts "$OUT/nanosync" --cli-server-run > "$OUT/runtime.log" 2>&1
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-large-read.ts
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/interop/server-large-read.ts" --json)
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/nanosync"; readelf -l "$OUT/nanosync" | grep interpreter; ldd "$OUT/nanosync"; sha256sum "$OUT/nanosync"; }
+(cd blood-client && nix develop --offline path:. --command clang --version)
+git diff --exit-code -- packages blood-client/cli blood-client/server-storage blood-client/server-preview blood-client/flake.nix blood-client/flake.lock blood-client/package.lock
+git diff --cached --exit-code
+git diff --check
+rm -rf -- "$OUT"
+test ! -e "$OUT"
+rm -f -- /tmp/ns-cli-serving-current
+```
+
+Actual build/static/ABI/hygiene output was redirected to fixed-label files in OUT; runtime logs contain only fixture-safe status/byte-count labels, never raw child streams. OUT and its temporary path pointer were removed after inspection. ABI: Linux x86_64, Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Clang **21.1.8**, unchanged locked Nix inputs. CLI is stripped dynamic ELF64 PIE, GNU/Linux 3.10.0 ABI note; interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Links include glibc **2.44-25**, OpenSSL **3.5.8**, SQLite **3.53.3**, llhttp **9.4.3**, curl **8.22.0**, libunistring **1.4.2**, zlib **1.3.2** and the existing curl dependency closure. CLI SHA-256 **`36f3a6d44fc61ea917d1c250a9a43a30e921c22321fc1486d7b14d242248e6ec`**. No ABI/export/allowlist change or portable/support-floor claim. Codehygiene 0.5.0 advertises 0.8.0; no update/install.
+
+No new runtime blocker was observed. **Still blocked/not established:** 64 MiB+1 reads remain refused, upload/advertised cap remains 8 MiB, and the legacy 64 GiB transfer contract is not met. Serial preverification/serving, synchronous disk latency, general concurrency/load, browser/admin frontend, TLS/proxy, service lifecycle, genuine installer/release, supported-platform ABI and real deployment parity remain outside this slice. No checklist checkbox closes; no default replacement is authorized.
+
+---
+
 # Bounded existing-object GET slice from 9614658
 
 ## Current implementation and verification (t41 review pending)
