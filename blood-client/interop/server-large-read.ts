@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { queuedHealth } from './server-queued-health.ts';
+import { publicHead, queuedHealth } from './server-queued-health.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
@@ -296,6 +296,8 @@ try {
     assert.equal(stats.nlink, 1);
     assert.equal(stats.size, object.frame.length);
   }
+  const head = await publicHead(legacy.url, saved.token, saved.vaultId);
+  assert.deepEqual(await publicHead(legacy.url, saved.token), head);
   const bloodCapabilities = {
     ...caps, limits: { ...caps.limits, maximumObjectCiphertextBytes: 8_388_608 },
   };
@@ -335,9 +337,9 @@ try {
   await preview.stop(); preview = undefined;
   assert(!existsSync(join(directory, '.sync-owner')));
   if (!cliServerRun && process.env.NS_TEST_EGRESS_GUARD) {
-    stage = 'synchronized queued file + health';
+    stage = 'synchronized queued file + health/capabilities/head';
     await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
-      process.env.NS_TEST_EGRESS_GUARD, bloodCapabilities);
+      process.env.NS_TEST_EGRESS_GUARD, bloodCapabilities, false, head);
     assert(!existsSync(join(directory, '.sync-owner')));
   }
   stage = 'offline benign missing/corrupt fixture';

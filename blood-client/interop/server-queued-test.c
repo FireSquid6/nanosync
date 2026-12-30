@@ -176,6 +176,27 @@ int main(void) {
     nanosync_server_connection_close(done);
     close(health[0]); close(health[1]);
 
+    const char *head_headers[] = {
+        "", "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n"
+    };
+    for (unsigned index = 0; index < 2; index++) {
+        char request[512];
+        int length = snprintf(request, sizeof(request),
+            "GET /v1/head HTTP/1.1\r\nHost: local\r\n"
+            "Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n%s\r\n",
+            head_headers[index]);
+        assert(length > 0 && (size_t)length < sizeof(request));
+        pair(health);
+        // Cover both terminal-handoff sites: pre-parsed and completion by recv.
+        seed(&owner->slots[1], health[0], index ? "" : request);
+        if (index) assert(send(health[1], request, length, 0) == length);
+        done = nanosync_server_ingress_next(owner, out, 2);
+        assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
+        assert(!strcmp(done->fields[PATH], "/v1/head"));
+        nanosync_server_connection_close(done);
+        close(health[0]); close(health[1]);
+    }
+
     pair(refused);
     seed(&owner->slots[1], refused[0],
         "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nContent-Length: 8388609\r\n\r\n");
@@ -210,7 +231,7 @@ int main(void) {
     close(refused[0]); close(refused[1]);
     tracked_socket = tracked_file = -1;
 
-    // Both exact paths share the same conservative gates; auth/errors stay deferred.
+    // Public paths retain their conservative gates; unauthenticated head stays deferred.
     const char *not_plain[] = {
         "GET /v1/health?x=1 HTTP/1.1\r\nHost: local\r\n\r\n",
         "POST /v1/health HTTP/1.1\r\nHost: local\r\n\r\n",
@@ -330,6 +351,7 @@ int main(void) {
     nanosync_server_ingress_close(owner);
     close(writer); close(listener);
     assert(!unlink(name) && !rmdir(directory));
-    puts("one owned file: copied header, exact fd/socket transfer, partial progress + health/capabilities, "
+    puts("one owned file: copied header, exact fd/socket transfer, "
+        "partial progress + health/capabilities/head, "
         "deferred completion/error, deadline/stop/I/O/poll/ABI/close cleanup and cleansing passed");
 }

@@ -5,11 +5,23 @@ import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
 
+// Public response only; never include credentials in assertion payloads.
+export async function publicHead(url: string, token: string, vault?: string) {
+  const response = await fetch(new URL('/v1/head', url), { headers: {
+    authorization: `Bearer ${token}`, ...(vault ? { 'x-nanosync-vault-id': vault } : {}),
+  } });
+  assert.equal(response.status, 200);
+  return { body: await response.text(),
+    contentType: response.headers.get('content-type'),
+    cacheControl: response.headers.get('cache-control') };
+}
+
 // Only called by the disposable large-read fixture with its own generated credentials/object.
 export async function queuedHealth(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject, guard: string,
-  capabilities: unknown, observer = false,
+  capabilities: unknown, observer = false, head?: Awaited<ReturnType<typeof publicHead>>,
 ) {
+  const expectedHead = head ? { ...head, cacheControl: 'no-store' } : undefined;
   const child = spawn(binary, ['--disposable-existing', root, '--port', '0'], {
     env: { ...process.env, LD_PRELOAD: guard }, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
   });
@@ -50,6 +62,10 @@ export async function queuedHealth(
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
     if (observer) console.log('observer preview ready on isolated loopback');
     const address = new URL(url);
+    if (expectedHead) {
+      assert.deepEqual(await publicHead(url, token), expectedHead);
+      assert.deepEqual(await publicHead(url, token, vault), expectedHead);
+    }
     const body = Promise.withResolvers<Buffer>();
     const parts: Buffer[] = [];
     let fileDone = false;
@@ -117,6 +133,14 @@ export async function queuedHealth(
     assert.equal(Number(capability.headers.get('content-length')), Buffer.byteLength(capabilityBody));
     assert.deepEqual(JSON.parse(capabilityBody), capabilities);
     assert(!fileDone, 'capabilities must complete before explicit file release');
+
+    if (expectedHead) {
+      assert(!observer, 'head coverage uses the controlled readiness barrier only');
+      assert.deepEqual(await publicHead(url, token), expectedHead);
+      assert.deepEqual(await publicHead(url, token, vault), expectedHead);
+      assert(!fileDone, 'head must complete before explicit file release');
+      console.log('baseline-equivalent public head before/pending file; default and explicit vault');
+    }
 
     if (observer) {
       await Promise.race([pendingCapabilities.promise, earlyExit]);
