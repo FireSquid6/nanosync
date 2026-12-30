@@ -1848,3 +1848,169 @@ git diff --cached --exit-code
 No staged changes, commit, push, goal change or agent contact/launch. Final checkout
 scope is the durable opt-in proof plus this evidence only; existing harness and
 runtime remain untouched. Parent independently verifies before integration.
+
+## Bounded date-only job configuration characterization at `208d6ec`
+
+### Unsupported in the actual legacy string path — evidence only
+
+Started clean at `208d6ec5b9332eca322c54176ba1fca26bdb36bb`. `git fetch origin`
+then `git merge --ff-only origin/blood-rewrite` reported already up to date;
+HEAD and that remote-tracking branch matched. Read the job configuration report,
+prior Linux timestamp slice, `docs/jobs.md`, protected `jobs.ts`, Blood cron parser,
+narrow cron tests and configuration oracle. Protected `packages/cli/src/jobs.ts`
+is byte-identical to `fe20891` (SHA-256
+`73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`).
+
+**Exact full civil date-only strings are not supported by this baseline.**
+`parseJobs` passes the quoted string unchanged to `new Cron(job.cron, {paused:true})`.
+The unchanged run-registration call also passes that string to `new Cron`.
+Pinned Croner **11.0.1** selects one-shots only for a Date object or a string whose
+`indexOf(":") > 0`. `YYYY-MM-DD` has no colon, so it enters cron-pattern parsing
+and fails with `CronPattern: invalid configuration format ('…'), exactly five,
+six, or seven space separated parts are required.` No Date object substitution,
+appended clock, timezone override or isolated Date.parse result was used as an
+oracle for the supplied string.
+
+Consequently there is **no occurrence UTC or next-after behavior to adopt**:
+construction fails before occurrence search, regardless of whether the observation
+is before, at or after a potential midnight. This is not a local-midnight versus
+UTC-midnight ambiguity. Civil validity and signed-nanosecond representability are
+not reached in the baseline date-only path. Adding `T00:00:00Z` in Blood would
+create baseline-refused configuration acceptance, not close this parity gap.
+
+Per the unsupported-case stop condition, **only this evidence file changes**.
+No parser, tests or existing matrix changed, and no new acceptance/regression is
+claimed. Focused rejection comparisons live only in retained disposable probes.
+No bare year/year-month/nonpadded grammar, invalid-date normalization, generic
+Date.parse, timestamp width, clocks, defaults or dependencies were added. All
+previously documented differences remain open, not approved by this result.
+No auth/crypto/network/server/daemon/mobile/host-state work, configured argv,
+agents, staging, commits, pushes or goals were involved. t41 verifies independently.
+
+### Exact bounded observations
+
+`date-only.ts` tests **32 strings × eight zones × six checks = 1,536 rejection
+assertions**. Each string is supplied through quoted JSON and single-quoted YAML
+configuration, directly through the unchanged callback-registration constructor
+(callback never runs), and through paused construction followed by `nextRuns(4, after)`
+for three observations: `1677-09-22T00:00:00Z`, `2026-06-01T00:00:00Z`,
+`2262-04-11T00:00:00Z`. All fail construction with the field-count error;
+there are no returned occurrences or armed timers to compare.
+
+Zones: UTC, America/New_York, America/Havana, America/Sao_Paulo, Europe/Berlin,
+Australia/Lord_Howe, Asia/Kathmandu and Pacific/Apia, using process `TZ` and no
+Croner timezone override. Dates include New York gap/fold days, Havana midnight
+gap/fold days, Sao Paulo's midnight gap and Apia's skipped local day. Since all
+are refused before timezone resolution, these are **rejection invariance checks**,
+not certification of gap/fold/skipped-day resolution.
+
+Exact strings (the final six are out-of-grammar controls):
+
+```text
+2026-06-01  2026-03-08  2026-11-01  2018-11-04  2011-12-30
+2024-02-29  2000-02-29  1900-02-29  2100-02-29  2026-02-29
+2026-02-30  2026-04-31  2026-00-01  2026-13-01  2026-01-00  2026-01-32
+0000-01-01  0001-01-01  0099-12-31  1677-09-21  1677-09-22
+1970-01-01  2262-04-11  2262-04-12  3000-01-01  9999-12-31
+2026  2026-06  2026-6-1  20260601  " 2026-06-01 "  2026-06-01Z
+```
+
+`probe-date-only.ts` independently sends those 32 strings as quoted JSON config,
+quoted YAML config and cron requests to the existing unchanged oracle/probe, in
+all eight zones: **768 rejection comparisons agree**, with empty occurrence arrays.
+The native child's PATH is `/absent`, legacy CLI absent; no configured command runs.
+Requests are batched at 48, below existing input limits. All clocks/observations
+are supplied values; no sleeps, elapsed-time assertions or host clock changes.
+The subprocess 60-second limit is a hang guard only.
+
+### Verification, reproduction and ABI
+
+Retained private OUT: `/tmp/ns-parity-cli-date-only.uqpuy2`. Scratch sources
+`date-only.ts` and `probe-date-only.ts` are retained there for exact independent
+review/replay; they are not durable repository tests. The first imports this
+checkout's unchanged baseline by absolute path. No dependency installation scripts
+ran; the frozen install used cached packages offline.
+
+| Gate | Result / log in OUT |
+| --- | --- |
+| Actual legacy configuration/registration rejection checks | 1,536 assertions passed; `oracle.log` |
+| Focused existing-probe date-only differential | 768 refusal comparisons passed; `date-differential.log` |
+| Existing full configuration matrix, unchanged | **421 cases passed: 402 equality, 18 explicit refusals, one range difference**; `differential.log`. Not 421 parity successes. |
+| Scoped Blood job/config/cron/regexp/timer tests | **38 passed**, none failed/skipped/refused/cached; `tests.log` |
+| CLI + job-probe check/lint | Passed; **0 lint findings**; `check.log`, `lint.log` |
+| CLI + job-probe builds | Passed; `build-cli.log`, `build-probe.log` |
+| Existing TS configuration fixture strict/noUncheckedIndexedAccess check | Passed; `tscheck.log` |
+| Protected source, whitespace, index | Passed; `cleanup.log` |
+
+Exact commands from checkout root (use a fresh OUT for new builds; preserve/copy the
+two retained scratch sources first for a later replay):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# This run: mktemp -d /tmp/ns-parity-cli-date-only.XXXXXX
+OUT=/tmp/ns-parity-cli-date-only.uqpuy2
+git fetch origin
+git merge --ff-only origin/blood-rewrite
+git rev-parse HEAD origin/blood-rewrite
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+for zone in UTC America/New_York America/Havana America/Sao_Paulo Europe/Berlin Australia/Lord_Howe Asia/Kathmandu Pacific/Apia; do
+  TZ=$zone "$BUN" "$OUT/date-only.ts"
+done
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+"$BUN" "$OUT/probe-date-only.ts" "$OUT/job-probe"
+(cd blood-client && nix develop --offline path:. --command "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" lint nanosync_cli cli/jobs_fixture.blood)
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts)
+uname -sm
+blood --version
+"$BUN" --version
+file "$OUT/nanosync" "$OUT/job-probe"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" "$OUT/job-probe" blood-client/{flake.nix,flake.lock,package.lock}
+git diff --quiet fe20891 -- packages/cli/src/jobs.ts
+git diff --check
+git diff --cached --exit-code
+```
+
+Linux x86-64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun
+**1.4.2**, Croner **11.0.1** (asserted by existing oracle). Both binaries are stripped
+ELF64 host x86-64 PIE, SYSV, GNU/Linux 3.10.0 annotation, interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.txt` retains Nix glibc/llhttp/OpenSSL/SQLite/curl/libunistring and transitive
+resolution. No explicit target/CPU override; not portable-release, generic-CPU,
+installer or installed-runtime certification. Binaries are not Nix GC roots.
+SHA-256: CLI `082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`;
+probe `767e4d9b0c7ded18420bcda7a56c0676760e1e93802dd76279b4ab21f47b3563`.
+
+### Teardown and exact limits
+
+All oracle/probe children exited and were awaited; paused Croner instances stop
+in `finally`, and date-only registration fails before creating a timeout. No job,
+service, listener, application state or installed prefix was created. The checkout
+initially had no node_modules. After gates, recorded and removed only generated
+dependency directories and the private Blood store; scratch sources, inactive
+binaries and logs remain for t41:
+
+```sh
+find . -name node_modules -prune -print > "$OUT/generated-dependencies.log"
+find . -name node_modules -prune -exec rm -rf -- '{}' +
+rm -rf -- "$OUT/store"
+rm -- /tmp/ns-parity-cli-date-only-path
+find . -name node_modules -prune -print  # empty
+git diff --quiet 208d6ec -- packages blood-client/cli blood-client/interop blood-client/flake.nix blood-client/flake.lock blood-client/package.lock bun.lock
+git diff --check
+git diff --cached --exit-code
+```
+
+After review, remove only the owned OUT. No persistent Blood regression or interop
+test edit was added because the requested grammar is unsupported in the protected
+baseline. No full workspace/CLI command/PTY matrix, baseline tests that execute
+jobs, process/deadline fixture, live server/daemon, non-Linux runtime, broader
+Date.parse grammar or exhaustive calendar/timezone certification was rerun.
+Codehygiene was not run: no repository code changed. No existing intentional gap
+is approved, and no checklist or production-default gate is closed.
