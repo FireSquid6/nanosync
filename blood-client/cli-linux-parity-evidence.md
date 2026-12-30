@@ -3895,7 +3895,7 @@ Not rerun: default CLI matrix, unrelated opt-ins, full workspace/native suites,
 PTY, installer, upgrade/release/hardware or non-Linux gates. No broader milestone
 or migration/DB/journal-preservation claim and no existing blocker waived.
 
-## Genesis-only vault deletion: one legacy success, paired run incomplete
+## Genesis-only vault deletion: legacy and Blood success in separate runs
 
 At `ee2c394`, one offline Linux x86-64 run used separate private, networkless
 `bwrap` tmpfs roots and pinned Bun 1.4.2 and Blood 0.0.23. The optimized
@@ -3920,7 +3920,33 @@ failed check and exit status are unknown. This is neither a Blood deletion
 failure nor evidence of paired success. All fixture state and children were
 removed. Scratch reproduction scripts and safe observations from `bash
 build.sh`, `bash gates.sh`, and one `bash run.sh` are retained on `minibox-one`
-in `/tmp/ns-cli-delete-success.qizbUa` for a setup-only follow-up.
+in `/tmp/ns-cli-delete-success.qizbUa`.
+
+Follow-up at `d10dc36`: the same digest-verified Blood ELF passed one setup-only
+invocation, then one fresh deletion invocation. Init and empty listing both
+matched exact JSON and exited 0. The old inventory check incorrectly required
+`.nanosync-tmp` before the first write: Blood had only an empty private
+`objects/` directory at init. The follow-up allowed just that empty layout, and
+still required the normal staging directory and one private, single-link
+genesis manifest per UUID after creation. Exactly two manifests and no other
+object files were present before deletion.
+
+The ordinary Blood human PTY command used `2` + Enter and the same exact name.
+It exited 0 with the same target warning and success suffix (including
+`Cleanup: pending`, apart from run-specific path/UUID). JSON `vaults view`
+matched the one expected survivor, unchanged in name, UUID and sequence.
+Both runs removed private state and reaped children. No object, credential or
+recovery contents were inspected, and the socket trace showed no IP endpoints,
+connect, listen or accept. No product changes or physical cleanup claim.
+
+On `minibox-one`, `/tmp/ns-cli-delete-followup.N2M8r8/run.sh setup` and
+`run.sh delete` (invoked via `bash`) each check the ELF digest and run the probe
+in a fresh `bwrap --unshare-all --die-with-parent --new-session --clearenv`
+sandbox with read-only captured Nix mounts and writable private tmpfs.
+`python3 /tmp/ns-cli-delete-followup.N2M8r8/verify.py` verifies the retained
+stage results and traces without another runtime invocation. Legacy was not
+rerun. Scratch codehygiene could not start because NumPy was absent; no tools
+were installed.
 
 ## Actual pipe EOF at normal entry — clean `88f853b`, t41 handoff
 
