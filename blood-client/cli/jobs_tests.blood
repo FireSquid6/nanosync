@@ -154,7 +154,7 @@ test "job YAML boolean and null tags refuse nonplain malformed custom and collec
         "!<tag:yaml.org,2002:bool> True", "!!%62ool TRUE", "!<tag:yaml.org,2002:null> Null", "!!%6eull ~",
         "!!bool 'True'", "!!bool 'true'", "!!bool \"fa\\x6cse\"", "!!null 'NULL'", "!!null 'null'", "!!null '~'", "!!null ''",
         "!bool true", "!null null", "!<tag:example.org,2002:bool> true", "!<tag:example.org,2002:null> null",
-        "!!bool []", "!!null {}", "!!int 1", "!!float 1.5",
+        "!!bool []", "!!null {}", "!!int 01", "!!float 1.5",
     ] { assert((try parse_jobs("jobs: {$key: []}")).is_err()) }
     for source in [
         "%TAG !! tag:example.org,2002:\n---\njobs: {!!bool true: []}",
@@ -193,6 +193,71 @@ test "job YAML boolean and null group replacement preserves ordering aliases and
     for _ in 0..1001 { references.push("  *key : []\n") }
     assert(parse_jobs(references)?.keys_view() == ["true"])
     assert((try parse_jobs("jobs: {!!null null: [*missing]}")).is_err())
+} }
+
+test "job YAML integer tags accept only canonical safe plain decimals across normalized URIs" { provide { Native } {
+    for prefix in ["", "%TAG !t! tag:yaml.org,2002:\n---\n", "%TAG !! tag:yaml.org,2002:\n---\n", "%TAG ! tag:yaml.org,2002:\n---\n"] {
+        let tags: Vec<str> = if prefix.is_empty() { ["!!int", "!<tag:yaml.org,2002:int>", "!!%69nt", "!<tag:yaml.org,2002:%69nt>"] }
+            else if prefix.starts_with("%TAG !t!") { ["!t!int"] }
+            else if prefix.starts_with("%TAG !!") { ["!!int"] } else { ["!int"] }
+        for tag in tags {
+            for key in ["0", "1", "2", "10", "4294967294", "4294967295", "9007199254740990", "9007199254740991"] {
+                assert(parse_jobs("${prefix}jobs: {$tag $key: []}")?.keys_view() == [key.clone()])
+            }
+            for key in ["00", "01", "+1", "-0", "-1", "0x10", "0o10", "0b10", "1.0", "1e2", "1_000", "1:20", "true", "null", "no", "", "١", "１２", "9007199254740992", "9007199254740993", "18446744073709551615", "18446744073709551616", "'1'", "\"1\"", "[]", "{}"] {
+                assert((try parse_jobs("${prefix}jobs: {$tag $key: []}")).is_err())
+            }
+        }
+    }
+    let doc = yaml.parse("[!!%69nt 9007199254740991, !<tag:yaml.org,2002:int> '01']")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(number) = doc.at(root, 0) else { assert(false); return }
+    let .Some(quoted) = doc.at(root, 1) else { assert(false); return }
+    let .Some(tag) = doc.tag(number) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:int"))
+    assert(doc.as_u64(number) == .Some(9_007_199_254_740_991))
+    assert(doc.as_u64(quoted) == .Some(1) && doc.scalar_style(quoted) != .Plain)
+    for source in [
+        "jobs: {!int 1: []}", "jobs: {!<tag:example.org,2002:int> 1: []}",
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!int 1: []}",
+        "%TAG !t! tag:example.org,2002:\n---\njobs: {!t!int 1: []}",
+        "jobs: {!!int \"\\x31\": []}", "jobs:\n  ? !!int |-\n    1\n  : []\n",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML integer tags preserve effective replacement enumeration validation and resource guards" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!int 10: invalid, !!int 4294967295: [], !!int 2: [], '10': [{name: kept, command: [never-executed]}], !!int 0: [], !!int 4294967294: [], !!int 9007199254740991: [], other: []}")?
+    assert(groups.keys_view() == ["0", "2", "10", "4294967294", "dev", "4294967295", "9007199254740991", "other"])
+    let .Some(jobs) = groups.lookup("10") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    assert(parse_jobs("jobs: {'1': invalid, !!int 1: []}")?.keys_view() == ["1"])
+    let aliases = "jobs:\n  &key !!int 1: invalid\n  other: []\n"
+    for _ in 0..1001 { aliases.push("  *key : []\n") }
+    assert(parse_jobs(aliases)?.keys_view() == ["1", "other"])
+    let repeated = "jobs: {"
+    let distinct = "jobs: {"
+    for index in 0..101 {
+        repeated.push("!!int 1: [], '1': [],")
+        distinct.push("!!int $index: [],")
+    }
+    repeated.push("}")
+    distinct.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["1"])
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!int 1: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!int 1: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!int 1: []}")
+    assert((try parse_jobs(deep)).is_err())
+    for source in [
+        "jobs: {!!int 1: [*missing]}", "jobs: {!!int 1: [{name: x, command: []}]}",
+        "jobs: {!!int 1: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!int 1: [{name: x, command: [false]}]}",
+        "jobs: {!!int 1: [{name: x, command: [never-executed], timeoutMs: 0}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
 } }
 
 test "job identifiers and timeout boundaries are explicit" { provide { Native } {

@@ -528,6 +528,53 @@ if (process.argv[2] === '--oracle') {
       + Array.from({ length: 99 }, (_, index) => `g${index}: []`).join(',') + '}',
   ]) cases.push({ label: `YAML typed key replacement/validation/control ${source}`,
     request: { mode: 'config', source } });
+  for (const [prefix, tag] of [
+    ['', '!!int'], ['', '!<tag:yaml.org,2002:int>'], ['', '!!%69nt'],
+    ['', '!<tag:yaml.org,2002:%69nt>'],
+    ['%TAG !t! tag:yaml.org,2002:\n---\n', '!t!int'],
+    ['%TAG !! tag:yaml.org,2002:\n---\n', '!!int'],
+    ['%TAG ! tag:yaml.org,2002:\n---\n', '!int'],
+  ] as const) {
+    const supported = ['0', '1', '2', '10', '4294967294', '4294967295',
+      '9007199254740990', '9007199254740991'];
+    for (const spelling of [...supported, '9007199254740992', '9007199254740993',
+      '18446744073709551615', '18446744073709551616', '00', '01', '+1', '-1', '-0',
+      '0x10', '0o10', '0b10', '1.0', '1e2', '1_000', '1:20', 'true', 'null', 'no', '',
+      '١', '１２', '[]', '{}']) {
+      for (const key of [spelling, `'${spelling}'`, JSON.stringify(spelling)]) {
+        const request: Request = { mode: 'config', source: `${prefix}jobs: {${tag} ${key}: []}` };
+        const baseline = oracle(request);
+        const accepted = key === spelling && supported.includes(spelling);
+        if (accepted) {
+          assert(baseline.accepted);
+          assert.deepEqual(baseline.group_order, [spelling]);
+        }
+        cases.push({ label: `YAML bounded standard integer key ${prefix}${tag} ${key}`,
+          gap: baseline.accepted && !accepted ? 'refused' : undefined, request });
+      }
+    }
+  }
+  for (const source of [
+    'jobs: {!int 1: []}', 'jobs: {!<tag:example.org,2002:int> 1: []}',
+    '%TAG !! tag:example.org,2002:\n---\njobs: {!!int 1: []}',
+    '%TAG !t! tag:example.org,2002:\n---\njobs: {!t!int 1: []}',
+    'jobs: {!!int "\\x31": []}', 'jobs:\n  ? !!int |-\n    1\n  : []\n',
+  ]) cases.push({ label: `YAML integer excluded identity/style ${source}`, gap: 'refused',
+    request: { mode: 'config', source } });
+  for (const source of [
+    'jobs: {dev: [], !!int 10: invalid, !!int 4294967295: [], !!int 2: [], '
+      + '"10": [{name: kept, command: [never-executed]}], !!int 0: [], !!int 4294967294: [], '
+      + '!!int 9007199254740991: [], other: []}',
+    'jobs: {"1": invalid, !!int 1: []}',
+    'jobs:\n  &key !!int 1: invalid\n  other: []\n  *key : []\n',
+    'jobs: {!!int 1: [*missing]}', 'jobs: {!!int 1: [{name: x, command: []}]}',
+    'jobs: {!!int 1: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}',
+    'jobs: {!!int 1: [{name: x, command: [false]}]}',
+    'jobs: {!!int 1: [{name: x, command: [never-executed], timeoutMs: 0}]}',
+    `jobs: {${Array.from({ length: 101 }, () => '!!int 1: [], "1": []').join(',')}}`,
+    `jobs: {${Array.from({ length: 101 }, (_, index) => `!!int ${index}: []`).join(',')}}`,
+  ]) cases.push({ label: `YAML integer replacement/validation ${source}`,
+    request: { mode: 'config', source } });
   const dateStart = cases.length;
   const dateCase = (expression: string, gap?: Case['gap'], after?: string) => {
     cron(expression, after, gap);

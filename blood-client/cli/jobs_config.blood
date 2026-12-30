@@ -71,8 +71,15 @@ priv fn yaml_group_key(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure 
     if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a scalar group key") }
     if doc.tag(resolved) is .Some(tag) {
         if std.bytes.eq(tag, "tag:yaml.org,2002:str") { return yaml_string(doc, resolved)? }
-        // Bun distinguishes tag spellings that this AST normalizes; only lowercase plain text agrees across them.
         let spelling = doc.as_str(resolved)
+        if std.bytes.eq(tag, "tag:yaml.org,2002:int") && doc.scalar_style(resolved) == .Plain {
+            if doc.as_u64(resolved) is .Some(number) {
+                let canonical = std.text.show(number)
+                if number <= 9_007_199_254_740_991 && spelling == .Some(canonical.clone()) { return canonical }
+            }
+            fail invalid_jobs("Unsupported tagged integer group key or scalar spelling")
+        }
+        // Bun distinguishes tag spellings that this AST normalizes; only lowercase plain text agrees across them.
         let boolean = std.bytes.eq(tag, "tag:yaml.org,2002:bool") && (spelling == .Some("true") || spelling == .Some("false"))
         let null = std.bytes.eq(tag, "tag:yaml.org,2002:null") && spelling == .Some("null")
         if doc.scalar_style(resolved) != .Plain || (!boolean && !null) { fail invalid_jobs("Unsupported tagged group key or scalar spelling") }
