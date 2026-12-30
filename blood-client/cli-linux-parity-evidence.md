@@ -3664,3 +3664,233 @@ Not rerun: default CLI matrix, password/selection/PTY fixtures, full Blood/nativ
 workspace tests, installer/VM or any other milestone. No runtime/server/installer/
 default/dependency/pin changes; no cryptographic analysis, other agents, staging,
 commit, push or goals. No broader parity blocker waived.
+
+## Bounded forward add-vault compatibility (base b004f6e)
+
+**PASS for this Linux CLI fixture; t41 independently verifies.** This is one
+Blood add-vault operation on normally initialized legacy state, followed by
+legacy usability without repairs. Not a migration/upgrade, release, hardware,
+DB/journal preservation or default-runtime qualification.
+
+Started with a clean worktree at
+`b004f6ec842fe4b43cac87d1a1d52f4b0f62f4e0`; local `origin/blood-rewrite` matches.
+`git merge --ff-only origin/blood-rewrite` reports already up to date. No fetch
+or live remote-freshness claim under this slice's no-network restriction. Read
+repo/CLI instructions, `6927bac` read-only handoff evidence and fixture, and the
+unchanged legacy create/view callers. `git diff --exit-code fe20891 -- packages
+bun.lock package.json` passes. Only `interop/cli-offline.py` and this append change.
+
+### Opt-in, ordinary commands and exact observations
+
+New **`--forward-vault`** reuses the existing creation matrix's exact safe success
+checks, `run`, guarded capture-discard failure path, private TemporaryDirectory,
+HOME/XDG and copied-prefix native ELF. It uses only the two TERM=dumb success
+cases, on one fresh legacy server: ordinary legacy JSON init, legacy human
+create, then Blood JSON create. No DB fixture, direct SQL, repair or format
+reconstruction. Ordinary `server vaults view` runs in human and JSON forms with
+legacy/Blood/legacy **before and after** Blood creation: 12 exact view checks.
+The original public identity/name/sequence is retained as the expected record,
+not rediscovered from post-create state. Both IDs must be canonical, distinct
+UUIDs. The reused recovery filename prefix is `bun` even for the second creator;
+commands and safe summaries correctly identify that creator as native Blood.
+
+Inside the private runner, each command uses these arguments (all paths owned,
+new, disposable; password contents never passed in argv/env):
+
+```text
+server --server-dir <scratch>/bun-server --non-interactive init --password-file <scratch>/synthetic-password --json
+server --server-dir <scratch>/bun-server --non-interactive vaults create --name presentation-False-create-dumb --recovery-output <scratch>/bun-False-create-dumb-recovery
+server --server-dir <scratch>/bun-server --non-interactive vaults create --name presentation-True-create-dumb --recovery-output <scratch>/bun-True-create-dumb-recovery --json
+server --server-dir <scratch>/bun-server --non-interactive vaults view
+server --server-dir <scratch>/bun-server --non-interactive vaults view --json
+```
+
+Two paired invocations passed (initial and final after line-layout cleanup),
+including a **`--legacy-state` rerun each time** because metadata/view helpers
+are shared. Default matrix behavior is unchanged. Each mode exits 0 with empty
+outer stderr; both create checks pass. `first-*.log` retains the initial public
+observation; the following is the **final** forward invocation.
+
+Legacy create stdout is exactly, including final LF; status 0, stderr empty:
+
+```text
+Creating vault…
+Vault created.
+Vault ID: 0ff9163f-8ca4-48bc-88d7-49b6772b3583
+Name: presentation-False-create-dumb
+```
+
+Blood create stdout is exactly this line plus LF; status 0, stderr empty:
+
+```json
+{"ok":true,"code":"OK","data":{"vaultId":"43069492-034a-43ab-be51-f57d49352484","name":"presentation-True-create-dumb"}}
+```
+
+All three legacy/Blood/legacy before-create human views are exactly the
+following, with final LF, status 0 and empty stderr:
+
+```text
+Server vaults
+Vaults:
+  Record 1:
+    Vault ID: 0ff9163f-8ca4-48bc-88d7-49b6772b3583
+    Name: presentation-False-create-dumb
+    Sequence: 1
+```
+
+Their before-create JSON stdout is exactly this line plus LF:
+
+```json
+{"ok":true,"code":"OK","data":{"vaults":[{"vaultId":"0ff9163f-8ca4-48bc-88d7-49b6772b3583","name":"presentation-False-create-dumb","sequence":1}]}}
+```
+
+All legacy/Blood/legacy after-create human views are exactly, with final LF,
+status 0 and empty stderr:
+
+```text
+Server vaults
+Vaults:
+  Record 1:
+    Vault ID: 0ff9163f-8ca4-48bc-88d7-49b6772b3583
+    Name: presentation-False-create-dumb
+    Sequence: 1
+  Record 2:
+    Vault ID: 43069492-034a-43ab-be51-f57d49352484
+    Name: presentation-True-create-dumb
+    Sequence: 1
+```
+
+Their after-create JSON stdout is exactly this line plus LF:
+
+```json
+{"ok":true,"code":"OK","data":{"vaults":[{"vaultId":"0ff9163f-8ca4-48bc-88d7-49b6772b3583","name":"presentation-False-create-dumb","sequence":1},{"vaultId":"43069492-034a-43ab-be51-f57d49352484","name":"presentation-True-create-dumb","sequence":1}]}}
+```
+
+**Before/after:** original UUID/name/sequence unchanged, exactly one new distinct
+UUID/name at sequence 1, no observed human/JSON view difference between CLIs,
+no repair between native create and legacy view. The helper only `lstat`s
+metadata.sqlite, pepper.hex, recovery deliveries and password input. All checked
+files are owned single-link regular **0600**, server directory owned **0700**.
+Device/inode/mode/owner/link count of existing DB, pepper, original recovery and
+password are equal across Blood create; protected file metadata is equal across
+every view. New recovery is private too. These are metadata assertions, **not
+content preservation**. No recovery/DB bytes read, hashed or copied by the
+collector; no size/mtime, receipt, encrypted-object or journal snapshot. Ordinary
+first-party commands access their own synthetic state. Init output is compared
+privately and not logged; child output is never logged before exact validation.
+Only constructed allowlisted public success/view bytes and public ELF hashes
+are emitted. No auth/crypto analysis or credential/recovery-use tests.
+
+### Offline artifact, isolation and exact reproduction commands
+
+Retained private **0700** OUT: **`/tmp/ns-cli-forward-vault.HAyUW9`**.
+`build.sh`, `gates.sh`, `run.sh`, `verify.py` retain the exact executed scratch
+commands/checker, not required fixture sources. From checkout root, setup was:
+
+```sh
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-forward-vault.XXXXXX)
+mkdir -m700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+ /usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --setenv HOME "$OUT/home" --setenv XDG_CONFIG_HOME "$OUT/config" --setenv XDG_CACHE_HOME "$OUT/cache" \
+ --setenv XDG_DATA_HOME "$OUT/data" --setenv XDG_STATE_HOME "$OUT/state" --setenv XDG_RUNTIME_DIR "$OUT/runtime" \
+ -- nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync-generic") > "$OUT/build.log" 2>&1
+```
+
+The executed `bash "$OUT/build.sh"` also runs gates behind that same networkless
+read-only-host bwrap prefix, using `nix develop --offline path:./blood-client`:
+Python AST parse, tool versions, `file`, `readelf -h -l -d -n -V`, `ldd`, public
+artifact hashes, runtime closure enumeration/verification and offline codehygiene.
+No Blood source changed, so no Blood check/test suite was required for this
+fixture-only slice. The ordinary production entry was freshly built once,
+optimized **BLOOD_CPU=generic**, with a private Blood store and copied package
+cache; no installation, target override, ELF patch or fallback. Final layout-only
+fixture cleanup reran gates without rebuilding the unchanged production source.
+
+`run.sh` executes this exact runtime invocation for each mode, using the previous
+read-only handoff's narrow 49-path verified Nix store mount approach:
+
+```sh
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+PYTHON=$(<"$OUT/python-path")
+mounts=()
+while IFS= read -r store; do mounts+=(--ro-bind "$store" "$store"); done < "$OUT/runtime-closure"
+for mode in forward-vault legacy-state; do
+ /usr/bin/strace -ff -o "$OUT/$mode-network-metadata" -e trace=socket,socketpair,bind,listen,connect,accept,accept4 \
+ /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+ "${mounts[@]}" --proc /proc --dev /dev --tmpfs /tmp \
+ --ro-bind "$PWD/packages" /repo/packages --ro-bind "$PWD/node_modules" /repo/node_modules \
+ --ro-bind "$PWD/package.json" /repo/package.json \
+ --ro-bind "$PWD/blood-client/interop/cli-offline.py" /repo/blood-client/interop/cli-offline.py \
+ --ro-bind "$OUT/nanosync-generic" /input/nanosync-generic \
+ --setenv HOME /tmp --setenv PATH /absent --setenv LC_ALL C.UTF-8 \
+ --setenv LD_LIBRARY_PATH /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib:/nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib/lib \
+ --chdir /tmp -- "$PYTHON" /repo/blood-client/interop/cli-offline.py /input/nanosync-generic "$BUN" "--$mode" \
+ > "$OUT/$mode.log" 2> "$OUT/$mode.stderr"
+done
+```
+
+No writable checkout, host HOME/tmp/etc, user state or Nix socket is exposed to
+runtime. The fixture constructs child environments from scratch, does not inherit
+LD_LIBRARY_PATH/credentials, uses only copied native CLI on PATH, and runs outside
+the checkout in a prefix with spaces. Its safety timeout is unchanged, not a
+wall-clock test. No process sleeps or latency assertions. All runtime state is
+owned private tmpfs. Payload-free socket metadata traces for all four invocations
+contain exactly namespace setup's AF_UNIX datagram socket, AF_NETLINK route socket
+and bind (12 calls total). **No AF_INET/AF_INET6 sockets, connects, listens or
+accepts.** No read/write/send/recv buffer tracing; no server/daemon/service start.
+
+`abi.log`: Linux x86-64; Blood **0.0.23 #304e45c1**, store **#ce5d0f30**;
+Clang **21.1.8**, Bun **1.4.2**, Python **3.14.7**, Nix **2.35.6**. CLI is stripped
+dynamic ELF64 x86-64 PIE, GNU/Linux **3.10.0**, ISA **x86-64-baseline**, direct
+GLIBC requirements through **2.42**; Bun is unstripped ELF EXEC, GNU/Linux **3.2.0**.
+Interpreter for both:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+CLI needs libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4, unistring 5, libc;
+ldd has no missing library. Checkout output-lib RUNPATH is absent inside runtime;
+libraries resolve from verified Nix paths. This is a **Nix-host preview**, not a
+portable release, minimum CPU/OS claim, or release-version equivalence.
+
+Fresh CLI SHA-256:
+`abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a`
+(matches the earlier read-only handoff's generic artifact). Final fixture:
+`f25c7b93c02e217291f0a2759a5fbef6fec7e5cb26683a02eeaf502143623231`.
+Full ABI/closure/hash/gate logs retained. Codehygiene exits 0; the reused nested
+matrix and new checks within it retain nesting/layout findings. Reviewed without
+an unrelated matrix refactor; this is not a clean-hygiene claim. No tool update.
+
+### Teardown, gates and limitations
+
+`verify.py` ran with pinned Python in the networkless read-only-host gate runner;
+`verification.json` confirms final 12 forward/6 legacy exact public view records,
+two safe creates per mode, all four socket-metadata traces restricted to namespace
+setup, and no live owned executable in /proc. All fixture subprocesses join via
+`run`; TemporaryDirectory removes recovery/password/server/prefix/HOME/XDG and
+bwrap destroys private runtime tmpfs. Before/after host fixture-scratch listings
+are both empty and unchanged dependency directory metadata matches.
+
+Executed cleanup (only this owned OUT's compiler/cache/HOME/XDG):
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" \
+ "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- /tmp/ns-cli-forward-vault-current
+git diff --exit-code fe20891 -- packages bun.lock package.json
+git diff --exit-code HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock flake.nix flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+All gates pass. Inactive ELF, exact scratch runners, safe public logs, ABI,
+closure/hygiene and payload-free metadata traces remain in OUT for t41. No live
+owned child, listener or application state remains. Recreate compiler scratch
+before rebuilding with retained build.sh; retained run.sh can use the inert ELF
+as is. Remove only this exact OUT after independent review. No agents, goals,
+staging, commit or push; no runtime/default/dependency/toolchain/host changes.
+Not rerun: default CLI matrix, unrelated opt-ins, full workspace/native suites,
+PTY, installer, upgrade/release/hardware or non-Linux gates. No broader milestone
+or migration/DB/journal-preservation claim and no existing blocker waived.
