@@ -8,7 +8,31 @@ priv struct NativeResponse {
     pub json: i32 = 0
 }
 
+// Borrowed curl-only TLS snapshot, not descriptor ownership or generic Native service state.
+// Join every worker using a capture before its owner closes or reuses either descriptor.
+@repr(C)
+@derive(Copy)
+pub struct CancellationContext {
+    priv cancel_fd: i32 = -1
+    priv peer_fd: i32 = -1
+}
+
+// Read-only: does not reset or otherwise change the capturing thread's slots.
+pub fn CancellationContext.capture() -> CancellationContext needs { Curl } {
+    let context = CancellationContext {}
+    CurlAbi.capture_cancellation(mut context)
+    context
+}
+
+// On a worker: capture its previous slots, defer restore(previous), then restore(input).
+// This only changes the calling thread; neither descriptor is closed, duped or consumed.
+pub fn CancellationContext.restore(context: CancellationContext) needs { Curl } {
+    CurlAbi.restore_cancellation(context)
+}
+
 priv shareable extern service CurlAbi {
+    fn capture_cancellation(mut context: CancellationContext) = "nanosync_http_capture_cancellation"
+    fn restore_cancellation(context: CancellationContext) = "nanosync_http_restore_cancellation"
     fn cancel_fd(fd: i32) = "nanosync_http_cancel_fd"
     fn peer_fd(fd: i32) = "nanosync_http_peer_fd"
     fn valid_base(url: std.ffi.CStr) -> i32 = "nanosync_http_valid_base"

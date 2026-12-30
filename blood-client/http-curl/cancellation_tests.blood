@@ -1,0 +1,72 @@
+namespace nanosync_http_curl
+
+@derive(Copy)
+priv struct CancelProbeFailure {}
+
+priv fn assert_disabled(context: CancellationContext) needs { std.r#test.Asserts } {
+    assert(context.cancel_fd == -1)
+    assert(context.peer_fd == -1)
+}
+
+priv fn scoped_capture(input: CancellationContext, mode: u64) -> CancellationContext
+    needs { Curl } fails { CancelProbeFailure } {
+    let previous = CancellationContext.capture()
+    defer CancellationContext.restore(previous)
+    CancellationContext.restore(input)
+    if mode == 1 { return CancellationContext.capture() }
+    if mode == 2 { fail CancelProbeFailure {} }
+    CancellationContext.capture()
+}
+
+// The C companion checks distinct live pipe descriptors and real cancellation callbacks.
+// This checks the public Blood ABI, thread transfer and structured-exit pattern with disabled slots.
+test "curl cancellation context transfers to owned worker and restores on structured exits" {
+    provide { Curl, std.sys.Threads.Live } {
+        let owner = CancellationContext.capture()
+        defer CancellationContext.restore(owner)
+        assert_disabled(owner)
+        for mode in 0..3 {
+            let work = (owner, mode)
+            match move std.sys.Thread.spawn(move work, { move input =>
+                let (context, exit_mode) = move input
+                let before = CancellationContext.capture()
+                let result = try scoped_capture(context, exit_mode)
+                (before, result, CancellationContext.capture())
+            }) {
+                .Ok(worker) => {
+                    let (before, result, after) = std.sys.Thread.join(move worker)
+                    assert_disabled(before)
+                    assert_disabled(after)
+                    if mode == 2 { assert(result.is_err()) }
+                    else {
+                        let captured = result?
+                        assert_disabled(captured)
+                    }
+                },
+                .Err(error) => {
+                    let std.sys.Thread.SpawnError { arg: _, error: _ } = move error
+                    assert(false)
+                },
+            }
+            assert_disabled(CancellationContext.capture())
+        }
+    }
+}
+
+test "denied curl context worker returns input without changing caller slots" {
+    provide { Curl, std.sys.Threads.Denied } {
+        let owner = CancellationContext.capture()
+        assert_disabled(owner)
+        match move std.sys.Thread.spawn(owner, { move input => scoped_capture(input, 0) ?? input }) {
+            .Ok(worker) => {
+                let _ = std.sys.Thread.join(move worker)
+                assert(false)
+            },
+            .Err(error) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move error
+                assert_disabled(arg)
+            },
+        }
+        assert_disabled(CancellationContext.capture())
+    }
+}

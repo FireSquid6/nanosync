@@ -1,7 +1,8 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [first real snapshot integration from `4307122`](#runtime-snapshot-integration-from-4307122).
-The policy-only results below remain historical; the new section describes runtime wiring.
+Current continuation: [curl cancellation handoff helper from `0d7f962`](#curl-cancellation-handoff-helper-from-0d7f962--t41-bounded-slice).
+The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
+and the prior heartbeat feasibility blocker are preserved separately.
 
 ## Disposition
 
@@ -337,3 +338,121 @@ counts above were **not rerun**. Parent `t41` independently verifies this blocke
 no parity checklist closure is claimed. Resumption requires resolving how the
 existing HTTP cancellation context is preserved without violating the authorized
 boundary, rather than silently treating shareable service authority as that proof.
+
+## Curl cancellation handoff helper from `0d7f962` — t41 bounded slice
+
+Started clean at pushed `0d7f96249425df5a5029a9d1545a319d64c4551e` on
+`parity-cli`. `git fetch origin` succeeded; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` HEAD and fetched upstream
+were both that revision. Parent `t41` independently verifies/integrates; no
+checklist closure, staging, commit, push, goals or agents.
+
+### Implemented boundary
+
+**Stopped at the authorized curl-provider helper, not a heartbeat worker.**
+`http-curl/curl.blood` now exposes an opaque, typed `CancellationContext` with
+explicit `capture`/`restore`, backed by two narrow C functions and manifest
+symbols. Capture copies both current-thread slots without altering them. Restore
+sets both current-thread slots, including disabled `-1` values. No close, dup,
+read, descriptor ownership transfer, global context or replacement provider.
+`cancellation.h` records the C ABI and borrowed lifetime requirement.
+
+Worker usage is deliberately explicit: capture on the owner; capture the worker's
+previous slots, register `defer CancellationContext.restore(previous)`, then
+restore the input before any request. Join every worker using that capture before
+its owner closes or reuses either descriptor. Captures are borrowed snapshots,
+not independent fd ownership or permission to retain them after join/release.
+The helper has no fallible initialization or request operation. The structured-exit
+pattern is tested; it is not wired into any production worker or caller here.
+
+The original missing capture mechanism is resolved **only for explicit Curl
+callers**. Generic `nanosync_http.Native` still has no context-transfer contract;
+shareability alone remains insufficient. Public `run_jobs`/`job_command` accept
+that generic service, so periodic heartbeat, admission, poll and embedded callers
+remain serial. No CLI entrypoint/default route change or speculative integration
+was added. This is not live blocked-HTTP/timer evidence or full t41 completion.
+
+### Deterministic tests and exact checks
+
+Pinned Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30**, existing offline
+Nix shell, Linux x86-64. Retained log-only OUT:
+`/tmp/ns-parity-cli-t41-cancel.8asJCW`.
+
+- `http-curl/cancellation_tests.c` is a standalone native test including the real
+  implementation, not an exported production test probe. Four matrices cover
+  disabled, cancel-only, peer-only and both slots on disposable local pipes and
+  joined pthreads. A mutex/condition barrier proves installation before readiness
+  is changed. It checks fresh-thread `-1` initialization, read-only capture,
+  distinct worker previous slots, both transferred slots, existing progress
+  cancellation and request preflight `CURLE_ABORTED_BY_CALLBACK`, restoration,
+  unchanged owner slots and disabled-slot isolation. The canceled request uses an
+  empty URL, so even a regression cannot transfer. Tests retain the cancel byte,
+  check peer EOF, reset TLS and successfully close every fd only after join.
+  Closing the unborrowed peer write end is the intentional peer-HUP trigger.
+- Two Blood native tests exercise the actual public helper/manifest ABI and
+  compiler-approved typed context transfer on dedicated owned threads. Disabled
+  slots check the defer pattern on fallthrough, early return and propagated
+  failure, and denied spawn returns its argument without changing owner slots.
+  Live/distinct fd behavior belongs to the C matrix, not these disabled-slot tests.
+  Initial compiler refusal of assertion-service capture was fixed by returning
+  plain data and asserting only on the owner; no suppression or authority bypass.
+- No sleeps, elapsed-time assertions, signals/reap changes, sockets/listeners,
+  credentials, real jobs or host networking. Curl loopback tests were **not run**.
+
+| Gate | Exact final result | Log in OUT |
+| --- | --- | --- |
+| C pipe/thread matrix, strict Clang warnings | 4 cases passed, repeated **5** times | `final-c-native.log` |
+| Curl helper + existing rejection tests, native | **3 passed**, 0 failed/skipped/refused | `final-curl-native.log` |
+| All CLI tests, default engine | **78 passed**, 0 failed/skipped/refused | `final-cli-test.log` |
+| CLI owner/backlog/timer tests, native | **38 passed**, 0 failed/skipped/refused | `final-cli-native.log` |
+| Curl + CLI check | Exit **0** | `final-check.log` |
+| Curl + CLI lint | Exit **0**, **0 findings** | `final-lint.log` |
+| CLI build, not executed/installed | Exit **0** | `final-build.log` |
+| Whitespace/index/scope/cleanup | Passed | `scope.log`, `cleanup.log` |
+
+Reproduction from checkout root (choose a fresh OUT):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-cancel.XXXXXX)
+cd blood-client
+nix develop --offline path:. --command bash -c '
+  set -eu
+  "$BLOOD_CC" -std=c11 -Wall -Wextra -Werror -pthread http-curl/cancellation_tests.c -lcurl -lcrypto -o "$1/cancellation-tests"
+  for iteration in 1 2 3 4 5; do "$1/cancellation-tests"; done
+' _ "$OUT"
+nix develop --offline path:. --command blood --db "$OUT/store" test http-curl/cancellation_tests.blood http-curl/http_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" test cli
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" check http-curl cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint http-curl cli
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+```
+
+Read Blood/ponytail/codehygiene skills, CLI instructions, pinned FFI/effects/testing
+guides, this periodic-heartbeat section, curl C/manifest/Blood wrapper, shared HTTP
+service and all setter callers, CLI job request/owner/entrypoint, existing worker
+and native test patterns. Codehygiene JSON was run on the touched C/header/tests;
+its long ABI-name and explicit test setup/restoration duplication warnings were
+reviewed and retained rather than obscuring the ABI or synchronization. Split the
+matrix initializer's dense line; Blood lint covers Blood. Codehygiene reports an
+available update (installed 0.5.0, available 0.8.0); no tool/dependency changed.
+
+### Cleanup and remaining limits
+
+Only curl helper/header/manifest/tests and this evidence/handoff changed. Existing
+request/callback behavior, timeout/authentication/defaults, generic service API,
+CLI slots/runner, native signal/reap, daemon/server/mobile, pins and dependencies
+are unchanged. No other-platform API or runtime integration was added.
+
+Removed the private Blood store, native test executable, unexecuted CLI binary and
+temporary OUT pointer. Logs only remain; all test workers joined and all test pipe
+fds closed. No checkout `.blood`, installation or owned background runtime remains.
+Parent may remove `/tmp/ns-parity-cli-t41-cancel.8asJCW` after verification.
+
+Not checked: live/host-network HTTP, heartbeat worker integration, full workspace,
+TS differential, installed/release/PTY/command matrix, Linux arm64 or macOS.
+Borrowed lifetime must be honored by any future caller; there is no automatic fd
+ownership or cancellation/drain deadline. Periodic heartbeat remains serial and
+can still stall owner timer service during its existing request.

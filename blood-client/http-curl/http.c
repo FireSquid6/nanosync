@@ -6,6 +6,7 @@
 #include <curl/curl.h>
 #include <curl/mprintf.h>
 #include <openssl/evp.h>
+#include "cancellation.h"
 
 struct response {
     uint64_t written;
@@ -27,6 +28,16 @@ static _Thread_local int peer_fd = -1;
 void nanosync_http_peer_fd(int32_t fd) { peer_fd = fd; }
 
 void nanosync_http_cancel_fd(int32_t fd) { cancel_fd = fd; }
+
+void nanosync_http_capture_cancellation(struct nanosync_http_cancellation_context *out) {
+    out->cancel_fd = cancel_fd;
+    out->peer_fd = peer_fd;
+}
+
+void nanosync_http_restore_cancellation(const struct nanosync_http_cancellation_context *context) {
+    cancel_fd = context->cancel_fd;
+    peer_fd = context->peer_fd;
+}
 
 static int cancelled(void *context, curl_off_t total_in, curl_off_t in,
                      curl_off_t total_out, curl_off_t out) {
