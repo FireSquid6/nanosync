@@ -23,6 +23,29 @@ def response(peer):
     assert json.loads(body) == {"protocolVersion": 1, "status": "ok"}
 
 
+def read_count(barrier, expected):
+    received = 0
+    while received < expected:
+        event = barrier.read(8)
+        assert len(event) == 8, "server exited before native read barrier"
+        received += struct.unpack("=Q", event)[0]
+    assert received == expected
+
+
+def completed_bodies(address, barrier):
+    for size in (0, 11, 4097, 8388608):
+        with socket.create_connection((address.hostname, address.port)) as peer:
+            header = (b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n"
+                      + f"Content-Length: {size}\r\n\r\n".encode())
+            peer.sendall(header)
+            read_count(barrier, len(header))
+            for offset in range(0, size, 4096):
+                body = b"b" * min(4096, size - offset)
+                peer.sendall(body)
+                read_count(barrier, len(body))
+            response(peer)
+
+
 def main():
     binary, interposer = map(lambda arg: str(Path(arg).resolve()), sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="nanosync-ingress-") as scratch:
@@ -48,13 +71,8 @@ def main():
             peers.append(first)
             fragment = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n"
             first.sendall(fragment)
-            received = 0
             with os.fdopen(os.dup(read_fd), "rb") as barrier:
-                while received < len(fragment):
-                    event = barrier.read(8)
-                    assert len(event) == 8, "server exited before native partial-read barrier"
-                    received += struct.unpack("=Q", event)[0]
-            assert received == len(fragment)
+                read_count(barrier, len(fragment))
             # Only now create the second peer: first is accepted/read and cannot yet complete.
             second = socket.create_connection((address.hostname, address.port))
             peers.append(second)
@@ -64,6 +82,10 @@ def main():
             first.sendall(b"\r\n")
             response(first)
             first.close()
+            with os.fdopen(os.dup(read_fd), "rb") as barrier:
+                # Drain the two completed health reads before checking body-bearing requests.
+                read_count(barrier, len(fragment) + 4)
+                completed_bodies(address, barrier)
             child.send_signal(signal.SIGTERM)
             stdout, stderr = child.communicate()
             assert child.returncode == 0 and stdout == b"" and stderr == b""
@@ -71,6 +93,7 @@ def main():
             with socket.socket() as probe:
                 assert probe.connect_ex((address.hostname, address.port)) == 111
             print("native partial-read barrier -> second health 200 -> first health 200; "
+                  "empty/11/4097/8388608-byte bodies decoded; "
                   "SIGTERM 0, listener/lease released; RECEIVE ONLY")
         finally:
             for peer in peers:

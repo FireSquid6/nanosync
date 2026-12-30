@@ -5,7 +5,7 @@ Package {
         symbols: ["nanosync_server_disk_open", "nanosync_server_disk_close", "nanosync_server_reclaim_staging", "nanosync_server_private_file", "nanosync_server_pepper",
             "nanosync_server_read", "nanosync_server_size", "nanosync_server_put", "nanosync_server_listen", "nanosync_server_listen_at", "nanosync_server_ip", "nanosync_server_accept",
             "nanosync_server_ingress_open", "nanosync_server_ingress_next", "nanosync_server_ingress_close", "nanosync_server_ingress_file", "nanosync_server_ingress_writing",
-            "nanosync_server_request", "nanosync_server_field", "nanosync_server_body", "nanosync_server_reply", "nanosync_server_file_reply", "nanosync_server_read_open",
+            "nanosync_server_request", "nanosync_server_field", "nanosync_server_body_length", "nanosync_server_body", "nanosync_server_reply", "nanosync_server_file_reply", "nanosync_server_read_open",
             "nanosync_server_connection_close", "nanosync_server_now", "nanosync_server_argon2", "nanosync_server_random",
             "nanosync_server_secret", "nanosync_server_initialize", "nanosync_server_initialize_owner", "nanosync_server_provision_bootstrap", "nanosync_server_asset_type", "nanosync_server_asset", "nanosync_server_inspect", "nanosync_server_cleanup", "close"]
         common: Link { c_sources: ["disk.c", "transport.c", "password.c", "assets.c"], libs: ["llhttp", "crypto"] }

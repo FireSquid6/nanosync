@@ -27,6 +27,7 @@ pub extern service Native {
     fn accept(listener: i32) -> i32 = "nanosync_server_accept"
     fn request(fd: i32, mut error: [u32]) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_request"
     fn field(handle: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "nanosync_server_field"
+    fn body_length(handle: std.ffi.Ptr<u8>) -> i64 = "nanosync_server_body_length"
     fn body(handle: std.ffi.Ptr<u8>, mut out: [u8]) -> i64 = "nanosync_server_body"
     fn reply(fd: i32, data: [u8]) -> i32 = "nanosync_server_reply"
     fn file_reply(fd: i32, file: i32, length: u64, start: u64, end: u64, header: [u8]) -> i32 = "nanosync_server_file_reply"

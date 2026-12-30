@@ -254,10 +254,15 @@ int32_t nanosync_server_field(void *handle, uint32_t index, char *out, uint64_t 
     memcpy(out, conn->fields[index], conn->lengths[index]);
     return conn->lengths[index];
 }
+// Borrows a completed accumulator; reports parsed bytes, never a claimed header length.
+int64_t nanosync_server_body_length(void *handle) {
+    const struct server_connection *conn = handle;
+    return (int64_t)conn->body_length;
+}
 int64_t nanosync_server_body(void *handle, unsigned char *out, uint64_t capacity) {
     struct server_connection *conn = handle;
     if (conn->body_length > capacity) return -EINVAL;
-    memcpy(out, conn->body, conn->body_length);
+    if (conn->body_length) memcpy(out, conn->body, conn->body_length);
     return conn->body_length;
 }
 static int send_before(int fd, const unsigned char *data, uint64_t size, int64_t deadline) {

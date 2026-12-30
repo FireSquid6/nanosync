@@ -37,6 +37,39 @@ static void early_close(const char *input, size_t size) {
     assert(close(listener) == 0);
 }
 
+static void completed_body(size_t size) {
+    struct server_connection *conn = connection();
+    struct request_parse state;
+    request_parse_init(&state, conn);
+    char header[128];
+    int length = snprintf(header, sizeof(header),
+        "POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n", size);
+    assert(length > 0 && (size_t)length < sizeof(header));
+    assert(request_parse_feed(&state, header, (size_t)length) ==
+        (size ? REQUEST_NEEDS_INPUT : REQUEST_COMPLETE));
+    char fragment[4096];
+    for (size_t offset = 0; offset < size;) {
+        size_t take = size - offset;
+        if (take > sizeof(fragment)) take = sizeof(fragment);
+        for (size_t index = 0; index < take; index++)
+            fragment[index] = (char)((offset + index) % 251);
+        offset += take;
+        assert(request_parse_feed(&state, fragment, take) ==
+            (offset == size ? REQUEST_COMPLETE : REQUEST_NEEDS_INPUT));
+    }
+    assert(nanosync_server_body_length(conn) == (int64_t)size);
+    unsigned char *copy = malloc(size + 2);
+    assert(copy);
+    memset(copy, 0xff, size + 2);
+    assert(nanosync_server_body(conn, copy + 1, size) == (int64_t)size);
+    assert(copy[0] == 0xff && copy[size + 1] == 0xff);
+    for (size_t index = 0; index < size; index++) assert(copy[index + 1] == index % 251);
+    if (!size) assert(nanosync_server_body(conn, NULL, 0) == 0);
+    OPENSSL_cleanse(copy, size + 2);
+    free(copy);
+    nanosync_server_connection_close(conn);
+}
+
 int main(void) {
     const char *fragments[] = {
         "PO", "ST /fix", "ture HTTP/1.", "1\r\nHo", "st: local", "host\r\n",
@@ -86,7 +119,10 @@ int main(void) {
     nanosync_server_connection_close(whole);
     nanosync_server_connection_close(parts);
 
+    const size_t sizes[] = {0, 11, 4097, BODY_LIMIT};
+    for (size_t index = 0; index < sizeof(sizes) / sizeof(*sizes); index++)
+        completed_body(sizes[index]);
     early_close(input, length - strlen("world"));
-    puts("incremental request line/header/body equals one-shot exact fields/body; peer EOF cleaned up");
+    puts("incremental exact fields/body; completed 0/11/4097/limit length and copy; peer EOF cleaned up");
     return 0;
 }
