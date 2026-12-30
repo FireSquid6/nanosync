@@ -20,9 +20,12 @@ export async function publicHead(url: string, token: string, vault?: string) {
 export async function queuedHealth(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject, guard: string,
   capabilities: unknown, observer = false, head?: Awaited<ReturnType<typeof publicHead>>,
+  sessionPassword?: string,
 ) {
+  assert(!sessionPassword || !observer, 'session coverage requires controlled readiness');
   const expectedHead = head ? { ...head, cacheControl: 'no-store' } : undefined;
-  const child = spawn(binary, ['--disposable-existing', root, '--port', '0'], {
+  const child = spawn(binary, ['--disposable-existing', root, '--port', '0',
+    ...(sessionPassword ? ['--web-ui'] : [])], {
     env: { ...process.env, LD_PRELOAD: guard }, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise<number | null>((resolve, reject) => {
@@ -62,6 +65,34 @@ export async function queuedHealth(
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
     if (observer) console.log('observer preview ready on isolated loopback');
     const address = new URL(url);
+    let cookie = '', csrf = '';
+    const checkSession = async (includeHeaders: boolean) => {
+      const response = await fetch(new URL('/admin/api/session', url), { headers: {
+        cookie, ...(includeHeaders ? { origin: url, 'x-nanosync-csrf': csrf } : {}),
+      } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+      const result = await response.json() as Record<string, unknown>;
+      // Compare secrets only as booleans, so assertion failures cannot disclose them.
+      assert(Object.keys(result).sort().join(',') === 'authenticated,csrfToken,protocolVersion');
+      assert(result.protocolVersion === 1 && result.authenticated === true && result.csrfToken === csrf);
+    };
+    if (sessionPassword) {
+      const login = await fetch(new URL('/admin/api/session', url), {
+        method: 'POST', headers: { origin: url, 'content-type': 'application/json',
+          'x-nanosync-csrf': 'login' }, body: JSON.stringify({ password: sessionPassword }),
+      });
+      assert.equal(login.status, 200);
+      const result = await login.json() as Record<string, unknown>;
+      assert(result.protocolVersion === 1 && result.authenticated === true);
+      assert(typeof result.csrfToken === 'string' && result.csrfToken.length > 0);
+      csrf = result.csrfToken as string;
+      cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+      assert(cookie.startsWith('nanosync_admin=') && cookie.length > 15);
+      await checkSession(false);
+      await checkSession(true);
+    }
     if (expectedHead) {
       assert.deepEqual(await publicHead(url, token), expectedHead);
       assert.deepEqual(await publicHead(url, token, vault), expectedHead);
@@ -142,6 +173,13 @@ export async function queuedHealth(
       console.log('baseline-equivalent public head before/pending file; default and explicit vault');
     }
 
+    if (sessionPassword) {
+      await checkSession(false);
+      await checkSession(true);
+      assert(!fileDone, 'session must complete before explicit file release');
+      console.log('normal owner login before pause; exact session result/no-store before and pending file');
+    }
+
     if (observer) {
       await Promise.race([pendingCapabilities.promise, earlyExit]);
       assert(input.isPaused());
@@ -171,8 +209,8 @@ export async function queuedHealth(
     child.kill('SIGTERM');
     if (observer) console.log('capabilities barrier complete; SIGTERM sent');
     assert.equal(await exited, 0);
-    assert.equal(stdout, `${url}\n`);
-    assert.equal(stderr, '');
+    assert(stdout === `${url}\n`, 'unexpected preview stdout; suppressed');
+    assert(stderr === '', 'unexpected preview diagnostics; suppressed');
     await new Promise<void>((resolve, reject) => {
       const probe = connect({ host: '127.0.0.1', port: Number(address.port) });
       probe.once('connect', () => { probe.destroy(); reject(Error('listener still reachable')); });

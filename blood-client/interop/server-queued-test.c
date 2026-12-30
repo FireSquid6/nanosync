@@ -176,25 +176,32 @@ int main(void) {
     nanosync_server_connection_close(done);
     close(health[0]); close(health[1]);
 
-    const char *head_headers[] = {
-        "", "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n"
+    const char *read_paths[] = { "/v1/head", "/admin/api/session" };
+    const char *authority_headers[] = {
+        "Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n",
+        "Cookie: nanosync_admin=fixture\r\n"
     };
-    for (unsigned index = 0; index < 2; index++) {
-        char request[512];
-        int length = snprintf(request, sizeof(request),
-            "GET /v1/head HTTP/1.1\r\nHost: local\r\n"
-            "Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n%s\r\n",
-            head_headers[index]);
-        assert(length > 0 && (size_t)length < sizeof(request));
-        pair(health);
-        // Cover both terminal-handoff sites: pre-parsed and completion by recv.
-        seed(&owner->slots[1], health[0], index ? "" : request);
-        if (index) assert(send(health[1], request, length, 0) == length);
-        done = nanosync_server_ingress_next(owner, out, 2);
-        assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
-        assert(!strcmp(done->fields[PATH], "/v1/head"));
-        nanosync_server_connection_close(done);
-        close(health[0]); close(health[1]);
+    const char *optional_headers[] = {
+        "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n",
+        "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n"
+    };
+    for (unsigned path = 0; path < 2; path++) {
+        for (unsigned variant = 0; variant < 2; variant++) {
+            char request[512];
+            int length = snprintf(request, sizeof(request),
+                "GET %s HTTP/1.1\r\nHost: local\r\n%s%s\r\n",
+                read_paths[path], authority_headers[path], variant ? optional_headers[path] : "");
+            assert(length > 0 && (size_t)length < sizeof(request));
+            pair(health);
+            // Cover both terminal-handoff sites: pre-parsed and completion by recv.
+            seed(&owner->slots[1], health[0], variant ? "" : request);
+            if (variant) assert(send(health[1], request, length, 0) == length);
+            done = nanosync_server_ingress_next(owner, out, 2);
+            assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
+            assert(!strcmp(done->fields[PATH], read_paths[path]));
+            nanosync_server_connection_close(done);
+            close(health[0]); close(health[1]);
+        }
     }
 
     pair(refused);
@@ -276,6 +283,48 @@ int main(void) {
         }
     }
 
+    // Benign representations test scheduling, never browser authentication.
+    const char *session_variants[] = {
+        "", "Origin: http://local\r\n", "X-Nanosync-CSRF: fixture\r\n",
+        "Content-Length: 0\r\n", "Content-Length: 00\r\n",
+        "Content-Type: application/json\r\n", "Authorization: Bearer fixture\r\n",
+        "X-Nanosync-Vault-Id: fixture\r\n", "Range: bytes=0-1\r\n",
+        "X-Nanosync-Bootstrap-Authorization: fixture\r\n",
+        "Origin: http://loc\xc3\xa4l\r\n", "X-Nanosync-CSRF: fixt\xc3\xbcre\r\n"
+    };
+    for (size_t index = 0; index < sizeof(session_variants) / sizeof(*session_variants); index++) {
+        char request[512];
+        int length = snprintf(request, sizeof(request),
+            "GET /admin/api/session HTTP/1.1\r\nHost: local\r\n"
+            "Cookie: nanosync_admin=fixture\r\n%s\r\n", session_variants[index]);
+        assert(length > 0 && (size_t)length < sizeof(request));
+        pair(health);
+        seed(&owner->slots[0], health[0], request);
+        assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
+        ingress_clear(owner);
+        close(health[1]);
+    }
+    const char *deferred_sessions[] = {
+        "GET /admin/api/session HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /admin/api/session?view=1 HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/session/ HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/devices HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "POST /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "DELETE /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "HEAD /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n\r\n",
+        "GET /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n",
+        ("GET /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixture\r\n"
+            "Content-Length: 1\r\n\r\nx"),
+        "GET /admin/api/session HTTP/1.1\r\nHost: local\r\nCookie: fixt\xc3\xbcre\r\n\r\n"
+    };
+    for (size_t index = 0; index < sizeof(deferred_sessions) / sizeof(*deferred_sessions); index++) {
+        pair(health);
+        seed(&owner->slots[0], health[0], deferred_sessions[index]);
+        assert(!ingress_plain_read(&owner->slots[0]));
+        ingress_clear(owner);
+        close(health[1]);
+    }
+
     // Even a native request allocation failure stays in its existing slot while writing.
     for (int cancel = 0; cancel < 2; cancel++) {
         begin(owner, writer, sockets, 70000);
@@ -352,6 +401,6 @@ int main(void) {
     close(writer); close(listener);
     assert(!unlink(name) && !rmdir(directory));
     puts("one owned file: copied header, exact fd/socket transfer, "
-        "partial progress + health/capabilities/head, "
+        "partial progress + health/capabilities/head/session, "
         "deferred completion/error, deadline/stop/I/O/poll/ABI/close cleanup and cleansing passed");
 }

@@ -2,6 +2,8 @@
 
 Started clean at `708447986972e7aa72bea0fc2074698f1be93e96`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. Read the [authority stop/clarification](server-queued-egress-blocker.md), [queued ownership/scheduling evidence](server-queued-egress-evidence.md), [public capabilities evidence](server-egress-capabilities-evidence.md), classifier and both handoff callers, actual Blood decode/auth/vault/head/reply path, SQLite wrappers and preview/CLI serving callers. **t41 independently rebuilt the ASan lifecycle test, preview and readiness helper and reran the controlled head/large-read comparison.** No agents, goals, staging, commit or push.
 
+> Controlled-fixture correction: the earlier poll-only helper did not intercept the pinned preview's fortified `__poll_chk` ingress call. Its continued-withholding claim is superseded by the [corrected controlled session/head run](server-egress-session-evidence.md#fixture-correction-and-final-checks). The authority inspection and separate observer-only health/capabilities limits below remain applicable.
+
 ## Read-only authority decision
 
 For a regular initialized existing database, the admitted path is:

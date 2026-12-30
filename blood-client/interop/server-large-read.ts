@@ -257,8 +257,9 @@ try {
   await healthy(legacy.url);
   const client = join(scratch, 'client');
   stage = 'bootstrap';
+  const ownerPassword = 'disposable large-read fixture password';
   await bootstrapWorkflow(client, legacy.url, join(directory, 'bootstrap.hex'),
-    'disposable large-read fixture password', async () => {});
+    ownerPassword, async () => {});
   stage = 'encrypt/upload';
   const saved = credentials(client);
   const master = Buffer.from(saved.masterKey, 'hex');
@@ -337,9 +338,10 @@ try {
   await preview.stop(); preview = undefined;
   assert(!existsSync(join(directory, '.sync-owner')));
   if (!cliServerRun && process.env.NS_TEST_EGRESS_GUARD) {
-    stage = 'synchronized queued file + health/capabilities/head';
+    stage = 'synchronized queued file + health/capabilities/head/session';
     await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
-      process.env.NS_TEST_EGRESS_GUARD, bloodCapabilities, false, head);
+      process.env.NS_TEST_EGRESS_GUARD,
+      { ...bloodCapabilities, webAdministration: { enabled: true } }, false, head, ownerPassword);
     assert(!existsSync(join(directory, '.sync-owner')));
   }
   stage = 'offline benign missing/corrupt fixture';

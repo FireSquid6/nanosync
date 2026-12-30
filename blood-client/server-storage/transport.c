@@ -474,22 +474,26 @@ static void *ingress_take(struct ingress *owner, unsigned index, int complete, i
     return NULL;
 }
 
-// Only exact parsed bodyless health/config/head reads; Blood still authorizes each head.
+// Exact bodyless reads only; Blood retains all head/browser authority checks.
 static int ingress_plain_read(const struct receive_slot *slot) {
     const struct server_connection *conn = slot->conn;
     if (slot->terminal != REQUEST_COMPLETE || strcmp(conn->fields[METHOD], "GET") ||
         conn->body_length) return 0;
     int head = !strcmp(conn->fields[PATH], "/v1/head");
+    int session = !strcmp(conn->fields[PATH], "/admin/api/session");
     if (head) {
         if (!conn->lengths[AUTHORIZATION]) return 0;
+    } else if (session) {
+        if (!conn->lengths[COOKIE]) return 0;
     } else if (strcmp(conn->fields[PATH], "/v1/health") &&
                strcmp(conn->fields[PATH], "/v1/capabilities")) return 0;
     for (unsigned index = AUTHORIZATION; index < PEER; index++) {
-        if (index == HOST || (head && (index == AUTHORIZATION || index == VAULT))) continue;
+        if (index == HOST || (head && (index == AUTHORIZATION || index == VAULT)) ||
+            (session && (index == ORIGIN || index == COOKIE || index == CSRF))) continue;
         if (index == CONTENT_LENGTH && !strcmp(conn->fields[index], "0")) continue;
         if (conn->lengths[index]) return 0;
     }
-    // Keep Blood UTF-8 decode errors deferred, including the admitted auth/vault fields.
+    // Keep Blood UTF-8 decode errors deferred, including admitted authority fields.
     for (unsigned index = AUTHORIZATION; index <= PEER; index++)
         for (size_t offset = 0; offset < conn->lengths[index]; offset++)
             if ((unsigned char)conn->fields[index][offset] >= 128) return 0;
