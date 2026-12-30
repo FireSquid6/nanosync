@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <llhttp.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -79,7 +80,7 @@ int64_t nanosync_server_listen_at(const char *host, uint16_t port) {
     if (getaddrinfo(host, service, &hints, &addresses)) return -EINVAL;
     int fd = -1, error = EADDRNOTAVAIL;
     for (struct addrinfo *address = addresses; address; address = address->ai_next) {
-        fd = socket(address->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        fd = socket(address->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) { error = errno; continue; }
         if (!bind(fd, address->ai_addr, address->ai_addrlen) && !listen(fd, 16)) break;
         error = errno;
@@ -202,9 +203,7 @@ static enum request_parse_result request_parse_feed(struct request_parse *state,
     return REQUEST_NEEDS_INPUT;
 }
 
-void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length) {
-    if (error_length != 1) return NULL;
-    *error = 0;
+static struct server_connection *request_new(int fd) {
     struct server_connection *conn = calloc(1, sizeof(*conn));
     if (!conn) return NULL;
     conn->fd = fd;
@@ -212,10 +211,22 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
     socklen_t peer_length = sizeof(peer);
     if (getpeername(fd, (struct sockaddr *)&peer, &peer_length) ||
         getnameinfo((struct sockaddr *)&peer, peer_length, conn->fields[PEER],
-                    sizeof(conn->fields[PEER]), NULL, 0, NI_NUMERICHOST)) { free(conn); return NULL; }
+                    sizeof(conn->fields[PEER]), NULL, 0, NI_NUMERICHOST)) {
+        OPENSSL_cleanse(conn, sizeof(*conn));
+        free(conn);
+        return NULL;
+    }
     conn->lengths[PEER] = strlen(conn->fields[PEER]);
     conn->body = malloc(BODY_LIMIT);
-    if (!conn->body) { free(conn); return NULL; }
+    if (!conn->body) { OPENSSL_cleanse(conn, sizeof(*conn)); free(conn); return NULL; }
+    return conn;
+}
+
+void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length) {
+    if (error_length != 1) return NULL;
+    *error = 0;
+    struct server_connection *conn = request_new(fd);
+    if (!conn) return NULL;
     struct request_parse state;
     request_parse_init(&state, conn);
 
@@ -296,4 +307,152 @@ void nanosync_server_connection_close(void *handle) {
     free(conn->body);
     OPENSSL_cleanse(conn, sizeof(*conn));
     free(conn);
+}
+
+#define RECEIVE_SLOTS 2
+// Explicit aggregate heap ceiling, excluding allocator overhead; no per-feed allocations.
+#define RECEIVE_HEAP_LIMIT \
+    (sizeof(struct ingress) + RECEIVE_SLOTS * (BODY_LIMIT + sizeof(struct server_connection)))
+struct receive_slot {
+    struct server_connection *conn;
+    struct request_parse parse;
+    int64_t deadline;
+};
+struct ingress {
+    int listener; // Borrowed; pending descriptors alone belong to this context.
+    unsigned cursor;
+    int64_t tick;
+    struct receive_slot slots[RECEIVE_SLOTS];
+};
+_Static_assert(RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024, "receive aggregate cap");
+
+static void ingress_clear(struct ingress *owner) {
+    for (unsigned index = 0; index < RECEIVE_SLOTS; index++) {
+        struct receive_slot *slot = &owner->slots[index];
+        if (slot->conn) {
+            close(slot->conn->fd);
+            nanosync_server_connection_close(slot->conn);
+        }
+        OPENSSL_cleanse(slot, sizeof(*slot));
+    }
+}
+void *nanosync_server_ingress_open(int32_t listener) {
+    int flags = fcntl(listener, F_GETFL);
+    int64_t now = monotonic_ms();
+    if (flags < 0 || now < 0 || fcntl(listener, F_SETFL, flags | O_NONBLOCK)) return NULL;
+    struct ingress *owner = calloc(1, sizeof(*owner));
+    if (!owner) return NULL;
+    owner->listener = listener;
+    owner->tick = now + 1000;
+    return owner;
+}
+void nanosync_server_ingress_close(void *handle) {
+    struct ingress *owner = handle;
+    ingress_clear(owner);
+    OPENSSL_cleanse(owner, sizeof(*owner));
+    free(owner);
+}
+
+// One terminal fd transfers to the caller even on parse failure; NULL never exposes a partial body.
+static void *ingress_take(struct ingress *owner, unsigned index, int complete, int64_t *out) {
+    struct receive_slot *slot = &owner->slots[index];
+    struct server_connection *conn = slot->conn;
+    out[0] = conn->fd;
+    out[1] = conn->error;
+    OPENSSL_cleanse(slot, sizeof(*slot));
+    owner->cursor = (index + 1) % RECEIVE_SLOTS;
+    if (complete) return conn;
+    nanosync_server_connection_close(conn);
+    return NULL;
+}
+
+void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) {
+    struct ingress *owner = handle;
+    if (length != 2) { ingress_clear(owner); return NULL; }
+    out[0] = -EIO;
+    out[1] = 0;
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (stopping || now < 0) {
+            out[0] = stopping ? -ECANCELED : -EIO;
+            ingress_clear(owner);
+            return NULL;
+        }
+        // An absolute tick survives fragmented progress and calls returning terminal requests.
+        if (now >= owner->tick) {
+            owner->tick = now + 1000;
+            out[0] = -EAGAIN;
+            return NULL;
+        }
+        int64_t wake = owner->tick;
+        struct pollfd polls[RECEIVE_SLOTS + 1];
+        int vacant = -1;
+        for (unsigned index = 0; index < RECEIVE_SLOTS; index++) {
+            struct receive_slot *slot = &owner->slots[index];
+            polls[index] = (struct pollfd){ .fd = slot->conn ? slot->conn->fd : -1, .events = POLLIN };
+            if (!slot->conn) { vacant = (int)index; continue; }
+            if (now >= slot->deadline) return ingress_take(owner, index, 0, out);
+            if (slot->deadline < wake) wake = slot->deadline;
+        }
+        polls[RECEIVE_SLOTS] = (struct pollfd){ .fd = vacant < 0 ? -1 : owner->listener, .events = POLLIN };
+        int ready = poll(polls, RECEIVE_SLOTS + 1, (int)(wake - now));
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            out[0] = -errno;
+            ingress_clear(owner);
+            return NULL;
+        }
+        if (!ready) continue;
+        // One bounded read per slot per round; rotate priority after every terminal handoff.
+        for (unsigned offset = 0; offset < RECEIVE_SLOTS; offset++) {
+            unsigned index = (owner->cursor + offset) % RECEIVE_SLOTS;
+            struct receive_slot *slot = &owner->slots[index];
+            if (!polls[index].revents) continue;
+            now = monotonic_ms();
+            if (stopping || now < 0 || now >= owner->tick) break;
+            if (now >= slot->deadline) return ingress_take(owner, index, 0, out);
+            char input[16384];
+            ssize_t size = recv(slot->conn->fd, input, sizeof(input), MSG_DONTWAIT);
+            if (size < 0 && errno == EINTR) continue;
+            if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                !(polls[index].revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+            if (size <= 0) return ingress_take(owner, index, 0, out);
+            enum request_parse_result result = request_parse_feed(&slot->parse, input, (size_t)size);
+            OPENSSL_cleanse(input, sizeof(input));
+            if (result != REQUEST_NEEDS_INPUT)
+                return ingress_take(owner, index, result == REQUEST_COMPLETE, out);
+        }
+        if (stopping) continue;
+        if (polls[RECEIVE_SLOTS].revents) {
+            if (!(polls[RECEIVE_SLOTS].revents & POLLIN)) {
+                ingress_clear(owner);
+                return NULL;
+            }
+            int fd = accept(owner->listener, NULL, NULL);
+            if (fd < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                out[0] = -errno;
+                ingress_clear(owner);
+                return NULL;
+            }
+            int64_t admitted = monotonic_ms();
+            int flags = fcntl(fd, F_GETFL);
+            if (flags < 0 || admitted < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) ||
+                fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+                close(fd);
+                ingress_clear(owner);
+                return NULL;
+            }
+            struct receive_slot *slot = &owner->slots[vacant];
+            slot->conn = request_new(fd);
+            if (!slot->conn) {
+                // Allocation/peer capture failures retain the old malformed classification.
+                out[0] = fd;
+                owner->cursor = ((unsigned)vacant + 1) % RECEIVE_SLOTS;
+                return NULL;
+            }
+            slot->deadline = admitted + 10000;
+            request_parse_init(&slot->parse, slot->conn);
+        }
+    }
 }

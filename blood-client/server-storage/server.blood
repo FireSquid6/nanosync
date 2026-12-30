@@ -127,6 +127,8 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
     if packed < 0 { fail Error.Storage }
     let listener = (packed >> 16).to_i32()
     defer { let _ = Native.close_fd(listener) }
+    let ingress = Native.ingress_open(listener) ?? fail Error.Storage
+    defer Native.ingress_close(ingress)
     let bound = packed & 65535
     let host = if options.host.contains(":") && !options.host.starts_with("[") { "[${options.host}]" } else { options.host.clone() }
     let origin = "http://$host:$bound"
@@ -155,13 +157,14 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
             if batch.missing > 0 || batch.corrupt > 0 { std.sys.Stdio.eprintln("Integrity failures: missing=${batch.missing}, corrupt=${batch.corrupt}") }
             next_scan = time + 60_000
         }
-        let fd = Native.accept(listener)
+        let result: [i64; 2] = [-5, 0]
+        let received = Native.ingress_next(ingress, mut result)
+        let fd = result[0].to_i32()
         if fd == -11 { continue }
         if fd == -125 { break }
         if fd < 0 { fail Error.Storage }
         defer { let _ = Native.close_fd(fd) }
-        let error: [u32; 1] = [0]
-        if Native.request(fd, mut error) is .Some(connection) {
+        if received is .Some(connection) {
             defer Native.connection_close(connection)
             let reply = decode_request(connection) catch {
                 Error.Api { status, code } => { write_reply(fd, error_reply(status, code)) ?? (); continue },
@@ -170,8 +173,8 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
             defer { let bytes = reply.body.items.slice_mut(0, reply.body.len()); std.mem.volatile_zero(mut bytes) }
             write_reply(fd, handle(database, disk, pepper, mut state, reply)) ?? ()
         } else {
-            let code = match error[0] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
-            write_reply(fd, error_reply(if error[0] == 0 { 400 } else { 413 }, code)) ?? ()
+            let code = match result[1] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
+            write_reply(fd, error_reply(if result[1] == 0 { 400 } else { 413 }, code)) ?? ()
         }
     }
 }
