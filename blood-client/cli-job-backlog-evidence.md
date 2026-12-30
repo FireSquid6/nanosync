@@ -1,5 +1,170 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
+## Generic optimized ordinary live regression at `ef000c1` — t41 verifies
+
+**PASS: one actual invocation of unchanged `interop/cli-server.ts` default mode,
+with the unchanged native helper and a fresh optimized `BLOOD_CPU=generic` CLI.**
+This is implementing-agent evidence; **t41 independently verifies**. No checklist,
+platform, installer or milestone closure is claimed. Only this document changes.
+
+Started clean on `parity-cli` at
+`ef000c10abcbefba10ca3ffa9c5f7c855183863d`; `git fetch origin blood-rewrite`
+succeeded and `git merge --ff-only origin/blood-rewrite` returned Already up to
+date. HEAD and freshly fetched origin were identical. Read the recent generic
+CPU/source-policy, generic installer/qemu64 and guest-only local-workflow proof
+in `cli-linux-install-evidence.md`, the paired unmatched/unchanged evidence here,
+and the current complete ordinary fixture/helper, including their opt-in boundary
+and final teardown. No agents, staging, commit, push or goals.
+
+### Fresh pinned build, actual host and captured closures
+
+Private 0700 OUT: **`/tmp/ns-cli-generic-live.8mcMRlrV`**. Fresh private Blood
+store; Blood **0.0.23 #304e45c1**, store vintage **#ce5d0f30**; cached locked
+project Nix shell, Clang **21.1.8**, target **x86_64-unknown-linux-gnu**.
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0`; build and ABI commands behind network-disabled
+bwrap. Optimized ordinary `nanosync_cli.main`, **no `--dev`**, no explicit target,
+optimization/LTO/linker flags, source/pin/default edits or tool installation.
+Only this build command has `BLOOD_CPU=generic`; helper uses its ordinary strict
+`-Wall -Wextra -Werror -O2` build. Bun is pinned **1.4.2**. Existing local
+node_modules reused without installation; all tracked-file SHA-256 checks passed
+before the documentation edit (`source-before.sha256`, `source-after.log`).
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Fresh generic optimized CLI | 5409120 | `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a` |
+| Fresh ordinary native helper | 16664 | `b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8` |
+| Pinned Bun | 79504736 | `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f` |
+| Unchanged live fixture | — | `6e59bf5b638acea3db72e235bb34c4115c8272703a24740059c54796a526cfbd` |
+
+Fresh `abi.log`: CLI/helper ELF64 little-endian x86-64 dynamic PIE, GNU/Linux
+ABI note **3.10.0**, GNU ISA property **x86-64-baseline**; CLI stripped, helper
+unstripped. Bun is dynamic ELF64 EXEC, ABI note **3.2.0**, unstripped. All use
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+CLI direct GLIBC versions reach **2.42**; NEEDED libm, llhttp, pthread, crypto,
+sqlite3, curl, unistring and libc. Exact unchanged checkout/Nix RUNPATH and
+interpreter `--list` inventories are retained; no missing libraries.
+`closures.json` captures resolved libraries, store roots and transitive store
+references: CLI **21 paths**, helper **4**, Bun libraries **4**; separately Blood
+store references **1**, Clang wrapper **34**, static regexp **1**, Bun tool **5**.
+Store-reference counts are inventories, not claims that a tool is standalone.
+
+**Actual runtime is the native host**, AMD Ryzen **3 5300U**, Linux x86_64
+**7.0.0-48-generic**; observed CPU flags include AVX and AVX2 (`host-cpuinfo.txt`).
+No CPU emulation or masking. This is not an older-CPU runtime test. The supported
+generic setting does not rebuild compiler/precompiled components, glibc/shared
+libraries, Clang or the independent static regexp derivation. Matching the older
+generic artifact digest does **not** make this live host run equivalent to the
+older `qemu64-v1` guest runtime or installer proof; neither guest nor installer
+was run. ELF notes do not certify a CPU floor, portable ABI or release support.
+
+### One unchanged ordinary fixture and observed assertions
+
+Exact runtime payload argv (no fourth option):
+
+```sh
+/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun \
+  blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture"
+```
+
+The existing fixture copies the CLI/helper into its disposable bin prefix,
+uses synthetic server/client/vault/enrollment/approval state and prefix-only job
+PATH, absent legacy fallback and outside-source CWD. Controller supplies a
+cleared application environment, private HOME/all XDG, PATH=/absent, stdin EOF,
+umask 077, child-subreaper and payload-free process/bind/connect strace. Runtime
+bwrap has private PID/network namespaces, private /tmp and read-only host
+filesystem except OUT; namespace-aware interface query and IFF_UP assert only
+loopback. No public runtime network, real job, real credential or mutable host
+state. External example domains in existing origin checks are validation values.
+
+- Existing manual `check:manual:` and cron `clock:cron:` result assertions,
+  group exclusion and clean SIGTERM stopped JSON pass.
+- Paired Blood runner **237** and Bun runner **284** (namespace PIDs): each
+  exact ready/manual result, then exactly one update/create/delete result:
+  `watch-update:update:owned-source.txt`,
+  `watch-create:create:owned-created.txt`,
+  `watch-delete:delete:owned-created.txt`. Each has exactly **8** diagnostic
+  lines, **0** unmatched-mutation starts, **0** unchanged-source repeat starts
+  through later create/delete scan gates, other group absent and final result
+  rereads correct. Both stop with exit **0** and exact stopped-true OK JSON.
+- Existing changed-approval startup refusal and later changed configuration
+  while the ordinary holding helper owns a descendant pass: exit **2**,
+  OPERATION_FAILED/configuration-changed diagnostic, empty stdout and diagnostic
+  pipe EOF. That **default-mode prerequisite remains present**; no held-heartbeat,
+  admission, poll, lease, timeout, overlap, rename, symlink, spawn, missing-exec
+  or state-handoff **opt-in** was enabled.
+- Existing ordinary server assertions and all four server SIGTERM/stop checks
+  pass, including proxy-origin and synthetic old-schema checks. Final fixture
+  success line observed, tracked children awaited and fixture scratch removed.
+
+`live.json` retains only allowlisted synthetic paired summaries, success/EOF and
+cleanup metadata. The **2151 bytes** of unrelated synthetic enrollment stderr
+were drained/discarded in memory, not persisted; no password, recovery, token,
+key, DB or arbitrary stream dump. `process.trace` contains only process lifecycle
+and connect/bind metadata, no exec argv, environment, headers or payloads.
+Offline verifier checks all **80** INET bind/connect records are IPv4
+**127.0.0.1**, ports **32831, 36147, 39195, 39495** (plus port-0 reservation).
+
+### Commands, first result and exact cleanup
+
+Build (from checkout root, inside network-disabled bwrap with pinned Blood/Nix
+on PATH); exact compiler environment is in `build.log`:
+
+```sh
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-cli-generic-live.8mcMRlrV
+cd blood-client
+nix develop --offline path:. --command bash -c '
+  set -eu
+  BLOOD_CPU=generic blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync"
+  "$BLOOD_CC" -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$1/job-fixture"
+' bash "$OUT"
+```
+
+Actual live command from checkout root, with the same pinned Nix PATH:
+
+```sh
+/usr/bin/timeout --signal=TERM --kill-after=15s 150s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --new-session --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+/usr/bin/bwrap --unshare-net --die-with-parent --bind / / --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/verify.py"
+```
+
+The timeout is an outer hang guard only and **did not fire**. Initial controller
+preflight stopped **before any fixture/CLI launch**: read-only host `/sys` lists
+host interfaces despite private networking. Replaced only that collector check
+with `socket.if_nameindex()` against the actual namespace; retained
+`preflight-first.log`. The **first and only actual fixture invocation passed**;
+no fixture assertion/expectation or source adjustment. Build, ABI, live controller
+and offline verifier all exit **0**. An initial manifest check accidentally
+included its own changing temporary output; removed that temporary file and
+regenerated/verified the manifest, without another runtime invocation.
+
+Collector reaches ECHILD after adopting/reaping default prerequisite orphans
+**317 (raw status 9)** and **326 (raw status 0)**. These are not extra opted-in
+jobs. No remaining children, `/tmp/ns-cli-server-*` scratch or TCP/TCP6 listeners
+inside the namespace; namespace exits. Host executable-link scan finds no live
+OUT/fixture executable. `cleanup.json` records exact removal of OUT's `store`,
+`nanosync`, `job-fixture`, `home`, `config`, `cache`, `data`, `state`, `runtime`
+and `/tmp/ns-cli-generic-live-current`. No installed prefix, server state or
+runtime survives; only inert scripts, public summaries, trace/provenance/hash
+logs remain. No previous evidence/dependency tree removed; ordinary compiler
+caches/Nix store outputs remain inactive.
+
+OUT `hashes.txt` SHA-256:
+`13e24ba8dc067daa5a306acd55568bb517bd13d7d5bffb04e24523044a228e55`;
+all entries verified after cleanup. t41 can collect/verify the logs before
+removing exactly `rm -rf -- /tmp/ns-cli-generic-live.8mcMRlrV`. Rebuild artifacts
+before reproducing; retained verifier intentionally requires them.
+
+Not rerun: optional CLI check/lint, unit/workspace, unrelated opt-ins, PTY,
+installer, VM or other-platform matrices. No source, fixture, default, dependency,
+toolchain, portability/user-policy or milestone change. No sustained watcher,
+intermediate-transition delivery, blocked-I/O/concurrency or older-CPU guarantee;
+existing stuck-I/O join/shutdown limits remain separate.
+
 Latest bounded check: [stable owned directory symlink at `6be6d8a`](#stable-owned-directory-symlink-at-6be6d8a--t41-verifies).
 Previous bounded check: [literal CLI spawn contract at `dafde73`](#literal-cli-spawn-contract-at-dafde73--t41-parent-verifies).
 Previous bounded check: [same-job manual overlap at `98011af`](#same-approved-job-two-live-manual-groups-at-98011af--t41-independently-verifies).
