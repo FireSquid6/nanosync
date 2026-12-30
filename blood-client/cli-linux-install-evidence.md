@@ -1,6 +1,273 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
-## t41 current result — guest-owned artifact inputs at 6271f2e
+## t41 packaging feasibility — a4181b8, not a portable release
+
+**Conclusion:** the current pinned Blood CLI builds offline, but its unchanged
+ELF is a Nix-closure-dependent executable, not a replacement for the intended
+standard-Linux-library single-file asset. The earlier complete guest installer
+PASS below deliberately supplied its application closure. It proved copying,
+installer ownership/update behavior and selected runtime commands **with that
+closure**, not portability or dependency installation.
+
+Parent independently verifies. This slice changes only this evidence file.
+No production code, build/default, installer, workflow, pin or public support
+claim changed; no assets published, credentials, dependency download/host install,
+new VM, agents, goals, staging, commit or push.
+
+### Baseline and source contract
+
+Initial worktree and index were clean at
+`a4181b8fd2bfda7a711b6569524cf03fad9b49fc`. `git fetch origin` was the only
+network operation. An initial `git merge --ff-only origin/main` refused divergence
+and changed nothing (`origin/main` is `9084282f56ec3c0b3da621ca6b7c2f890e230b40`).
+The relevant rewrite upstream is `origin/blood-rewrite`, not main:
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date`; both
+HEAD and that fetched upstream are exactly a4181b8. No reset/rebase/merge commit.
+
+Read `build/binary.sh`, `build/install.sh`, `build/release-policy.ts`,
+`.github/workflows/release.yml`, public `apps/site/content/docs/installation.md`,
+the new guest proof below, Blood manifests/workspace/lock and Nix link config.
+
+- Legacy `bash build/binary.sh linux-x64 dist/nanosync-linux-x64` first builds
+  embedded admin UI assets, then runs `bun build --compile --target=bun-linux-x64
+  packages/cli/src/main.ts --outfile dist/nanosync-linux-x64`. Intended content:
+  CLI/client/server/admin UI plus Bun, without adjacent checkout, `node_modules`
+  or a separately installed Bun. **Single file is not statically linked.**
+- The release matrix pins Bun **1.4.2**, Linux x64 runner **ubuntu-24.04**;
+  it invokes help, `build/test-standalone.sh` and `build/test-prefix.ts ... cli`.
+  This is a runner/test definition, not evidence of an older distro/CPU floor.
+  Public docs say Linux x86-64/standard Linux libraries; no numeric glibc floor.
+  Linux ARM64 has its own native checks; macOS outputs are build-only/untested.
+- Installer selects `nanosync-linux-x64` by `uname`, fetches that file and its
+  exact SHA-256 sidecar (unless explicitly skipping published verification),
+  sets **0755**, and replaces only `$NANOSYNC_INSTALL_DIR/nanosync` (default
+  `~/.local/bin/nanosync`). Receipt **0600** is outside the prefix under
+  `${XDG_STATE_HOME:-$HOME/.local/state}/nanosync-installer`, keyed by destination,
+  with destination/tag/hash. Temporary staging/lock directories are cleaned.
+  It does **not execute the payload**, inspect ELF/dependencies, install a loader,
+  shared libraries, CA data or Nix closure, edit PATH/startup files, create a
+  service, restart processes, migrate state or provide a GC root. A successful
+  installer alone cannot establish that the file runs.
+- Release policy requires exactly six named payloads and six checksum sidecars
+  (four CLI, Android APK, desktop archive). Installer itself fetches only its
+  selected CLI pair; the public phrase “needs all eight CLI assets” describes the
+  proposed CLI release set, not eight downloads by each installation. Publication
+  is gated on the larger matrix, not this feasibility experiment. No release
+  endpoint was queried and no publication availability was inferred.
+
+### Cached pinned builds and ELF observations
+
+Private retained evidence: **`/tmp/ns-parity-cli-t41-packaging.D8yCZR`**.
+Both optimized builds exit 0. Blood workspace pins **0.0.23**; cached compiler
+`/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood` reports
+`#304e45c1`, store vintage `#ce5d0f30`. Git package locks use upstream Blood
+`f3fc22cb0beab5bef698feaf274a7d472deb61af`; no dependency/pin updates.
+Blood Nix pins nixpkgs `c59305bab2065cfecc4944690d9eedbb56f3a9fa` and QuickJS
+regexp `f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a`.
+
+`blood-client/flake.nix` supplies Clang, headers and library search paths for
+libunistring/OpenSSL/SQLite/curl/llhttp; it builds the regexp static archive.
+Manifest C FFI links `llhttp`, `pthread`, `nanosync_regexp`, `crypto`, `sqlite3`,
+`curl`, `unistring`. These are real native dependencies, not bundled Bun modules.
+No target/CPU override was used.
+
+| Observed local artifact | Blood | Unchanged legacy build |
+| --- | --- | --- |
+| Size (bytes) | 5,376,352 | 84,121,056 |
+| SHA-256 | `99643098a8221dea9e3eea25db6b9a081f71e305fe81b3ad789e0f4664c00d91` | `ea0a2101539fa3dfb26b5d5c7ffb9686cf9ac768f7d73a1f82180e750344cd70` |
+| Format | ELF64 little-endian x86-64 PIE, stripped | ELF64 little-endian x86-64 executable |
+| Linux ABI note | 3.10.0; x86-64-baseline GNU property | 3.2.0 note |
+| Direct NEEDED | `libllhttp.so.9.4`, `libpthread.so.0`, `libcrypto.so.3`, `libsqlite3.so`, `libcurl.so.4`, `libunistring.so.5`, `libc.so.6` | `libc.so.6`, `ld-linux-x86-64.so.2`, `libpthread.so.0`, `libdl.so.2`, `libm.so.6` |
+| Direct symbol requirements | GLIBC through **2.42**, `GLIBC_ABI_DT_RELR`, `OPENSSL_3.0.0`, `CURL_OPENSSL_4` | GLIBC through **2.17** (not a certified distro floor) |
+| RPATH | None | None |
+| RUNPATH | Checkout `blood-client/outputs/out/lib` plus eight Nix library directories | None |
+
+**Both local ELFs have this exact interpreter:**
+
+```text
+/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2
+```
+
+Legacy comparison was possible without substituting a runtime: cached
+`/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun` reports **1.4.2**.
+An unchanged `git archive HEAD` scratch checkout installed **227 cached packages**
+with `bun install --offline --frozen-lockfile --ignore-scripts`, in a network
+namespace with read-only host/cache mounts and only the scratch output writable;
+then ran unchanged `build/binary.sh`. No lifecycle scripts, install into this
+checkout, download or lock change. **The Nix-packaged Bun itself has the same
+Nix interpreter and emits it into the compiled asset. This is not the pristine
+Ubuntu setup-bun release build, nor evidence that upstream release assets use a
+Nix loader.** Its direct GLIBC_2.17 requirement does not remove that interpreter
+constraint or account for native addons loaded later.
+
+Blood RUNPATH library roots (all `/nix/store/`, each followed by `/lib`):
+
+```text
+jp8ql2fnd61xhvb4vsfp0bqwrzf16qrp-libunistring-1.4.2
+cxd8d2vg70c3pa31v2473hphaa1v0j44-openssl-3.5.8
+9x0m6s73sg89fv5awb95vsac2mbns8n0-sqlite-3.53.3
+36alc2mwna4nzf6djdj2hvh4w4r3cai5-curl-8.22.0
+dsamg7ahj9fxvxa2rpmlszpkavzf308r-llhttp-9.4.3
+h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25
+j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib
+q2mkz6ca1alqfqf750dygvakmq8kjrwz-gcc-16.2.0-libgcc
+```
+
+Actual Blood interpreter `--list` resolves **21 store paths** including glibc,
+llhttp, OpenSSL, SQLite, curl, libunistring and transitive zlib, nghttp3, ngtcp2,
+nghttp2, libidn2, libssh2, libpsl, Kerberos, zstd, brotli and keyutils. Full
+resolved files, every dependency's ELF/version information and store requisites
+are in `loader-blood.log`, `transitive-blood-*.log`, `report.json`, `closure.json`.
+This is the resolved link closure, not proof of every possible runtime dlopen,
+NSS/DNS/CA/timezone resource or GC retention.
+
+**Host ABI is stricter than the main ELF alone:** direct GLIBC_2.42 imports
+include `__inet_pton_chk`, `cfgetospeed`, `cfgetispeed`; linked curl imports
+GLIBC_2.43 and SQLite imports **GLIBC_2.44** (`sinh`, `cosh`). Therefore these
+unchanged native libraries cannot simply be copied onto a glibc-2.39 Ubuntu
+24.04 base. Glibc's own libraries also require internal `GLIBC_PRIVATE` and
+`GLIBC_ABI_DT_X86_64_PLT` contracts: ship/use their matching loader, not a guessed
+mix. ABI notes and GNU baseline properties are not exhaustive CPU, syscall or
+distro certifications. Removing RUNPATH or patching only PT_INTERP cannot lower
+symbol requirements or supply missing SONAMEs.
+
+Legacy's separately loaded `@node-rs/argon2` 2.0.2 GNU native addon declares
+`libgcc_s.so.1`, `librt.so.1`, `libpthread.so.0`, `libc.so.6`, loader dependencies;
+`legacy-native-addon.log` captures it. The main ELF NEEDED list alone misses this
+class of dependency. No vendor cryptography was modified or reimplemented.
+
+### Small no-host-store observation (not a distro/VM qualification)
+
+Existing `/usr/bin/bwrap` passed its user/network-namespace preflight. No VM was
+created or reused. A private owned root contained byte-identical copies of both
+ELFs and just five native host glibc runtime files: FHS loader, libc, pthread,
+dl, m. Source paths/resolutions/hashes are in `native-manifest.json`; none resolves
+under `/nix`. Native host glibc is **Ubuntu 2.43-2ubuntu2.9**, host kernel
+**7.0.0-48-generic**. This intentionally incomplete FHS root is not Ubuntu 24.04.
+Each invocation used `--unshare-all --clearenv`, read-only owned root, private
+proc/dev/tmp, no network, host home, checkout, node_modules, `/nix` or store mount.
+
+| Exact kind of invocation | Observation |
+| --- | --- |
+| Unchanged Blood ELF `/nanosync-blood --help` | **FAIL to exec**, bwrap exit 1, `No such file or directory`: its encoded Nix interpreter is absent, not the copied ELF |
+| Unchanged local legacy ELF `/nanosync-legacy --help` | Same **FAIL to exec**; the cached Nix Bun comparison shares that interpreter limitation |
+| Explicit native FHS loader plus `/lib` library path, Blood | Exit **127**, missing `libllhttp.so.9.4`; diagnostic bypass of PT_INTERP only, not a repaired artifact |
+| Same explicit-loader diagnostic, legacy | Reaches Bun JS, exit **1**, `Failed to load native binding`; incomplete root/addon dependency path, no standalone PASS or precise addon root-cause claim |
+| Both unchanged files, separate networkless host-visible-root smoke | `--help` exits **0** with host closure present; explicitly **not** no-store or portability evidence |
+
+First inspection correctly stopped on an overly optimistic scratch assertion
+that the explicit-loader legacy diagnostic would pass. Retained
+`first-inspect.stderr` records that result; corrected only the evidence script's
+expectation, reran and asserted all four observed outcomes. No artifact or
+production test expectation was changed to produce a PASS.
+
+### Realistic options, prerequisites and decisions (none implemented)
+
+1. **FHS dynamically linked single ELF:** choose minimum distro/glibc, CPU ISA and
+   supported architectures first. Authorize a reproducible pinned target
+   sysroot/container/toolchain and baseline-compatible builds of the existing
+   native dependencies; use an FHS loader/search policy and remove checkout/Nix
+   paths in that packaging build. Decide whether distro packages can supply
+   `libllhttp.so.9.4`, unversioned `libsqlite3.so`, `libunistring.so.5`, curl/TLS
+   dependencies, or whether dependency SONAME/build choices must change. Requires
+   Clang/Blood plus baseline headers/crt/libc and all target development inputs;
+   those baseline inputs were not established cached/approved here. Current
+   installer cannot provision dependencies. Gate on no-store native oldest/current
+   distro tests, TLS/CA/DNS, server/embedded UI, install/update and prefix checks.
+2. **Single file via link strategy:** retaining dynamic glibc but statically
+   linking selected native dependencies may reduce SONAME obligations, not the
+   libc floor. Fully static/musl needs a compatible pinned musl sysroot/Clang
+   toolchain, Blood/runtime/FFI support validation, static PIC/appropriate archives
+   for every dependency and curl feature selection. Cached selected runtime lib
+   directories exposed only SQLite's `.a`; a complete static closure was **not**
+   available/established. Neither route is proven by `--static` or loader patching;
+   do not replace maintained crypto code. Decide size/features/CPU policy and
+   authorize toolchain inputs separately before a bounded prototype.
+3. **Separate package/closure:** explicit Nix package with retained/GC-rooted
+   dependencies, distro package with declared deps, or archive containing private
+   matching libraries/loader plus launcher is more realistic than pretending the
+   present ELF is self-contained. A private bundle requires relocatable loader/
+   RUNPATH and a defined libc policy; `/nix/store` strings are not a relocatable
+   bundle. These change distribution shape/installer/release contracts, so need
+   user approval and a separate package identity or deliberate contract migration.
+   Prior captured-closure guest PASS is a useful seed, not a published package.
+
+**License/relink gate for all distribution options:** inventory exact compiler
+runtime and direct/transitive dependency versions, embedded regexp sources,
+static archives, notices and corresponding source obligations; verify each
+license/exception for the actual link/distribution form. In particular evaluate
+LGPL/libunistring and glibc obligations: static distribution may require usable
+relinkable application objects/build instructions and corresponding library
+source/modifications (and installation information where applicable); dynamic
+bundles also have notice/source/replacement obligations to assess. Do not strip
+these deliverables to meet “one file.” Check OpenSSL/SQLite/curl/QuickJS and every
+transitive component separately. A package can carry notices and any required
+relink materials beside the program. **No legal review, permission or compliance
+approval is claimed.** User must choose distribution form, ABI floor, allowed
+inputs/features, maintenance/update owner and compliance review before production
+changes or public promises.
+
+### Exact commands, retained records and cleanup
+
+Commands from checkout root (actual OUT as above):
+
+```sh
+git fetch origin
+git merge --ff-only origin/main # refused; no changes
+git merge --ff-only origin/blood-rewrite # Already up to date at a4181b8
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-packaging.XXXXXX)
+bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+  blood --version
+  cd blood-client
+  nix develop --offline path:. --command blood build nanosync_cli.main -o "$1/nanosync-blood"
+' bash "$OUT" > "$OUT/build-blood.log" 2>&1
+mkdir "$OUT/legacy-source"
+git archive HEAD | tar -x -C "$OUT/legacy-source"
+bwrap --unshare-net --ro-bind / / --bind "$OUT" "$OUT" --proc /proc --dev /dev -- bash -c '
+  export PATH=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin:$PATH
+  cd "$1/legacy-source"
+  bun install --offline --frozen-lockfile --ignore-scripts &&
+    bash build/binary.sh linux-x64 dist/nanosync-linux-x64
+' bash "$OUT" > "$OUT/build-legacy.log" 2>&1
+cp "$OUT/legacy-source/dist/nanosync-linux-x64" "$OUT/nanosync-legacy"
+# For each artifact: file; stat -c 'size=%s mode=%a'; sha256sum; readelf -hlnWdV
+/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2 --list "$OUT/nanosync-blood" > "$OUT/loader-blood.log"
+/lib64/ld-linux-x86-64.so.2 --list "$OUT/nanosync-legacy" > "$OUT/loader-legacy.log"
+python3 "$OUT/inspect.py" > "$OUT/inspect-summary.json" 2> "$OUT/inspect.stderr"
+```
+
+Retained `inspect.py` contains exact copy/hash/ELF/requisites commands and all
+four asserted namespace subprocess argument lists, also serialized verbatim in
+`isolated-checks.json`. Its isolation command is:
+
+```sh
+bwrap --unshare-all --die-with-parent --new-session --ro-bind "$OUT/isolated-root" / \
+  --proc /proc --dev /dev --tmpfs /tmp --clearenv --chdir / -- /nanosync-blood --help
+# Diagnostic only replaces the final command with:
+# /lib64/ld-linux-x86-64.so.2 --library-path /lib /nanosync-blood --help
+# Same two commands for /nanosync-legacy; none modifies either ELF.
+```
+
+`elf-{blood,legacy}.log`, `transitive-*.log`, input hashes, compiler/build logs,
+addon ELF log, host smoke stdout/stderr, closure/report/manifests, first failed
+assertion and successful inspection summary remain beside both inactive ELFs.
+Owned isolated root removed with assertion (`cleanup.log`); all bwrap children
+reaped, no VM/process/mount/service/installed package survives. Scratch legacy
+checkout/node_modules/generated output removed after inspection. Existing build
+caches retained, no global install/profile change or GC action. Prior guest
+artifacts were untouched. Parent may remove only this run's retained evidence
+once collected: `rm -rf -- /tmp/ns-parity-cli-t41-packaging.D8yCZR`.
+
+Final gates: `git diff --check`, empty staged diff, unchanged production scope.
+Unverified: actual Ubuntu-built legacy ABI, legacy native-binding diagnostic
+root cause, older distro/CPU operation, complete static toolchain/link/license
+feasibility, native dependency relocation, full live CLI/UI/network workflows,
+installer runtime dependency provisioning, cross-version state migration,
+release publication/support and compliance approval. No optional handoff row
+added; this decision/prerequisite list is the bounded handoff.
+
+## t41 prior result — guest-owned artifact inputs at 6271f2e
 
 **Complete unchanged installer fixture passed in a fresh networkless guest.**
 This supersedes the partial-run verdict immediately below, not its observations
