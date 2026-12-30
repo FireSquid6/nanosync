@@ -367,13 +367,13 @@ async function leaseReplacement() {
     assert.equal(await prior.output, '');
     const diagnostics = await prior.errors;
     const lines = diagnostics.trimEnd().split('\n');
-    assert.equal(lines.length, oldBaseline ? 5 : 4);
+    assert.equal(lines.length, 5);
     assert.deepEqual(lines.slice(0, 2).sort(),
       ['Started job hold (manual)', 'fixture-pipe-ready'].sort());
-    const unwind = oldBaseline ? [
+    const unwind = [
       'Job hold exited with code null',
       'Runner release failed (lease will expire): RemoteError: server 409: CONFLICT',
-    ] : ['Runner release failed (lease will expire): RemoteError: server 409: CONFLICT'];
+    ];
     assert.deepEqual(lines.slice(2, -1), unwind);
     assert.deepEqual(JSON.parse(lines.at(-1)!),
       { ok: false, code: 'CONFLICT', message: 'server 409: CONFLICT', exitCode: 5 });
@@ -752,8 +752,8 @@ async function ordinaryFixture() {
           assert.equal(result.exit, 0, result.err);
           assert.equal(result.out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
           const diagnostics = result.err.trimEnd().split('\n');
-          const expected = ['Started job overlap (manual)', 'fixture-ready'];
-          if (baseline) expected.push('Job overlap exited with code null');
+          const expected = ['Started job overlap (manual)', 'fixture-ready',
+            'Job overlap exited with code null'];
           assert.deepEqual([...diagnostics].sort(), [...expected, ...expected].sort());
           for (const leader of leaders) assert(!existsSync(`/proc/${leader}`), 'leader reaped');
           for (const member of [first[1]!, second[1]!]) {

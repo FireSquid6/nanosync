@@ -1,7 +1,8 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
 Latest bounded check: [same-job manual overlap at `98011af`](#same-approved-job-two-live-manual-groups-at-98011af--t41-independently-verifies).
-Latest bounded fix: [constant release-conflict diagnostic at `618246f`](#constant-release-conflict-diagnostic-at-618246f--t41-independently-verifies).
+Latest bounded fix: [post-cleanup owned-child exit diagnostics at `4dbe7eb`](#post-cleanup-owned-child-exit-diagnostics-at-4dbe7eb--t41-verifies-before-integration).
+Previous bounded fix: [constant release-conflict diagnostic at `618246f`](#constant-release-conflict-diagnostic-at-618246f--t41-independently-verifies).
 Previous bounded check: [reverse ordinary approved lease replacement at `bed2c85`](#reverse-ordinary-approved-lease-replacement-at-bed2c85--t41-independently-verifies).
 Previous bounded regression: [paired unmatched/unchanged file scans at `0a32b04`](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41).
 Previous bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
@@ -3775,3 +3776,213 @@ crash/fault recovery, admission latency, arbitrary process detachment or all
 scheduler loads. This demonstrates only two normally admitted runs of the same
 approved manual job coexisting, then normal SIGTERM cleanup with the observed
 diagnostic distinction. **t41 independently verifies; no parity gate closed.**
+
+## Post-cleanup owned-child exit diagnostics at `4dbe7eb` — t41 verifies before integration
+
+**Bounded implementation and checks pass; independent t41 verification required
+before integration. No broader parity gate closed.** Started clean at
+`4dbe7eb578ecdda4a1b947589083992de3bd54e1`. `git fetch origin` succeeded;
+`git merge --ff-only origin/blood-rewrite` reported Already up to date. Fetched
+origin and HEAD still equal that revision. No agents, goals, staging, commit or
+push. Only `cli/jobs_run.blood`, `cli/jobs_run_tests.blood`, opt-in expectations
+in `interop/cli-server.ts`, and this evidence change.
+
+### Source boundary and minimal implementation
+
+Read actual `stop_jobs`, both `reap_jobs` callers, owner/snapshot/heartbeat
+cleanup and all their runner tests/callers, native `jobs.c` spawn/kill/reap and
+deadline teardown, `rpc.blood` bindings, `output.blood`, backlog cancellation,
+latest paired-overlap and both lease-replacement evidence, and unchanged
+`fe20891` `packages/cli/src/jobs.ts`. All `packages` and `bun.lock` remain
+byte-identical to `fe20891`. Legacy child `close` reports code/null and shutdown
+awaits children before release; its reporting and request order are not changed.
+
+The existing owned `RunningJob` record gets one optional scalar cleanup exit.
+`stop_jobs` still attempts **every existing group kill first**, then **every
+existing blocking reap**, even after negative kill/reap results. It records only
+recognized positive reap encodings, without allocating a status vector, cloning
+children, removing ownership, retrying or adding native calls. No formatting or
+output is performed in these loops. The single owner defer then makes exactly
+the existing best-effort release request, recording only a scalar warning kind.
+Only after that request returns/fails does it cancel/drain the owner backlogs,
+write their unchanged cancellation counts, emit owned reaped-child exit lines,
+and emit the release warning last. The owner is already unwinding and its
+workers have been joined; moving final backlog cancellation/reporting here
+cannot run a pending callback or admit another child.
+
+All final cleanup diagnostics use `write_out_no_sigpipe` (human) or
+`write_err_bytes_no_sigpipe` (JSON mode), dropping each output failure separately.
+A failed exit write cannot suppress attempts at remaining exits or the warning,
+and cannot replace the original result/error. Normal active-loop `reap_jobs`
+and all admission, timeout, cron, snapshot, API/lease and generic runtime logic
+are untouched. In particular, cleanup never invents a timeout diagnostic from
+the deadline flag. The conflict suffix is still selected **only** by exact
+normalized `(CONFLICT, server 409: CONFLICT, 5)` and is constant text, never raw
+native/server/error fields.
+
+Native ABI source: `job_reap(pid, wait)` returns 0 for no observed exit,
+negative errno for failure, ordinary exit **code+1** (1..256), or
+**257+WTERMSIG** (258..384, 7-bit wait signal), plus **512** if the native
+watcher expired. Cleanup strips that flag once and validates the encoding;
+ordinary 143 is encoded **144**, SIGTERM is **272**, SIGKILL is **266**
+(**778** with the deadline flag). Signals report `null`, not 128+signal.
+Nonpositive/invalid encodings leave the record unchanged and produce no exit
+line. Native `waitid(WNOWAIT)` retains the leader PID, joins the watcher before
+reaping, kills remaining group members before `waitpid`, and retains its existing
+PID-reuse/deadline safety; no C/binding/signal/transport change was made.
+
+### Deterministic actual-path tests and gates
+
+Four new focused tests use the actual owner, stop/reap/report helpers and joined
+snapshot path, the existing fake clock/script and a small scripted Stdio layer.
+That layer rejects unexpected output/calls and verifies exact bytes; its
+no-SIGPIPE writes can explicitly fail. No sleeps or wall-time assertions.
+
+- Two same-name accepted children: all kills, all blocking reaps and release
+  precede any cleanup output. Matrix covers human/JSON mode, successful stop or
+  original snapshot failure, successful/broken output, and first reap 144/0/-1
+  while the later child still positively reaps. Negative first kill does not
+  stop cleanup. Release conflict remains best effort; original success or exact
+  OPERATION_FAILED/exit-2 failure is preserved.
+- Actual joined held snapshot: pending callback cancellation retains exact count
+  and wording, but now outputs only after kill/reap/release. Malformed release
+  and all failing cleanup writes still leave successful stop unchanged.
+- Nonpositive and invalid positive reap values leave every child field/list
+  unchanged; no output, retry, removal or timeout line is permitted.
+- Exact exit 0/143/255 versus signals 1/9/15/127, with and without 512.
+  Existing normalized-conflict/secret-field and primary-error tests still pass.
+
+Final gates, all exit 0:
+
+| Gate | Result |
+| --- | --- |
+| `test cli/jobs_run_tests.blood` | 40 executed/passed, none refused/skipped |
+| `test cli` | 111 passed, 108 executed + 3 cached, none refused/skipped |
+| `test cli --engine native` | 111 executed/passed, none refused/skipped |
+| focused jobs native (run/admission/backlog/timing) | 63 executed/passed, none refused/skipped |
+| `check cli` / `lint cli` / `build nanosync_cli.main` | passed / 0 lint findings / passed |
+| strict fixture TypeScript | passed |
+| codehygiene JSON | exit 0; existing fixture warnings, none on changed expectation lines |
+| whitespace, unchanged oracle and excluded sources, empty index | passed |
+
+An initial direct Blood test invocation outside the project shell refused the
+missing `llhttp.h` include (and in-progress test/type errors). All final gates
+above ran in the existing locked Nix shell; no headers/dependencies were added
+or missing tests silently skipped. Hygiene 0.5.0 advertises 0.8.0; not updated.
+
+### Live paired overlap and old-Blood lease replacement
+
+Private retained OUT: **`/tmp/ns-cli-cleanup.p0YqgU`** (0700). Fresh private Blood
+store/build and strict unchanged helper build. One paired `--overlap-probe`
+invocation, then one `--lease-replacement` with default **Blood → Bun** direction;
+both succeeded first attempt. No live retry loop. Subsequent test-only matrix
+expansion was regated; rebuilt CLI SHA-256 is unchanged from both live runs.
+
+Overlap namespace PIDs (not host identities):
+
+| Implementation | Runner | First leader / descendant | Second leader / descendant |
+| --- | ---: | ---: | ---: |
+| Blood | 249 | 252 / 254 | 258 / 260 |
+| unchanged Bun | 342 | 357 / 358 | 381 / 382 |
+
+Both had the same two approved `dev.overlap` groups simultaneously live before
+SIGTERM, with distinct leaders/PGIDs and matching kernel identities. Both exited
+0, exact stopped JSON, EOF on both streams, two starts/readiness lines and now
+**two `Job overlap exited with code null` lines**. Start/readiness writer order
+still differs and is not normalized away; exact diagnostic multiset is asserted.
+Leaders were absent before fixture completion; external subreaper positively
+reaped all four descendants with raw wait status 9, plus existing ordinary
+approval-change orphan 390 (9) and launcher 400 (0). No children remained.
+The ordinary paired file/manual/cron/approval/admin prerequisites also passed.
+
+Lease replacement: old Blood runner **46**, owned ready helper **49**, replacement
+Bun **51**, server **18**, loopback **127.0.0.1:35777**. Actual replacement claim
+200 while old runner/helper were live, then old admission heartbeat 409 and
+single release 409. Old exit **5**, empty stdout, exact stderr (first two writers
+may swap):
+
+```text
+Started job hold (manual)
+fixture-pipe-ready
+Job hold exited with code null
+Runner release failed (lease will expire): RemoteError: server 409: CONFLICT
+{"ok":false,"code":"CONFLICT","message":"server 409: CONFLICT","exitCode":5}
+```
+
+Old ledger remains exactly trigger 200 → trigger 200 → claim 200 → heartbeat
+200 → poll 200 [hold,tail] → heartbeat 200 → heartbeat 409 → release 409.
+No tail execution, retry, replay or new claim. Helper absent after unwind; new
+owner subsequently completed exact `distinct:manual:` after old release without
+reclaiming, then stopped with exit 0/release 200. All four barriers and EOF checks
+passed. This fixes the documented missing exit diagnostic, not coordinator
+semantics. No previous behavior was silently removed from the evidence.
+
+### Exact commands, ABI and cleanup
+
+From checkout root, using existing cached pinned tools and project shell:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-cli-cleanup.p0YqgU
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# All build/test/typecheck/hygiene commands inside:
+# bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash ...
+cd blood-client
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" test cli
+nix develop --offline path:. --command blood --db "$OUT/store" test cli --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_admission_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native
+nix develop --offline path:. --command blood --db "$OUT/store" check cli
+nix develop --offline path:. --command blood --db "$OUT/store" lint cli
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture"
+cd ..
+# Run once for each probe value overlap, lease; run.py records exact inner argv/env.
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py" overlap
+# Identical command with final argument lease selects --lease-replacement.
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+nix develop --offline path:./blood-client --command bash -c 'uname -sm; blood --version; clang --version; "$1" --version; for artifact in "$2/nanosync" "$2/job-fixture" "$1"; do file "$artifact"; readelf -h -l -n "$artifact"; ldd "$artifact"; done' bash "$BUN" "$OUT"
+git diff --quiet fe20891 -- packages bun.lock
+git diff --quiet HEAD -- blood-client/cli/jobs.c blood-client/cli/native.c blood-client/cli/rpc.blood blood-client/interop/job-fixture.c blood-client/flake.nix blood-client/flake.lock bun.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Host/target **Linux x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Clang **21.1.8**, Bun **1.4.2**; no CPU/target override or NANOSYNC_TESTS.
+`abi.log` records ELF/readelf/ldd: CLI/helper dynamic PIE, GNU/Linux ABI **3.10.0**,
+CLI stripped/helper unstripped; Bun dynamic EXEC, ABI **3.2.0**. All use
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`,
+no missing libraries. These are Nix-host previews, not portable release gates.
+CLI **`72923f0fb53a36ac2978761accb4104e6fe0df3fb65e9ea35d05e4aa060e89a7`**;
+helper **`1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`**;
+Bun **`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`**.
+`sha256.log` also records tested source/locks/collector. `final-*.log`,
+`{overlap,lease}-command.json`, sanitized stdout/stderr, reaped/verification JSON
+and `run.py` are retained for independent t41 inspection.
+
+Runtime used disposable network/PID namespaces, read-only host root, private
+/tmp, cleared fixture environment and private HOME/XDG, loopback-only synthetic
+enrollment/approvals/jobs; no real user credentials or arbitrary jobs. Collector
+sets PR_SET_CHILD_SUBREAPER, drains streams, removes `Verification code:` lines
+in memory before persisting stderr, blocks in waitpid to ECHILD and checks
+scratch absence and empty children. No HTTP bodies/auth fields/leases/recovery
+files or process environments are inspected/persisted (command env is synthetic).
+Fixture finally stops/reaps its tracked runners/server and deletes scratch;
+namespace exit removes listeners/FIFOs. Outer safety guards did not fire. Private
+store/HOME/XDG and temporary OUT pointer were removed after final gates; only
+inactive binaries and sanitized records remain (`artifact-cleanup.json`).
+
+Not rerun: reverse lease direction, held-network/timeout/handoff opt-ins as
+separate runs, default-without-opt-in, workspace/release/PTY/non-Linux matrix.
+No new guarantee about blocked diagnostic/release latency, expiry/crash recovery,
+arbitrary detachment or all scheduler loads. Existing blocking cleanup/release
+semantics remain best effort, with no retry. No C/transport/signals/defaults,
+dependencies/locks, server/daemon/mobile or generic-runtime changes.
+**t41 verifies this diff/artifacts before integration.**

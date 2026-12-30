@@ -17,7 +17,7 @@ priv struct RunnerStep {
 
 @derive(Copy)
 priv struct RunnerScriptState { priv index: u64 = 0 }
-priv service RunnerScript {
+priv shareable service RunnerScript {
     fn take(label: str) -> RunnerStep
     fn done()
     fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration)
@@ -358,7 +358,8 @@ priv fn take_held_callback(mut state: HeldRunnerSnapshot) -> bool {
 priv fn release_held_runner(state: HeldRunnerSnapshot, children: Vec<RunningJob>)
     needs { JobRunnerIo } fails { Failure, std.Malformed } {
     assert(state.stopped && !state.held && state.ready.is_none() && !state.pending)
-    stop_jobs(children)
+    let owned = children.clone()
+    stop_jobs(mut owned)
     let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
 }
 
@@ -503,7 +504,7 @@ test "actual admission heartbeat still blocks sole owner and checks approval aga
                 assert(take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
                 assert(!take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
                 assert(cron.next == .Some(4_000_000_000))
-                stop_jobs(children)
+                stop_jobs(mut children)
                 let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
                 RunnerScript.done()
             }
@@ -887,7 +888,7 @@ test "production heartbeat owner reap failure drains before child cleanup and re
                 ""
             } catch { Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "malformed" }
             assert(result == "Could not reap local job process")
-            stop_jobs(children)
+            stop_jobs(mut children)
             let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
             RunnerScript.done()
         }
@@ -1174,7 +1175,8 @@ test "cancellation diagnostic output failure cannot prevent owned child stop rea
             let backlogs: Vec<JobCronBacklog> = [JobCronBacklog { pending: true, skipped: 2 }, JobCronBacklog {}]
             cancel_job_backlogs(jobs, mut backlogs, false)
             assert(backlogs[0].stopped && !backlogs[0].pending && backlogs[0].skipped == 0)
-            stop_jobs([RunningJob { pid: 11, name: "tick", started_ms: 0, timeout_ms: .None }])
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "tick", started_ms: 0, timeout_ms: .None }]
+            stop_jobs(mut children)
             let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
             RunnerScript.done()
         }
@@ -1225,7 +1227,7 @@ test "admission actual wait observes independent one shot recurring and live exi
                 assert(!take_job_cron_batch(mut backlogs[0]).pending && !take_job_cron_batch(mut backlogs[1]).pending)
                 assert(children.len() == if outcome == 0 { 2 } else { 1 })
                 assert(children[children.len() - 1].pid == 22 && children[children.len() - 1].started_ms == 3000)
-                stop_jobs(children)
+                stop_jobs(mut children)
                 let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
                 RunnerScript.done()
             }
@@ -1294,6 +1296,115 @@ test "admission concrete spawn denial stays owner serial and cannot admit or fal
             let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
             RunnerScript.done()
         }
+    }
+}
+
+priv fn cleanup_output(bytes: [u8]) needs { RunnerScript } fails { std.sys.IoError } {
+    let step = RunnerScript.take("output")
+    assert(bytes == std.bytes.of_str(step.text))
+    if step.failed { fail std.sys.io_of(32, "<closed-pipe>") }
+}
+
+priv layer CleanupOutput: std.sys.Stdio needs { RunnerScript } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { let _ = into; assert(false); 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes; assert(false) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes; assert(false) }
+    fn eprintln(message: str) { cleanup_output("$message\n") ?? () }
+    fn is_tty(fd: i32) -> bool { let _ = fd; false }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { cleanup_output(bytes)? }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { cleanup_output(bytes)? }
+}
+
+test "owner cleanup attempts all kills reaps release before EOF safe diagnostics and preserves primary outcome" {
+    for machine in [false, true] {
+      for broken in [false, true] {
+       for failed in [false, true] {
+        let statuses: Vec<i32> = [144, 0, -1]
+        for status in statuses {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}" }])
+        let pids: Vec<i32> = [11, 12]
+        for pid in pids {
+            let admission = runner_start("manual", pid)
+            admission[5].machine = if machine { 1 } else { 0 }
+            runner_append(mut steps, admission)
+            steps.push(RunnerStep { label: "output", text: "Started job tick (manual)\n" })
+        }
+        steps.push(RunnerStep { label: "snapshot", failed })
+        if !failed { steps.push(RunnerStep { label: "interrupted", status: 1 }) }
+        runner_append(mut steps, [RunnerStep { label: "kill:11", status: -1 }, RunnerStep { label: "kill:12" },
+            RunnerStep { label: "reap:11:1", status }, RunnerStep { label: "reap:12:1", status: 778 },
+            RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 5 }) }])
+        if status > 0 { steps.push(RunnerStep { label: "output", text: "Job tick exited with code 143\n", failed: broken }) }
+        runner_append(mut steps, [RunnerStep { label: "output", text: "Job tick exited with code null\n", failed: broken },
+            RunnerStep { label: "output", text: "Runner release failed (lease will expire): RemoteError: server 409: CONFLICT\n", failed: broken }])
+        provide { Native, std.sys.Clock.Test, RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial, CleanupOutput } {
+            let result = try { run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, machine)?; "" }
+                catch { Failure { code, message, exit_code } => {
+                    assert(code == "OPERATION_FAILED" && exit_code == 2)
+                    message.clone()
+                }, _ => ? }
+            assert(result == if failed { "scripted snapshot" } else { "" })
+            RunnerScript.done()
+        }
+        }
+       }
+      }
+    }
+}
+
+test "actual joined snapshot cancellation reports only after group cleanup and release" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test } {
+        let completed = Shared.new_mutex(SnapshotCompletion {})
+        defer Shared.release_mutex(move completed)
+        let steps = held_poll()
+        steps.push(RunnerStep { label: "output", text: "Started job tick (manual)\n" })
+        for _ in 0..3 {
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" },
+                RunnerStep { label: "snapshot-wait", advance_ns: 1_000_000_000 }])
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1", status: 266 }, RunnerStep { label: "release", malformed: true },
+            RunnerStep { label: "output", text: "Job tick skipped 2 observed scheduled callbacks (including 1 canceled pending callback)\n", failed: true },
+            RunnerStep { label: "output", text: "Job tick exited with code null\n", failed: true },
+            RunnerStep { label: "output", text: "Runner release failed (lease will expire)\n", failed: true }])
+        provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted,
+            JobSnapshotWorker.Held(completed, false), LiveJobRunnerSnapshot, CleanupOutput } {
+            run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true)?
+            RunnerScript.done()
+            Shared.with_mutex(completed) { mut state => assert(state.finished) }
+        }
+    }
+}
+
+test "cleanup ignores nonpositive and invalid reap results without retry mutation or fabricated diagnostics" {
+    let statuses: Vec<i32> = [-32, -1, 0, 257, 385, 512, 769, 897]
+    for status in statuses {
+        provide { Native, std.sys.Clock.Test, RunnerScript.Trace([
+            RunnerStep { label: "kill:11", status: -1 }, RunnerStep { label: "reap:11:1", status }]), JobRunnerIo.Scripted, CleanupOutput } {
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "owned", started_ms: 0, timeout_ms: .Some(1) }]
+            let before = children[0].clone()
+            stop_jobs(mut children)
+            assert(children.len() == 1 && children[0].pid == before.pid && children[0].name == before.name)
+            assert(children[0].started_ms == before.started_ms && children[0].timeout_ms == before.timeout_ms)
+            assert(children[0].timed_out == before.timed_out && children[0].cleanup_exit == before.cleanup_exit)
+            report_job_cleanup(children, 0, true)
+            RunnerScript.done()
+        }
+    }
+}
+
+test "cleanup decodes exact normal versus signal statuses with and without native deadline flag" {
+    let flags: Vec<i32> = [0, 512]
+    for flag in flags {
+        assert(job_reap_exit(flag + 1) == .Some(0))
+        assert(job_reap_exit(flag + 144) == .Some(143))
+        assert(job_reap_exit(flag + 256) == .Some(255))
+        assert(job_reap_exit(flag + 258) == .Some(-1))
+        assert(job_reap_exit(flag + 266) == .Some(-1))
+        assert(job_reap_exit(flag + 272) == .Some(-1))
+        assert(job_reap_exit(flag + 384) == .Some(-1))
     }
 }
 
