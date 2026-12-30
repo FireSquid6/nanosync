@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
-  + '|--file-rename|--file-symlink|--spawn-contract|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--file-rename|--file-symlink|--spawn-contract|--missing-executable|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
-  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--missing-executable', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--missing-executable'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -755,6 +755,77 @@ async function ordinaryFixture() {
       pairedResults.push([...observed, ...renameObserved]);
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
+
+      if (process.argv[4] === '--missing-executable') {
+        const missing = join(fileRoot, 'owned-absent-executable');
+        const result = join(fileRoot, 'after-missing-result');
+        assert.throws(() => lstatSync(missing), { code: 'ENOENT' });
+        assert(!existsSync(result));
+        writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), JSON.stringify({ jobs: {
+          dev: [{ name: 'missing', command: [missing, 'owned-normal-argument'] },
+            { name: 'after-missing', command: [job, 'after-missing-result'] }],
+        } }));
+        assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
+          approved: { dev: ['missing', 'after-missing'] },
+        });
+        for (const name of ['missing', 'after-missing']) {
+          await success(fileArgs(['trigger', name, '--group', 'dev']), baseline);
+        }
+        const checking = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+          '--json', '--non-interactive'], {
+          cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        children.push(checking);
+        const completed = Promise.withResolvers<void>();
+        const errors = (async () => {
+          let text = '';
+          for await (const bytes of checking.stderr) {
+            text += new TextDecoder().decode(bytes);
+            if (text.includes('Job after-missing exited with code 0\n')) completed.resolve();
+          }
+          return text;
+        })();
+        const output = new Response(checking.stdout).text();
+        let gate: string;
+        let sigterm = false;
+        try {
+          gate = await Promise.race([
+            completed.promise.then(() => 'after-missing-completed'),
+            checking.exited.then(() => 'runner-exited'),
+          ]);
+          if (gate === 'after-missing-completed') {
+            assert.equal(readFileSync(result, 'utf8'), 'after-missing:manual:');
+            assert.equal(checking.exitCode, null);
+            sigterm = true;
+            checking.kill('SIGTERM');
+          }
+          await checking.exited;
+        } finally {
+          if (checking.exitCode === null) checking.kill('SIGKILL');
+          await checking.exited;
+        }
+        const out = await output;
+        const err = await errors;
+        assert.throws(() => lstatSync(missing), { code: 'ENOENT' });
+        assert.equal(gate, 'after-missing-completed');
+        assert(sigterm);
+        assert.equal(checking.exitCode, 0);
+        assert.equal(checking.signalCode, null);
+        assert.equal(out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+        const expected = baseline ? [
+          'Started job missing (manual)',
+          `Job missing failed to start: ENOENT: no such file or directory, posix_spawn '${missing}'`,
+          'Job missing exited with code -2',
+        ] : ['Job missing failed to start (errno 2)'];
+        expected.push('Started job after-missing (manual)', 'Job after-missing exited with code 0');
+        assert.deepEqual(err.trimEnd().split('\n').sort(), expected.sort());
+        assert.equal(readFileSync(result, 'utf8'), 'after-missing:manual:');
+        console.log(JSON.stringify({ t41: 'paired missing executable', implementation,
+          argv: [missing, 'owned-normal-argument'], gate, sigterm,
+          exit: checking.exitCode, signal: checking.signalCode, out, err,
+          secondResult: existsSync(result) ? readFileSync(result, 'utf8') : null,
+          executableAbsent: true, streamsEOF: true }));
+      }
 
       if (process.argv[4] === '--spawn-contract') {
         writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), JSON.stringify({ jobs: {

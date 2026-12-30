@@ -5569,3 +5569,172 @@ post-signal errors or retry/replay a destructively consumed batch.** No provider
 timeout or system fix is implied. Broader unit/native/workspace, original held
 modes, PTY/install/release/platform and persistence matrices were not rerun.
 **t41 independently verifies; no runtime change or milestone closure claimed.**
+
+## Absent absolute executable at `6927bac` — bounded ordinary paired CLI observation
+
+**PASS for this observation; independent t41 verification pending. No runtime or
+output change, no general failure-parity closure.**
+
+### Scope and source contract
+
+Started clean at `6927bac60e37a991cf48e917b04e72ac9b95bcf0`. Fetched origin;
+`git merge --ff-only origin/blood-rewrite` reports already up to date, and both
+revisions match. An initial ff-only attempt against `origin/main` refused the
+divergent history without changing HEAD or files; that is not this branch's
+upstream. No rebase/reset, staging, commit, push, agents or goals.
+
+Read unchanged `fe20891` `packages/cli/src/jobs.ts` (whole file) and current
+`cli/jobs.c` launch plus `cli/jobs_run.blood` admission/launch. `git diff --quiet
+fe20891 -- packages bun.lock` passes. Legacy `execute` invokes detached Node
+`spawn`, attaches error/close handlers, registers the child and reports Started.
+Blood passes NUL-separated argv to `nanosync_cli_job_start`; `posix_spawnp`
+returns an errno, and `launch_job` reports a negative result without inserting a
+RunningJob or reporting Started/exit. Neither path's code was changed. In
+particular, Blood must not invent a reaped RunningJob for an unsuccessful spawn.
+The legacy `-2` below is an actual Bun close diagnostic, not proof that a user
+executable ran or a real child exited with that status.
+
+Only `interop/cli-server.ts` and this evidence change. New opt-in
+**`--missing-executable`** reuses each ordinary paired Blood/Bun enrollment,
+binding, native harmless helper, approval, CLI trigger and runner setup, after
+its existing file gates and clean stop. Defaults and other options are unchanged.
+For each implementation, approve exactly two jobs and enqueue in this order
+before starting the ordinary JSON/non-interactive runner:
+
+- `missing`: `[<owned-file-root>/owned-absent-executable,
+  "owned-normal-argument"]` — absolute path, normal literal argument; `lstat`
+  asserts ENOENT before/after. The executable is never created.
+- `after-missing`: `[<owned-bin>/fixture-job, "after-missing-result"]` — unchanged
+  helper writes exactly `after-missing:manual:` to an exclusive owned result file.
+
+These are fixed synthetic suffixes/arguments under a fresh private fixture, not
+configurable execution input. No shell, executable-creation attack, symlink
+case, real user job, arbitrary environment/secret log, or host service/state.
+Existing ordinary prerequisites also run; this option adds only the two jobs.
+
+### Exact observed messages, progress and primary status
+
+Final scratch: `/tmp/ns-cli-server-UBgsVm`. Both approved manual triggers were
+queued in order; the distinct second trigger **ran, not abandoned**, and its
+result was read only after `Job after-missing exited with code 0\n`. Readiness
+races that diagnostic against actual runner exit; there is no sleep, polling
+absence window or latency assertion. Both runners were still live at completion,
+then received SIGTERM. Both joined with **exit 0, signal null**, both streams
+reached EOF, and both stdout streams were exactly:
+
+```json
+{"ok":true,"code":"OK","data":{"stopped":true}}
+```
+
+Including one terminating newline; this primary success acknowledges runner stop,
+**not successful launch of the absent executable**. Actual stderr, including
+terminating newlines, was:
+
+Blood:
+```text
+Job missing failed to start (errno 2)
+Started job after-missing (manual)
+Job after-missing exited with code 0
+```
+
+Bun 1.4.2:
+```text
+Started job missing (manual)
+Job missing failed to start: ENOENT: no such file or directory, posix_spawn '/tmp/ns-cli-server-UBgsVm/bun-file-root/owned-absent-executable'
+Job missing exited with code -2
+Started job after-missing (manual)
+Job after-missing exited with code 0
+```
+
+Fixture asserts the exact diagnostic multiset (not cross-job callback timing),
+exact stdout/status/signal/result and executable absence; summaries preserve
+actual message order. No Blood missing-job Started/exit line is accepted, and no
+Bun failure is filtered out. This certifies one Linux ENOENT case only, not all
+spawn errors, other Bun versions, text mode, arbitrary argv, cron/file failure,
+blocked I/O, delivery atomicity or exact batch placement.
+
+### Pinned offline gates, ABI and reproduction
+
+Private 0700 retained OUT: **`/tmp/ns-cli-missing-executable.32qTyZ`**. Fresh private
+Blood store and fresh helper, no target/CPU override or dependency installation.
+All build/check/ABI/hygiene commands ran behind network-disabled bwrap. Prefix
+these commands with `/usr/bin/bwrap --unshare-net --bind / / --proc /proc --dev
+/dev --` (build in a shell so its `cd` is inside the prefix):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-cli-missing-executable.32qTyZ
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+nix develop --offline path:./blood-client --command clang -Wall -Wextra -Werror -O2 blood-client/interop/job-fixture.c -o "$OUT/job-fixture"
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+```
+
+Exact final live command, from checkout root (not under the preceding prefix):
+
+```sh
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --unshare-pid --die-with-parent --ro-bind / / \
+  --bind "$OUT" "$OUT" --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  -- /usr/bin/python3 "$OUT/run.py"
+/usr/bin/python3 "$OUT/verify.py"
+```
+
+The outer timeout is only a safety guard; it did not fire. `run.py` clears the
+payload environment, asserts isolated loopback already up, sets private HOME/XDG
+and PATH=/absent, enables a child-subreaper, and invokes payload-free process/
+connect strace on **`$BUN blood-client/interop/cli-server.ts $OUT/nanosync
+$OUT/job-fixture --missing-executable`**. Host filesystem is read-only except
+owned OUT; /tmp, PID and network namespaces are private. Initial two collector
+preflights tried to set already-up isolated loopback flags and received EPERM;
+no runner launched. Removed that unnecessary setter in favor of an assertion;
+no privilege escalation or host network modification. First live observation
+then passed; final assertion-strengthened source passed a second live invocation.
+`first-*` artifacts retain the initial observation; `live.json` is final.
+
+Build, strict helper compile, strict TS, final collector and exact offline
+verifier all exit 0. Logs: `build.log`, `helper.log`, `tsc.log`, `status.json`,
+`live.json`, `verification.json`, `cleanup.json`, `process.trace`. Unrelated raw
+fixture stderr was drained but not retained (2151 bytes); safe allowlisted
+summaries and final success flag are retained, not arbitrary credentials/logs.
+Existing paired file assertions passed for both implementations.
+Codehygiene invocation exits 0; existing dense option-header style and disposable
+collector line-density findings reviewed, no new-case body finding, no unrelated
+refactor. Installed 0.5.0 advertises 0.8.0; no update. No Blood source changed,
+so Blood unit/check/lint suites were not rerun; the production entry was built.
+
+`abi.log`: Linux x86_64; Blood **0.0.23 #304e45c1**, store **#ce5d0f30**;
+Clang **21.1.8**; Bun **1.4.2**. CLI/helper dynamic ELF64 x86-64 PIE, GNU/Linux
+ABI **3.10.0**, CLI stripped/helper unstripped; Bun dynamic ELF64 EXEC, ABI
+**3.2.0**, unstripped. All use interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+`ldd` has no missing libraries. Nix-host preview, not portable release certification.
+SHA-256 (`sha256.log` also covers lockfiles/helper source/collector):
+
+- CLI: `9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e`.
+- Helper: `b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`.
+- Bun: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+- Final fixture: `6e59bf5b638acea3db72e235bb34c4115c8272703a24740059c54796a526cfbd`.
+
+### Cleanup and limits
+
+Verifier checks all **88** INET connect attempts are IPv4 **127.0.0.1**, ports
+**41223, 43065, 44887, 45071**; only owned synthetic services. All tracked runner/
+server children are joined. Collector reaches ECHILD, no remaining children,
+fixture scratch or TCP/TCP6 listeners. Its adopted/reaped ordinary prerequisite
+orphans are **389 (raw status 9)** and **398 (raw status 0)**; these are not
+missing-executable children, and no such child is invented. Namespace exits.
+Host /proc executable-link check found no live OUT executable.
+`artifact-cleanup.json` records removal of private Blood store, CLI/helper and
+HOME/XDG; retain only inert scripts, synthetic evidence and gate/hash logs for
+t41. Rebuild above before rerunning; collector derives OUT from its own path.
+After review, remove only this exact OUT. Preexisting dependencies and evidence
+were left alone.
+
+Final gates: `git diff --check`, empty staged diff, unchanged `packages bun.lock`
+versus `fe20891`, unchanged production Blood/native/helper/flake sources, and
+only fixture/evidence changes. Not rerun: unrelated opt-ins, full unit/workspace,
+PTY/install/release/platform matrices. **No runtime policy/output fix is proposed;
+t41 independently verifies this bounded fixture and retained OUT.**
