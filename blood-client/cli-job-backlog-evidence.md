@@ -1,6 +1,6 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [curl cancellation handoff helper from `0d7f962`](#curl-cancellation-handoff-helper-from-0d7f962--t41-bounded-slice).
+Current continuation: [periodic curl heartbeat ownership blocker at `7440c32`](#periodic-curl-heartbeat-ownership-blocker-at-7440c32--t41).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
 and the prior heartbeat feasibility blocker are preserved separately.
 
@@ -456,3 +456,121 @@ TS differential, installed/release/PTY/command matrix, Linux arm64 or macOS.
 Borrowed lifetime must be honored by any future caller; there is no automatic fd
 ownership or cancellation/drain deadline. Periodic heartbeat remains serial and
 can still stall owner timer service during its existing request.
+
+## Periodic curl heartbeat ownership blocker at `7440c32` — t41
+
+Started clean on isolated `parity-cli` at
+`7440c329171d0b9a09b5f7c66e0a5d121a527dbc`. `git fetch origin blood-rewrite`
+succeeded; fetched upstream was exactly that revision. `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` No other agents, staging,
+commit, push, goal, dependency or milestone/default changes. Parent t41 reviews
+independently; **no heartbeat implementation or parity closure is delivered**.
+
+### Bounded attempt and stop decision
+
+Read Blood/ponytail skills, CLI instructions, preceding curl cancellation and
+snapshot evidence, curl helper/provider/tests, generic HTTP service, ordinary
+CLI entrypoint, job command/request/runner callers and existing worker tests.
+Only CLI dispatch/job/worker/tests were attempted; no C or transport edit.
+
+The attempted entrypoint selected an explicit curl heartbeat adapter, retaining
+serial public `job_command` / `run_jobs` wrappers for generic providers. Only the
+periodic main-loop heartbeat used an owned worker. Claim, admission heartbeat,
+destructive poll and release stayed on the owner. Its request argument owned
+clones of remote/group/lease plus the typed borrowed cancellation capture. The
+worker execution helper captured previous worker TLS, deferred restoration,
+restored the input, and called the unchanged `job_request`. The snapshot wait/join
+was generalized for the heartbeat result, with the same timer/reap/backlog work,
+owner-failure catch, unconditional join and post-join interruption check.
+
+Blood **0.0.23**, compiler **304e45c1**, store **ce5d0f30** refused the actual
+production build, not just a test fixture:
+
+```text
+[access] rejected worker_violation: a dedicated thread may only reach
+`shareable` services or `std.tasks.Tasks`, backed by resolved stateless layers
+(including every service of a multi-service layer): mark the service
+`shareable` if safe, or call it before spawning and pass its result in
+(nanosync_cli:nanosync_cli.run_jobs_owner)
+at cli/jobs_run.blood:309:13 (expr 226)
+309 | if !JobHeartbeat.send(remote, group, lease, mut schedules, mut backlogs,
+      mut children, timer, machine)? { break }
+error: 1 definition(s) refused
+```
+
+The retained patch's spawn entry calls `execute_job_heartbeat(move work)`;
+`JobHeartbeat.send` is the owner dispatch operation, not intended worker work.
+Stopped here rather than marking mutable owner dispatch/services shareable,
+bypassing ownership, dropping cancellation state, changing timeout/cleanup,
+or adding a second runner. This is a compiler refusal of this bounded dispatch
+implementation, **not proof that every possible CLI-only design is impossible**.
+A compiler diagnosis or a separately reviewed dispatch design is still needed.
+
+Earlier diagnostics also rejected generic service operations (`not_built_yet`);
+the attempt replaced that with an owner-only completion callback and a generic
+join function. Existing 24 runner tests then passed (`third-test.log`). A
+caller-frame fake HTTP provider was rejected (`worker_violation`, `param 0`),
+so barrier state was instead moved through a test-worker argument and fake
+providers installed inside its helper, following the snapshot pattern. Final
+heartbeat tests still refused at the owner dispatch operation. **No new
+heartbeat runtime transition, timeout, stale-lease or cancellation test passed.**
+Their authored countdown/Clock traces are not evidence of runtime behavior.
+
+### Exact checks and retained reproduction
+
+Private OUT: `/tmp/ns-parity-cli-t41-heartbeat.TmvE6c`. `attempt.patch` contains
+all five attempted CLI files, including the new worker file, against clean
+`7440c32`; it is inert text, not applied to this checkout. `build-probe.log`
+records the production build refusal (exit 1); `heartbeat-test-6.log` records
+24 existing passes and 4 new refused tests (exit 2). Earlier numbered logs
+preserve intermediate diagnostics. The attempted code was then restored to
+`7440c32`, and the untracked worker file removed. Only this evidence changed.
+
+Reproduce the refusal in a disposable checkout of `7440c32` by applying the
+retained `attempt.patch`, then running from `blood-client` with the existing
+pinned offline Nix shell:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood
+nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync-probe"
+```
+
+The following **restored-baseline** checks passed; they do not validate the
+rejected heartbeat implementation:
+
+| Gate | Exact result | Log in OUT |
+| --- | --- | --- |
+| Existing native local-pipe curl cancellation matrix | Strict Clang C11 warnings, pthread build; executable exited 0 on all 5 repetitions | `final-c-native.log` |
+| Curl cancellation helper + rejection tests, native | 3 passed, 0 failed/skipped/refused | `final-curl-native.log` |
+| All CLI tests, default engine | 78 passed, 0 failed/skipped/refused | `final-cli-test.log` |
+| CLI runner/backlog/timer tests, native | 38 passed, 0 failed/skipped/refused | `final-cli-native.log` |
+| Curl + CLI check | Exit 0 | `final-check.log` |
+| Curl + CLI lint | Exit 0, 0 findings | `final-lint.log` |
+| Ordinary CLI build, not executed | Exit 0 | `final-build.log` |
+
+Commands were the same pinned offline commands in the preceding helper slice:
+C `cancellation_tests.c` compiled with `-std=c11 -Wall -Wextra -Werror -pthread
+-lcurl -lcrypto`, then five runs; Blood `test
+http-curl/cancellation_tests.blood http-curl/http_tests.blood --engine native`,
+`test cli`, `test cli/jobs_run_tests.blood cli/jobs_backlog_tests.blood
+cli/jobs_timing_tests.blood --engine native`, `check http-curl cli`, `lint
+http-curl cli`, and `build nanosync_cli.main`. All Blood commands used the private
+`--db "$OUT/store"`. No loopback HTTP tests, networking, credentials, configured
+job execution, installed CLI runtime, real clocks, signals or reap changes.
+
+### Cleanup and remaining risk
+
+Removed the private Blood store, C test executable, unexecuted baseline CLI
+binary and temporary OUT pointer after checks. Only inactive logs and the rejected
+patch remain in OUT for t41; parent may remove the entire OUT after collection.
+All native cancellation test workers were joined and disposable pipe fds closed.
+No checkout `.blood`, test runtime, listener, installation or background child was
+created or left running. Whitespace, dry-run patch applicability, unchanged index
+and docs-only scope were checked after restoration.
+
+The ordinary CLI periodic heartbeat remains **serial**, with its existing owner
+timer-service stall risk. Curl capture/restore remains available but unwired to
+this path. No new runtime parity is claimed; other platforms, full workspace,
+installed/release/PTY matrices and host-network behavior were not checked.
