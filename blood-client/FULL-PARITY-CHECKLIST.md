@@ -73,7 +73,9 @@ Sources: [CLI baseline](parity-baseline.md#cli), [CLI client evidence](cli-clien
 - [ ] Match restart recovery for abandoned storage staging and verify import/upgrade of disposable copies of existing deployments, retaining credentials, registrations, vaults, objects, and audit state.
 - [ ] Exercise the deployed server through the normal CLI and administration frontend, with old and new clients. Cover provisioning, enrollment decisions, vault sync, maintenance reports, and jobs. Verify supported proxy/TLS configuration, service lifecycle, and sustained operation before replacing the default server.
 
-Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md).
+Bounded [server staging comparison at d58a37c](server-staging-evidence.md) (independently rerun): ordinary legacy startup reclaims one conforming UUID stage and a separately constructed normal-publication hardlink residue, retaining the published inode; Blood preview refuses/preserves both, then starts after legacy recovery. This is not an actual interrupted-writer/power-loss test or deployment migration proof; the recovery gate remains open.
+
+Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md), [staging recovery evidence and startup-only next seam](server-staging-evidence.md).
 
 ## Client daemon
 
