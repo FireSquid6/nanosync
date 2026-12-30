@@ -259,53 +259,105 @@ try {
     assert.equal(await scheduled.exited, 0, await cronErrors);
     assert.deepEqual(JSON.parse(await cronOutput).data, { stopped: true });
 
-    const source = join(files, 'owned-source.txt');
-    writeFileSync(source, 'before\n');
-    const fileRule = { pattern: '^owned-source\\.txt$', events: ['update'] };
-    const fileConfig = JSON.stringify({ jobs: {
-      dev: [
-        { name: 'ready', command: [job, 'file-ready'] },
-        { name: 'watch', command: [job, 'file-result'], file: fileRule },
-      ],
-      other: [{ name: 'wrong', command: [job, 'wrong'], file: fileRule }],
-    } });
-    writeFileSync(join(files, 'nanosync-jobs.yaml'), fileConfig);
-    await success(jobArgs(['approve', '--yes']));
-    await success(jobArgs(['trigger', 'ready', '--group', 'dev']));
-    const watching = Bun.spawn([cli, ...args], {
-      cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
-    });
-    children.push(watching);
-    const fileReady = Promise.withResolvers<void>();
-    const fileExited = Promise.withResolvers<void>();
-    const fileErrors = (async () => {
-      let text = '';
-      for await (const bytes of watching.stderr) {
-        text += new TextDecoder().decode(bytes);
-        if (text.includes('Job ready exited with code 0\n')) fileReady.resolve();
-        if (text.includes('Job watch exited with code 0\n')) fileExited.resolve();
+    const pairedResults = [];
+    for (const baseline of [false, true]) {
+      const implementation = baseline ? 'bun' : 'blood';
+      const fileClient = join(scratch, `${implementation}-file-client`);
+      const fileRoot = join(scratch, `${implementation}-file-root`);
+      mkdirSync(fileClient, { mode: 0o700 });
+      mkdirSync(fileRoot, { mode: 0o700 });
+      const pending = await enrollServer(fileClient, running.url, password, implementation, 0,
+        { alias: 'home' });
+      assert.equal(pending.status, 'pending');
+      assert(typeof pending.deviceId === 'string');
+
+      await success(local(['devices', 'approve', '--device-id', pending.deviceId]));
+      assert.equal((await enrollServer(fileClient, running.url, undefined, implementation, 0,
+        { alias: 'home' })).status, 'approved');
+      const registration = server(fileClient, 'home');
+      createConnection(fileClient, fileRoot, registration.serverId, vault.vaultId,
+        registration.deviceId, false);
+      const source = join(fileRoot, 'owned-source.txt');
+      const created = join(fileRoot, 'owned-created.txt');
+      writeFileSync(source, 'before\n');
+      const events = ['update', 'create', 'delete'] as const;
+      const pattern = '^owned-(source|created)\\.txt$';
+      const fileConfig = JSON.stringify({ jobs: {
+        dev: [
+          { name: 'ready', command: [job, 'file-ready'] },
+          ...events.map(event => ({ name: `watch-${event}`, command: [job, `file-${event}`],
+            file: { pattern, events: [event] } })),
+        ],
+        other: [{ name: 'wrong', command: [job, 'wrong'], file: { pattern, events } }],
+      } });
+      writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), fileConfig);
+      const fileArgs = (args: string[]) => [
+        'job', ...args, '--client-dir', fileClient, '--path', fileRoot,
+      ];
+      assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
+        approved: { dev: ['ready', ...events.map(event => `watch-${event}`)], other: ['wrong'] },
+      });
+      await success(fileArgs(['trigger', 'ready', '--group', 'dev']), baseline);
+      const executable = baseline
+        ? [process.execPath, join(repository, 'packages/cli/src/main.ts')]
+        : [cli];
+      const watching = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+        '--json', '--non-interactive'], {
+        cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+      });
+      children.push(watching);
+      const completions = new Map(['ready', ...events.map(event => `watch-${event}`)]
+        .map(name => [name, Promise.withResolvers<void>()]));
+      const fileErrors = (async () => {
+        let text = '';
+        for await (const bytes of watching.stderr) {
+          text += new TextDecoder().decode(bytes);
+          for (const [name, completion] of completions) {
+            if (text.includes(`Job ${name} exited with code 0\n`)) completion.resolve();
+          }
+        }
+        return text;
+      })();
+      const fileOutput = new Response(watching.stdout).text();
+      const unexpectedExit = watching.exited.then(async code => {
+        throw new Error(`${implementation} file runner exited ${code}: ${await fileErrors}`);
+      });
+      await Promise.race([completions.get('ready')!.promise, unexpectedExit]);
+      assert.equal(readFileSync(join(fileRoot, 'file-ready'), 'utf8'), 'ready:manual:');
+      for (const event of events) assert(!existsSync(join(fileRoot, `file-${event}`)));
+      const observed = [];
+      for (const event of events) {
+        // Each completion proves the triggering snapshot saw the preceding state; outputs cannot match.
+        if (event === 'update') writeFileSync(source, 'after: owned matching file changed\n');
+        else if (event === 'create') writeFileSync(created, 'new owned file\n');
+        else rmSync(created);
+        await Promise.race([completions.get(`watch-${event}`)!.promise, unexpectedExit]);
+        const result = readFileSync(join(fileRoot, `file-${event}`), 'utf8');
+        const path = event === 'update' ? 'owned-source.txt' : 'owned-created.txt';
+        assert.equal(result, `watch-${event}:${event}:${path}`);
+        observed.push(result);
+        assert(!existsSync(join(fileRoot, 'wrong')));
       }
-      return text;
-    })();
-    const fileOutput = new Response(watching.stdout).text();
-    const unexpectedExit = watching.exited.then(async code => {
-      throw new Error(`file runner exited ${code}: ${await fileErrors}`);
-    });
-    await Promise.race([fileReady.promise, unexpectedExit]);
-    assert.equal(readFileSync(join(files, 'file-ready'), 'utf8'), 'ready:manual:');
-    assert(!existsSync(join(files, 'file-result')));
-    // Manual completion follows startup snapshot/claim; size change avoids timestamp-resolution assumptions.
-    writeFileSync(source, 'after: owned matching file changed\n');
-    await Promise.race([fileExited.promise, unexpectedExit]);
-    assert.equal(readFileSync(join(files, 'file-result'), 'utf8'), 'watch:update:owned-source.txt');
-    assert(!existsSync(join(files, 'wrong')));
-    watching.kill('SIGTERM');
-    assert.equal(await watching.exited, 0, await fileErrors);
-    assert.deepEqual(JSON.parse(await fileOutput).data, { stopped: true });
-    assert(!existsSync(join(files, 'wrong')));
-    const fileDiagnostics = await fileErrors;
-    assert.equal(fileDiagnostics.split('Started job watch (update)\n').length - 1, 1);
-    assert.equal(fileDiagnostics.split('Job watch exited with code 0\n').length - 1, 1);
+      watching.kill('SIGTERM');
+      const exit = await watching.exited;
+      const output = await fileOutput;
+      const diagnostics = await fileErrors;
+      assert(!existsSync(join(fileRoot, 'wrong')));
+      assert(!diagnostics.includes('Started job wrong ('));
+      for (const name of completions.keys()) {
+        assert.equal(diagnostics.split(`Job ${name} exited with code 0\n`).length - 1, 1);
+      }
+      for (const event of events) {
+        assert.equal(diagnostics.split(`Started job watch-${event} (${event})\n`).length - 1, 1);
+      }
+      const stopped = { exit, out: output.trim(), diagnosticTail: diagnostics.trim().split('\n').at(-1) };
+      console.log(JSON.stringify({ t41: 'paired file triggers', implementation, runner: watching.pid,
+        group: 'dev', observed, otherGroupAbsent: true, stopped }));
+      pairedResults.push(observed);
+      assert.equal(exit, 0, diagnostics);
+      assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
+    }
+    assert.deepEqual(pairedResults[0], pairedResults[1]);
 
     // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
     if (process.argv[4] === '--held-heartbeat-probe') {
