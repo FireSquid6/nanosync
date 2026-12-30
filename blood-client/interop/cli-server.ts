@@ -15,11 +15,11 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
-  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe'
+  + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe|--overlap-probe'
   + '|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
-  '--timeout-probe', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -680,6 +680,100 @@ async function ordinaryFixture() {
       assert.equal(exit, 0, diagnostics);
       assert.deepEqual(JSON.parse(output), { ok: true, code: 'OK', data: { stopped: true } });
 
+      // Opt-in: requires Linux /proc and an external child-subreaper for orphan reaping.
+      if (process.argv[4] === '--overlap-probe') {
+        assert.equal(process.platform, 'linux');
+        const overlapConfig = JSON.stringify({ jobs: {
+          dev: [{ name: 'overlap', command: [job, '--hold-group'] }],
+          other: [{ name: 'wrong', command: [job, 'wrong'] }],
+        } });
+        writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), overlapConfig);
+        await success(fileArgs(['approve', '--yes']), baseline);
+        await success(fileArgs(['trigger', 'overlap', '--group', 'dev']), baseline);
+        const overlapping = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+          '--json', '--non-interactive'], {
+          cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        children.push(overlapping);
+        const readiness = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+        const overlapErrors = (async () => {
+          let text = '';
+          for await (const bytes of overlapping.stderr) {
+            text += new TextDecoder().decode(bytes);
+            const lines = text.split('\n');
+            const readyCount = lines.filter(line => line === 'fixture-ready').length;
+            const startCount = lines.filter(line => line === 'Started job overlap (manual)').length;
+            for (const [index, ready] of readiness.entries()) {
+              if (readyCount > index && startCount > index) ready.resolve();
+            }
+          }
+          return text;
+        })();
+        const overlapOutput = new Response(overlapping.stdout).text();
+        const prematureEnd = overlapErrors.then(text => {
+          throw new Error(`${implementation} overlap stream ended before readiness: ${text}`);
+        });
+        const directChildren = (pid: number) => readFileSync(
+          `/proc/${pid}/task/${pid}/children`, 'utf8',
+        ).trim().split(/\s+/).filter(Boolean).map(Number);
+        const liveMember = (pid: number, parent: number, group: number) => {
+          const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.split(' ');
+          assert(!['Z', 'X'].includes(fields[0]!));
+          assert.equal(Number(fields[1]), parent, 'actual parent task');
+          assert.equal(Number(fields[2]), group, 'owned process group');
+          return { pid, parent, group, startTicks: fields[19]! };
+        };
+        const liveGroup = (leader: number) => {
+          const descendants = directChildren(leader);
+          assert.equal(descendants.length, 1);
+          return [liveMember(leader, overlapping.pid, leader),
+            liveMember(descendants[0]!, leader, leader)];
+        };
+        try {
+          await Promise.race([readiness[0]!.promise, prematureEnd]);
+          const firstLeaders = directChildren(overlapping.pid);
+          assert.equal(firstLeaders.length, 1);
+          const first = liveGroup(firstLeaders[0]!);
+          // Queue the second request only after the first real child/descendant readiness event.
+          await success(fileArgs(['trigger', 'overlap', '--group', 'dev']), baseline);
+          await Promise.race([readiness[1]!.promise, prematureEnd]);
+          const leaders = directChildren(overlapping.pid);
+          assert.equal(leaders.length, 2);
+          assert(leaders.includes(firstLeaders[0]!));
+          const secondLeader = leaders.find(pid => pid !== firstLeaders[0])!;
+          assert.deepEqual(liveGroup(firstLeaders[0]!), first, 'first group still live, same identities');
+          const second = liveGroup(secondLeader);
+          const owned = [...first, ...second];
+          assert.equal(new Set(owned.map(member => member.pid)).size, 4);
+          assert.equal(overlapping.exitCode, null);
+          overlapping.kill('SIGTERM');
+          const result = { exit: await overlapping.exited,
+            out: await overlapOutput, err: await overlapErrors };
+          assert.equal(result.exit, 0, result.err);
+          assert.equal(result.out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+          const diagnostics = result.err.trimEnd().split('\n');
+          const expected = ['Started job overlap (manual)', 'fixture-ready'];
+          if (baseline) expected.push('Job overlap exited with code null');
+          assert.deepEqual([...diagnostics].sort(), [...expected, ...expected].sort());
+          for (const leader of leaders) assert(!existsSync(`/proc/${leader}`), 'leader reaped');
+          for (const member of [first[1]!, second[1]!]) {
+            if (!existsSync(`/proc/${member.pid}/stat`)) continue;
+            const fields = readFileSync(`/proc/${member.pid}/stat`, 'utf8').split(') ')[1]!.split(' ');
+            assert.equal(fields[19], member.startTicks);
+            assert.equal(fields[0], 'Z', 'dead descendant pending external subreaper waitpid');
+          }
+          assert(!existsSync(join(fileRoot, 'wrong')));
+          console.log(JSON.stringify({ t41: 'paired same-job manual overlap', implementation,
+            runner: overlapping.pid, owned, barriers: ['first-group-ready',
+              'second-trigger-queued', 'both-groups-live-before-SIGTERM'], result,
+            diagnostics, streamsEOF: true, otherGroupAbsent: true }));
+        } finally {
+          if (overlapping.exitCode === null) overlapping.kill('SIGTERM');
+          await overlapping.exited;
+          await Promise.all([overlapErrors, overlapOutput]);
+        }
+      }
+
       // Opt-in: the real app deadline may outrun descendant readiness under scheduler load.
       if (process.argv[4] === '--timeout-probe') {
         assert.equal(process.platform, 'linux');
@@ -768,7 +862,7 @@ async function ordinaryFixture() {
     assert.deepEqual(pairedResults[0], pairedResults[1]);
 
     // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
-    if (process.argv[4] && process.argv[4] !== '--timeout-probe') {
+    if (['--held-heartbeat-probe', '--held-admission-probe'].includes(process.argv[4]!)) {
       const admission = process.argv[4] === '--held-admission-probe';
       const candidate = 'fresh-approval-candidate';
       const candidateResult = join(files, 'fresh-approval-result');
