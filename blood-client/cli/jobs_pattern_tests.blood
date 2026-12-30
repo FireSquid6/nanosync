@@ -60,18 +60,46 @@ test "job regex preserves NUL and compilation and input budgets" { provide { Nat
     let source = ""
     for _ in 0..4096 { source.push("a") }
     let limit = compile_job_pattern(source)?
-    assert(limit.bytecode.len() > 0)
+    assert(limit.code is .Bytecode(_))
     source.push("a")
     assert((try compile_job_pattern(source)).is_err())
     let path = ""
     for _ in 0..65_536 { path.push("a") }
     assert(match_job_pattern(compile_job_pattern("^a")?, path)?)
+    assert(match_job_pattern(compile_job_pattern("a")?, path)?)
+    assert(!match_job_pattern(compile_job_pattern("z")?, path)?)
+    assert(job_pattern_test("z", "${path[0..65_535]}z")?)
+    assert(job_pattern_test("z", "z${path[0..65_535]}")?)
     path.push("a")
-    assert((try match_job_pattern(compile_job_pattern("a")?, path)).is_err())
+    for source in ["a", "z", "^a"] {
+        assert((try match_job_pattern(compile_job_pattern(source)?, path)).is_err())
+        assert((try match_job_pattern(compile_job_pattern(source)?, "z${path[1..path.len()]}")).is_err())
+    }
+} }
+
+test "job single ASCII alphanumeric search stays literal within input bounds" { provide { Native } {
+    for source in ["0", "9", "A", "Z", "a", "z"] {
+        let pattern = compile_job_pattern(source)?
+        assert(pattern.code is .Literal(_))
+        assert(match_job_pattern(pattern, "é😀\0${source}λ")?)
+        assert(!match_job_pattern(pattern, "é😀\0λ")?)
+        assert(!match_job_pattern(pattern, "")?)
+    }
+    for source in ["", ".", "^", "$", "/", ":", "@", "[", "\\", "_", "`", "{", "é", "😀", "zz", "[z]"] {
+        if (try compile_job_pattern(source)) is .Ok(pattern) {
+            assert(pattern.code is .Bytecode(_))
+        }
+    }
+    let path = ""
+    for _ in 0..12_000 { path.push("a") }
+    assert(!job_pattern_test("z", path)?)
+    assert(job_pattern_test("z", "${path}z")?)
+    assert(job_pattern_test("z", "z${path}")?)
+    assert(!job_pattern_test("z", "${path}Z")?)
 } }
 
 test "job regex execution budget exhaustion is an error with deterministic injection" { provide { Native } {
-    let pattern = compile_job_pattern("z")?
+    let pattern = compile_job_pattern("[z]")?
     let path = ""
     for _ in 0..6000 { path.push("a") }
     assert((try match_job_pattern_with_budget(pattern, path, 0)).is_err())

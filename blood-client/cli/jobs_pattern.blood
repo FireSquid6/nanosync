@@ -1,13 +1,20 @@
 namespace nanosync_cli
 
-pub struct JobPattern { priv bytecode: Vec<u8> }
+priv enum JobPatternCode { Literal(str), Bytecode(Vec<u8>) }
+pub struct JobPattern { priv code: JobPatternCode }
 
 pub fn compile_job_pattern(source: str) -> JobPattern needs { Native } fails { Failure } {
     if source.len() > 4096 { fail invalid_jobs("File trigger regular expression exceeds the 4096-byte budget") }
+    if source.len() == 1 {
+        let byte = source.byte(0)
+        if (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') {
+            return JobPattern { code: .Literal(source.clone()) }
+        }
+    }
     let output: Vec<u8> = Vec.filled(65_536, 0)
     let count = Native.pattern_compile(job_utf16(source), mut output)
     if count <= 0 { fail invalid_jobs("Invalid file trigger regular expression or compilation budget exhausted") }
-    JobPattern { bytecode: output.slice(0, count.to_u64()) }
+    JobPattern { code: .Bytecode(output.slice(0, count.to_u64())) }
 }
 
 priv fn job_utf16(text: str) -> Vec<u16> {
@@ -24,7 +31,12 @@ priv fn job_utf16(text: str) -> Vec<u16> {
 
 priv fn match_job_pattern_with_budget(pattern: JobPattern, path: str, polls: u32) -> bool needs { Native } fails { Failure } {
     if path.len() > 65_536 { fail invalid_jobs("File trigger input exceeds the 65536-byte budget") }
-    let result = Native.pattern_match(pattern.bytecode, job_utf16(path), polls)
+    let bytecode = match pattern.code {
+        // ASCII bytes cannot occur inside a non-ASCII UTF-8 encoding.
+        .Literal(source) => return path.contains(source),
+        .Bytecode(code) => code,
+    }
+    let result = Native.pattern_match(bytecode, job_utf16(path), polls)
     if result < 0 { fail invalid_jobs("File trigger regular expression matching budget exhausted") }
     result == 1
 }

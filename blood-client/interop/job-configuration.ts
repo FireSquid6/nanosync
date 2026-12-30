@@ -110,12 +110,11 @@ function oracle(request: Request): Result {
 }
 
 async function probe(argv: string[], requests: Request[], zone: string): Promise<Result[]> {
-  if (requests.length > 80) {
-    const results: Result[] = [];
-    for (let start = 0; start < requests.length; start += 80) {
-      results.push(...await probe(argv, requests.slice(start, start + 80), zone));
-    }
-    return results;
+  if (requests.length > 80 || Buffer.byteLength(JSON.stringify(requests)) > 65_536) {
+    assert(requests.length > 1, 'single request exceeds fixture transport budget');
+    const middle = Math.floor(requests.length / 2);
+    return [...await probe(argv, requests.slice(0, middle), zone),
+      ...await probe(argv, requests.slice(middle), zone)];
   }
   const child = Bun.spawn(argv, {
     env: { ...process.env, TZ: zone, PATH: '/absent', NANOSYNC_LEGACY_CLI: '/absent/legacy' },
@@ -342,8 +341,26 @@ if (process.argv[2] === '--oracle') {
 
   cases.push({ label: 'RegExp 4097-byte compilation budget', gap: 'refused',
     request: { mode: 'regex', expression: 'a'.repeat(4097), paths: ['a'] } });
-  cases.push({ label: 'RegExp bounded benign search work', gap: 'refused',
-    request: { mode: 'regex', expression: 'z', paths: ['a'.repeat(12_000)] } });
+  regex('z', ['a'.repeat(12_000)]);
+  for (const character of '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz') {
+    regex(character, ['', character, `é😀\0${character}λ`, 'é😀\0λ', '١９𝟡',
+      character === character.toUpperCase() ? character.toLowerCase() : character.toUpperCase()]);
+  }
+  for (const path of ['z' + 'a'.repeat(12_000), 'a'.repeat(12_000) + 'z',
+    'a'.repeat(12_000) + 'Z', 'é😀' + 'a'.repeat(12_000) + 'zλ']) regex('z', [path]);
+  for (const expression of ['', '.', '^', '$', '/', ':', '@', '_', '`', '{', 'é', '😀', 'zz', '[z]', '\\z']) {
+    regex(expression, ['', 'z', 'Z', 'zz', 'é😀z', 'é😀', '_', '\n']);
+  }
+  cases.push({ label: 'RegExp bounded benign nonliteral search work', gap: 'refused',
+    request: { mode: 'regex', expression: '[z]', paths: ['a'.repeat(12_000)] } });
+
+  // The probe's 65536-byte JSON transport cannot carry a full-size path; paired native tests cover its cap.
+  for (const length of [65_536, 65_537]) {
+    const boundary = oracle({ mode: 'regex', expression: 'z', paths: ['a'.repeat(length),
+      'a'.repeat(length - 1) + 'z'] });
+    assert(boundary.accepted);
+    assert.deepEqual(boundary.matches, [false, true]);
+  }
 
   const configs = [
     'jobs: null\njobs: {dev: []}',
