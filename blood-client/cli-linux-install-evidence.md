@@ -1,5 +1,164 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 — one conservative-CPU guest at `a35d87d`
+
+**Negative smoke: guest boots; copied CLI process dies with SIGILL. No CLI or
+installer PASS. Implementing-agent evidence; parent independently verifies.**
+Started with clean worktree/index at `a35d87d488ef04408c83bfbeaf3e4be84f1e88d4`,
+identical to local `origin/blood-rewrite`; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date`. No fetch: latest origin means
+that supplied local ref, not a refreshed remote observation. Read the existing
+`cli-installed-vm.{nix,py}`, complete prior guest installer proof, and CLI
+installation/ABI/packaging boundaries above/below, including prior `-cpu max` TCG.
+No agents, staging, commit, push or goals.
+
+### Cached inputs and narrowly distinct override
+
+Owned evidence: **`/tmp/ns-cli-t41-conservative-cpu.XOawsa`**, mode 0700.
+All 447 prior guest store paths exist (Nix outputs include files, not just
+directories). Pinned QEMU **11.1.1** lists **`qemu64-v1`** in its local `-cpu help`;
+full listing/version retained. QEMU and original payload passed
+`nix-store --verify-path`. No tool/dependency fetched or installed. Existing
+nixpkgs GitHub pin remains `c59305bab2065cfecc4944690d9eedbb56f3a9fa`.
+
+Reused byte-identical retained **4012474** Blood **0.0.23 #304e45c1**, store
+**#ce5d0f30**, dev/optimized artifacts, **not current-a35d87d rebuilds**:
+
+| Cached input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| dev (`first`) | 11467760 | `811561ab15eb7deea38bd26c220ec2ae4bdbd0b9c00eedea17fb37159a9461d4` |
+| optimized (`second`, executed) | 5376352 | `4a990b41531642f8e95f512c8dbd695ed9c18d4b94ea16a654fab809528bccfa` |
+
+Source payload: `/nix/store/zam0d9wm9d173azkv1rnawwac3sn8scm-nanosync-cli-installed-verification`.
+Both remain ELF64 little-endian x86-64 PIE, Linux ABI note 3.10.0,
+x86-64-baseline property; dev unstripped, optimized stripped. Interpreter remains
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Nix/checkout RUNPATH and native dependencies unchanged; prior direct GLIBC through
+2.42 plus `GLIBC_ABI_DT_RELR` and stricter matched-closure requirements still
+apply. Fresh `readelf -hlnWdV` inventories of these exact store bytes are retained
+as `abi-current-{first,second}.log`; original ABI logs/provenance also retained.
+No build target/CPU override or portability repair.
+
+Only durable fixture change: one JSON print of `/proc/cpuinfo` after guest
+sentinel/UID/HOME checks, flushed before the smoke. No installer/harness guard or
+default changed. Offline, network-namespace-isolated Nix dry-run/build needed only
+**10 generated payload/service/config/closure/launcher derivations**, no new tools.
+Result: `/nix/store/abrjvy8qkx6kry275fl1dknwklh1kg2q-nixos-vm`.
+
+The generated launcher still has `-machine accel=kvm:tcg -cpu max`. Scratch
+`run-vm.py` asserts that exact sequence occurs once, copies the launcher, replaces
+it **only in the owned copy** with `-machine accel=tcg -cpu qemu64-v1`, and replaces
+the QEMU exec with `exec-qemu.py`. That shim asserts the single CPU option, TCG,
+and `-nic none`, records the fully expanded argv, then `os.execv`s that same
+pinned QEMU. No appended duplicate `-cpu`, production/default change, host KVM
+permission change, or alternative VM stack. Original and copied launchers retained.
+
+### Actual final QEMU argv and guest CPU
+
+`qemu-argv.json` is the actual argv at exec, not a proposed launch. Shell display
+below preserves its argument values (the append string is one argument):
+
+```sh
+/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64 \
+  -machine accel=tcg -cpu qemu64-v1 -name nanosync-cli-installed-test \
+  -m 2048 -smp 2 -device virtio-rng-pci -nic none \
+  -drive file=/tmp/ns-cli-t41-conservative-cpu.XOawsa/runtime-ewkdw6yf/store.img,format=raw,id=drive1,if=none,index=1 \
+  -device virtio-blk-pci,bootindex=2,drive=drive1 -device virtio-keyboard \
+  -usb -device usb-tablet,bus=usb-bus.0 \
+  -object memory-backend-memfd,id=mem0,size=2048M,share=on \
+  -machine memory-backend=mem0 \
+  -kernel /nix/store/s1l15p60s1lp7sm8cl1ajydag3nbv4r2-nixos-system-nanosync-cli-installed-test-26.11pre-git/kernel \
+  -initrd /nix/store/pv9n2zjvxd5c6z3p6asf5rwd9brlf56c-initrd-linux-6.18.54/initrd \
+  -append 'root=fstab loglevel=4 net.ifnames=0 lsm=landlock,yama,bpf init=/nix/store/s1l15p60s1lp7sm8cl1ajydag3nbv4r2-nixos-system-nanosync-cli-installed-test-26.11pre-git/init regInfo=/nix/.ro-store/xjghhi3c67dlfssfv3qv0d6vz1w4bi20-closure-info/registration console=tty0 console=ttyS0,115200n8 ' \
+  -nographic -machine q35,smm=on \
+  -global driver=cfi.pflash01,property=secure,value=on -monitor none
+```
+
+Linux **6.18.54** booted and guest Python **3.14.7** ran as verifier UID 1000.
+`guest-cpuinfo.txt` captures both CPUs: AuthenticAMD, family 15, model 107,
+stepping 1, `QEMU Virtual CPU version 2.5+`. Both report exactly these flags:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm rep_good nopl xtopology cpuid extd_apicid pni cx16 hypervisor lahf_lm cmp_legacy svm 3dnowprefetch vmmcall
+```
+
+This is observed emulated CPUID, not a physical CPU, x86-64 ISA floor or oldest
+supported distro/glibc claim. In particular, no AVX/SSE4 feature is inferred from
+the CPU name. Pinned OS/libc remain modern and Nix-backed.
+
+### One guest, exact failure boundary
+
+The existing isolation assertions passed: loopback only, no host home,
+9p/virtiofs or host-store share, read-only EROFS guest store. Guest store still
+contains **447** enumerated paths, including the supplied **21-path** application
+closure. No persistent disk, SSH, Nix daemon, host certificates, credentials,
+network, enrollment, real jobs or application services were used. Host launcher
+also ran inside existing bwrap `--unshare-net`; broader host store visibility for
+image creation is not a guest share.
+
+The optimized ELF was digest-checked and copied mode 0755 to
+`/home/verifier/installed prefix/bin/nanosync`; CWD `/home/verifier/outside source`,
+PATH only that prefix, disposable HOME/XDG, absent legacy fallback. Exactly **one
+CLI subprocess** ran:
+
+```json
+{"argv":["/home/verifier/installed prefix/bin/nanosync","--version"],"exit":-4,"stdout":"","stderr":""}
+```
+
+Python negative return code **-4 = SIGILL**, not the expected unsupported-version
+exit 2. Guest sentinel, Python, mounts, hashing and copying already succeeded:
+**not a Linux boot or guest Python/tool prerequisite failure**. The copied CLI
+process failed before any expected output. **Faulting instruction/module was not
+captured:** this does not distinguish CLI code from its dynamic loader/native
+libraries or establish that CLI main was reached. No missing-loader diagnostic,
+loader-success claim or specific required-instruction diagnosis. `ldd`/interpreter
+`--list`, help/noninteractive checks and all installer invocations were **not
+reached**. Earlier max-CPU successes are separate historical evidence, not a pass
+under this CPU or current-source verification. No retry or wider investigation.
+
+### Cleanup, retained proof and checks
+
+Guest `finally` removed the CLI and prefix, then `work.rmdir()` failed with
+`Directory not empty`; contents were not inspected, so do not assert a core-file
+identity or complete guest-file cleanup. No `T41 PASS` or success cleanup marker.
+Guest powered off, QEMU exited 0; that is **not smoke success**. The synchronous
+controller records fixture_pass=false/cpuinfo_captured=true; PID **1586096** was
+reaped, no timeout (600-second hang safety cap only). Entire owned
+`runtime-ewkdw6yf`, including ephemeral guest filesystem/store image and any
+residual guest file, was removed with absence assertion. Final process scan found
+no owned matching QEMU; no runtime directories remain. Inactive evidence and a
+local result link remain, not a supported install, profile or GC policy.
+
+`run-vm.py`, `exec-qemu.py`, `launch.json`, default/test launchers, expanded argv,
+console/decoded JSON, CPU info, closure/ABI/pins, build/dry-run, summary and cleanup
+are retained for parent verification. `hashes.txt` covers pre-hygiene records:
+console `67a43612d4cc15a7ad8c8b93a6a7a984c03854eb473ee7cc173122d02ddec0ec`,
+argv `7ef35009b045f9652c6bb4342726d79614fe8beeb2000911d9f7a6dc9aab325e`,
+CPU info `4a80c7a14adc6160ba2488b54bf9e17889f38d20f491aa9c7e0b33b49e8ac9d5`.
+AST parsing passed for fixture/controller/shim. Preliminary scratch checks were
+corrected without extra guest launches: `is_dir()` wrongly rejected regular-file
+Nix outputs (all actually existed); a later runtime glob wrongly included
+`runtime-paths.json` (directory-filtered absence check passed). The misleading
+first scratch record is retained as `setup-incorrect-is-dir.json`, superseded by
+`preflight.json`, not an actual missing-cache blocker.
+
+Optional host `codehygiene` stopped with `ModuleNotFoundError: No module named
+'numpy'`; stderr retained, no dependency installation or environment reroute.
+No hygiene pass or subsequent full-suite/final-diff-check claim. No production,
+installer, dependency pin, permissions, publication or other milestone change.
+Only this evidence and the one guest CPU-info print are intended repo changes.
+After independent collection, remove only this run's owned inactive evidence:
+
+```sh
+rm -rf -- /tmp/ns-cli-t41-conservative-cpu.XOawsa
+rm -- /tmp/ns-cli-t41-conservative-cpu-path
+```
+
+**Not established:** conservative-CPU CLI success, exact SIGILL origin, current
+source artifact compatibility, portable release, minimum CPU/kernel/glibc/distro,
+physical hardware, live workflows or installer guard regression. No baseline
+floor follows from `qemu64-v1` or the ELF baseline property alone.
+
 ## Separate default dev/optimized regression rerun at `d6fa7c9`
 
 **PASS, implementing-agent result; t41 independently verifies.** Follow-up to

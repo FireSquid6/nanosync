@@ -12,6 +12,7 @@ import tempfile
 def verify(payload, ldd):
     assert Path("/etc/nanosync-cli-installed-verification").read_text() == "owned-networkless-guest\n"
     assert os.getuid() == 1000 and Path.home() == Path("/home/verifier")
+    print(json.dumps({"guest_cpuinfo": Path("/proc/cpuinfo").read_text()}), flush=True)
     assert sorted(path.name for path in Path("/sys/class/net").iterdir()) == ["lo"]
     assert not Path("/home/firesquid").exists()
     mounts = Path("/proc/self/mountinfo").read_text()
