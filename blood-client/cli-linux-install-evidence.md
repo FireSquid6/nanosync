@@ -1,5 +1,179 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Bounded exact generic-artifact `qemu64-v1` installer verification at `c0e987e`
+
+**PASS in exactly one fresh owned TCG `qemu64-v1`, `-nic none` guest:
+13 installer calls (four successes/nine refusals), 24 installed checks,
+separately seven copied-prefix checks and two linker checks. No guest failure.
+Implementing-agent evidence; t41 independently verifies commands, ABI, digests
+and teardown before acceptance.** Only this evidence document changes.
+
+Started clean at `c0e987ec96cd57a4ed3a3abf245b6402a0f47f6e`, identical to supplied
+local `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned
+`Already up to date`. No fetch: latest origin means that supplied local ref,
+not an independently refreshed remote. Read the preceding complete generic
+SandyBridge installer evidence and historical ordinary-artifact qemu64 negative.
+That earlier negative remains separate evidence, not a fault attribution or a
+contradiction resolved by this run.
+
+### Exact cached inputs, no build or substitution
+
+Reused **unchanged `/tmp/ns-cli-generic-installer.jM6cJX22`**: every entry in
+its `hashes.txt` passed before setup and after the run. No artifact compilation,
+VM rebuild, dependency/tool download or installation. Private new evidence OUT:
+**`/tmp/ns-cli-generic-qemu64.h6vk5645`**, mode 0700.
+
+| Exact retained input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Generic dev / first | 10760384 | `61700c1574e312bd6028212e0da5a6783ceb126e5c844095f0fbf43a1b0a5a50` |
+| Generic optimized / second | 5409120 | `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a` |
+| Captured application `closure.json` | — | `f678889e27c4ba38163532820461ab5129344902f153f0820888612c2a359eb4` |
+
+Reused existing VM `/nix/store/rvipnni8v61dkq16azly5k7i8l8n30ya-nixos-vm`
+and payload
+`/nix/store/n7bd4n6yis6pvb9nyi771gpkg0x97qyy-nanosync-cli-installed-verification`.
+Compared both payload ELFs and closure byte-for-byte to retained inputs, installer
+and help/Python fixture to checkout, and actual store-resident guest Python to
+unchanged `interop/cli-installed-vm.py`. Original launcher is byte-identical.
+All **447** guest store paths, VM output and QEMU passed `nix-store --verify-path`.
+Tracked-file SHA-256 snapshot excluding only this evidence document passed after
+execution. No runtime, installer/harness, manifest, pin or default edits.
+
+ABI inventories are **hash-verified retained inventories**, not a fresh readelf
+run: both ELF64 little-endian x86-64 PIE, Linux ABI note **3.10.0**, GNU ISA
+property **x86-64-baseline**; direct GLIBC versions through **2.34 dev / 2.42
+optimized**. Exact PT_INTERP remains
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Existing checkout/Nix RUNPATH and NEEDED libm, llhttp, pthread, crypto, sqlite3,
+curl, unistring and libc are unchanged. Guest link gates resolve within the same
+**21-path application closure**. These are Nix-backed dynamically linked inputs;
+the preceding build provenance and generic-compiler scope limits still apply.
+
+### Commands and actual launch
+
+Actual commands from checkout root (all successful except the explicitly noted
+host-side collection assertion below):
+
+```sh
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+(cd /tmp/ns-cli-generic-installer.jM6cJX22 && sha256sum -c hashes.txt)
+python3 /tmp/ns-cli-qemu64-setup.py
+python3 /tmp/ns-cli-generic-qemu64.h6vk5645/run-vm.py \
+  > /tmp/ns-cli-generic-qemu64.h6vk5645/controller.log 2>&1
+python3 /tmp/ns-cli-generic-qemu64.h6vk5645/verify-results.py \
+  > /tmp/ns-cli-generic-qemu64.h6vk5645/verification.log 2>&1
+```
+
+Exact setup retained as OUT `setup.py`: uses existing absolute
+`/nix/var/nix/profiles/default/bin/nix-store` (not on the initial shell PATH),
+verifies local QEMU **11.1.1** lists exact `qemu64-v1`, and checks payload/source
+identity before launching. Scratch controller/shim differ from retained versions
+**only** by one `SandyBridge-v1` → `qemu64-v1` literal each. The controller asserts
+one original `-machine accel=kvm:tcg -cpu max` sequence and replaces it only in
+its owned launcher. No duplicate CPU option, added feature masking or fallback.
+Launcher runs inside bwrap `--unshare-net --die-with-parent --new-session
+--bind / / --proc /proc --dev /dev`, stdin `/dev/null`, owned runtime CWD;
+explicit environment PATH `/usr/bin:/bin`, owned TMPDIR, USE_TMPDIR=1 and
+QEMU_OPTS=`-monitor none`. Broader host visibility for image construction is
+not a guest share.
+
+`qemu-argv.json` captures the **actual expanded exec argv**; equivalent shell:
+
+```sh
+/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64 \
+  -machine accel=tcg -cpu qemu64-v1 -name nanosync-cli-installed-test \
+  -m 2048 -smp 2 -device virtio-rng-pci -nic none \
+  -drive file=/tmp/ns-cli-generic-qemu64.h6vk5645/runtime-20eq1zzp/store.img,format=raw,id=drive1,if=none,index=1 \
+  -device virtio-blk-pci,bootindex=2,drive=drive1 -device virtio-keyboard \
+  -usb -device usb-tablet,bus=usb-bus.0 \
+  -object memory-backend-memfd,id=mem0,size=2048M,share=on -machine memory-backend=mem0 \
+  -kernel /nix/store/5z7acnxk8c6qx8c16g9z3jbc0zvws8hi-nixos-system-nanosync-cli-installed-test-26.11pre-git/kernel \
+  -initrd /nix/store/pv9n2zjvxd5c6z3p6asf5rwd9brlf56c-initrd-linux-6.18.54/initrd \
+  -append 'root=fstab loglevel=4 net.ifnames=0 lsm=landlock,yama,bpf init=/nix/store/5z7acnxk8c6qx8c16g9z3jbc0zvws8hi-nixos-system-nanosync-cli-installed-test-26.11pre-git/init regInfo=/nix/.ro-store/0wfsn5rz9k87rbyjyw661nhkvgly1y7j-closure-info/registration console=tty0 console=ttyS0,115200n8 ' \
+  -nographic -machine q35,smm=on \
+  -global driver=cfi.pflash01,property=secure,value=on -monitor none
+```
+
+Both actual guest CPU flag lists agree exactly:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm rep_good nopl xtopology cpuid extd_apicid pni cx16 hypervisor lahf_lm cmp_legacy svm 3dnowprefetch vmmcall
+```
+
+**AVX, AVX2, SSSE3, SSE4.1 and SSE4.2 absent** in observed guest flags, not inferred
+from the model. Linux **6.18.54**, Python **3.14.7**, verifier UID 1000.
+Sentinel, loopback-only, absent host home, no 9p/virtiofs, read-only EROFS
+`/dev/vda` guest store assertions passed. No host-store/checkout share,
+persistent disk, public runtime network, real state, user credentials or secrets.
+Copied CLI uses prefix-only PATH, disposable HOME/XDG, outside-source CWD and
+`NANOSYNC_LEGACY_CLI=/absent/legacy`; no legacy fallback.
+
+### Checks reached and exact outcomes
+
+**53 JSON records, 46 subprocesses = 13 installer + 24 installed + 7 copied +
+2 linker.** All child argv/exit/stdout/stderr match the preceding complete
+SandyBridge run after normalizing only disposable installer paths (including
+shell-escaped paths) and parenthesized loader addresses. Fixture assertions
+remain unchanged and pass, including exact help/errors/noninteractive results.
+
+- Four installer successes: first dev install, owned dev rerun, distinct optimized
+  update and explicit receipt-less adoption. Exact bytes/three-line receipts,
+  receipt 0600 and executable 0755 asserted in guest; four six-check runtime sets
+  exercise both ELFs. Receipts were not separately recovered after teardown.
+- Nine exit-1 refusals with empty stdout/exact dedicated stderr: downgrade,
+  checksum, modified destination, malformed receipt, missing destination,
+  unknown PATH provenance, Nix-looking PATH, symlink and implicit manual adoption.
+  Fixture checks preservation, no locks/stages and no client config/state.
+- Separate copied-prefix `--version` returns expected unsupported-option exit 2;
+  six further CLI checks pass. This is not version-option support.
+- Separate `ldd` and explicit interpreter `--list` exit 0, equal resolved path
+  sets within the captured closure, no missing libraries.
+- Existing file-only curl substitute serves synthetic v0.0.1/dev and
+  v0.0.2/optimized assets, first requested twice/second three times. Allowlist and
+  retrieval counts pass; logged HTTPS strings are not public requests.
+
+### Teardown and t41 collection
+
+Guest emitted installer `PASS`, `CLEANED: /tmp/ns-cli-install with spaces-zbllu0x7`,
+`CLEANED INPUTS: /tmp/ns-cli-inputs-s6sx4gno`, then `T41 PASS` after removal of
+copied CLI/prefix/work; powered off. Controller child **1617648** exited **0**,
+waited/reaped, `/proc/1617648` absent, no timeout. Entire owned
+`runtime-20eq1zzp`, including store image, removed and absence asserted;
+zero runtime directories or owned QEMU survivors. OUT-local result symlink removed.
+Prior retained inputs/evidence untouched and hash-verified again.
+
+First host-side comparison failed because normalization omitted shell-escaped
+spaces in installer PATH guidance. Saved as `collection-first-failure.log`;
+corrected only the scratch collector to normalize those temporary paths and
+limit address normalization to parenthesized addresses. Collection then passed;
+**no second guest, installer retry or relaxed guest assertion**. Scratch AST
+checks passed; no broad test/lint/hygiene claim. Setup/controller/shim/collector,
+preflight, ABI inventories, argv, console, decoded records, CPU flags, cleanup,
+source snapshot and verification are retained under OUT `hashes.txt` for t41.
+Final `git diff --check` passed; index remains empty, only this document modified.
+
+| New retained record | SHA-256 |
+| --- | --- |
+| `console.log` | `cb3b95cceb05ba217e143fbc00b0def1cd1bb91df3c3f7f59fb7f1c9cfb492a1` |
+| `qemu-argv.json` | `bd378d4aadae120f6f6243cf95857b8a80a08461692b1c809f73fc658e2a6d31` |
+| `guest-cpuinfo.txt` | `f3b874123496b83d994d596fc67aa794b9dadeb3aa1f69b08a0cb657ff55679d` |
+| `final-verification.json` | `daa0e7a9b5a49c6aa67bf2ace8d083b7bbee333535c9389c7c3fe692a279102a` |
+| `hashes.txt` | `47f9430f09bc967f3f7b69687f341b48ce903d40859fee19de7411e16150cc7d` |
+
+No agents/goals, staging/commit/push, tooling/dependency/runtime/default or host
+permission/configuration changes. No crash introspection, instruction attribution,
+CPU requirement/minimum hardware, older distro, portability or release claim.
+No live sync/server/client-state migration or broader milestone verification.
+Independent t41 review remains pending. After collection remove only new inactive
+scratch evidence (not the reused generic-installer inputs):
+
+```sh
+rm -rf -- /tmp/ns-cli-generic-qemu64.h6vk5645
+rm -- /tmp/ns-cli-qemu64-setup.py
+```
+
 ## Bounded generic-CPU full installer smoke at `19389cc`
 
 **PASS in one fresh networkless SandyBridge-v1 guest: 13 installer calls
