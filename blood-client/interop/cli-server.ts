@@ -98,7 +98,7 @@ async function startServer(externalOrigin?: string, trustedProxy?: string, direc
     let text = '';
     for await (const bytes of child.stderr) {
       text += new TextDecoder().decode(bytes);
-      if (text.includes(`Server listening at ${url}\n`)) ready.resolve();
+      if (text.includes(`Server listening at ${url}/\n`)) ready.resolve();
     }
     return text;
   })();

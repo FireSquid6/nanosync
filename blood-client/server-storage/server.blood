@@ -130,7 +130,7 @@ priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
         state.browser.trusted_proxy = options.trusted_proxy.clone()
         state.browser.advertised = !options.external_origin.is_empty()
     }
-    let message = if options.cli_output { "Server listening at $origin" } else { origin.clone() }
+    let message = if options.cli_output { "Server listening at $origin/" } else { origin.clone() }
     if options.machine { std.sys.Stdio.eprintln(message) } else { std.sys.Stdio.write_out("$message\n")? }
     let periodic_cursor = ""
     let next_scan: i64 = 0

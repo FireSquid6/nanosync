@@ -1,6 +1,10 @@
 # t41 — bounded server-start progress follow-up
 
-**Current outcome:** the authorized capabilities-response barrier resolved the
+**Latest follow-up:** the CLI-only listening diagnostic now includes the trailing
+slash; see “CLI listening slash closure” below. Earlier bare-origin observations
+are historical.
+
+**Previous progress outcome:** the authorized capabilities-response barrier resolved the
 bounded-test blocker. The one-line CLI dispatch change and opt-in paired
 human/JSON fixture are now retained, uncommitted. See the final section for the
 source sequencing argument, four passing cases, gates and remaining differences.
@@ -244,3 +248,134 @@ Final cleanup reaped children, removed every fixture directory and deleted only
 this run's private copied build cache/store/HOME/XDG. `cleanup.log` records those
 checks. Retained inactive ELF/logs in the identified OUT are for parent inspection;
 no service, active listener, synthetic input file or build state is left running.
+
+## CLI listening slash closure — t41
+
+Started clean at `793ed3832a366c008a5061011f7ff243f4166c81`.
+`git fetch origin && git merge --ff-only origin/blood-rewrite` reported already
+up to date; HEAD and the fetched upstream both matched `793ed38`.
+No agents, goals, staging, commits, pushes, installations or dependency/default
+changes. Parent t41 verifies this uncommitted diff.
+
+### Producer and reader scope
+
+Read this startup-progress evidence and the actual `fe20891` producer:
+`packages/cli/src/server.ts` returns `server.url.href`; `main.ts:111` prints that
+value. Its synchronous signal registration and same-event-loop capabilities
+response still justify the existing response barrier documented above. Protected
+`packages` and `bun.lock` remain byte-identical to `fe20891`.
+
+Repository-wide grep of `Server listening at` and `cli_output: true` found:
+
+- Only `cli/server.blood:76` enables `cli_output`; its options/call are unchanged.
+- `serve_owned` computes `origin` from the actual bound port and bracketed host,
+  before assigning the browser origin, proxy and advertisement state. Changed
+  **one line only** in `server-storage/server.blood`: the CLI message is now
+  `"Server listening at $origin/"`. The `else { origin.clone() }` standalone
+  preview output and the stream-selection line are unchanged.
+- Exact readers `interop/cli-server.ts:101` and `cli-offline.py --server-run`
+  now require the same single trailing slash. Removed the implementation-specific
+  suffix allowance; neither test accepts an optional slash.
+- `build/test-prefix.ts` and browser `admin.pw.ts` / `journey.pw.ts` wait for the
+  prefix only; no changes needed. Other matches are historical evidence or the
+  protected Bun producer.
+
+In particular `cli-server.ts` still returns its **bare** `url`; all health,
+capabilities, admin, sync and enrollment URL construction is unchanged. The
+paired fixture still requests exactly `/v1/capabilities`, not `//v1/capabilities`.
+No listener, origin, web UI, advertisement, proxy, routing, runtime, validation,
+other server milestone or other server source changed. A byte-for-byte assertion
+against HEAD with only that string replacement passed.
+
+### Fresh offline gates and runtime
+
+Private OUT: `/tmp/ns-cli-listening-slash-t41.H0oeWs` (0700).
+Pinned Blood `0.0.23 #304e45c1`, store vintage `#ce5d0f30`, Bun `1.4.2`, and the
+locked `blood-client` Nix shell. Fresh copied package cache and private store,
+HOME/all XDG; `BLOOD_OFFLINE=1`, `BLOOD_DAEMON=0`. No pin edits or package fetches.
+Network-disabled bwrap, read-only host filesystem, only OUT writable for build
+and checks. `build.sh` ran:
+
+```sh
+blood --db "$OUT/store" test cli/server_tests.blood
+blood --db "$OUT/store" check cli
+blood --db "$OUT/store" lint cli
+blood --db "$OUT/store" check server-storage
+blood --db "$OUT/store" lint server-storage
+blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+```
+
+All passed: **4 tests**, no failures/skips/refusals; both check gates pass and
+both lints report **0 findings**. Strict TypeScript check of `cli-server.ts` and
+in-memory Python compilation passed. Offline codehygiene exited 0, **no findings
+on the two changed readiness lines**; unrelated existing matrix/nesting findings
+were not refactored. No hygiene update notice was emitted this time.
+
+Runtime used the locked shell to launch one bwrap with private PID/network
+namespaces, loopback IFF_UP asserted, private `/tmp`, read-only host filesystem,
+only OUT writable, cleared app environment and owned HOME/XDG. No public runtime
+networking or real credentials. Exact commands inside that namespace:
+
+```sh
+/usr/bin/python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN" --server-run
+"$BUN" blood-client/interop/cli-server.ts "$OUT/nanosync"
+/usr/bin/python3 blood-client/interop/cli-offline.py "$OUT/nanosync" "$BUN"
+```
+
+Each paired case uses an independently initialized owned directory and loopback
+port, the existing one-response capabilities barrier, then SIGTERM; no sleeps or
+retries. Exact whole-stream assertions passed:
+
+| Implementation/mode | Port | stdout | stderr |
+| --- | --- | --- | --- |
+| Bun human | 50881 | `Starting server…\nServer listening at http://127.0.0.1:50881/\nServer stopped.\nStopped: true\n` | empty |
+| Bun JSON | 37807 | `{"ok":true,"code":"OK","data":{"stopped":true}}\n` | `Server listening at http://127.0.0.1:37807/\n` |
+| Blood human | 48053 | `Starting server…\nServer listening at http://127.0.0.1:48053/\nServer stopped.\nStopped: true\n` | empty |
+| Blood JSON | 49381 | `{"ok":true,"code":"OK","data":{"stopped":true}}\n` | `Server listening at http://127.0.0.1:49381/\n` |
+
+All four: exit **0**, capabilities **200**, listener **ECONNREFUSED** after exit,
+owned server state removed, synthetic input removed, copied prefix/HOME/XDG
+removed and children waited. The ordinary fixture passed unchanged apart from
+its readiness assertion, **without the optional job/desktop helper**. Existing
+assertions cover encrypted receipt replay/interoperability, live owner decisions,
+guarded deletion, web UI capability advertisement, trusted/untrusted proxy
+behavior, `/v1/health`, preservation of the old migration ledger and exact pepper
+bytes on upgrade. Its generic completion marker mentions jobs, but optional
+helper-dependent job/desktop branches did **not** run; no such claim is made.
+Synthetic enrollment diagnostics from that fixture were discarded; only a safe
+completion summary is retained, no raw verification codes or credentials.
+Default offline fixture: **28** exact comparisons, **2** help checks, **12** PTY
+cancellations, **36** suppressed prompts; passed.
+
+Setup attempts before the final run: read-only Nix cache/tmp errors were resolved
+by assigning private HOME/cache/TMPDIR; nested bwrap was refused, so the locked
+shell launches a single runtime bwrap. A first paired pass then hit a scratch
+check that mistakenly counted OUT itself; excluded only OUT and reran the complete
+three-command sequence successfully. No product behavior or barrier changed to
+resolve those harness issues. Runtime outer **420 s TERM / 15 s KILL** and child
+**180 s** caps are hang guards only; none fired in the successful run.
+
+### ABI, invariants and teardown
+
+Fresh ELF SHA-256:
+`2d54aa2db2961bf87368a4482e68c989a7e47a6b3bcea21b978ab389f0f3b3b2`.
+Linux x86_64, Clang **21.1.8**, dynamic ELF64 **PIE**, GNU/Linux **3.10.0**, stripped.
+Interpreter:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+`ldd` has no missing libraries. Bun hash remains
+`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+`abi.log`, `sha256.log`, `version.log` retain full local build/linkage evidence.
+**Nix-host preview only, not portable-release or full-platform verification.**
+
+`runtime-status.log` confirms no fixture scratch after each invocation and no
+direct children after waits; private namespaces then exited. Post-run host
+inspection found no executable from OUT still live. Cleanup removed only this
+run's copied package cache, store, HOME/XDG and temporary build files; retained
+inactive ELF, inert scripts and sanitized logs for parent verification.
+`cleanup.log` records it. Historical OUTs were not touched.
+
+`git diff --check`, empty index, protected-oracle equality, unchanged CLI/native,
+flake/lock/default/runtime files, and exact one-line server-source scope all pass.
+Only the display line, two readiness consumers and this evidence file change.
+No standalone-preview runtime, capable-TTY, write-failure, broad server/platform,
+release, installer or optional job-helper regression claim.

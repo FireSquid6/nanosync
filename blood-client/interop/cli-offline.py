@@ -127,9 +127,7 @@ def verify_server_run(commands, environment, work, root):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
-            # Bun returns URL.href (trailing slash); Blood keeps its existing bare origin.
-            suffix = "/" if implementation == "bun" else ""
-            ready = f"Server listening at http://127.0.0.1:{port}{suffix}\n".encode()
+            ready = f"Server listening at http://127.0.0.1:{port}/\n".encode()
             process = subprocess.Popen(
                 command + ["server", "run", *local, "--host", "127.0.0.1", "--port", str(port)]
                 + (["--json"] if machine else []), cwd=work, env=environment,
