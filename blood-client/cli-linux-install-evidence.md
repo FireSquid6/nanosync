@@ -1,5 +1,129 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## t41 — exact retained artifacts in one `SandyBridge-v1` guest at `3de10ee`
+
+**Negative CLI Linux install smoke: AVX present / AVX2 absent observed; first
+copied CLI exits SIGILL. No CLI or installer PASS. Implementing-agent evidence;
+parent independently verifies.** Started clean at
+`3de10ee118afe167c4f0aa0028f00265f94ab3af`, identical to supplied local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported
+`Already up to date`. No fetch: latest origin means the supplied local ref, not
+an independently refreshed remote. Read the latest Nehalem-v1 negative and
+Haswell-v1 pass reports below. This is one separate named-model observation,
+not an AVX2 requirement, CPU floor or fault-cause determination.
+
+### Exact cached inputs and unchanged harness
+
+Owned retained OUT: **`/tmp/ns-cli-t41-sandybridge.gcted1r_`**, mode 0700;
+locator `/tmp/ns-cli-t41-sandybridge-path`. Required binaries and captured
+21-path application closure came from **`/tmp/ns-cli-t41-nehalem.pEosAz`**.
+Its entire `hashes.txt` passed before copying:
+
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| dev / first, not executed | 11515080 | `0159d381027fb3164831663dd49525ebb7853d01fcab0650dbb9a86d8476beb5` |
+| optimized / second, executed | 5396832 | `9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e` |
+
+A preliminary full Haswell manifest check found only its two redundant binary
+copies absent; every other listed record, including both controller scripts,
+verified. Those copies are not the requested inputs: the required Nehalem copies
+and cached payload both exist and match the exact digests above. Both verification
+logs are retained; no missing required tool/cache or substituted artifact.
+
+Reused cached VM `/nix/store/gl529j9fq15f3sm6p99kcg86nsamqz03-nixos-vm` and
+payload `/nix/store/vmp3m8rb6wwaq8ph7iy983wvh98ih72l-nanosync-cli-installed-verification`.
+Its first/second/closure match retained inputs byte-for-byte; installer, installer
+Python fixture, help fixture and cached guest Python harness match checkout.
+Git diff from `fe5ff02` to starting HEAD contains only this evidence document:
+no intervening runtime/build/installer/harness/config source change. All 447
+cached guest paths, VM, resolved launcher and pinned QEMU passed
+`nix-store --verify-path`. No CLI, payload, VM or tooling build/download.
+QEMU **11.1.1** locally lists the exact **SandyBridge-v1** model.
+
+Copied the retained Haswell controller/shim, changing only the one
+`Haswell-v1` literal in each to `SandyBridge-v1`; syntax parsing passed. The
+controller asserts and replaces the one default `-machine accel=kvm:tcg -cpu max`
+sequence only in its owned scratch launcher. Default launcher bytes still match
+Haswell's retained original. No guest/installer harness or default change.
+
+### One isolated launch, actual argv and observed flags
+
+Exactly one launch:
+
+```sh
+python3 /tmp/ns-cli-t41-sandybridge.gcted1r_/run-vm.py \
+  > /tmp/ns-cli-t41-sandybridge.gcted1r_/controller.log 2>&1
+```
+
+`qemu-argv.json` retains the complete actual expanded argv; `actual-argv.sh.txt`
+is its shell-quoted rendering. Shim asserted a single CPU option,
+**`-machine accel=tcg -cpu SandyBridge-v1`**, and **`-nic none`**, then execed
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`.
+Other settings: 2048 MiB, two CPUs, existing virtio devices, q35/smm,
+`-nographic -monitor none`; ephemeral image `runtime-0awod_zz/store.img`.
+Kernel/system/initrd/registration paths match Nehalem and Haswell. `launch.json`
+records bwrap `--unshare-net`, stdin `/dev/null` and the exact controller env.
+No host/checkout/store share into the guest. Sentinel, verifier UID 1000,
+loopback-only, absent host home, no 9p/virtiofs and read-only EROFS captured-store
+assertions passed before CLI execution.
+
+Both actual `/proc/cpuinfo` records report matching flags:
+
+```text
+fpu de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx rdtscp lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 x2apic popcnt aes xsave avx hypervisor lahf_lm pti xsaveopt arat
+```
+
+**AVX present and AVX2 absent is established for this guest**, not inferred from
+its model name. Full CPU info and decoded records are retained.
+
+### Exact first failure; no continuation
+
+The unchanged harness digest-checked and copied the optimized ELF mode 0755 to
+`/home/verifier/installed prefix/bin/nanosync`; outside-source CWD, prefix-only
+PATH, disposable HOME/XDG and absent legacy fallback. Exactly one CLI child:
+
+```json
+{"argv":["/home/verifier/installed prefix/bin/nanosync","--version"],"exit":-4,"stdout":"","stderr":"blood crash: SIGILL (signal 4) addr=0x5d6995d80ad8\n"}
+```
+
+This is the ordinary child's captured stderr, not added instrumentation. No
+address interpretation or crash introspection was performed. The first gate
+expected exit 2, exact unsupported-option stdout and empty stderr; instead Python
+reported **-4 = SIGILL**. Stopped there, with **zero help/error/noninteractive
+checks, zero ldd/loader checks and zero installer calls**. No retry, diagnostic
+child, memory/disassembly/core profiling or new instrumentation. No attribution
+to CLI code, loader or native dependency, and no assertion that CLI main ran.
+
+### Teardown and parent collection
+
+Guest `finally` removed copied CLI and prefix, then `work.rmdir()` failed with
+`Directory not empty`. Residual contents were not inspected or collected; no
+claim of complete in-guest file cleanup or residual-file identity. Existing
+service powered the guest off. Controller child **1592639** exited **0**, was
+waited/reaped, `/proc/1592639` absent, no timeout; exit 0 is not fixture success.
+Entire owned `runtime-0awod_zz`, including guest filesystem/store image and
+residual files, was removed and absence asserted. Scoped `/proc` check found
+zero owned QEMU survivors; zero owned runtime directories remain. OUT-local
+result link removed; no persistent install, profile or GC-root policy change.
+
+Final artifact/closure bytes and controller-only CPU substitution were rechecked.
+`final-verification.json` records source hashes, observed flag assertions,
+first-child count and teardown. `hashes.txt` covers retained artifact copies,
+closure, scripts, launchers, complete argv, console, CPU info, guest records and
+verification logs for independent parent verification. Prior evidence untouched.
+After parent collection, remove only this inactive OUT and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-t41-sandybridge.gcted1r_
+rm -- /tmp/ns-cli-t41-sandybridge-path
+```
+
+Only this evidence document changes. No agents, goals, staging, commit, push,
+credentials, application networking, tool download, dependency/runtime/default,
+host configuration or other milestone change. No general suite run or actual
+hardware/distro/release compatibility claim. **This does not establish an AVX2
+requirement, minimum CPU or failure cause.**
+
 ## t41 — exact retained artifacts in one `Haswell-v1` guest at `1454824`
 
 **Bounded CLI Linux install checks PASS; implementing-agent evidence, parent
