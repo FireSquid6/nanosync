@@ -1,6 +1,6 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Latest bounded check: [ordinary approved lease replacement at `e2a91d2`](#ordinary-approved-lease-replacement-at-e2a91d2--t41-parent-verifies).
+Latest bounded check: [reverse ordinary approved lease replacement at `bed2c85`](#reverse-ordinary-approved-lease-replacement-at-bed2c85--t41-independently-verifies).
 Previous bounded regression: [paired unmatched/unchanged file scans at `0a32b04`](#paired-unmatchedunchanged-file-scans-at-0a32b04--t41).
 Previous bounded rehearsal: [CLI state handoff at `4621f69`](#cli-state-handoff-at-4621f69--independent-t41-verification-pending).
 
@@ -3255,3 +3255,180 @@ process detachment, long queues or any broader parity/server milestone. This
 proves one ordinary approved claim replacing a live ready runner and subsequent
 cooperative stale admission/cleanup, not durable leases or instantaneous fencing.
 **t41 reports this bounded result; parent independently verifies.**
+
+## Reverse ordinary approved lease replacement at `bed2c85` — t41 independently verifies
+
+**PASS for the two bounded synthetic runs below; independent t41 verification
+pending.** Starting clean HEAD and local `origin/blood-rewrite` both resolved to
+`bed2c8530804ac88cf764a06ab511d35b5c36621`;
+`git merge --ff-only origin/blood-rewrite` reported Already up to date. No fetch
+or network outside the isolated fixture was used. Read the previous opt-in
+fixture/evidence and actual legacy `packages/cli/src/jobs.ts`; Git confirms
+main/jobs/connections/security/vault-client/client/output byte-identical to
+`fe20891`. Only `interop/cli-server.ts` and this evidence change.
+
+The same `--lease-replacement` runner, forwarding listeners, approval/enrollment,
+transmit barrier, assertions and teardown are reused, not copied. New optional
+**`--direction=bun-to-blood`** makes legacy Bun the old runner and Blood the new
+owner, including their respective ordinary approval/trigger commands. Explicit
+**`--direction=blood-to-bun`** or omission preserves the previous direction.
+Unknown direction, direction attached to another probe and surplus arguments
+are rejected before scratch creation (three negative checks, exit 1 with empty
+stdout and assertion failure). No fallback or optional-case skipping.
+
+### Direct observations and the legacy diagnostic mismatch
+
+Both runs use the existing disposable Blood server, one synthetic vault and group
+`dev`, two normally enrolled/approved devices with distinct private roots, exact
+local approvals and the unchanged native helper. All addresses are IPv4
+loopback. No direct coordinator access, auth/lease rewriting, recovery reading,
+expiry tests, injected failures, new sleeps or elapsed-time acceptance checks.
+The existing third-old-heartbeat **transmission** barrier is the only control:
+wait for request entry plus ready helper/start diagnostics, then allow the new
+ordinary claim to return 200 while old CLI and helper are still live.
+
+| Observation | Reverse: Bun → Blood | Original default: Blood → Bun |
+| --- | --- | --- |
+| Old CLI / ready owned helper PID | 1486986 / 1487000 | 1487071 / 1487074 |
+| New owner PID | 1487001 | 1487076 |
+| Server PID / loopback port | 1486932 / 35763 | 1487036 / 36559 |
+| Old exit / stdout | 5 / empty | 5 / empty |
+| Old helper after unwind | absent from `/proc`, killed/reaped | absent from `/proc`, killed/reaped |
+| New owner distinct manual / stop | `distinct:manual:` / exit 0 | `distinct:manual:` / exit 0 |
+| Final new-owner release | real 200 | real 200 |
+
+In **each** run the complete old ledger is exactly:
+`trigger 200 → trigger 200 → claim 200 → heartbeat 200 → poll 200 [hold,tail] →
+heartbeat 200 → heartbeat 409 → release 409`.
+No new old-runner poll, admission, retry, claim or replay follows the conflict.
+The already-polled pending `tail` never starts (no start diagnostic or result).
+The ready helper is live with the old CLI as direct parent and its own process
+group before replacement, and is rechecked live at claim 200. Its FIFO is never
+released with `x`; successful completion is impossible in this test.
+
+Legacy Bun stderr is exactly five lines, permitting only the first two writers
+to swap order:
+
+```text
+Started job hold (manual)
+fixture-pipe-ready
+Job hold exited with code null
+Runner release failed (lease will expire): RemoteError: server 409: CONFLICT
+{"ok":false,"code":"CONFLICT","message":"server 409: CONFLICT","exitCode":5}
+```
+
+This is **not** Blood's exact four-line stderr: Blood omits the killed-child
+close report and uses `Runner release failed (lease will expire)` without the
+error suffix. Legacy `jobs.ts` reports the child's `close` code (null for its
+SIGKILL), waits for children, then formats `String(error)` on failed release;
+`client.ts` creates a `RemoteError`. The fixture asserts both known safe exact
+forms rather than normalizing them or expecting Blood diagnostics from Bun.
+No product change is made for this mismatch.
+
+Only **after** old exit, both EOFs, release 409 and helper absence, the new owner
+triggers `distinct`, polls it, admits it with heartbeat 200 and completes it.
+Both exact start/exit-0 diagnostics and exact result bytes are asserted. SIGTERM
+then yields exit 0, exact stopped JSON and release 200; exactly one replacement
+claim exists. Old `tail-result` stays absent. Initial replacement empty polls
+may interleave with old unwind; these are not the survival proof. The requests
+succeeding after old release, with no new claim, are the bounded survival check.
+All four existing explicit barriers passed in both runs.
+
+### Fresh pinned offline build, commands and artifacts
+
+Private retained OUT: **`/tmp/ns-cli-lease-reverse.8f8MPA`** (0700). Fresh offline
+frozen install, fresh private Blood store/build, strict helper build, both live
+runs (reverse first, default forward once), strict TS and hygiene command all
+exited **0**, first attempt. No retry loop or product edits. The final tested
+fixture SHA-256 is
+`7f246adeffa307914d59ef9ecaff1b2ab823896cc8db950575a04d0fdbbf5f9f`.
+`reverse-command.json` / `forward-command.json` record exact executed argv;
+`{reverse,forward}.{stdout,stderr,exit}` retain sanitized observations.
+`invalid-options.json` records all three rejected option cases.
+
+Commands from checkout root (OUT shown at its retained path; originally made
+with `mktemp -d /tmp/ns-cli-lease-reverse.XXXXXX`):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+umask 077
+OUT=/tmp/ns-cli-lease-reverse.8f8MPA
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+mkdir "$OUT"/{home,config,cache,data,state,runtime}
+bwrap --unshare-net --bind / / --proc /proc --dev /dev -- bash -c '
+  set -e
+  OUT=$1
+  BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+  nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts > "$OUT/install.log" 2>&1
+  cd blood-client
+  nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync" > "$OUT/build.log" 2>&1
+  nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture" > "$OUT/helper.log" 2>&1
+' bash "$OUT"
+
+# Reverse run; omit only the last --direction argument for the original/default run.
+/usr/bin/timeout --signal=TERM --kill-after=15s 120s \
+  nix develop --offline path:./blood-client --command /usr/bin/bwrap \
+  --unshare-net --ro-bind / / --bind "$OUT" "$OUT" --tmpfs /tmp \
+  --bind "$OUT" "$OUT" --proc /proc --dev /dev -- /usr/bin/env -i \
+  HOME="$OUT/home" XDG_CONFIG_HOME="$OUT/config" XDG_CACHE_HOME="$OUT/cache" \
+  XDG_DATA_HOME="$OUT/data" XDG_STATE_HOME="$OUT/state" XDG_RUNTIME_DIR="$OUT/runtime" \
+  PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-server.ts \
+  "$OUT/nanosync" "$OUT/job-fixture" --lease-replacement --direction=bun-to-blood
+
+# Checks below also ran inside bwrap --unshare-net --bind / / --proc /proc --dev /dev.
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+nix develop --offline path:./blood-client --command python3 /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-server.ts --json
+git diff --check
+git diff --exit-code fe20891 -- packages/cli/src/{main,jobs,connections,security,vault-client,client,output}.ts
+```
+
+Runtime used a Python `subprocess.run` pipe collector, removing lines beginning
+`Verification code:` **in memory before persisting stderr**, as in the original
+check. Ledgers retain only role/action/status/poll names, static diagnostics and
+synthetic marker result, never HTTP bodies, headers, leases, tokens, keys or raw
+enrollment verification values. No recovery output is read. The outer 120s
+safety guard never fired; it is not a latency assertion. The existing Curl 5000ms
+limit remains a potential probe failure, not a timing guarantee. Fresh isolated
+network namespace, read-only host root, private `/tmp`, cleared environment,
+disposable HOME/XDG, runtime PATH only copied CLI/helper; pinned explicit Bun is
+the oracle, not a fallback.
+
+ABI check used `uname -sm`, `blood --version`, `clang --version`, `"$BUN"
+--version`, and `file`, `readelf -h -l -n`, `ldd` on both fresh artifacts and Bun,
+inside the offline Nix shell/network namespace (`abi.log`). Linux **x86_64**,
+Blood **0.0.23 #304e45c1**, store **#ce5d0f30**, Clang **21.1.8**, Bun **1.4.2**.
+No CPU/target override. CLI/helper: dynamic ELF PIE, GNU/Linux ABI note **3.10.0**,
+CLI stripped/helper unstripped. Bun: dynamic ELF EXEC, ABI note **3.2.0**.
+All use interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+no missing libraries. Nix-host previews, **not** generic-x64/portable release ABI
+certification. `sha256.log` also records fixture/helper source and unchanged pins:
+
+- CLI `2522c14627ae6b33f8745c33c10eb807b7a1db31d5bfde4160e045c7167561ff`
+- Helper `1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`
+- Bun `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`
+
+Hygiene JSON exits 0 with layout warnings around existing setup/ordinary bodies;
+not a warning-free claim. No unrelated cleanup. Installed hygiene 0.5.0 advertises
+0.8.0; no update or dependency change performed.
+
+### Cleanup and limits
+
+The shared inner finally awaits both runners and EOFs and stops both forwarding
+listeners; server normal shutdown is asserted. Outer finally reaps tracked
+processes, removes complete synthetic scratch and asserts absence. Independent
+post-namespace `{reverse,forward}-cleanup.json` records all eight recorded PIDs
+absent and scratch `/tmp/ns-cli-server-bDkbF6` / `/tmp/ns-cli-server-WPOzGj` absent.
+`artifact-cleanup.json` confirms private build store plus HOME/config/cache/data/
+state/runtime removed with `shutil.rmtree` and absence assertions; recorded PIDs
+and scratch were checked absent again. Only inactive binaries and sanitized
+logs/records remain in OUT for independent t41 verification. No survivors or
+synthetic auth/FIFO/approval/binding/recovery scratch remains.
+
+No production Blood/C, helper source, server, daemon, auth, crypto, pin,
+dependency, default, host/user state, staging, commit, push, agent or goal changes.
+Not checked: full default fixture or other opt-ins, broad unit/workspace/platform
+matrix, expiry, faults, durability or instantaneous fencing. This is one normal
+approved cooperative replacement in each direction, not broader parity.
+**Independent t41 verification remains pending.**

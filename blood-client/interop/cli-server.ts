@@ -16,11 +16,15 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--timeout-probe'
-  + '|--state-handoff|--lease-replacement]]');
+  + '|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe',
   '--timeout-probe', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
 assert(!['--state-handoff', '--lease-replacement'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
+assert(process.argv.length <= 6);
+assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
+  ['--direction=blood-to-bun', '--direction=bun-to-blood'].includes(process.argv[5])));
+const replacementDirection = process.argv[5]?.slice('--direction='.length) ?? 'blood-to-bun';
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -216,6 +220,7 @@ async function stateHandoff() {
 }
 async function leaseReplacement() {
   assert.equal(process.platform, 'linux');
+  const oldBaseline = replacementDirection === 'bun-to-blood';
   await success(local(['init', '--password-file', passwordFile]));
   const vault = await success(local(['vaults', 'create', '--name', 'replacement',
     '--recovery-output', join(scratch, 'unread-recovery')]));
@@ -303,7 +308,7 @@ async function leaseReplacement() {
       writeFileSync(join(files, 'nanosync-jobs.yaml'), config, { mode: 0o600 });
       const args = (action: string[]) => ['job', ...action,
         '--client-dir', directory, '--path', files];
-      await success(args(['approve', '--yes']), role === 'replacement');
+      await success(args(['approve', '--yes']), role === 'old' ? oldBaseline : !oldBaseline);
       setups.push({ role, files, args });
     }
     const [old, replacement] = setups;
@@ -332,9 +337,9 @@ async function leaseReplacement() {
       runners.push(runner);
       return runner;
     };
-    await success(old.args(['trigger', 'hold', '--group', 'dev']));
-    await success(old.args(['trigger', 'tail', '--group', 'dev']));
-    const prior = launch(old, false);
+    await success(old.args(['trigger', 'hold', '--group', 'dev']), oldBaseline);
+    await success(old.args(['trigger', 'tail', '--group', 'dev']), oldBaseline);
+    const prior = launch(old, oldBaseline);
     const priorExit = prior.child.exited.then(async code => {
       throw new Error(`old runner exited early ${code}: ${await prior.errors}`);
     });
@@ -353,7 +358,7 @@ async function leaseReplacement() {
     assert.equal(prior.child.exitCode, null);
     barriers.push('old-live-child-ready-and-tail-heartbeat-entered');
 
-    const next = launch(replacement, true);
+    const next = launch(replacement, !oldBaseline);
     const nextExit = next.child.exited.then(async code => {
       throw new Error(`replacement exited early ${code}: ${await next.errors}`);
     });
@@ -362,11 +367,15 @@ async function leaseReplacement() {
     assert.equal(await prior.output, '');
     const diagnostics = await prior.errors;
     const lines = diagnostics.trimEnd().split('\n');
-    assert.equal(lines.length, 4);
+    assert.equal(lines.length, oldBaseline ? 5 : 4);
     assert.deepEqual(lines.slice(0, 2).sort(),
       ['Started job hold (manual)', 'fixture-pipe-ready'].sort());
-    assert.equal(lines[2], 'Runner release failed (lease will expire)');
-    assert.deepEqual(JSON.parse(lines[3]!),
+    const unwind = oldBaseline ? [
+      'Job hold exited with code null',
+      'Runner release failed (lease will expire): RemoteError: server 409: CONFLICT',
+    ] : ['Runner release failed (lease will expire)'];
+    assert.deepEqual(lines.slice(2, -1), unwind);
+    assert.deepEqual(JSON.parse(lines.at(-1)!),
       { ok: false, code: 'CONFLICT', message: 'server 409: CONFLICT', exitCode: 5 });
     assert(!existsSync(`/proc/${leader}`), 'old fixture killed and reaped');
     assert(!existsSync(join(old.files, 'tail-result')));
@@ -375,7 +384,7 @@ async function leaseReplacement() {
       ['poll', 200], ['heartbeat', 200], ['heartbeat', 409], ['release', 409]]);
     barriers.push('old-exit-5-EOF-child-reaped-release-409');
 
-    await success(replacement.args(['trigger', 'distinct', '--group', 'dev']), true);
+    await success(replacement.args(['trigger', 'distinct', '--group', 'dev']), !oldBaseline);
     await Promise.race([completed.promise, nextExit, proxyFailure.promise]);
     assert.equal(readFileSync(join(replacement.files, 'distinct-result'), 'utf8'), 'distinct:manual:');
     barriers.push('replacement-distinct-completed');
@@ -389,7 +398,8 @@ async function leaseReplacement() {
     assert.deepEqual(wire.at(-1), { runner: 'replacement', action: 'release', status: 200 });
     assert(!existsSync(join(old.files, 'tail-result')));
     await running.stop();
-    console.log(JSON.stringify({ t41: 'ordinary approved lease replacement', wire, barriers,
+    console.log(JSON.stringify({ t41: 'ordinary approved lease replacement',
+      direction: replacementDirection, wire, barriers,
       old: { runner: prior.child.pid, fixture: leader, exit: 5, diagnostics, tailAbsent: true },
       replacement: { runner: next.child.pid, exit: 0, result: 'distinct:manual:' },
       server: { pid: running.pid, url: running.url, stopped: true }, scratch, streamsEOF: true }));
