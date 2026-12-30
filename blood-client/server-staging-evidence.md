@@ -1,4 +1,86 @@
-# Startup-only single-link staging recovery based on 127058c
+# Startup-only legacy publication-link extension from 3fb4fc0
+
+## Current boundary and evidence
+
+Started clean at `3fb4fc08085f60637feb38c0b50b3fa2fa6db25b`; locally recorded `origin/blood-rewrite` matched and `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch or remote freshness claim. This supersedes the single-link-only result below. **Independent parent verification is pending.** No staging/commit/push, agents/goals, dependencies/pins/defaults, host/service or release changes.
+
+Read legacy `validateObject`, initialization/reclaim and publication ordering: normal publication links stage to destination, unlinks stage, fsyncs staging, validates the now single-link published object and fsyncs its parent. Legacy's staging validation permits one or two links. Blood now permits exactly those link counts, but still only lowercase legacy UUID names under the same cooperative exclusive owner. PID-prefixed stages and generic/offline occupied-open refusal are unchanged. `serve_owned` ordering, ownership lifetime and error unwinding are unchanged.
+
+The complete inventory must pass name/type/owner/mode/link-count validation before mutation. A sorted pointer index rejects **any two staged names with equal device/inode**, including nonadjacent inventory entries, without pairwise scans: O(n log n) sorting, O(n) storage. Allocation/overflow failures refuse before mutation. The whole inventory is revalidated, then each stored stage is checked again at consume for exact captured device/inode **and link count**. Only `unlinkat(staging_fd, captured_name, 0)` removes anything. No publication-destination search, open, follow or unlink occurs. A two-link stage therefore retains its other link under the cooperative exclusive-owner/private-directory assumption. This is not safety against lockless or hostile same-UID mutations, nor proof of what pathname the other link has.
+
+Unlink/revalidation failures stop consumption and refuse startup; staging directory fsync is still attempted after entering consumption. Fsync/close errors propagate; metadata/secrets/owner unwind through the unchanged serving path. Partial I/O failure is not rollback-atomic. No new failure injection, race or lock-bypass reproduction.
+
+### Isolated fixture results
+
+The existing owned normal publication fixture now succeeds on Blood startup. Mixed unsupported coverage uses a legitimate publication link plus the existing synthetic PID-prefixed entry, so broadening link support cannot accidentally admit that batch.
+
+| Inventory | Offline occupied open | Blood startup after lease release | Published object |
+| --- | --- | --- | --- |
+| Two UUID single-link stages | Exit 2; unchanged | Healthy; stages removed | Exact device/inode/bytes/0600, nlink 1 |
+| UUID publication link (nlink 2) plus UUID single-link stage | Exit 2; unchanged | Healthy; stages removed | Exact device/inode/bytes/0600, nlink normalized to 1 |
+| UUID publication link plus PID-prefixed single-link stage | Exit 2; unchanged | Exit 2; entire batch unchanged | Exact device/inode/bytes/0600, nlink stays 2 until legacy cleanup |
+
+All three live legacy starts and all three acquired legacy storage leases exclude Blood (exit 3, no URL); staged names/identities/bytes remain unchanged. PID fixture removal is solely cleanup of its own synthetic entry, not PID recovery. Legacy then starts healthy in all cases; final Blood starts are healthy. Totals: **8 healthy Blood starts, 1 residue refusal, 6 ownership refusals, 3 offline refusals, 6 healthy legacy starts**. Blood health is HTTP 200; healthy stop exits 0 with empty stderr and released ownership. Final runtime log:
+
+```text
+regular: offline open refused/preserved; legacy ownership excluded Blood; Blood reclaimed both UUID stages/healthy; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+publication-link: offline open refused/preserved; legacy ownership excluded Blood; Blood reclaimed both UUID stages/healthy; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+mixed-pid: offline open refused/preserved; legacy ownership excluded Blood; Blood refused/full batch preserved; legacy healthy; published inode retained; Blood healthy after recovery; owners released
+owned state removed; all awaited runtimes stopped
+```
+
+New `interop/server-staging-test.c` includes the native implementation for assert-based fail-closed guard checks only: supported link counts versus 0/3, unsafe mode/type/owner, strict names, nonadjacent duplicate device/inode rejection and same-inode/different-device acceptance. A normal owned single-link scratch file checks rejection of synthetic captured link-count/inode/device mismatches; no filesystem race or alias-removal reproduction. Output: `staging synthetic guards passed; owned scratch removed`.
+
+Pinned offline Blood scoped tests: **11 passed**, none skipped/refused. Blood check/scoped lint, fresh CLI/preview builds, C warning gate and synthetic guards, strict TypeScript, and existing legacy restart unit (**1 pass, 4 expectations**) passed. Codehygiene has no findings in touched native lines or either fixture. One spacing-only readability pass separated synthetic guard cases, then C compile/guards/hygiene were rerun. Pre-existing native findings outside the change remain untouched. Installed codehygiene 0.5.0 advertised 0.8.0; no update performed.
+
+### Exact commands, ABI and cleanup
+
+Repository root; retained logs/development ELFs: `/tmp/ns-server-two-link.0cox7p`. No retained deployment state. Cached tools only, unchanged flake/lock, no CPU/target override. Commands below describe the successful checks; the C compile/guards/hygiene were repeated after spacing-only test cleanup.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-server-two-link.XXXXXX)
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+mkdir -m 700 "$OUT/home"
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+(cd blood-client && nix develop --offline path:. --command bash -c 'command -v blood clang python3; python3 -c "import numpy"; blood --version; clang --version') > "$OUT/tools.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c) > "$OUT/c-warnings.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument interop/server-staging-test.c -lcrypto -o "$OUT/staging-guards") > "$OUT/c-build.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood) > "$OUT/blood-test.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main nanosync_cli.main) > "$OUT/blood-check.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/server.blood server-storage/storage.blood server-preview/main.blood cli/server.blood) > "$OUT/blood-lint.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview") > "$OUT/build-preview.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build-cli.log" 2>&1
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+    --chdir "$PWD" "$@"
+}
+sandbox "$OUT/staging-guards" > "$OUT/c-test.log" 2>&1
+sandbox "$BUN" blood-client/interop/server-staging.ts "$OUT/server-preview" > "$OUT/runtime.log" 2>&1
+sandbox "$BUN" test packages/server-object-storage/tests/local-filesystem.test.ts -t 'restart reclaims legacy staging and an interrupted publication hard link' > "$OUT/unit.log" 2>&1
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-staging.ts > "$OUT/tscheck.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/server-storage/disk.c" "$PWD/interop/server-staging.ts" "$PWD/interop/server-staging-test.c" --json) > "$OUT/hygiene.json" 2> "$OUT/hygiene.stderr"
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/nanosync" "$OUT/staging-guards"; readelf -l "$OUT/server-preview"; readelf -l "$OUT/nanosync"; ldd "$OUT/server-preview"; ldd "$OUT/nanosync"; sha256sum "$OUT/server-preview" "$OUT/nanosync" blood-client/server-storage/disk.c; } > "$OUT/abi.txt" 2>&1
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store" "$OUT/home"
+```
+
+ABI: Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Nix Clang **21.1.8**. CLI/preview remain stripped dynamic ELF64 PIE, SYSV x86-64, GNU/Linux 3.10.0 ABI note; interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Linkage remains glibc 2.44-25, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3, libunistring 1.4.2 and zlib 1.3.2; CLI also links pinned curl 8.22.0/dependencies. Full output in `abi.txt`; no portable/support-floor claim.
+
+SHA-256: preview `f1239cdc8117043f07ee35210496c772ed852be89b9f5c5436b50aa7de592f3f`; CLI `9c2bcfae7a45d8699544ea97769dd2353ee067af3966b9183f0645f2a44a4e15`; native source `90a27d110c99348a35105e6395d5ae3f9fc7d82c544aa792ed5f3abd3a379314`.
+
+All runtime children are awaited/drained and stopped in `finally`; owned scratch removal/absence is asserted. Sandboxes use private network/PID namespaces and private `/tmp`, with only log/build output writable outside; no host listeners, credentials or production paths. Build store/scratch HOME removed. No sleeps, actual interrupted writer/power loss, PID recovery, installed CLI/service run, migration, release or general recovery/parity closure is claimed. Parent must independently verify.
+
+---
+
+# Historical single-link implementation based on 127058c (superseded above)
 
 ## Changelog and boundary
 

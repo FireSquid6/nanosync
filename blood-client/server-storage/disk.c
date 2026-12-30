@@ -96,18 +96,51 @@ static int legacy_stage_name(const char *name) {
     return 1;
 }
 
+static int stage_valid(const struct stat *info) {
+    return S_ISREG(info->st_mode) && info->st_uid == geteuid() &&
+        (info->st_mode & 07777) == 0600 && (info->st_nlink == 1 || info->st_nlink == 2);
+}
+
 static int stage_stat(int directory, const char *name, struct stat *info) {
     if (fstatat(directory, name, info, AT_SYMLINK_NOFOLLOW)) return -errno;
-    if (!S_ISREG(info->st_mode) || info->st_uid != geteuid() ||
-        (info->st_mode & 07777) != 0600 || info->st_nlink != 1) return -EPERM;
-    return 0;
+    return stage_valid(info) ? 0 : -EPERM;
+}
+
+static int stage_identity_order(const void *left, const void *right) {
+    const struct abandoned_stage *a = *(const struct abandoned_stage *const *)left;
+    const struct abandoned_stage *b = *(const struct abandoned_stage *const *)right;
+    if (a->identity.st_dev != b->identity.st_dev)
+        return a->identity.st_dev < b->identity.st_dev ? -1 : 1;
+    return (a->identity.st_ino > b->identity.st_ino) - (a->identity.st_ino < b->identity.st_ino);
+}
+
+static int stages_unique(struct abandoned_stage *inventory) {
+    size_t count = 0;
+    for (struct abandoned_stage *stage = inventory; stage; stage = stage->next) {
+        if (count == SIZE_MAX / sizeof(stage)) return -ENOMEM;
+        count++;
+    }
+    if (count < 2) return 0;
+    struct abandoned_stage **sorted = malloc(count * sizeof(*sorted));
+    if (!sorted) return -ENOMEM;
+    size_t index = 0;
+    for (struct abandoned_stage *stage = inventory; stage; stage = stage->next)
+        sorted[index++] = stage;
+    qsort(sorted, count, sizeof(*sorted), stage_identity_order);
+    int result = 0;
+    for (index = 1; index < count; index++) {
+        if (!stage_identity_order(&sorted[index - 1], &sorted[index])) { result = -EPERM; break; }
+    }
+    free(sorted);
+    return result;
 }
 
 static int stage_unchanged(int directory, const struct abandoned_stage *stage) {
     struct stat current;
     int result = stage_stat(directory, stage->name, &current);
     if (result) return result;
-    if (current.st_dev != stage->identity.st_dev || current.st_ino != stage->identity.st_ino)
+    if (current.st_dev != stage->identity.st_dev || current.st_ino != stage->identity.st_ino ||
+        current.st_nlink != stage->identity.st_nlink)
         return -EPERM;
     return 0;
 }
@@ -146,6 +179,8 @@ int32_t nanosync_server_reclaim_staging(const char *path) {
         if (result) break;
     }
 
+    // A second staged alias must never be mistaken for a publication link.
+    if (!result) result = stages_unique(inventory);
     // No unlink until the entire inventory and its identities pass validation.
     for (struct abandoned_stage *stage = inventory; !result && stage; stage = stage->next)
         result = stage_unchanged(temporary, stage);

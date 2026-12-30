@@ -120,14 +120,14 @@ try {
     const staging = join(directory, 'objects', '.nanosync-tmp');
     const stage = join(staging, '12345678-1234-4234-9234-123456789abc');
     // Same stopped-publication residue shape as the existing restart unit fixture, not a crash injection.
-    if (kind === 'publication-link') linkSync(published, stage);
+    if (kind !== 'regular') linkSync(published, stage);
     else writeFileSync(stage, 'owned abandoned legacy staging', { mode: 0o600, flag: 'wx' });
     const stagedBytes = readFileSync(stage);
     const staged = lstatSync(stage);
     assert(staged.isFile());
     assert.equal(staged.uid, process.getuid!());
     assert.equal(staged.mode & 0o7777, 0o600);
-    const linked = kind === 'publication-link';
+    const linked = kind !== 'regular';
     assert.equal(staged.nlink, linked ? 2 : 1);
     assert.equal(lstatSync(staging).mode & 0o7777, 0o700);
 
@@ -155,15 +155,16 @@ try {
     retained(second, secondStat, secondBytes);
     assert.deepEqual(readdirSync(staging).sort(), names);
 
-    await bloodStart(directory, kind === 'regular' ? 0 : 2);
-    if (kind === 'regular') {
+    await bloodStart(directory, kind === 'mixed-pid' ? 2 : 0);
+    if (kind !== 'mixed-pid') {
       assert.deepEqual(readdirSync(staging), []);
     } else {
       retained(stage, staged, stagedBytes);
       retained(second, secondStat, secondBytes);
       assert.deepEqual(readdirSync(staging).sort(), names);
     }
-    assert.equal(lstatSync(published).nlink, linked ? 2 : 1);
+    assert.equal(lstatSync(published).nlink, kind === 'mixed-pid' ? 2 : 1);
+    assert.equal(lstatSync(published).mode & 0o7777, 0o600);
     assert.deepEqual(readFileSync(published), content);
     assert.equal(lstatSync(published).ino, before.ino);
     assert.equal(lstatSync(published).dev, before.dev);
@@ -186,7 +187,7 @@ try {
     assert(!existsSync(join(directory, '.sync-owner')));
     await bloodStart(directory);
     console.log(`${kind}: offline open refused/preserved; legacy ownership excluded Blood;`,
-      kind === 'regular'
+      kind !== 'mixed-pid'
         ? 'Blood reclaimed both UUID stages/healthy;'
         : 'Blood refused/full batch preserved;',
       'legacy healthy; published inode retained; Blood healthy after recovery; owners released');
