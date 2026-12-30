@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [ordinary live file-trigger coverage at `52c9af7`](#ordinary-live-file-trigger-coverage-at-52c9af7--t41).
+Current continuation: [one held later periodic heartbeat at `7f72e21`](#one-held-later-periodic-heartbeat-at-7f72e21--t41).
+Previous continuation: [ordinary live file-trigger coverage at `52c9af7`](#ordinary-live-file-trigger-coverage-at-52c9af7--t41).
 Prior live run: [bounded heartbeat/job regression at `b4e9860`](#bounded-live-heartbeatjob-regression-at-b4e9860--t41).
 Implementation: [typed-callback heartbeat integration at `00ef835`](#typed-callback-heartbeat-integration-at-00ef835--t41).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
@@ -1169,3 +1170,159 @@ installation, host services or other platforms. No concurrency, stalled-I/O,
 backlog/saturation, cancellation-transfer or deadline claim. A blocked worker
 can still delay join/shutdown; admission/poll remain serial. No defaults, runtime
 source, agents, goals, staging, commit/push or checklist closures.
+
+## One held later periodic heartbeat at `7f72e21` — t41
+
+Started clean in isolated `parity-cli`; `git fetch origin` succeeded. The initial
+`origin/parity-cli` merge target did not exist and changed nothing; explicit
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date.` HEAD and
+fetched upstream were both **`7f72e21bcb265183258c41a734418f811de26759`**.
+Read preceding backlog evidence, policy/source/tests, real heartbeat/owner/request
+and native reap code, standalone entrypoint, and the complete interop fixture/helper.
+Only `interop/cli-server.ts`, the essential harmless `interop/job-fixture.c` helper
+and this evidence changed. **Parent t41 independently verifies/integrates.** No
+agents, goals, staging, commits, pushes, dependency/pin or production runtime changes.
+
+### Explicit barriers and single observed result
+
+The fixture's **opt-in `--held-heartbeat-probe` is a one-off diagnostic, not a new
+CI test or timing gate**. Default live manual/cron/file/approval cases are unchanged.
+No sleeps, elapsed-time assertions, clock changes, network faults or production
+instrumentation. Production `job_request` still passes **5000 ms** to real Curl.
+A sufficiently stalled host can exhaust that unchanged timeout; do not promote
+this observation into a required slow-CI pass or claim guaranteed drain latency.
+
+1. Approve/queue one manual `pipe` job, with no cron/file rules. Its helper creates
+   a private FIFO outside the vault, opens it and emits `fixture-pipe-ready` before
+   blocking for one literal `x`. This mode forks no grandchild and has no timeout.
+2. Temporarily point only the disposable client's saved server registration at
+   a fixture-only **IPv4 `127.0.0.1`** forwarding listener. Forward the real job
+   requests/headers/body to the already-owned server, with redirects refused;
+   neither payload nor credentials are logged. Restore the original bytes in
+   `finally`, stop the forwarder, and retain no registration/credential artifact.
+3. Require the exact incoming sequence **claim → heartbeat → poll → heartbeat →
+   heartbeat**. The first heartbeat is main-loop periodic; the second is the
+   serial manual admission check. With no other admission sources, the third
+   heartbeat is a **later main-loop periodic request**, not startup or admission.
+   Correlate with both `Started job pipe (manual)` and the helper readiness output.
+4. Obtain the real upstream 200 response/body but withhold just that third
+   fixture response behind an explicit Promise. Only after the held barrier is
+   acknowledged, open the owned FIFO `O_WRONLY|O_NONBLOCK|O_NOFOLLOW`, verify FIFO
+   type, write `x`, and close. The helper cannot exit successfully before release.
+5. Require existing **`Job pipe exited with code 0`** while `responseHeld` is still
+   true. Assert no additional coordinator request occurred, then open the response
+   gate and send normal SIGTERM. Require exit **0**, `{stopped:true}`, diagnostic
+   EOF, exactly one successful pipe exit, and final lease `release`.
+
+The **single execution passed**, with no safety guard hit. Safe summary in
+`cli-server.log` records runner **1355701**, exact final request sequence
+`[claim, heartbeat, poll, heartbeat, heartbeat, release]`, and barriers:
+
+```text
+response-held-after-child-ready
+pipe-released
+owner-reap-diagnostic
+response-released
+```
+
+Payload-free native tracing independently shows owner **1355701** spawning helper
+**1355705**, later `CLONE_THREAD` task **1355707** connecting to the forwarding
+listener **127.0.0.1:44429**, helper exit 0, and **the owner itself** performing
+`waitid` then `wait4(1355705, ... WEXITSTATUS == 0 ...) = 1355705`, before SIGTERM.
+The normal reap implementation also issues its existing process-group SIGKILL;
+this is not a test-generated kill/timeout of the held helper. Owner exits 0.
+Together with the response barrier and exact request order, this observes actual
+reaping during one real held later periodic Curl request, not a fake HTTP worker.
+
+Opening the Promise gate precedes sending SIGTERM; **receipt/consumption of the
+released response before SIGTERM is not asserted**. No later poll was observed
+in this finite run. Only one heartbeat response was deliberately held; the probe
+was not repeated. Two main-loop invocations are evidenced, not regular/repeated
+cadence, general concurrency, timer/backlog counts or a broad asynchronous-I/O claim.
+Claim, poll and admission remain serial. Cancellation-slot transfer/timeout errors
+and native join internals are not separately instrumented by this live probe.
+
+### Fresh gates, commands and ABI
+
+Private log/artifact OUT: **`/tmp/ns-parity-cli-t41-held.jbAzZM`** (0700).
+Linux **x86_64**, pinned Blood **0.0.23** (`304e45c1`, store `ce5d0f30`), Bun
+**1.4.2**, existing offline Nix shell; no CPU override or explicit cross target.
+
+| Fresh gate | Result / OUT log |
+| --- | --- |
+| Production CLI build / strict Clang helper build | Both exit **0**; `build-cli.log`, `build-helper.log` |
+| Opt-in live fixture, including preserved manual/cron/file/group/approval regressions | Exit **0**, all assertions passed; sanitized `cli-server.log`, `cli-server-exit.log` |
+| Existing owner/backlog/timer tests, native | **45 passed**, 0 failed/skipped/refused; `native-cli.log` |
+| CLI check / lint | Exit **0** each; **0 findings**; `check-cli.log`, `lint-cli.log` |
+| Strict TS/noUncheckedIndexedAccess | Exit **0**; `tscheck.log` |
+| Codehygiene | No squiggles on added lines after formatting-only cleanup; `codehygiene.json` |
+| Owned lifecycle/loopback/scratch/listener verification | Passed; `lifecycle-check.json`, `cleanup.log` |
+
+Reproduce from checkout root with a fresh private OUT; **run the opt-in live
+command only as a bounded one-off**, not in CI. All Blood commands use the private
+store and `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-t41-held.XXXXXX)
+mkdir -m 700 "$OUT"/{harness-home,xdg-config,xdg-cache,xdg-data,xdg-runtime}
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+# Copy retained run.py into fresh OUT; it resolves OUT from its own location:
+python3 "$OUT/run.py"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_run_tests.blood cli/jobs_backlog_tests.blood cli/jobs_timing_tests.blood --engine native)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+```
+
+`run.py` records expanded argv in `runtime-command.json`: payload-free strace of
+`nix develop --offline path:./blood-client --command env -i` with disposable
+HOME/all XDG, PATH `/absent`, TERM `dumb`, TZ `UTC`, absolute pinned Bun,
+`blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture"
+--held-heartbeat-probe`. The outer 120-second cap with TERM/15-second/KILL guard
+is safety only and **was not hit**. Redact verification-code lines in memory
+before writing logs; no raw verification/password/recovery log is retained.
+The existing fixture nondisclosure assertions also passed. Only formatting changed
+after the single live run; final TS/codehygiene were rerun, not the held probe.
+Codehygiene 0.5.0 advertises 0.8.0; no tool update or unrelated refactor.
+
+`artifacts.log` retains file/readelf/ldd and hashes. Both executables are dynamic
+Linux x86-64 ELF PIEs, GNU/Linux 3.10.0 annotation; CLI stripped, helper unstripped.
+Loader: `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+CLI SHA-256 **`082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`**;
+helper **`1a6b249fd17929ea0c132a4849080a9cb4da7d57b173bcc7e936e17e65ef1818`**.
+These are Nix-backed host previews, not portable-release/generic-x64 certification.
+
+### Isolation, complete owned teardown and limits
+
+Existing bundled disposable server/enrollment/launcher prerequisites also ran;
+no GUI, personal state/services or unrelated new cases were introduced. Only
+loopback application networking: all traced IPv4 addresses are **127.0.0.1**,
+no IPv6; ports **43885** (real fixture server), **44429** (forwarder), and existing
+later fixture servers **41629, 36673, 39509**. External examples remain validation
+inputs, not destinations. Required Git fetch is separate from application traffic.
+The build shell's existing Nix daemon Unix socket is not a new application service.
+
+Assert-based review found **all 271 observed/created task IDs absent from `/proc`**,
+including owner, helper, worker, fixture driver and all prerequisite children;
+no TCP LISTEN remained on any of the five ports. Fixture removed
+`/tmp/ns-cli-server-sgn7te` including FIFO, synthetic credentials, saved registration,
+state, approval, result files and launcher socket. Before/after scratch listings
+match (empty). Diagnostic EOF, owner wait4 and process absence support complete
+owned pipe teardown; no separate fd-inode or pthread-join tracing is claimed.
+
+Removed exactly the **14 newly generated node_modules trees**, private Blood
+store, disposable HOME/XDG and temporary OUT pointer. No checkout `.blood`,
+node_modules, owned runtime/listener or installed prefix remains. Only inactive
+binaries, sanitized logs and nonsensitive collector remain privately in OUT; parent
+may remove it after verification. Runtime sources/pins and index are unchanged.
+
+Not checked: full unit/workspace or command/PTY/release matrices, portable install,
+other platforms, separate cancellation/failure scenarios, sustained cadence or
+scheduled backlog during real held HTTP. The unchanged 5000ms timeout can bound
+this one-off on a slow host; a generally stuck worker can still delay join/shutdown.
+No broader t41/parity closure claimed.

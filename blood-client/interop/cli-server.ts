@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, writeFileSync,
+  chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { enrollServer, server } from '../../packages/cli/src/vault-client.ts';
@@ -14,7 +14,8 @@ import { METADATA_MIGRATIONS } from '../../packages/server-metadata/src/migratio
 import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index.ts';
 
 assert.equal(Bun.version, '1.4.2');
-assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE]');
+assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE [--held-heartbeat-probe]]');
+assert(process.argv[4] === undefined || process.argv[4] === '--held-heartbeat-probe');
 const scratch = mkdtempSync('/tmp/ns-cli-server-');
 const bin = join(scratch, 'bin');
 mkdirSync(bin);
@@ -305,6 +306,112 @@ try {
     const fileDiagnostics = await fileErrors;
     assert.equal(fileDiagnostics.split('Started job watch (update)\n').length - 1, 1);
     assert.equal(fileDiagnostics.split('Job watch exited with code 0\n').length - 1, 1);
+
+    // Opt-in one-off observation, not a CI timing gate: Curl retains its real 5000ms timeout.
+    if (process.argv[4] === '--held-heartbeat-probe') {
+      const pipe = join(scratch, 'heartbeat-release.pipe');
+      const probeConfig = JSON.stringify({ jobs: {
+        dev: [{ name: 'pipe', command: [job, '--hold-pipe', pipe] }],
+      } });
+      writeFileSync(join(files, 'nanosync-jobs.yaml'), probeConfig);
+      await success(jobArgs(['approve', '--yes']));
+      await success(jobArgs(['trigger', 'pipe', '--group', 'dev']));
+      const ready = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<void>();
+      const reaped = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+
+      const sequence: string[] = [];
+      const barriers: string[] = [];
+      let heartbeats = 0;
+      let responseHeld = false;
+      let started = false;
+      let observedReap = false;
+      const forwarding = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          assert.match(path, /^\/v1\/jobs\/(claim|heartbeat|poll|release)$/);
+          sequence.push(path.slice('/v1/jobs/'.length));
+          const response = await fetch(`${running.url}${path}`, {
+            method: request.method, headers: request.headers, body: await request.arrayBuffer(),
+            redirect: 'error',
+          });
+          assert.equal(response.status, 200);
+          const body = await response.arrayBuffer();
+          if (path === '/v1/jobs/heartbeat' && ++heartbeats === 3) {
+            // With no cron/file jobs, heartbeat after claim/HB/poll/admission-HB is periodic.
+            assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
+            await ready.promise;
+            assert(started && !observedReap);
+            responseHeld = true;
+            barriers.push('response-held-after-child-ready');
+            held.resolve();
+            await release.promise;
+            barriers.push('response-released');
+            responseHeld = false;
+          }
+          return new Response(body, { status: response.status, headers: response.headers });
+        },
+      });
+      const registrationPath = join(client, 'servers', `${info.serverId}.json`);
+      const registration = readFileSync(registrationPath);
+      try {
+        writeFileSync(registrationPath, JSON.stringify({ ...info,
+          baseUrl: `http://127.0.0.1:${forwarding.port}`,
+        }), { mode: 0o600 });
+        const probing = Bun.spawn([cli, ...args], {
+          cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+        });
+        children.push(probing);
+        const probeErrors = (async () => {
+          let text = '';
+          for await (const bytes of probing.stderr) {
+            text += new TextDecoder().decode(bytes);
+            started = text.includes('Started job pipe (manual)\n');
+            if (started && text.includes('fixture-pipe-ready\n')) ready.resolve();
+            if (!observedReap && text.includes('Job pipe exited with code 0\n')) {
+              assert(responseHeld, 'actual owner must reap before fixture HTTP response release');
+              observedReap = true;
+              barriers.push('owner-reap-diagnostic');
+              reaped.resolve();
+            }
+          }
+          return text;
+        })();
+        const probeOutput = new Response(probing.stdout).text();
+        const unexpectedExit = probing.exited.then(async code => {
+          throw new Error(`heartbeat runner exited ${code}: ${await probeErrors}`);
+        });
+        await Promise.race([held.promise, unexpectedExit]);
+        const descriptor = openSync(pipe,
+          constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        try {
+          assert(fstatSync(descriptor).isFIFO());
+          assert.equal(writeSync(descriptor, 'x'), 1);
+          barriers.push('pipe-released');
+        } finally { closeSync(descriptor); }
+        await Promise.race([reaped.promise, unexpectedExit]);
+        assert(responseHeld && observedReap);
+        assert.deepEqual(sequence, ['claim', 'heartbeat', 'poll', 'heartbeat', 'heartbeat']);
+        release.resolve();
+
+        probing.kill('SIGTERM');
+        assert.equal(await probing.exited, 0, await probeErrors);
+        assert.deepEqual(JSON.parse(await probeOutput).data, { stopped: true });
+        const diagnostics = await probeErrors;
+        assert.equal(diagnostics.split('Job pipe exited with code 0\n').length - 1, 1);
+        assert.equal(sequence.at(-1), 'release');
+        assert.equal(heartbeats, 3);
+        assert.deepEqual(barriers, ['response-held-after-child-ready', 'pipe-released',
+          'owner-reap-diagnostic', 'response-released']);
+        console.log(JSON.stringify({ t41: 'held periodic Curl heartbeat', runner: probing.pid,
+          sequence, barriers, stopped: true }));
+      } finally {
+        release.resolve();
+        await forwarding.stop(true);
+        writeFileSync(registrationPath, registration);
+      }
+    }
 
     const holdConfig = JSON.stringify({ jobs: {
       dev: [{ name: 'hold', command: [job, '--hold-group'] }],

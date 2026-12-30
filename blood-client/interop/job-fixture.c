@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 
 int main(int argc, char **argv) {
@@ -20,6 +21,16 @@ int main(int argc, char **argv) {
         if (dprintf(fd, "%s\n%s\n%s\n", cli, directory, argv[2]) < 0) return 2;
         close(fd);
         return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--hold-pipe")) {
+        if (mkfifo(argv[2], 0600)) return 2;
+        int fd = open(argv[2], O_RDWR | O_NOFOLLOW);
+        if (fd < 0) return 2;
+        if (write(1, "fixture-pipe-ready\n", 19) != 19) return 2;
+        char value;
+        int released = read(fd, &value, 1) == 1 && value == 'x';
+        if (close(fd)) return 2;
+        return released ? 0 : 2;
     }
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "--hold-group")) {
