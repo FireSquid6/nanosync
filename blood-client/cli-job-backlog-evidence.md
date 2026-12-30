@@ -1,6 +1,7 @@
 # t41 — bounded scheduled-callback backlog policy at `03bc547`
 
-Current continuation: [typed-callback heartbeat integration at `00ef835`](#typed-callback-heartbeat-integration-at-00ef835--t41).
+Current continuation: [bounded live heartbeat/job regression at `b4e9860`](#bounded-live-heartbeatjob-regression-at-b4e9860--t41).
+Implementation: [typed-callback heartbeat integration at `00ef835`](#typed-callback-heartbeat-integration-at-00ef835--t41).
 The policy-only results below remain historical; [snapshot runtime wiring](#runtime-snapshot-integration-from-4307122)
 and the prior heartbeat feasibility blocker are preserved separately.
 
@@ -851,3 +852,167 @@ closure is claimed. Captured cancellation descriptors remain borrowed through
 join; blocked I/O can delay shutdown until it returns. This adds no forced cancel
 or drain deadline. Admission/poll/other serial operations can still stall timer
 service; only the periodic standalone Curl heartbeat is changed.
+
+## Bounded live heartbeat/job regression at `b4e9860` — t41
+
+### Disposition and fresh checks
+
+Started clean in `/home/firesquid/worktrees/nanosync/parity-cli` on `parity-cli`.
+`git fetch origin blood-rewrite` succeeded; `git merge --ff-only
+origin/blood-rewrite` reported `Already up to date.` HEAD and fetched upstream:
+`b4e9860101c76b95f2f4f4d3b4037ac4fe66b2a0`. Read this report, Linux CLI evidence
+(including the prior live snapshot report committed by `03ce204`), unchanged
+`interop/cli-server.ts` and `interop/job-fixture.c`, CLI instructions and
+Blood/ponytail skills. **No runtime defect or blocker observed in this bounded run.**
+Parent **t41 independently verifies**; no checklist or broader parity closure.
+
+One existing live fixture execution only. Its lack of a job-only switch means its
+bundled disposable local server/enrollment/launcher prerequisites and assertions
+also execute; no server/daemon parity investigation or certification is claimed.
+No source/script changes, stalls, fault injection, host service changes, personal
+configuration, real credentials, route/default changes, other agents, goals,
+staging, commits or pushes. Only this evidence file changed.
+
+Private retained OUT (0700): `/tmp/ns-parity-cli-b4e9860-live.izBb92`.
+
+| Fresh check | Result / retained OUT log |
+| --- | --- |
+| Pinned production CLI build, private Blood store | Exit **0**, `nanosync_cli.main`; `build-cli.log` |
+| Existing native helper, strict Clang build | Exit **0**; `build-helper.log` |
+| Unchanged ordinary CLI/server + manual/cron/group fixture | Exit **0**, all assertions passed; sanitized `cli-server.log`, `cli-server-exit.log` |
+| CLI check / lint | Exit **0** each; **0 lint findings**; `check-cli.log`, `lint-cli.log` |
+| Unchanged fixture strict TypeScript check | Exit **0**, empty `tscheck.log` |
+| Payload-free lifecycle tracing and assert-based review | Passed; `lifecycle.trace`, `lifecycle-check.json`, `heartbeat-check.json` |
+| Runtime/fixture/pin/index and owned-state cleanup | Passed; `cleanup.log`; final whitespace/scope in `scope.log` |
+
+### Observed versus source-correlated heartbeat behavior
+
+The existing fixture asserted exact manual **`check:manual:`** and cron
+**`clock:cron:`** files, no `wrong`-group file, exact persisted approval bytes,
+missing approval/confirmation/group refusals and changed-YAML refusal. Manual
+runner **1351480** and cron runner **1351486** received SIGTERM and returned **0**
+with success JSON `{stopped:true}`. Readiness remains diagnostic-output based;
+no sleeps, speed assertions or artificial I/O holds were added.
+
+For the ordinary changed-approval fixture, after `fixture-ready` the unchanged
+driver appended a newline to YAML. Runner **1351493** returned **2**, empty stdout,
+final JSON **`OPERATION_FAILED`** and `Job configuration changed`. Diagnostic EOF
+assertion passed. Trace observes group SIGKILL, leader **1351495** and grandchild
+**1351497** killed, and leader reaped. This is the existing harmless held process
+group, **not** a stalled heartbeat or filesystem operation.
+
+`/usr/bin/strace` **6.19** followed only the launched fixture tree, selecting
+clone/clone3, connect/bind/listen/shutdown, wait4, kill and exit_group. No exec argv,
+environments, HTTP payloads/headers, read/write buffers or credential files were
+traced. It observes these actual dedicated thread creations and loopback connects:
+
+| Runner | Connecting thread | Destination |
+| --- | --- | --- |
+| 1351480 (manual) | 1351481 | 127.0.0.1:41815 |
+| 1351486 (cron) | 1351487 | 127.0.0.1:41815 |
+| 1351493 (changed approval) | 1351494 | 127.0.0.1:41815 |
+
+**Observed:** each owner creates a `CLONE_THREAD` task that calls connect to the
+real fixture server; owners subsequently connect, dispatch and finish the asserted
+workflows. A nonblocking connect's `EINPROGRESS` is not independently an HTTP
+success assertion. **Source correlation:** `main.blood` selects
+`curl_job_command`, which selects `run_curl_jobs`; the periodic main-loop callback
+spawns `execute_curl_heartbeat`, restores captured Curl TLS and calls unchanged
+`job_request`. Snapshot workers perform no networking. Thus these connecting
+threads support execution of the real standalone **periodic-heartbeat code path**,
+not merely the synchronous admission heartbeat or an injected test provider.
+
+Only its **first main-loop invocation per runner** is evidenced here; no second
+periodic heartbeat was observed. Request endpoint/body/5000 ms timeout, TLS
+capture/restoration, exact join-before-poll and lease-release semantics are
+source-correlated, not decoded or individually traced by these safe syscalls.
+No request-content/timeout/cancellation transfer or native join instrumentation
+was added. The successful downstream fixture assertions and complete task teardown
+are live observations, not a proof of every internal transition. Tracing itself
+adds overhead; no latency/cadence conclusion is drawn.
+
+No blocked-I/O timer-service/backlog count, saturation, clock jump, file-trigger,
+stale lease, spawn denial, cancellation descriptor or drain-deadline case was
+exercised. Prior 85 CLI / 45 focused native and cancellation tests above were
+**not rerun** and are not new live passes. Admission/poll remain serial; a blocked
+worker can still delay join/shutdown. Generic embedded callers remain separate.
+
+### Exact build, ABI and reproduction
+
+Linux **x86_64**, Blood **0.0.23** (`304e45c1`, store `ce5d0f30`), Bun **1.4.2**,
+existing pinned offline Nix shell. No CPU override or explicit cross target.
+CLI SHA-256 **`082519cbe60add591ebbf7abc4b807d40f93d061ec320ce2b4361efa84a04b09`**;
+fresh helper **`86993e90d105931472c38fc2d8539eb5681f4f495a7a707b431224c0cfe92aaf`**.
+Both are Linux x86-64 ELF PIEs, dynamically linked, GNU/Linux 3.10.0 annotation;
+CLI stripped, helper unstripped. Loader:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`artifacts.log` retains file/ldd/readelf output and Nix dependencies. This is a
+host Nix-backed preview, **not** portable release or generic-x64 ABI certification.
+`refs.log` records unchanged fixture/source/lock hashes; driver SHA-256:
+`6a823f9b5bf7f2cad96497b72a52fdc43a0fa4ddad05bf6e389514a29a16811a`.
+
+From checkout root, choose a fresh private OUT. The commands below reproduce the
+build/checks and exact runtime argv; `runtime-command.json` retains the actual
+expanded trace + driver argv. Actual collection used Python `Popen(...,
+start_new_session=True)` and `communicate(timeout=120)` as a safety cap (not hit),
+redacting every `Verification code:` line in memory before writing diagnostics.
+The equivalent pipeline below redacts during streaming and preserves driver exit.
+No raw verification log was written.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=$(mktemp -d /tmp/ns-parity-cli-b4e9860-live.XXXXXX)
+mkdir -m 700 "$OUT"/{harness-home,xdg-config,xdg-cache,xdg-data,xdg-runtime}
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/job-fixture")
+set -o pipefail
+/usr/bin/strace -f -qq -o "$OUT/lifecycle.trace" \
+  -e trace=clone,clone3,connect,bind,listen,shutdown,wait4,kill,exit_group \
+  nix develop --offline path:./blood-client --command env -i \
+  HOME="$OUT/harness-home" XDG_CONFIG_HOME="$OUT/xdg-config" \
+  XDG_CACHE_HOME="$OUT/xdg-cache" XDG_DATA_HOME="$OUT/xdg-data" \
+  XDG_RUNTIME_DIR="$OUT/xdg-runtime" PATH=/absent TERM=dumb TZ=UTC \
+  "$BUN" blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture" 2>&1 |
+  python3 -c 'import sys; [print("[REDACTED synthetic verification code]" if "Verification code:" in line else line.rstrip("\n"), flush=True) for line in sys.stdin]' > "$OUT/cli-server.log"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+```
+
+### Isolation and owned teardown
+
+Runtime outer `env -i` removes personal configuration/credential variables; HOME
+and every XDG location are disposable. The unchanged fixture further sets its own
+scratch HOME and CLI-only PATH, absent legacy CLI, synthetic password/recovery and
+private client/storage. All traced IPv4 bind/connect addresses were **127.0.0.1**.
+Actual server ports: **41815, 34017, 36991, 44783**; example external origins and
+proxy addresses remain header/validation inputs, not remote destinations. The
+launcher uses only `/tmp/ns-cli-server-nwx5gh/launcher.sock`; no GUI is launched.
+Git fetch was the explicitly required repository update; build/dependency setup
+was offline and application networking was loopback only.
+
+Fixture completed normally and removed `/tmp/ns-cli-server-nwx5gh`, including
+synthetic credentials, approval/client/server state, result files and Unix socket.
+Both before/after fixture-scratch listings are empty. Assert-based review found
+**all 143 trace-emitting task IDs absent** from `/proc`, including all three
+runners, workers, helper/group and driver **1351235**. No TCP LISTEN entries remained
+on the four bound server ports. Diagnostic EOF plus killed/reaped group and task
+absence supports owned pipe closure; no separate pipe-inode audit or explicit
+pthread-join trace is claimed. No unrelated process was killed or service altered.
+
+The initially dependency-free checkout acquired 14 generated node_modules trees;
+removed exactly `generated-dependencies.log` entries after checks. Removed private
+Blood store, empty harness HOME/XDG directories and temporary OUT pointer. No
+checkout `blood-client/.blood`, dependency tree, active runtime or installed prefix
+remains. Inactive CLI/helper binaries and sanitized logs remain privately in OUT
+for parent review; after collection remove only
+`/tmp/ns-parity-cli-b4e9860-live.izBb92`. Runtime/fixture/pins and index unchanged;
+Markdown-only whitespace/scope review used, no codehygiene code gate needed.
+
+Not checked: repeated periodic cadence, forced overlap or shutdown-during-held-I/O,
+full workspace/unit reruns, command/PTY matrix, portable installers, host services,
+server/daemon parity, Linux arm64 or macOS. This live smoke does not close t41's
+broader concurrency, platform or release gates; parent verifies independently.
