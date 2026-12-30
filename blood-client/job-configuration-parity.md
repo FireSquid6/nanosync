@@ -73,7 +73,10 @@ lease heartbeat, binding/approved bytes again, interruption, then the exact appr
   explicitly; matching exhaustion is never interpreted as match or nonmatch.
 - Explicit standard YAML string tags on scalar group keys retain decoded text before
   the same duplicate replacement and property ordering. Only the exact parser-resolved
-  URI `tag:yaml.org,2002:str` is allowed; no arbitrary/local tag or typed-key allowlist.
+  URI `tag:yaml.org,2002:str` is allowed for strings. The later
+  [bounded bool/null slice](#t41-lowercase-boolean-and-null-group-key-slice-after-a1768f3)
+  additionally accepts only plain lowercase `true`/`false` under the standard bool URI
+  and plain lowercase `null` under the standard null URI; no arbitrary/local tags.
 - YAML mappings now use Bun-style last-decoded-key-wins lookup, including root `jobs`,
   groups, job fields and file-trigger fields. Only effective group values are validated;
   shadowed invalid argv/timeout/pattern/cron values do not become jobs. Duplicate job names
@@ -143,7 +146,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
 | RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. Exactly one ASCII alphanumeric source character now uses bounded byte search, so `z` in 12,000 `a` characters returns false. All other sources retain the engine limits: even `[z]` on that input exceeds the deterministic execution allowance. Exhaustion reports an error, not false, and the runner stops/releases through existing cleanup. |
 | RegExp certification scope | All 98 in-budget regexp syntax/semantics cases agree with Bun; no known accepted semantic difference remains in this matrix. This is not exhaustive ECMAScript/Test262 certification, nor a promise that every baseline-valid pattern fits the budgets. Blood strings are valid Unicode scalar UTF-8; literal unpaired-surrogate configuration values/paths and ill-formed filesystem bytes are not certified. ASCII regexp source escapes such as `\uD800` are supported; no flags option was added. |
-| YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Scalar group keys explicitly resolving to `tag:yaml.org,2002:str` now retain decoded string text, including `!!str 01` → `01`, literal `true`/`null`, quoted forms, verbatim spelling and standard-URI handles (see the t41 slice below). Other tag identities and collection keys remain refused, even where Bun accepts them. Tags elsewhere, merge keys, unpaired surrogates and general YAML value coercion remain unchanged/uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
+| YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Scalar group keys explicitly resolving to `tag:yaml.org,2002:str` now retain decoded string text, including `!!str 01` → `01`, literal `true`/`null`, quoted forms, verbatim spelling and standard-URI handles (see the t41 slice below). The later bool/null slice adds only three lowercase plain spellings under their exact standard URIs; other typed spellings, other tag identities and collection keys remain refused, even where Bun accepts them. Tags elsewhere, merge keys, unpaired surrogates and general YAML value coercion remain unchanged/uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
 
 The [blocked-I/O slice after b0e9276](cli-linux-parity-evidence.md#sixth-slice-blocked-io-characterization-after-b0e9276)
 adds six deterministic actual-scheduler service traces: available service during an
@@ -600,3 +603,53 @@ t41/parent verification; remove that owned directory after review. No actual job
 host clock/settings, network, real secrets, agents, staging/commit/push/goals or
 other milestones. No full-workspace/live-runner/other-platform or exhaustive parser
 certification; all other documented limits remain. Parent verifies independently.
+
+## t41 lowercase boolean and null group-key slice after a1768f3
+
+Clean HEAD matched local `origin/blood-rewrite` at `a1768f3`; ff-only merge was
+already up to date. No fetch/network or claim about live remote freshness.
+Unchanged `parseJobs` is byte-identical to `fe20891`; the existing interop oracle
+still asserts Bun **1.4.2** and Croner **11.0.1** and calls that actual parser.
+
+Characterization found an important limit to the pinned YAML AST: resolved URI
+identity is preserved, but tag syntax is normalized away. Bun coerces plain
+`!!bool True` to key `true`, yet keeps verbatim
+`!<tag:yaml.org,2002:bool> True` as key `True`. Likewise canonical `!!null ~`
+becomes `null`, while the equivalent verbatim URI with `~` fails job-name
+validation. Percent-escaped and named-handle forms also behave differently from
+canonical tags. Quoted values stay decoded strings in Bun: `!!bool 'True'` is
+`True`, `!!null 'NULL'` is `NULL`, and quoted `~`/empty names fail. The pinned
+accessors instead recognize all six core boolean/five null spellings even when
+quoted. Broadening the URI allowlist alone would silently misparse these keys.
+
+The implementation therefore adds only this invariant subset, **on scalar group
+keys only**, after alias resolution and the existing scalar check:
+
+| Exact resolved URI | Required scalar style/text | JS property key |
+| --- | --- | --- |
+| `tag:yaml.org,2002:bool` | Plain `true` or `false` | `true` or `false` |
+| `tag:yaml.org,2002:null` | Plain `null` | `null` |
+
+It checks decoded text before falling through to the existing bool/null group
+conversion. It never lets malformed tagged text fall through to string/numeric
+coercion. Uppercase/titlecase, tilde, empty, quoted/block scalars, custom/remapped
+URIs and numeric tags remain refused. Existing explicit string tags and untagged
+scalars are unchanged. The seven tested URI representations agree for all three
+accepted spellings. Other fields, merge/collection keys, approval semantics and
+all parser/job/argv/resource guards remain untouched.
+
+The complete matrix passes **1,695 cases: 1,253 equality, 441 explicit refusals,
+one range difference**, not 1,695 parity successes. Native config/cron/pattern/
+timing suites pass **46/46**. The retained 612-case before/after corpus has six
+new exact matches (including ordinary surrounding plain whitespace) and 606
+unchanged refusals; 30 untagged/numeric/custom/other-field/merge controls are
+unchanged. CLI check/lint/build, probe build, strict TS check and three legacy
+config-only tests pass. No findings on touched TS lines after splitting three
+long lines; old hygiene findings remain (installed 0.5.0 advertises 0.8.0; no update).
+
+Exact oracle outputs, pin proof, commands, ABI and teardown:
+[CLI t41 evidence](cli-linux-parity-evidence.md#bounded-lowercase-boolean-and-null-yaml-group-keys-after-a1768f3-t41).
+Private retained OUT: `/tmp/ns-parity-cli-tags.gLsvje`; private build store removed,
+pre-existing dependencies retained. No jobs/network/credentials/host/default/
+dependency/other milestone changes, agents, staging, commit, push or goals.
+Parent verifies independently; no full YAML or cross-platform parity claim.

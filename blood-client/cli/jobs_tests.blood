@@ -75,7 +75,7 @@ test "job YAML standard string group tags retain decoded text and tag identity" 
     let .Some(tag) = doc.tag(root) else { assert(false); return }
     assert(std.bytes.eq(tag, "tag:yaml.org,2002:str"))
     assert(doc.as_str(root) == .Some("01") && doc.as_f64(root).is_none())
-    for key in ["!str 01", "!!int 01", "!!bool true", "!!null null", "!<tag:example.org,2002:str> 01", "!!str []", "!!str {}", "!!str ''", "!!str 'bad/group'"] {
+    for key in ["!str 01", "!!int 01", "!!bool yes", "!!null nil", "!<tag:example.org,2002:str> 01", "!!str []", "!!str {}", "!!str ''", "!!str 'bad/group'"] {
         assert((try parse_jobs("jobs: {$key: []}")).is_err())
     }
     assert((try parse_jobs("%TAG !! tag:example.org,2002:\n---\njobs: {!!str 01: []}")).is_err())
@@ -119,6 +119,80 @@ test "job YAML string tags retain group size depth and alias behavior" { provide
     for _ in 0..1001 { aliases.push("  *key : []\n") }
     assert(parse_jobs(aliases)?.keys_view() == ["dev"])
     assert((try parse_jobs("jobs: {!!str dev: [*missing]}")).is_err())
+} }
+
+test "job YAML plain standard boolean and null group tags use a lowercase allowlist" { provide { Native } {
+    for spelling in ["true", "false"] {
+        assert(parse_jobs("jobs: {!!bool $spelling: []}")?.keys_view() == [spelling.clone()])
+    }
+    assert(parse_jobs("jobs: {!!null null: []}")?.keys_view() == ["null"])
+    for source in [
+        "jobs: {!<tag:yaml.org,2002:bool> true: [], !!%6eull null: []}",
+        "%TAG !t! tag:yaml.org,2002:\n---\njobs: {!t!bool true: [], !t!null null: []}",
+        "%TAG !! tag:yaml.org,2002:\n---\njobs: {!!bool true: [], !!null null: []}",
+    ] { assert(parse_jobs(source)?.keys_view() == ["true", "null"]) }
+    let doc = yaml.parse("[!!bool True, !!null ~, !!bool yes, !!null nil, !!bool 'True']")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(boolean) = doc.at(root, 0) else { assert(false); return }
+    let .Some(null) = doc.at(root, 1) else { assert(false); return }
+    let .Some(bad_bool) = doc.at(root, 2) else { assert(false); return }
+    let .Some(bad_null) = doc.at(root, 3) else { assert(false); return }
+    let .Some(quoted) = doc.at(root, 4) else { assert(false); return }
+    let .Some(tag) = doc.tag(boolean) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:bool"))
+    let .Some(null_tag) = doc.tag(null) else { assert(false); return }
+    assert(std.bytes.eq(null_tag, "tag:yaml.org,2002:null"))
+    assert(doc.as_bool(boolean) == .Some(true) && doc.is_null(null))
+    assert(doc.as_bool(bad_bool).is_none() && !doc.is_null(bad_null))
+    assert(doc.as_bool(quoted) == .Some(true) && doc.scalar_style(quoted) != .Plain)
+} }
+
+test "job YAML boolean and null tags refuse nonplain malformed custom and collection keys" { provide { Native } {
+    for key in [
+        "!!bool yes", "!!bool 1", "!!bool truE", "!!bool null", "!!bool", "!!null nil", "!!null true", "!!null 0", "!!null nulL",
+        "!!bool True", "!!bool TRUE", "!!bool False", "!!bool FALSE", "!!null Null", "!!null NULL", "!!null ~", "!!null",
+        "!<tag:yaml.org,2002:bool> True", "!!%62ool TRUE", "!<tag:yaml.org,2002:null> Null", "!!%6eull ~",
+        "!!bool 'True'", "!!bool 'true'", "!!bool \"fa\\x6cse\"", "!!null 'NULL'", "!!null 'null'", "!!null '~'", "!!null ''",
+        "!bool true", "!null null", "!<tag:example.org,2002:bool> true", "!<tag:example.org,2002:null> null",
+        "!!bool []", "!!null {}", "!!int 1", "!!float 1.5",
+    ] { assert((try parse_jobs("jobs: {$key: []}")).is_err()) }
+    for source in [
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!bool true: []}",
+        "%TAG !t! tag:example.org,2002:\n---\njobs: {!t!null null: []}",
+        "jobs:\n  ? !!bool |-\n    true\n  : []\n",
+        "jobs: {!!bool true: [{name: x, command: [false]}]}",
+        "jobs: {!!null null: [{name: x, command: []}]}",
+        "jobs: {!!bool true: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML boolean and null group replacement preserves ordering aliases and guards" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!bool true: invalid, 10: [], !!null null: invalid, other: [], 2: [], 'true': [{name: kept, command: [never-executed]}], null: [], false: invalid, !!bool false: [], '01': [], 4294967295: []}")?
+    assert(groups.keys_view() == ["2", "10", "dev", "true", "null", "other", "false", "01", "4294967295"])
+    let .Some(jobs) = groups.lookup("true") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    let aliases = "jobs:\n  &boolean !!bool true: invalid\n  other: []\n  *boolean : []\n  &null !!null null: invalid\n  *null : []\n"
+    assert(parse_jobs(aliases)?.keys_view() == ["true", "other", "null"])
+    let repeated = "jobs: {"
+    for _ in 0..101 { repeated.push("!!bool true: [], !!null null: [],") }
+    repeated.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["true", "null"])
+    let distinct = "jobs: {!!bool true: [], !!null null: [],"
+    for index in 0..99 { distinct.push("g$index: [],") }
+    distinct.push("}")
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!bool true: [], !!null null: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!bool true: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!bool true: []}")
+    assert((try parse_jobs(deep)).is_err())
+    let references = "jobs:\n  &key !!bool true: []\n"
+    for _ in 0..1001 { references.push("  *key : []\n") }
+    assert(parse_jobs(references)?.keys_view() == ["true"])
+    assert((try parse_jobs("jobs: {!!null null: [*missing]}")).is_err())
 } }
 
 test "job identifiers and timeout boundaries are explicit" { provide { Native } {

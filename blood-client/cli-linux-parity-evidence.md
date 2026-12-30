@@ -3165,3 +3165,163 @@ temporary directory, user state or dependency was removed.
 Not rerun: Ctrl-D/SIGTERM specialized PTYs, full workspace/client/server suites,
 installer/update, services, hardware/other architectures. No other parity gate is
 closed; interactive styling and the protected-file wording differences remain open.
+
+## Bounded lowercase boolean and null YAML group keys after a1768f3 (t41)
+
+Started clean in `parity-cli` at `a1768f3715ea22d27a43e92166aa67415f5a481b`,
+equal to local `origin/blood-rewrite`; ff-only merge reported already up to date.
+No fetch/network, so no live-remote freshness claim. Read the explicit-string
+slice, actual legacy `parseJobs`/`docs/jobs.md`, shared config helper/callers,
+native tests, interop oracle and pinned YAML AST/tag/core accessors.
+`packages/cli/src/jobs.ts` remains byte-identical to `fe20891` (SHA-256
+`73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`).
+Oracle code/version assertions are unchanged: Bun **1.4.2**, Croner **11.0.1**.
+
+### Characterization and safe restriction
+
+Private owned OUT: **`/tmp/ns-parity-cli-tags.gLsvje`** (0700). `before.json` /
+`after.json` retain 612 exact paired observations, including all case permutations
+of `true`/`false`/`null`, plain/single/double quotes, escapes, malformed typed
+text, block scalars, collections and separate custom/redefined URI controls.
+`uri-oracle.json` records another 77 oracle observations across seven standard
+URI representations. All requests use actual `parseJobs`, never YAML.parse-only
+or normalized legacy input. No configured argv is executed.
+
+| Source group key | Exact Bun property/result |
+| --- | --- |
+| `!!bool true`, `!!bool True`, `!!bool TRUE` | `true` |
+| `!!bool false`, `!!bool False`, `!!bool FALSE` | `false` |
+| `!!null null`, `!!null Null`, `!!null NULL`, `!!null ~`, empty `!!null` | `null` |
+| quoted `!!bool 'True'`, `!!null 'NULL'` | `True`, `NULL` respectively, not coerced |
+| quoted lowercase `true`/`false`/`null`, escaped `"tr\u0075e"` | decoded string text |
+| quoted empty or `~` | fails the group-name rule |
+| verbatim standard bool URI plus `True`; standard null URI plus `Null` | `True`, `Null` respectively |
+| verbatim standard null URI plus `~` | refused by job-name validation |
+| `!!%62ool True`, `!!%6eull Null`, named `!t!bool True` / `!t!null Null` | `True`, `Null`; not canonical-tag coercion |
+| standard primary/secondary handle declarations plus `True` / `Null` | canonical `true` / `null` |
+| malformed `!!bool yes`, `!!bool truE`, `!!null nil`, `!!null nulL` | accepted as string keys `yes`, `truE`, `nil`, `nulL` |
+| malformed empty `!!bool` | `null`; quoted empty still fails |
+| local/custom/remapped tags plus `01` | may become string `01`; separate unsupported identity, never an allowlist extension |
+
+The parser pin remains `anomalyco/blood` **`f3fc22cb0beab5bef698feaf274a7d472deb61af`**.
+Cached `doc.blood`, `doc/core_schema.blood`, `parse_cold.blood` Git blob hashes
+match that revision (`parser-pin.txt`). `Doc.tag` preserves the resolved URI;
+`parse_single_tag` normalizes verbatim tags, percent escapes and declared handles.
+`scalar_allows_core` permits the matching standard type even on quoted scalars.
+`as_bool` accepts exactly six core spellings; `is_null` accepts empty/tilde/three
+null cases. Native assertions check URI bytes, good/bad accessors and the quoted
+`True` hazard. **The AST does not expose the original tag notation through this
+API**, so allowing every core spelling by URI alone would introduce mismatches.
+
+Final support is deliberately only **Plain `true`/`false` under the exact bool
+URI and Plain `null` under the exact null URI**. These three strings agree across
+all seven tested representations, including verbatim, escaped URI and handles.
+The helper checks decoded spelling and style before reusing the existing bool/null
+conversion. No raw-source tag detector, parser patch, arbitrary coercion, relaxed
+fallback or dependency change. All other tagged spellings remain refused, including
+oracle-valid titlecase/uppercase/tilde/empty and quoted lowercase forms. Malformed
+typed text, custom/redefined URIs and tagged collections are not conflated with
+the supported subset. Existing `!!str`, untagged keys and all other fields retain
+their behavior, including the old Blood-only acceptance of `command: [!!int 1]`
+(`controls.json`); this slice does not fix or expand that unrelated behavior.
+
+Accepted tagged/untagged/quoted lowercase keys replace only the final group value;
+shadowed invalid jobs are not validated or executed. First non-index insertion
+position is retained. Native and oracle mixed-key tests require integer keys
+`2`, `10` before `dev`, `true`, `null`, `other`, `false`, `01`, `4294967295`;
+the `true` replacement has only job `kept`, argv `["never-executed"]`. Anchored
+tagged keys and aliases collide normally. Repeated 101 pairs count as two groups;
+101 distinct effective groups fail. Existing 64 KiB, 65,536-node, depth-32 and
+1,000-per-resolution alias-chain budgets are unchanged; 1,001 independent benign
+alias references still succeed, undefined aliases fail, and oversized/deep
+shadowed input is refused. Approval still covers every original YAML byte;
+no approval, symlink, argv/NUL, timeout or execution guard changed.
+
+### Deterministic gates
+
+| Gate | Result / retained log |
+| --- | --- |
+| Full current pre-edit matrix | **1,545: 1,208 equality, 336 explicit refusals, one range difference**; `matrix-before.log` |
+| Extended full matrix | **1,695: 1,253 equality, 441 explicit refusals, one range difference**; `matrix.log` |
+| Native config/cron/pattern/timing | **46/46**, no failures/skips/refusals; `tests.log` |
+| 612-case before/after corpus | **6 new exact matches, 606 unchanged refusals**, ignoring diagnostic text; `characterization-summary.txt` |
+| Untagged/numeric/custom/other-field/merge controls | **30 unchanged before/after**; `controls.json`, `controls.log` |
+| Pinned offline CLI check/lint/build + probe build | Pass, **0 lint findings**; `check.log`, `lint.log`, `build-{cli,probe}.log` |
+| Strict TS / baseline config-only tests | Pass / **3 pass, 9 filtered, 0 fail**; `tscheck.log`, `baseline-config-tests.log` |
+| Code hygiene | Three new long-line findings fixed; no findings on touched TS lines in final `codehygiene.json`. Old findings at 60/280–285 retained. Blood unsupported. Installed 0.5.0 advertises 0.8.0; no update |
+
+The first larger native scope exposed a borrowed loop-element array in the new
+test; cloning that expected string fixed the compiler refusal. Strict TS then
+required `expectedKey: string` instead of its inferred literal union. Final gates
+above pass; neither workaround changes runtime parsing. Probe subprocesses retain
+`PATH=/absent`, nonexistent legacy CLI, explicit TZ, existing bounded batching and
+hang-only timeout. All children are awaited; no sleep or speed assertion.
+
+### Exact commands, ABI and teardown
+
+From checkout root, using pre-existing dependencies, no install:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+# Created with mktemp -d /tmp/ns-parity-cli-tags.XXXXXX
+OUT=/tmp/ns-parity-cli-tags.gLsvje
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+find . -name node_modules -prune -print > "$OUT/dependencies-before.txt"
+# Before editing:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/probe-before")
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/probe-before")
+python3 "$OUT/characterize.py"
+python3 "$OUT/uri.py"
+YAML_CACHE=/home/firesquid/.cache/blood/v1/pkgs/1d23d2e0090ffb03f2e4fc0da914c59ab1691e1d32b998bc519439b55ebe5f2c
+YAML_GIT=/home/firesquid/.cache/blood/v1/pkgs/git/a948e0a4bcb56f2d5d34c30dcbf9486f04fd9b066d1fc6bfe72ab50f6a1551a6.git
+git --git-dir="$YAML_GIT" ls-tree f3fc22cb0beab5bef698feaf274a7d472deb61af pkg/yaml/doc.blood pkg/yaml/doc/core_schema.blood pkg/yaml/parse_cold.blood
+git hash-object "$YAML_CACHE"/{doc.blood,doc/core_schema.blood,parse_cold.blood}
+# After editing:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe")
+python3 "$OUT/characterize.py" job-probe
+python3 "$OUT/verify.py"
+python3 "$OUT/controls.py"
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/job-probe")
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test cli/jobs_tests.blood cli/jobs_cron_tests.blood cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood --engine native)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command "$BUN" ../node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun interop/job-configuration.ts)
+"$BUN" test packages/cli/tests/jobs.test.ts -t 'validates YAML|job names are unique|validates optional per-job'
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene interop/job-configuration.ts --json)
+uname -sm
+blood --version
+file "$OUT/nanosync" "$OUT/job-probe"
+readelf -l "$OUT/nanosync" | grep interpreter
+ldd "$OUT/nanosync"
+sha256sum "$OUT/nanosync" "$OUT/job-probe" blood-client/{flake.nix,flake.lock,package.lock} bun.lock packages/cli/src/jobs.ts packages/cli/node_modules/croner/dist/croner.js
+git diff --quiet fe20891 -- packages/cli/src/jobs.ts
+git diff --quiet a1768f3 -- packages bun.lock blood-client/{flake.nix,flake.lock,package.lock,cli/package.blood,cli/jobs_fixture.blood}
+git diff --check
+git diff --cached --exit-code
+find . -name node_modules -prune -print > "$OUT/dependencies-after.txt"
+diff -u "$OUT/dependencies-before.txt" "$OUT/dependencies-after.txt"
+rm -rf -- "$OUT/store"
+```
+
+Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), host Linux x86-64,
+ELF64 PIE/SYSV, stripped, GNU/Linux 3.10.0 annotation. Interpreter:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Full Nix/transitive linkage and input hashes: `abi.txt`. No target/CPU override,
+portable/installed-runtime or non-Linux claim. CLI SHA-256
+`2522c14627ae6b33f8745c33c10eb807b7a1db31d5bfde4160e045c7167561ff`;
+probe `6fbe4ad25b4336f11e591e3306fa7822021ef19ce669e1dec55b4ee41c330545`.
+No native/public/provider ABI changed.
+
+Removed only the owned private Blood store; pre-existing dependency directories
+are unchanged (`dependencies-diff.txt`, `cleanup.log`). All owned oracle/probe
+children exited and were awaited. Inactive binaries, exact scratch sources/JSON,
+logs and ABI remain in OUT for independent t41/parent verification; remove that
+owned directory after review. No real jobs, network, credentials, host application
+state, services, dependencies/defaults/other milestones, agents, staging, commit,
+push or goals. Not checked: full workspace, live runner/server/process/PTY gates,
+other platforms, exhaustive YAML conformance or arbitrary tag/type/merge semantics.
+No safety guard or broader parity blocker is waived. Parent verifies independently.

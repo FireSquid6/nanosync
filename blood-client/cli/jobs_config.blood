@@ -70,8 +70,12 @@ priv fn yaml_group_key(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure 
     let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias key") }
     if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a scalar group key") }
     if doc.tag(resolved) is .Some(tag) {
-        if !std.bytes.eq(tag, "tag:yaml.org,2002:str") { fail invalid_jobs("Tagged group keys are not supported") }
-        return yaml_string(doc, resolved)?
+        if std.bytes.eq(tag, "tag:yaml.org,2002:str") { return yaml_string(doc, resolved)? }
+        // Bun distinguishes tag spellings that this AST normalizes; only lowercase plain text agrees across them.
+        let spelling = doc.as_str(resolved)
+        let boolean = std.bytes.eq(tag, "tag:yaml.org,2002:bool") && (spelling == .Some("true") || spelling == .Some("false"))
+        let null = std.bytes.eq(tag, "tag:yaml.org,2002:null") && spelling == .Some("null")
+        if doc.scalar_style(resolved) != .Plain || (!boolean && !null) { fail invalid_jobs("Unsupported tagged group key or scalar spelling") }
     }
     if doc.scalar_style(resolved) != .Plain { return yaml_string(doc, resolved)? }
     if doc.is_null(resolved) { return "null" }

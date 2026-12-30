@@ -422,10 +422,84 @@ if (process.argv[2] === '--oracle') {
   ]) cases.push({ label: `YAML unsupported tag identity/collection ${source}`, gap: 'refused',
     request: { mode: 'config', source } });
   for (const key of ['9007199254740993', '1e20', '0x10000000000000000', '!str 01',
-    '!!int 01', '!!bool true', '!!null null', '!<tag:example.org,2002:str> 01']) {
+    '!!int 01', '!<tag:example.org,2002:str> 01']) {
     cases.push({ label: `YAML unsupported numeric/tagged group key ${key}`, gap: 'refused',
       request: { mode: 'config', source: `jobs: {${key}: []}` } });
   }
+  for (const [prefix, boolTag, nullTag, oracleCore] of [
+    ['', '!!bool', '!!null', true],
+    ['', '!<tag:yaml.org,2002:bool>', '!<tag:yaml.org,2002:null>', false],
+    ['', '!!%62ool', '!!%6eull', false],
+    ['', '!<tag:yaml.org,2002:%62ool>', '!<tag:yaml.org,2002:%6eull>', false],
+    ['%TAG !t! tag:yaml.org,2002:\n---\n', '!t!bool', '!t!null', false],
+    ['%TAG !! tag:yaml.org,2002:\n---\n', '!!bool', '!!null', true],
+    ['%TAG ! tag:yaml.org,2002:\n---\n', '!bool', '!null', true],
+  ] as const) {
+    for (const [tag, spellings] of [[boolTag, ['true', 'True', 'TRUE', 'false', 'False', 'FALSE']],
+      [nullTag, ['null', 'Null', 'NULL', '~', '']]] as const) {
+      for (const spelling of spellings) {
+        const request: Request = { mode: 'config', source: `${prefix}jobs: {${tag} ${spelling}: []}` };
+        const accepted = oracleCore || spelling !== '~';
+        let expectedKey: string = spelling || 'null';
+        if (oracleCore) expectedKey = tag === boolTag ? spelling.toLowerCase() : 'null';
+        const baseline = oracle(request);
+        assert.equal(baseline.accepted, accepted);
+        assert.deepEqual(baseline.group_order, accepted ? [expectedKey] : []);
+        const supported = tag === boolTag
+          ? spelling === 'true' || spelling === 'false' : spelling === 'null';
+        cases.push({ label: `YAML plain standard bool/null key ${prefix}${tag} ${spelling}`,
+          gap: accepted && !supported ? 'refused' : undefined, request });
+      }
+    }
+  }
+  for (const [tag, spellings] of [
+    ['!!bool', ['true', 'True', 'TRUE', 'false', 'False', 'FALSE', 'yes', '1', 'truE', 'null']],
+    ['!!null', ['null', 'Null', 'NULL', '~', '', 'nil', 'true', '0', 'nulL']],
+  ] as const) {
+    for (const spelling of spellings) {
+      for (const key of [`'${spelling}'`, JSON.stringify(spelling)]) {
+        cases.push({ label: `YAML deliberately unsupported quoted typed key ${tag} ${key}`,
+          gap: spelling === '~' || spelling === '' ? undefined : 'refused',
+          request: { mode: 'config', source: `jobs: {${tag} ${key}: []}` } });
+      }
+    }
+  }
+  for (const [tag, keys] of [['!!bool', ['yes', '1', 'truE', 'null', '']],
+    ['!!null', ['nil', 'true', '0', 'nulL']]] as const) {
+    for (const key of keys) cases.push({ label: `YAML malformed typed key kept refused ${tag} ${key}`,
+      gap: 'refused', request: { mode: 'config', source: `jobs: {${tag} ${key}: []}` } });
+  }
+  for (const source of [
+    'jobs: {!!bool "tr\\u0075e": []}', 'jobs: {!!null "n\\u0075ll": []}',
+    'jobs:\n  ? !!bool |-\n    true\n  : []\n', 'jobs:\n  ? !!null >-\n    null\n  : []\n',
+    'jobs: {!bool true: []}', 'jobs: {!null null: []}',
+    'jobs: {!<tag:example.org,2002:bool> true: []}',
+    'jobs: {!<tag:example.org,2002:null> null: []}',
+    '%TAG !! tag:example.org,2002:\n---\njobs: {!!bool True: []}',
+    '%TAG !t! tag:example.org,2002:\n---\njobs: {!t!null Null: []}',
+    'jobs: {!!bool [true]: []}', 'jobs: {!!null [true]: []}',
+  ]) cases.push({ label: `YAML typed key excluded style/identity/collection ${source}`, gap: 'refused',
+    request: { mode: 'config', source } });
+  for (const source of [
+    'jobs: {dev: [], !!bool true: invalid, 10: [], !!null null: invalid, other: [], 2: [], '
+      + '"true": [{name: kept, command: [never-executed]}], null: [], false: invalid, !!bool false: [], '
+      + '"01": [], 4294967295: []}',
+    'jobs: {"true": invalid, !!bool true: [], "null": invalid, !!null null: []}',
+    'jobs:\n  &boolean !!bool true: invalid\n  other: []\n  *boolean : []\n'
+      + '  &null !!null null: invalid\n  *null : []\n',
+    'jobs: {!!bool true: [{name: x, command: []}]}',
+    'jobs: {!!null null: [{name: x, command: [false]}]}',
+    'jobs: {!!bool false: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}',
+    'jobs: {!!bool ~: []}', 'jobs: {!!bool []: []}', 'jobs: {!!null {}: []}',
+    'jobs: {!!null "": []}', 'jobs: {!!null "~": []}',
+    'jobs: {True: [], "True": [], NULL: [], "NULL": [], yes: [], "": []}',
+    'jobs: {True: [], "True": [], NULL: [], "NULL": [], yes: []}',
+    'jobs: {!!bool true: [*missing]}',
+    `jobs: {${Array.from({ length: 101 }, () => '!!bool true: [], !!null null: []').join(',')}}`,
+    'jobs: {!!bool true: [], !!null null: [], '
+      + Array.from({ length: 99 }, (_, index) => `g${index}: []`).join(',') + '}',
+  ]) cases.push({ label: `YAML typed key replacement/validation/control ${source}`,
+    request: { mode: 'config', source } });
   const dateStart = cases.length;
   const dateCase = (expression: string, gap?: Case['gap'], after?: string) => {
     cron(expression, after, gap);
