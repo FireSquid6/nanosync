@@ -3894,3 +3894,136 @@ staging, commit or push; no runtime/default/dependency/toolchain/host changes.
 Not rerun: default CLI matrix, unrelated opt-ins, full workspace/native suites,
 PTY, installer, upgrade/release/hardware or non-Linux gates. No broader milestone
 or migration/DB/journal-preservation claim and no existing blocker waived.
+
+## Actual pipe EOF at normal entry — clean `88f853b`, t41 handoff
+
+Started clean at `88f853b24b501ba1e84fa40998d9dc20fc53f980`, equal to cached
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already
+up to date. No fetch/public networking or remote-freshness claim. Read
+`cli-hidden-pty.py` and the real Ctrl-D evidence introduced at `a4181b8`, plus
+`cli-offline.py` noninteractive/suppression checks and both ordinary prompt/secret
+callers. The only intervening hidden-runner change adds a default-mode progress
+assertion; the Ctrl-D implementation is unchanged. `packages`, `package.json`
+and `bun.lock` remain unchanged from `fe20891`.
+
+Only `interop/cli-hidden-pty.py --stdin-eof` and this evidence append change.
+Existing defaults, Ctrl-D and SIGTERM modes are not changed or rerun. No runtime,
+dependencies, pins, product policy, agents, goals, staging, commit or push changes.
+Independent t41 verification is pending, not represented by these author checks.
+
+### Arrangement and bounded slice
+
+Uses the existing copied standalone ELF under a private installed prefix,
+constructed environment, absent legacy fallback, disposable HOME/all XDG/CWD,
+empty server directories and safe failure diagnostics. Both implementations run
+normal CLI entry, with no `--non-interactive`, `TERM=dumb`, helper entry, preload,
+or patched oracle:
+
+```text
+<BUN> <checkout>/packages/cli/src/main.ts server devices view [--json]
+<installed-prefix>/nanosync server devices view [--json]
+<BUN> <checkout>/packages/cli/src/main.ts server --server-dir <empty-owned-dir> init [--json]
+<installed-prefix>/nanosync server --server-dir <empty-owned-dir> init [--json]
+```
+
+`os.pipe()` creates stdin; its write end is closed **before Popen**, with no
+writes at all. Parent asserts FIFO type, `isatty=false`, and `read(reader,1)==b''`.
+Child pre-exec verifies fd 0 has the same device/inode, `isatty(0/1/2)` equals
+`false/true/true`, and `read(0,1)==b''` again. EOF is permanent, not consumed by
+these checks. Popen's normal close-fds behavior leaves no pipe writer. No fake
+TTY is assigned to stdin. This proves actual EOF at the exec boundary; it does
+not claim the CLI itself executes a read syscall. Source gates prompting on
+stdin being a TTY, so refusal before reading is expected and observed.
+
+Stdout and stderr attach to **separate real PTY slaves**, allowing exact stream
+attribution while both are terminals. Child starts a session and assigns fd 1's
+terminal as its controlling terminal; fd 0 remains the EOF pipe. No PTY input,
+Ctrl-D byte, fallback answer, password, credential file or real secret is used.
+Both full termios snapshots are unchanged after child exit, before harness
+restoration/close; finally restores saved attributes on owned terminals even on
+failure. The human terminal remains untouched.
+
+JSON is worthwhile here: it checks stderr routing with both output fds terminal
+attached, not merely the human stdout route. An all-redirected control is omitted
+as duplicate of `cli-offline.py`'s existing DEVNULL/capture-output refusal cases;
+that control would not establish the new fd topology.
+
+Pidfd readiness and `waitid(WEXITED|WNOWAIT)` distinguish actual normal completion
+from the **5-second safety guard**. A guard would separately log cleanup SIGKILL
+and fail as inconclusive, never be labeled a CLI EOF exit. All eight observations
+completed without the guard: `CLD_EXITED=1`, status/returncode **2**. Children are
+reaped before PTYs are closed. No timing-performance or indefinite-behavior claim.
+
+### Exact safe output and state observations
+
+Both implementations match these complete terminal byte streams (escaped CRLF):
+
+| Case | Human stdout | Human stderr |
+| --- | --- | --- |
+| visible missing server directory | `Error [INPUT_REQUIRED]: Server directory (--server-dir) is required; supply its flag in scripts\r\n` | empty |
+| hidden owner-init missing password | `Error [INPUT_REQUIRED]: Owner password is required; set NANOSYNC_PASSWORD or supply --password-file <file>.\r\n` | empty |
+
+JSON stdout is empty. JSON stderr is exactly the compact envelope below plus
+`\r\n`, substituting the corresponding literal message above (without human
+`Error [INPUT_REQUIRED]: ` prefix or line ending):
+
+```json
+{"ok":false,"code":"INPUT_REQUIRED","message":"<message>","exitCode":2}
+```
+
+Every complete stream is asserted, so no prompt label/render, progress line,
+INTERRUPTED result or other output was observed. There is no secret-bearing
+transcript to sanitize. Each empty server directory remains entirely empty,
+including no metadata/owner setup. HOME/all XDG/CWD remain empty after each
+invocation, and installed prefix contains only the copied ELF. This is observed
+filesystem nonmutation in these owned locations, not a universal syscall/no-write
+claim. Cache is disabled only in the test-child environment using the existing
+`BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` convention. Pre-existing node_modules is
+used unchanged, not installed or removed. No server run, listener, daemon,
+authentication, service or personal application state is used.
+
+This is **not** the `a4181b8` raw-key result: native canonical VEOF handling and
+Bun raw `04` clean-abort observations remain separate. Here no prompt is entered;
+both real CLIs refuse non-TTY stdin even though output terminals are capable.
+No conclusion about an already-active prompt's EOF handling follows.
+
+### Reproduction, artifacts and cleanup
+
+Private OUT: **`/tmp/ns-cli-stdin-eof.0Q44SE`** (0700). Fresh isolated Blood DB,
+network-disabled build and runs, existing pinned local Nix shell/lock files:
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+OUT=$(mktemp -d /tmp/ns-cli-stdin-eof.XXXXXX)
+/usr/bin/bwrap --unshare-net --bind / / --dev-bind /dev /dev --proc /proc \
+  --chdir "$PWD/blood-client" /usr/bin/env BLOOD_OFFLINE=1 BLOOD_DAEMON=0 \
+  "$NIX" develop --offline path:. --command blood --db "$OUT/store" \
+  build nanosync_cli.main -o "$OUT/nanosync"
+/usr/bin/bwrap --unshare-net --bind / / --dev-bind /dev /dev --proc /proc \
+  "$NIX" develop --offline path:./blood-client --command python3 \
+  blood-client/interop/cli-hidden-pty.py "$OUT/nanosync" "$BUN" --stdin-eof
+```
+
+Linux x86-64; Blood **0.0.23 #304e45c1**, store vintage **ce5d0f30**; Bun **1.4.2**.
+ELF is stripped x86-64 PIE, dynamically linked with Nix glibc 2.44-25 loader;
+`abi.log` records exact interpreter and resolved libraries (not a portable release).
+Fresh ELF SHA-256:
+`9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e`.
+Bun SHA-256:
+`ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+
+First probe and final post-wrap rerun each passed **8** observations. AST parse,
+scoped codehygiene JSON (exit 0), oracle/product/lock/index unchanged checks and
+`git diff --check` pass. Wrapped new dense lines; existing-file hygiene findings
+outside touched code remain. Preview hygiene 0.5.0 advertises 0.8.0; no update.
+
+Retain only inactive ELF and safe `build.log`, `stdin-eof.log`,
+`stdin-eof-final.log`, `abi.log`, hygiene logs and `cleanup.log` in OUT for t41.
+Both logged fixture roots are gone; all owned children are reaped. Private compiler
+store and temporary OUT pointer removed; pre-existing dependencies preserved.
+Remove only this owned OUT after independent review. No active probe is left.
+Not rerun: full/default offline matrix, specialized key/signal PTYs, Blood
+check/lint/tests, installer, other platforms or wider CLI/server suites. This
+bounded fixture/evidence result does not close broader parity or prompt-EOF work.

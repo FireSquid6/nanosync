@@ -10,6 +10,7 @@ import secrets
 import select
 import shutil
 import signal
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -253,12 +254,120 @@ def verify_ctrl_d(commands, environment, work, root):
     print(json.dumps({'ctrlDChecks': checked}), flush=True)
 
 
+def eof_terminal(command, arguments, environment, work):
+    reader, writer = os.pipe()
+    os.close(writer)  # Permanent pipe EOF exists before spawn; no input bytes are sent.
+    pipe = os.fstat(reader)
+    require(stat.S_ISFIFO(pipe.st_mode) and not os.isatty(reader), 'stdin is not a pipe')
+    require(os.read(reader, 1) == b'', 'parent did not observe actual pipe EOF')
+    terminals = [pty.openpty(), pty.openpty()]
+    saved = [termios.tcgetattr(slave) for _, slave in terminals]
+    process = None
+
+    def child_fds():
+        os.setsid()
+        fcntl.ioctl(1, termios.TIOCSCTTY, 0)
+        inherited = os.fstat(0)
+        require((inherited.st_dev, inherited.st_ino) == (pipe.st_dev, pipe.st_ino),
+                'child stdin pipe identity mismatch')
+        require(not os.isatty(0) and os.isatty(1) and os.isatty(2), 'child fd types differ')
+        require(os.read(0, 1) == b'', 'child did not observe actual pipe EOF')
+
+    try:
+        process = subprocess.Popen(command + arguments, cwd=work, env=environment,
+                                   stdin=reader, stdout=terminals[0][1], stderr=terminals[1][1],
+                                   preexec_fn=child_fds)
+        os.close(reader)
+        reader = None
+        descriptor = os.pidfd_open(process.pid)
+        try:
+            # Safety bound only; a guard kill is never a CLI EOF completion.
+            guarded = not bool(select.select([descriptor], [], [], 5)[0])
+            if guarded:
+                process.kill()
+            require(bool(select.select([descriptor], [], [], 60)[0]), 'EOF cleanup hang guard')
+            waited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        finally:
+            os.close(descriptor)
+        process.wait(timeout=60)
+        outputs = []
+        for master, _ in terminals:
+            output = b''
+            while select.select([master], [], [], 0)[0]:
+                block = os.read(master, 65536)
+                if not block:
+                    break
+                output += block
+            outputs.append(output)
+        restored = all(termios.tcgetattr(slave) == before
+                       for (_, slave), before in zip(terminals, saved))
+        return process.returncode, outputs, restored, guarded, waited
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        if reader is not None:
+            os.close(reader)
+        for (master, slave), before in zip(terminals, saved):
+            termios.tcsetattr(slave, termios.TCSANOW, before)
+            os.close(slave)
+            os.close(master)
+
+
+def verify_stdin_eof(commands, environment, work, root):
+    global phase
+    environment['BUN_RUNTIME_TRANSPILER_CACHE_PATH'] = '0'
+    for implementation, command in commands:
+        for machine in [False, True]:
+            for hidden in [False, True]:
+                phase = f'{implementation}/{machine}/stdin-eof/{hidden}'
+                server = root / (implementation + '-eof-' + str(machine) + '-' + str(hidden))
+                server.mkdir(mode=0o700)
+                require(not list(server.iterdir()), 'nonempty initial state')
+                arguments = (['server', '--server-dir', str(server), 'init'] if hidden else
+                             ['server', 'devices', 'view']) + (['--json'] if machine else [])
+                status, outputs, restored, guarded, waited = eof_terminal(
+                    command, arguments, environment, work)
+                if guarded:
+                    print(json.dumps({'implementation': implementation, 'json': machine,
+                                      'hiddenOwnerInit': hidden, 'outcome': 'inconclusive/guard aborted',
+                                      'cleanupAction': 'SIGKILL', 'cleanupReturncode': status,
+                                      'waitidCode': waited.si_code,
+                                      'waitidStatus': waited.si_status}), flush=True)
+                require(not guarded, 'EOF observation guard fired; not a CLI completion')
+                require(waited.si_code == os.CLD_EXITED and waited.si_status == status == 2,
+                        'EOF normal exit mismatch')
+                message = ('Owner password is required; set NANOSYNC_PASSWORD '
+                           'or supply --password-file <file>.' if hidden else
+                           'Server directory (--server-dir) is required; supply its flag in scripts')
+                envelope = {'ok': False, 'code': 'INPUT_REQUIRED', 'message': message, 'exitCode': 2}
+                expected = (json.dumps(envelope, separators=(',', ':')) if machine else
+                            'Error [INPUT_REQUIRED]: ' + message).encode() + b'\r\n'
+                require(outputs == ([b'', expected] if machine else [expected, b'']),
+                        'exact EOF streams mismatch; captured bytes discarded')
+                require(restored, 'EOF terminal attributes changed')
+                require(not list(server.iterdir()), 'EOF mutated empty server directory')
+                require(not list(work.rglob('*')) and not list(Path(environment['HOME']).rglob('*')),
+                        'EOF mutated HOME/XDG/CWD')
+                print(json.dumps({'implementation': implementation, 'json': machine,
+                                  'hiddenOwnerInit': hidden, 'stdin': 'pipe; writer closed before spawn',
+                                  'parentAndChildReadEOF': True, 'childIsatty': [False, True, True],
+                                  'inputBytesSent': 0, 'outcome': 'CLI exit', 'returncode': status,
+                                  'waitidCode': waited.si_code, 'waitidStatus': waited.si_status,
+                                  'guardFired': False, 'stdout': outputs[0].decode(),
+                                  'stderr': outputs[1].decode(), 'noPromptObserved': True,
+                                  'terminalAttributesUnchanged': restored, 'serverDirectoryEmpty': True,
+                                  'homeXdgCwdEmpty': True}), flush=True)
+    print(json.dumps({'stdinEOFChecks': 8}), flush=True)
+
+
 def main():
     global phase
     sigterm = sys.argv[3:] == ['--sigterm']
     ctrl_d = sys.argv[3:] == ['--ctrl-d']
-    require(len(sys.argv) == 3 or sigterm or ctrl_d,
-            'usage: cli-hidden-pty.py CLI BUN [--sigterm|--ctrl-d]')
+    stdin_eof = sys.argv[3:] == ['--stdin-eof']
+    require(len(sys.argv) == 3 or sigterm or ctrl_d or stdin_eof,
+            'usage: cli-hidden-pty.py CLI BUN [--sigterm|--ctrl-d|--stdin-eof]')
     binary, bun = (Path(argument).resolve() for argument in sys.argv[1:3])
     # Regression self-check: even a failing disclosure assertion carries no raw bytes.
     sentinel = b'fixture-disclosure-self-check'
@@ -292,7 +401,10 @@ def main():
             environment['BUN_RUNTIME_TRANSPILER_CACHE_PATH'] = '0'
             verify_ctrl_d(commands, environment, work, root)
             require(list(prefix.iterdir()) == [cli], 'unexpected installed files')
-        for implementation, command in [] if sigterm or ctrl_d else commands:
+        if stdin_eof:
+            verify_stdin_eof(commands, environment, work, root)
+            require(list(prefix.iterdir()) == [cli], 'unexpected installed files')
+        for implementation, command in [] if sigterm or ctrl_d or stdin_eof else commands:
             for machine in [False, True]:
                 for outcome in ['mismatch', 'match', 'interrupt']:
                     phase = f'{implementation}/{machine}/{outcome}'
