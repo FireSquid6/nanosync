@@ -79,6 +79,8 @@ Bounded [oversized object read implementation/comparison](server-large-read-evid
 
 Bounded [ordinary CLI SERVING verification at `3839fdf`](server-large-read-evidence.md#ordinary-cli-serving-verification-at-3839fdf--t41-independently-verifies): the same large-read assertions pass through a fresh offline-built CLI copied into a private prefix, with no legacy fallback and cwd outside checkout. Human/JSON start/progress/stopped streams, completed 200 capabilities barriers, health, fixed isolated loopback ports, SIGTERM exit 0, listener/ownership release and scratch removal are checked. Both CLI and default preview modes were independently rebuilt and rerun. Not a genuine installer, browser/TLS/service/release, 64 GiB or general concurrency result; all server gates remain open.
 
+Bounded [server administration verification at `317fd0b`](server-admin-verification-evidence.md): fresh pinned offline preview build and one unchanged `server-admin.ts` invocation passed with existing optional Nix Chromium in private network/PID/tmp state, including real frontend workflows, baseline maintenance/jobs and updated 9 MiB exact-byte GET. No raw browser output, screenshot or private state retained. Historical interface-configuration refusal was not a usable-loopback blocker; standard namespace serving worked without interface/capability changes. The coordinator independently rebuilt and reran the fixture; no browser deployment/TLS/compatibility/release or other server gate closes.
+
 Sources: [server preview and limits](server-preview/README.md), [CLI server evidence](cli-server-evidence.md), [staging recovery evidence, startup-only implementation and limits](server-staging-evidence.md).
 
 ## Client daemon
