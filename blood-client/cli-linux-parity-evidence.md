@@ -1381,3 +1381,150 @@ In particular this ordinary serial live success does not close the previously
 recorded synchronous admission/service-availability or bounded-backlog gaps.
 No source changes required codehygiene; documentation-only changes were checked
 with `git diff --check`. No CLI or server checkbox is checked. Parent verifies.
+
+## Bounded live snapshot-worker CLI regression at `a0b0994`
+
+### Disposition for t41
+
+Clean isolated `parity-cli` started at
+`a0b0994c4575ca5699e6916e7dac556e5e578689`, equal to the locally recorded
+`origin/blood-rewrite`; no fast-forward was needed and no fetch ran. Read the
+previous live evidence committed in `509378f` and the snapshot integration/test
+evidence committed in `a0b0994`, CLI instructions, baseline/checklist, existing
+fixture/helper and Blood/ponytail skills. **No runtime defect observed.** Parent
+`mac-mini/t41` independently verifies/integrates. Only this evidence, the CLI
+checklist source link and Linux handoff change; no runtime/test implementation,
+agent launch, goal change, staging, commit, push, install or tool upgrade.
+
+Private retained OUT: `/tmp/ns-parity-cli-a0b0994-live.DT9Fi5` (mode 0700).
+Linux x86-64, Blood **0.0.23** (`304e45c1`, store `ce5d0f30`), Bun **1.4.2**,
+unchanged pinned local Nix shell, offline cached dependencies with frozen lock
+and scripts disabled. This is a Nix-backed preview, not a portable release.
+
+| Fresh gate | Observed result / OUT evidence |
+| --- | --- |
+| Actual production CLI build, private store | Exit **0**, `nanosync_cli.main`; `build-cli.log` |
+| Unchanged `interop/cli-server.ts`, existing native helper | Exit **0**, all assertions passed; sanitized `cli-server.log`, `cli-server-exit.log` |
+| CLI check / lint | Exit **0** each, **0 lint findings**; `check-cli.log`, `lint-cli.log` |
+| Unchanged fixture strict TypeScript check | Exit **0**, empty `tscheck.log` |
+| Passive process/artifact/listener sampling + self-check | Passed; `observations.jsonl`, `observation-check.json` |
+| Source/index/scratch/dependency cleanup | Passed; `cleanup.log`, `scope.log`; no owned runtime remains |
+
+### Actual ordinary live behavior, not a held-I/O proof
+
+The existing driver has no job-only switch, so its unchanged disposable local
+prerequisites and bundled server/launcher assertions also ran. This does not
+certify server/auth internals or add such work. Only the existing helper argv
+`result`, `cron-result`, `--hold-group` and launcher `--client-dir` were exercised;
+`wrong` remains the configured nonexecution guard. No new jobs or synced scripts.
+
+- Manual server/vault-selected trigger produced exact **`check:manual:`** in
+  `files/result`; selected `dev` only, `wrong` absent. SIGTERM returned **0** and
+  successful JSON `{stopped:true}`.
+- Existing every-second cron produced exact **`clock:cron:`** in
+  `files/cron-result`; `wrong` absent. SIGTERM returned **0** and `{stopped:true}`.
+  Both waits use existing diagnostic readiness, not elapsed-time assertions.
+- Existing approval/confirmation/missing-group refusals and exact YAML approval
+  persistence passed. Changed YAML refuses another run. After `fixture-ready`,
+  changed approval bytes stopped the existing holding helper/group: runner exit
+  **2**, empty stdout, final JSON **`OPERATION_FAILED`**, `Job configuration changed`.
+  Diagnostic EOF verifies the grandchild's inherited pipe closed.
+
+The executable uses `JobRunnerIo.Live`, `LiveJobSnapshotWorker` and
+`LiveJobRunnerSnapshot` in production `run_jobs`; the cron flow completes the
+initial post-poll snapshot before waiting for its callback. That snapshot spawns
+and joins the actual read-only OS worker, with no injected factory or synchronous
+fallback. Passive 5 ms sampling did **not** catch this short-lived worker thread
+or the short manual/cron helper processes. Do not label the sampling as a native
+thread trace, forced overlap, latency or timer-under-stall result. The fixture's
+normal held process group is not a held filesystem call.
+
+No configured file-event scenario exists in this driver (no `events`/`pattern`
+job). **File triggers were not tested or added.** Existing deterministic
+[fake-clock/barrier owner tests](cli-job-backlog-evidence.md#actual-production-transition-tests)
+remain separate prior evidence: 78 CLI / 38 focused native passes were **not
+rerun here**, nor were real stalls, faults, clock jumps, backlog saturation,
+thread denial or join failures injected.
+
+### Observed artifacts, isolation and teardown
+
+CLI SHA-256: `a843639be8965dbdaabc92bac10f64be27f291ab0da39223d14e53152f4382db`.
+Reused `/tmp/ns-timing-job-fixture` SHA-256:
+`330aa70ab6069feddd3920612b47bf11f0d0ec795faf3168f78e9e675b112c49`.
+Copied it into OUT and the fixture's private bin; the original remains untouched.
+Reviewed its unchanged C source. A strict comparison build exited 0 and reproduced
+the earlier live report's helper hash `86993e90…92aaf`, not the reused hash.
+Initial whole-file `cmp` therefore failed **before runtime**: disassembly and
+`.rodata` match except displayed filenames; `readelf -d` exposes the differing
+checkout RUNPATH (`blood-rewrite` versus `parity-cli`) and string offsets. Both
+load the same Nix libc, their only needed library. Comparison binary was not run.
+See `helper-{disassembly,rodata}-diff.log`, `helper-dynamic.log` and
+`helper-existing-ldd.log`. `artifacts.log` records both x86-64 ELF PIEs, Nix loader
+and full CLI dependencies; `refs.log` records source/tool/pin hashes.
+
+The observer is read-only scratch tooling (`observe.py`), not a runtime change.
+It samples only driver descendants, executable/role/PPID/thread metadata, owned
+socket inodes and the three harmless result paths; no environments, credential
+files or raw argv are logged. It independently read both exact result artifacts.
+Observed runner PIDs **1325656, 1325661, 1325668**, holding helper **1325669** and
+its grandchild **1325671** are all absent after completion. Sampled listening
+server PIDs **1325612, 1325677** bound only **127.0.0.1:44613** and
+**127.0.0.1:34205** respectively. Sampling is not exhaustive: other short server
+instances and the launcher are covered by the unchanged driver's assertions,
+not claimed as separately sampled. All observed PIDs, including driver
+**1325431**, were gone; `/tmp/ns-cli-server-JjGN1B` was removed by its `finally`.
+Before/after fixture scratch lists are both empty. No unrelated process was killed.
+
+All fixture TCP requests/listeners are IPv4 loopback; reviewed CLI default host is
+`127.0.0.1`. The existing `0.0.0.0` negative case refuses before binding; external
+origin strings are header/validation data, not remote destinations. Launcher uses
+only the existing disposable Unix socket. Outer `env -i` and disposable HOME/XDG
+remove inherited user configuration/secrets; runtime PATH is fixture-bin only,
+legacy CLI absent. Password/recovery non-disclosure assertions passed. The
+unchanged enrollment prerequisite printed four synthetic verification-code lines;
+these were immediately redacted after collection from the retained log. No user
+credentials/state were used or retained; no fixture state or credential file remains.
+
+### Commands and remaining limits
+
+From checkout root, the actual commands used the following pinned paths and OUT;
+redirects went to the logs named above. `observe.py` launches the unchanged driver
+under the exact clean environment below while passively recording descendants.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+OUT=/tmp/ns-parity-cli-a0b0994-live.DT9Fi5
+nix develop --offline path:./blood-client --command "$BUN" install --offline --frozen-lockfile --ignore-scripts
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -Wall -Wextra -Werror -O2 interop/job-fixture.c -o "$OUT/helper-comparison")
+cp /tmp/ns-timing-job-fixture "$OUT/job-fixture"
+python3 "$OUT/observe.py"
+# Driver command inside observer:
+# nix develop --offline path:./blood-client --command env -i HOME="$OUT/harness-home" XDG_CONFIG_HOME="$OUT/xdg-config" XDG_CACHE_HOME="$OUT/xdg-cache" XDG_DATA_HOME="$OUT/xdg-data" XDG_RUNTIME_DIR="$OUT/xdg-runtime" PATH=/absent TERM=dumb TZ=UTC "$BUN" blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture"
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check cli)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint cli)
+nix develop --offline path:./blood-client --command "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun blood-client/interop/cli-server.ts
+```
+
+For a repeat choose a new private OUT and recreate its empty HOME/XDG directories;
+copy the observer there (it derives OUT from its own path). Redact synthetic
+verification lines during collection rather than retaining the driver's raw output.
+Removed only this run's 14 generated node_modules directories (listed in
+`generated-dependencies.log`), private Blood store, empty HOME/XDG and temporary
+OUT pointer. No checkout `.blood` or installed prefix. Inactive binaries and
+sanitized logs remain in OUT for parent review, after which that directory may
+be removed. Existing `/tmp/ns-timing-job-fixture` was neither changed nor removed.
+
+Observer self-check asserted fixture exit, exact artifact values, sampled loopback
+addresses, scratch removal and observed-PID absence. Codehygiene ran only on the
+scratch observer and reported nesting/layout findings; retained the already-run
+observer unchanged rather than refactoring evidence tooling after collection.
+No codehygiene-clean claim; installed 0.5.0 advertised 0.8.0, not updated.
+Repository changes are Markdown only; `git diff --check` passed, index empty.
+
+Not rerun: 2,551-case command matrix, PTYs/prompts, full workspace, installed/service
+or release workflows, other targets, deadline injection or actual blocked-I/O
+behavior. Coordinator/admission remain serial; a stuck filesystem may delay the
+worker join/shutdown. No checkbox or broader parity/release closure is claimed.
