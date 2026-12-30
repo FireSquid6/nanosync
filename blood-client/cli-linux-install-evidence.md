@@ -1,5 +1,152 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Bounded generic-artifact guest-only local workflow at `1f1abed`
+
+**PASS: exactly one fresh networkless TCG `qemu64-v1` guest, three ordinary
+copied-prefix CLI calls: local init, one vault create, public vault view.** All
+exit **0**, exact compact public JSON plus LF, empty stderr. **Zero installer
+calls**: preceding installer checks were not rerun or claimed. CLI installed
+artifact evidence only; **t41 independently verifies** before acceptance.
+
+Started clean at `1f1abed7e615f904c06b652da669366323c9a1ee`; `git fetch origin`
+and `git merge --ff-only origin/blood-rewrite` returned **Already up to date**, both
+refs identical. Consulted the preceding networkless generic qemu64 proof,
+`interop/cli-offline.py` init/vault/report fixtures, password-file and vault-create
+sections of `cli-linux-parity-evidence.md`, and
+`cli-server-report-progress-evidence.md`. Used **view**, not reports/maintenance,
+for the single public confirmation; no report suite rerun or DB query.
+
+### Unchanged artifact, closure and ABI
+
+Retained `/tmp/ns-cli-generic-installer.jM6cJX22/hashes.txt` passed before and
+after execution, as did its protected-source manifest against this checkout.
+Payload `/nix/store/n7bd4n6yis6pvb9nyi771gpkg0x97qyy-nanosync-cli-installed-verification`
+`second` and `closure.json` compare byte-for-byte with retained inputs.
+
+| Reused input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Generic optimized CLI | 5409120 | `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a` |
+| Captured application closure manifest | — | `f678889e27c4ba38163532820461ab5129344902f153f0820888612c2a359eb4` |
+
+No CLI compilation, new tools, dependencies, fallback or Bun. ABI is the
+**hash-verified retained inventory**, not a new readelf/linker test: stripped
+ELF64 little-endian x86-64 dynamic PIE, Linux ABI note **3.10.0**, GNU property
+**x86-64-baseline**, direct GLIBC versions through **2.42**. PT_INTERP:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Unchanged RUNPATH/NEEDED inventory in OUT `abi-generic.log`; still requires the
+captured **21-path Nix application closure**, not a portable executable.
+
+### Temporary fixture and exact commands
+
+Private nonsecret OUT: **`/tmp/ns-cli-generic-workflow.X6RRQ7zY`** (0700).
+Only this evidence document changes in the checkout. OUT `setup.py`, `guest.nix`,
+`workflow.py`, `run-vm.py`, `exec-qemu.py`, `verify-results.py` preserve the exact
+scratch fixture/controller/collector. Nix configuration reuses the preceding
+VM definition and immutable payload; replaces only the guest verification Python
+entry and raises its safety cap to 600 seconds. The existing harness oneshot
+powers off afterward; **no application service/listener is launched**.
+
+Offline dry run listed **nine harness/configuration/closure/launcher derivations**,
+no missing tool or download. Two offline realization calls preceded the one
+boot (final fixture adds before/after empty TCP/UDP socket-table assertions).
+Final VM `/nix/store/qcnx92d1bq8723b57mvkyhyxdq9shs09-nixos-vm` contains **447**
+guest store paths; all, plus VM and QEMU, passed `nix-store --verify-path`.
+`closure-delta.json` records harness-only store changes. Actual store-resident
+fixture equals OUT `workflow.py`; kernel target and initrd equal the proven run.
+
+Actual outer commands, from checkout root:
+
+```sh
+OUT=/tmp/ns-cli-generic-workflow.X6RRQ7zY
+NIX=/nix/var/nix/profiles/default/bin/nix
+python3 "$OUT/setup.py"
+"$NIX" build --offline --impure --dry-run --file "$OUT/guest.nix" \
+  --arg first null --arg second null --arg runtimePaths '[]' \
+  --arg closureManifest null --out-link "$OUT/result" > "$OUT/vm-dry-run.log" 2>&1
+# Same realization command twice before boot; logs vm-build.log / vm-build-final.log.
+"$NIX" build --offline --impure --file "$OUT/guest.nix" \
+  --arg first null --arg second null --arg runtimePaths '[]' \
+  --arg closureManifest null --out-link "$OUT/result" > "$OUT/vm-build-final.log" 2>&1
+python3 "$OUT/run-vm.py" > "$OUT/controller.log" 2>&1
+python3 "$OUT/verify-results.py" > "$OUT/verification.log" 2>&1
+(cd "$OUT" && sha256sum -c hashes.txt)
+```
+
+Actual expanded QEMU argv is retained in `qemu-argv.json` and shell-quoted
+`actual-argv.sh.txt`: pinned QEMU **11.1.1** at
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/qemu-system-x86_64`,
+**`-machine accel=tcg -cpu qemu64-v1 -nic none -m 2048 -smp 2`**; one CPU option,
+no masks/fallback, same kernel **6.18.54** and initrd. Actual two guest flag lists
+agree and match the preceding qemu64 run exactly: no AVX/AVX2/SSSE3/SSE4.1/SSE4.2.
+Guest Python **3.14.7**, UID **1000**, loopback only, absent host home, no
+9p/virtiofs, read-only EROFS `/dev/vda` store. Controller uses bwrap
+`--unshare-net --die-with-parent --new-session`, stdin `/dev/null`, owned runtime
+CWD, `TMPDIR=<owned-runtime> USE_TMPDIR=1 QEMU_OPTS='-monitor none'`.
+Host root visibility for image construction is **not a guest share**.
+
+Guest `TemporaryDirectory` is `/tmp/ns-cli-workflow-rftv5mny`, umask **077**;
+HOME/all XDG/TMPDIR/TMP/TEMP are owned 0700 children. Ordinary CLI copied to
+`prefix/nanosync` (0755), ELF hash asserted; PATH contains **only prefix**,
+`NANOSYNC_LEGACY_CLI=/absent/legacy`, CWD `work` outside any source tree.
+With `ROOT=/tmp/ns-cli-workflow-rftv5mny`, exactly these CLI argv were executed
+(the fixture invokes directly, not through a guest shell):
+
+```sh
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json init --password-file "$ROOT/synthetic-password"
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json vaults create --name generic-guest-scratch --recovery-output "$ROOT/private-recovery"
+"$ROOT/prefix/nanosync" server --server-dir "$ROOT/server" --non-interactive --json vaults view
+```
+
+### Public assertions, privacy and teardown
+
+Init stdout exactly contains success data `{initialized:true,serverDirectory}`.
+Synthetic random password input is generated/written **only in guest**, freshly
+created regular **0600**, never in argv/environment/logs, unlinked immediately
+after successful init. No credential/DB/recovery contents or private-data hashes
+are inspected, dumped or retained. Captured child streams stay in memory and
+are published only as reconstructed, exact-validated public fields; any failure
+uses constant safe diagnostics and discards streams, including timeout output.
+Host invocation refusal was checked without any CLI execution.
+
+Create stdout data is exactly
+`{"vaultId":"babe3060-7922-419b-936a-916e04321335","name":"generic-guest-scratch"}`.
+View returns exactly one vault with that **same canonical UUID and name**, and
+`sequence:1`. Recovery path is freshly absent before create, then lstat confirms
+owned single-link regular **0600**. **Recovery contents never opened/read/hashed**;
+the file is removed with all guest scratch. No listener in before/after TCP/UDP
+tables; no HTTP, actual user jobs, auth/crypto analysis, daemon or server run.
+
+Guest emitted one `T41 WORKFLOW PASS` after scratch removal/absence assertion.
+QEMU controller child **1621114** exited **0**, waited/reaped, `/proc/1621114`
+absent, no timeout. Entire owned `runtime-ki651od0` including image removed and
+absence asserted; zero residual runtime directories. OUT result symlink removed;
+prior inputs/evidence untouched. Only nonsecret inert fixture/configuration/logs
+remain; no private state/image or persistent guest disk. Safety caps are hang
+guards, not timing tests; no sleep/retry or second guest.
+
+| New nonsecret evidence | SHA-256 |
+| --- | --- |
+| `workflow.py` | `6b5d4c8ced43802f949280a20857ed909076674884fe9859b309b12f9e1cf6e2` |
+| `guest.nix` | `cc4f9eec873d1db824ef45166f7fbadf63fb9e723dc920cf7053bccf4c0cbe31` |
+| `console.log` | `aae9e414bdec909def24ac3f26212e6bc059bdbfa701f0e8ff2e70b12e5d8c71` |
+| `qemu-argv.json` | `c699c593e0cbb6bdfe21e63cbb3a807177a9c1f49fcefb77091c68a10674facd` |
+| `guest-records.json` | `688c2ef457b845b323863a0f83f849eccc90ed2f72fe3b15ec1bcad977d4b50b` |
+| `final-verification.json` | `6e645fbb9a0338705dd2734e5b95b13c3a5396364261e6543a6248298cdf9065` |
+| `hashes.txt` | `68cb5adc9469e570563dda10aa4700f35cc4ec8fe5c388195584580ddc5c0fd2` |
+
+Scratch Python AST checks and host refusal pass. Offline codehygiene **0.5.0**
+reports layout warnings in scratch setup/workflow (no clean claim); it advertises
+0.8.0, not installed. No product code change warrants new Blood gates. No
+packaging decision, installer/default/dependency/runtime change, public runtime
+network, host permission/configuration change, agents/goals, staging/commit/push
+or broader milestone claim. Not portable/supported-release, recovery usability,
+authentication, migration, networking, synchronization or job evidence.
+After t41 collects/verifies, remove only new inactive scratch:
+
+```sh
+rm -rf -- /tmp/ns-cli-generic-workflow.X6RRQ7zY
+```
+
 ## Bounded exact generic-artifact `qemu64-v1` installer verification at `c0e987e`
 
 **PASS in exactly one fresh owned TCG `qemu64-v1`, `-nic none` guest:
