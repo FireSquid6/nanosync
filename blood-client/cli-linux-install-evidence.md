@@ -1,5 +1,173 @@
 # Linux x86-64 Blood CLI: installed artifact evidence
 
+## Bounded documented generic-CPU experiment at `aa2c1e9`
+
+**Scratch optimized CLI passed seven copied-prefix checks and two loader checks
+in one networkless SandyBridge-v1 guest. No installer run. Implementing-agent
+evidence, awaiting t41's independent command/ABI/teardown verification.** This
+is not a minimum CPU, AVX2 fault-cause, distribution or release-portability claim.
+
+Started clean at `aa2c1e95c6cb4658d4cd4a135e58f93aec1aba4f`, equal to supplied
+local `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned
+`Already up to date`. No fetch; no claim of independently refreshed origin.
+Read the preceding exact-identical-artifact matrix below: pre-AVX Nehalem and
+AVX-present/AVX2-absent SandyBridge failed; Haswell passed. Those observations
+remain unchanged. This experiment rebuilds, so its new bytes are NOT another
+exact-identical-artifact matrix row.
+
+### Supported option, not an invented flag
+
+Pinned executable:
+`/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin/blood`, reporting
+`blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`.
+Loaded the Blood skill and inspected installed `blood build --help`,
+`blood --help-all`, and `blood guide perf`. Build help offers `--target TRIPLE`,
+**not `--cpu`**. Installed `guide perf` explicitly documents `BLOOD_CPU=generic`
+for older CPUs, alongside native/named CPU choices. Used that supported setting
+only on the scratch build command, not as a global shell/default override.
+
+Official source was already cached in bare repository
+`~/.cache/blood/v1/pkgs/git/a948e0a4bcb56f2d5d34c30dcbf9486f04fd9b066d1fc6bfe72ab50f6a1551a6.git`,
+whose origin is `https://github.com/anomalyco/blood.git`. Inspected with
+`git --git-dir=... show refs/tags/v0.0.23:PATH` and `git ... grep` (no fetch).
+Tag resolves to `f3fc22cb0beab5bef698feaf274a7d472deb61af`. This is release-tag
+source evidence, not a claim that the executable's reported `#304e45c1` is that
+Git commit: `304e45c1^{commit}` is not an object in this cache. Installed help
+independently establishes the option in the actual pinned executable.
+
+Source policy and limits:
+
+- `README.md` documents `BLOOD_CPU=generic` for older CPUs.
+- `compiler/emit/cc/flags.blood`, `emit_cc_cpu_flag_for`: generic omits the normal
+  `-march=x86-64-v3`; it does **not** emit `-march=generic`. Release policy remains
+  `-O3`; ordinary executable LTO defaults off (`drive_core/link_policy.blood`).
+- `compiler/emit/cc/stage.blood`: in-process LLVM options default to CPU
+  `x86-64` when no explicit CPU flag is present. CPU-sensitive identity/cache
+  policy is implemented in the compiler; no cache bypass or binary modification.
+- `compiler/emit/native/flags.blood`: package `c_sources` inherit CPU flags from
+  the compiler identity unless they explicitly specify their own. Generic omits
+  the CPU flag here too. Current CLI, HTTP-curl, SQLite and sync-native manifests
+  declare C sources, with no explicit CPU flags.
+- This does **not** rebuild the Blood compiler, bundled precompiled components,
+  Nix Clang/LLVM/linker, glibc/crt, shared libraries or static QuickJS regexp
+  archive. In particular the unchanged Nix regexp derivation uses `$CC -O2
+  -fPIC`, independently of `BLOOD_CPU`. No assertion that every linked byte was
+  rebuilt for baseline ISA or that any prebuilt component honors this setting.
+
+These are documented/source-derived policies, not a captured trace of every
+internal compiler/linker subprocess. Exact user-supplied build arguments follow;
+no additional ISA/target/optimization/LTO/linker flag was supplied.
+
+### One scratch build, unchanged source/pins/release mode
+
+Private retained OUT: `/tmp/ns-cli-cpu-portability.Yag1c4p0` (0700), locator
+`/tmp/ns-cli-cpu-portability-current`.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+cd blood-client
+BLOOD_CPU=generic nix develop --offline path:. --command \
+  blood build nanosync_cli.main -o /tmp/ns-cli-cpu-portability.Yag1c4p0/nanosync-generic
+```
+
+Exit **0**. No `--dev`, explicit `--target`, `--opt`, `--lto` or pin changes.
+Unchanged cached shell selects Clang **21.1.8** via
+`/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang`;
+exact CPATH/LIBRARY_PATH retained in `toolchain.log`. No application source edits.
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| New generic optimized CLI, executed | 5409120 | `abc826f045cfc8c2c420d03267f8b74d163fa4ab88902135e625464e5fd0b86a` |
+| Retained ordinary optimized control, hash only, NOT executed this run | 5396832 | `9499ab4151f3bbfabbedddc039ba38140c5f5b45edb01b045e57f1c196a7321e` |
+
+Cached GNU readelf (`/nix/store/1r4l0ml67smnxb4abbym0mhl3m8bfzg6-binutils-2.46/bin/readelf`)
+ran `-h -l -d -n -V` on the new artifact. ELF64 little-endian x86-64 PIE,
+Linux ABI note **3.10.0**, GNU ISA property **x86-64-baseline**; direct GLIBC
+versions through **2.42**, plus OPENSSL_3.0.0 and CURL_OPENSSL_4. These metadata
+are not an exhaustive ISA/OS compatibility contract. PT_INTERP remains
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+DT_NEEDED: libm, libllhttp.so.9.4, libpthread, libcrypto.so.3, libsqlite3.so,
+libcurl.so.4, libunistring.so.5, libc. Exact RUNPATH retained in `abi-generic.log`:
+checkout `blood-client/outputs/out/lib` followed by the existing Nix unistring,
+OpenSSL, SQLite, curl, llhttp, glibc and GCC library directories. Not a static or
+FHS-portable artifact. Host loader inventory resolved entirely inside the existing
+21-path application closure; the guest independently checked it again.
+
+### Small existing copy-prefix harness; one owned networkless guest
+
+Scratch `guest.nix` copies existing `interop/cli-installed-vm.nix`, changing only
+source references to absolute checkout paths and the guest Python reference to
+the scratch copy. Scratch Python retains existing isolation, digest, seven CLI,
+ldd/loader and cleanup assertions; deletes only the installer-exercise block
+and changes the final message to say no installer calls (`harness.diff`). The
+ordinary optimized control fills the unused `first` payload slot; the new binary
+fills `second`. No control execution or installer behavior claim.
+
+Normal offline Nix evaluation/build, not a guest-image patch or injection:
+
+```sh
+nix build --offline --impure --out-link /tmp/ns-cli-cpu-portability.Yag1c4p0/result --expr 'import /tmp/ns-cli-cpu-portability.Yag1c4p0/guest.nix { first = /tmp/ns-cli-cpu-portability.Yag1c4p0/nanosync-release; second = /tmp/ns-cli-cpu-portability.Yag1c4p0/nanosync-generic; closureManifest = /tmp/ns-cli-cpu-portability.Yag1c4p0/closure.json; runtimePaths = (builtins.fromJSON (builtins.readFile /tmp/ns-cli-cpu-portability.Yag1c4p0/closure.json)).closure; }'
+python3 /tmp/ns-cli-cpu-portability.Yag1c4p0/run-vm.py \
+  > /tmp/ns-cli-cpu-portability.Yag1c4p0/controller.log 2>&1
+```
+
+Dry run first: ten local payload/service/configuration/launcher derivations,
+no missing dependency fetch. Build succeeded offline; cached kernel/initrd,
+Python, QEMU and runtime tooling unchanged. VM output
+`/nix/store/y0085jfg5ff0qka3rgzjnplpmmfpl2y9-nixos-vm`. All **447** guest paths,
+resolved launcher and QEMU passed `nix-store --verify-path` before launch.
+Scratch controller and exec shim are byte-identical to the preceding owned
+SandyBridge controller/shim; they replace only the scratch launcher's default
+CPU sequence. Syntax parsing passed; scratch harness codehygiene has no squiggles.
+
+Actual expanded argv retained in `qemu-argv.json` and `actual-argv.sh.txt`:
+QEMU **11.1.1**, **`-machine accel=tcg -cpu SandyBridge-v1 -nic none`**,
+2048 MiB, two CPUs, nographic, monitor none. Controller bwrap `--unshare-net`,
+stdin `/dev/null`. Guest boot reached verifier UID 1000; sentinel, loopback-only,
+absent host home, no 9p/virtiofs, read-only captured EROFS store assertions passed.
+Both actual CPU flag lists match the preceding SandyBridge run: **AVX present,
+AVX2 absent** (`guest-cpuinfo.txt`), not inferred from the model name.
+
+Copied actual new CLI mode 0755 to `/home/verifier/installed prefix/bin/nanosync`;
+matching SHA-256 asserted; outside-source CWD, prefix-only PATH, disposable HOME/
+XDG, absent legacy fallback. Observed results:
+
+- `--version`: expected exit **2**, exact unsupported-option stdout, empty stderr.
+- Root help, client help with JSON flag, human/JSON invalid-option errors,
+  human/JSON noninteractive missing-server-URL errors: all **six** exact checks pass.
+- `ldd` and explicit interpreter `--list`: exit **0**, no missing library; resolved
+  path sets match and belong to the unchanged captured application closure.
+- **Seven CLI children, two loader children, zero installer calls. No first failure.**
+  Final `T41 PASS` observed. No live sync/server/credentials/network workflow.
+
+### Teardown and independent collection boundary
+
+Guest removed copied CLI, prefix and work directory and emitted final owned-files
+removed PASS, then powered off. Controller child **1603100** exited **0**, was
+waited/reaped, `/proc/1603100` absent; no timeout. Entire owned
+`runtime-isfxmnku` including guest disks/store image removed; absence asserted.
+Scoped `/proc` scan found zero owned QEMU survivors; no owned runtime directories
+remain. OUT-local result link removed; no host installation, activation, profile,
+permission or GC policy change. Ordinary build caches and inactive Nix outputs
+remain, as with the existing build workflow.
+
+Retained logs, scripts, source-policy extracts, argv, ABI, hashes, CPU info and
+`final-verification.json` are in OUT for **t41 to independently verify**, not
+an assertion that independent review has already happened. `hashes.txt` covers
+these retained files. Only this repository evidence document changes. No agents,
+goals, staging, commit/push, download/install, public runtime networking, binary
+patching/disassembly, ptrace or crash probe. No production flag/default, compiler,
+vendor/toolchain pin or host configuration changes. No other CPU experiment or
+milestone; no broad test suite. **Do not extrapolate a minimum CPU or earlier
+SIGILL/AVX2 cause from this successful bounded generic build.**
+
+After independent collection, remove only this inactive OUT and locator:
+
+```sh
+rm -rf -- /tmp/ns-cli-cpu-portability.Yag1c4p0
+rm -- /tmp/ns-cli-cpu-portability-current
+```
+
 ## t41 — exact retained artifacts in one `SandyBridge-v1` guest at `3de10ee`
 
 **Negative CLI Linux install smoke: AVX present / AVX2 absent observed; first
