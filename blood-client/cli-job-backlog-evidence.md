@@ -5170,3 +5170,220 @@ runner error/stop semantics based on the old result order. Broader unit/native,
 workspace, held-mode regression, install/release/PTY, arm64/macOS and durability
 matrices were **not rerun**. **Parent t41 independently verifies; no parity or
 milestone closure is claimed.**
+
+## Numeric held-poll Curl attribution at `e802450` — diagnostic/control only
+
+Started clean at **`e8024505966fa5b1721b90147f7fef89c8f14841`**; explicit
+`git fetch --no-tags origin blood-rewrite` succeeded and
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date.` HEAD and
+origin matched. Read the preceding result and retained
+`/tmp/ns-cli-poll-stop-cont-t41.nRGAs4` collectors and both complete results.
+**Only this evidence document changes durably.** No runtime/provider/fixture,
+limits/defaults, dependencies, agents, staging, commits, pushes or goals changed.
+**t41 verifies before any push; this is not ordinary parity or milestone closure.**
+
+Private **0700** OUT: **`/tmp/ns-cli-curl-code-t41.5GrmKj`**. Exactly **two** live
+diagnostic invocations, both fixture/collector exit **0**, no guard expiry or live
+retry: `held/` keeps the real buffered poll reply held through owner exit;
+`control/` hands it off after observing the actual SIGTERM handler return. The
+retained scratch TypeScript variants differ from their preceding counterparts
+only by the target preload argument and diagnostic build label. Ordinary checkout
+fixtures remain byte-identical; the scratch file is mounted read-only over the
+harness path only inside each owned namespace.
+
+### What the observer actually measures
+
+Fresh cached/offline standalone build has the same CLI/helper hashes as the prior
+runs. CLI dynamically imports **`curl_easy_perform@CURL_OPENSSL_4`**. Scratch
+`observer.c` plus `observer.map` export only that versioned symbol; exact C ABI is
+`CURLcode curl_easy_perform(CURL *)`, built against the pinned shell's Curl header.
+At constructor time `dlsym(RTLD_NEXT, "curl_easy_perform")` must equal
+`dlvsym(RTLD_NEXT, "curl_easy_perform", "CURL_OPENSSL_4")`, and `dladdr` must name:
+
+```text
+/nix/store/36alc2mwna4nzf6djdj2hvh4w4r3cai5-curl-8.22.0/lib/libcurl.so.4
+```
+
+This is Curl **8.22.0**, SHA256
+**`61fb609b10a81c7eae2c4e67ede6afb2994301a6637a09db59488995d62980fc`**;
+real file is `libcurl.so.4.8.0`. The wrapper calls the resolved implementation
+**once**, with the same handle, returns its unchanged numeric result and preserves
+its returned errno. It records only completion ordinal + integer code in a fixed
+**16-entry** process-local array. No replacement Curl operation, callback, timeout,
+retry, signal handler, request or cancellation policy. Persistence happens in the
+process destructor, **after requests**, in one bounded write, not between poll and
+release. Constructor creates the intended private `curl-results.txt` with
+O_EXCL/O_NOFOLLOW/O_CLOEXEC, mode **0600**, verifying regular file/owner/single link.
+Resolution, capacity or artifact failure exits **126** and invalidates the run;
+neither run did so. Diagnostic overhead exists; no timing-neutrality or ordinary
+uninstrumented parity claim is made.
+
+The existing owner-only strace command is unchanged except for this target-only
+addition before `-- <owned-cli>`:
+
+```text
+-E LD_PRELOAD=<mode-directory>/curl-observer.so
+```
+
+This sets preload on the single tracee, **not** Bun, the server, enrollment,
+trigger CLI, tracer or collector. The constructor removes LD_PRELOAD from the
+owner environment so it cannot propagate to subsequently executed children.
+`/proc` verifies the tracer has exactly one child with the expected owned CLI
+executable before sending SIGTERM. No process fork/vfork/nonthread clone appears;
+the existing heartbeat worker is a thread in that same process. Trace remains
+no-`-f`, restricted to the preceding readiness/wait/thread/signal allowlist; it
+does not trace function arguments, reads/writes, exec, network payloads or memory.
+No payload, URL, argv/environment, header, token or cryptographic material is
+captured by the numeric observer. Only the existing safe metadata/terminal
+allowlist leaves fixture memory.
+
+### Exact attribution and terminal comparison
+
+Both fixture ledgers are exactly **trigger → claim → heartbeat → poll → release**,
+with real authenticated upstream **200**, fully buffered, for each action. Trigger
+runs separately **before** the instrumented owner starts; it has **no ordinal**.
+The owner claims once, joins its heartbeat worker before synchronous poll, then
+performs the deferred single release. Thus exactly four numeric records and the
+unchanged serial/joined source establish this mapping, not HTTP 200 alone:
+
+| Real perform completion ordinal / owner action | Held through exit (`held/`) | Post-handler handoff (`control/`) |
+| --- | --- | --- |
+| 1 / claim | **0** | **0** |
+| 2 / joined heartbeat | **0** | **0** |
+| 3 / destructive poll | **28** | **0** |
+| 4 / deferred release | **0** | **0** |
+
+Here **28 is directly observed `CURLE_OPERATION_TIMEDOUT`**, and **0 is directly
+observed `CURLE_OK`**, from the actual pinned implementation. These are native Curl
+results, not HTTP statuses or later wrapper/getinfo/parse results. The observer
+records returns, not entry timestamps. Action alignment uses the full fixture
+ledger plus source order; no URL/handle/thread identity logging is needed.
+
+- **Held:** owner **307**, tracer **304**. Real poll body buffered at relative
+  **81.648 ms**, SIGTERM sent **82.041 ms**, handler observer finished
+  **1084.157 ms** while held. Release arrived **5084.018 ms**, handed off
+  **5085.821 ms**; owner exit observed **5091.853 ms** while poll still held;
+  only then poll fixture handoff **5091.927 ms**. `releaseBeforeHandoff=true`.
+  Exact owner **exit 2**, stdout **empty**, stderr exactly
+  `{"ok":false,"code":"OPERATION_FAILED","message":"Job coordinator request failed","exitCode":2}\n`.
+  Not stopped JSON. Trace shows actual SIGTERM from fixture pid 3 and
+  `rt_sigreturn = -1 EINTR`, then waits **1000, 1000, 1000, 1000, 992 ms**, all
+  timeouts, then release. Native **28** now closes attribution for **this new
+  held-through-exit execution**; no early termination is observed.
+- **Control:** owner **305**, tracer **302**. Poll buffered **74.221 ms**, SIGTERM
+  **74.570 ms**, observer finished **1075.524 ms**, fixture poll handoff
+  **1075.571 ms**, release arrived **1081.055 ms**. `releaseBeforeHandoff=false`.
+  Native poll **0** and exact owner **exit 0**, stdout exactly
+  `{"ok":true,"code":"OK","data":{"stopped":true}}\n`, stderr **empty**.
+  Trace shows handler return, one 1000 ms timeout, then socket readiness. Handoff
+  alone would not prove client success; the returned native 0 and exact terminal
+  path supply that additional observation.
+
+Times are diagnostic metadata, **not pass/fail deadlines**. Both complete streams
+reach EOF; correct-sender handler return, unchanged exact config/approval,
+candidate/sentinel absence, no job start, no extra heartbeat/poll and owner/tracer
+absence after reap are asserted. `verify.py` independently asserts all four exact
+numeric pairs, event ordering, all five upstream statuses, trace signal/exit and
+thread-only creation, numeric file shape/mode and cleanup. It compares exact
+terminal strings/status to the preceding held result and `attempt-2/` control;
+**both match** (`numeric-verification.json`, `verify.log`).
+
+**Known vs unknown:** the new held run returned **28**, the new control **0**.
+The preceding uninstrumented runs' native numbers remain **unknown**; matching
+terminal output does not retroactively measure them. The original incomplete
+`0182d29` result still cannot distinguish early failure from expiry. This closes
+one native-attribution gap only, not a delivery, persistence or stop-policy gap.
+
+### Reproduction, ABI and gates
+
+Retained sources, compiler flags, collectors and safe artifacts are in OUT.
+`reproduce.sh` consolidates the commands below; **syntax checked, not executed as
+a third live run**. Its constituent build, typecheck, preload, fixture and numeric
+verification operations were executed as described above. It requires the retained
+prior result directory for exact historical-terminal comparison and fails closed
+on missing cached inputs/tools. From this same checkout/revision:
+
+```sh
+umask 077
+BASE=/tmp/ns-cli-curl-code-t41.5GrmKj
+sha256sum "$BASE/observer.c" "$BASE/observer.map" "$BASE/reproduce.sh"
+# Expected hashes, respectively:
+# 67b1a24a35e459623109065ff3c13471e5f425058ab493f4f58d7c6a165f9179
+# 0633a2d75b9a6a406f73b2230c49cff451bd1350a864e11963cd16bae3b0218a
+# b77d55f04d6e637004a75313f3cd2da48d6a7cb0f660363830ff4e1e8fe3f743
+OUT=$(mktemp -d /tmp/ns-cli-curl-code-t41.XXXXXX)
+/bin/bash "$BASE/reproduce.sh" "$OUT"
+# After numeric/ledger/terminal/cleanup review, remove owned build artifacts:
+cp "$BASE/cleanup.py" "$OUT/cleanup.py"
+/usr/bin/python3 "$OUT/cleanup.py"
+```
+
+The retained reproduction pins Blood/Bun/Curl paths, sets
+BLOOD_OFFLINE=1/BLOOD_DAEMON=0, builds in the local Nix dev shell offline, and uses
+only existing dependencies. Exact observer compile:
+
+```sh
+clang -Wall -Wextra -Werror -O2 -fPIC -shared "$OUT/observer.c" \
+  -Wl,--version-script="$OUT/observer.map" -Wl,-z,relro,-z,now \
+  -DPINNED_CURL=\"/nix/store/36alc2mwna4nzf6djdj2hvh4w4r3cai5-curl-8.22.0/lib/libcurl.so.4\" \
+  -DRESULT_PATH=\"$OUT/$mode/curl-results.txt\" -ldl \
+  -o "$OUT/$mode/curl-observer.so"
+```
+
+CLI/helper fresh builds, both strict observer builds, both strict TypeScript
+checks, Python AST parsing, exact numeric/ledger/prior-terminal/cleanup verifier,
+ABI/linkage collection, shell syntax, source/index scope and whitespace checks
+all exit **0**. Codehygiene exits **0**: no observer/cleanup findings; a verifier
+layout finding and existing scratch harness density/nesting findings remain,
+not behavior changes. Two **check-shell launches**, not live fixtures, initially
+failed on read-only Nix cache lock and then read-only `/tmp/nix-shell.*` creation.
+Final checks passed with **XDG_CACHE_HOME and TMPDIR under writable private OUT**,
+keeping the host read-only; no safeguard was relaxed. The consolidated reproduction
+uses these private locations from the start. No tool install/update.
+
+ABI remains Linux **x86_64**, Blood **0.0.23 #304e45c1**, store **#ce5d0f30**,
+Clang **21.1.8**, Bun **1.4.2**, strace **6.19**. No CPU/target override. CLI/helper
+ELF64 dynamic PIE, GNU/Linux **3.10.0**; Bun ELF64 dynamic EXEC, GNU/Linux
+**3.2.0**; observer ELF64 shared objects. Same Nix glibc **2.44-25** interpreter
+as above; ldd has no missing libraries. This is a **Nix-host preview**, not
+portable release ABI. CLI hash remains
+`9a11287ac3e413620f1a87e71350df5aa73de7ff1f28e9edfa695a0cbe2babe3`, helper
+`b4f97741193a4f8daa627566c92c3a5e4e1fcf6935889c7e28d098dc6442cab8`.
+Observer build hashes differ only as separately compiled diagnostic artifacts
+with different intended output paths; hashes/ABI are retained in `sha256.log`,
+`source-sha256-final.log`, `linkage.log`, `abi.log`.
+
+### Cleanup and next safe conditional semantics
+
+Both live runs use owned private PID/network namespaces, loopback IFF_UP asserted,
+read-only host filesystem, private `/tmp`, only OUT writable, cleared application
+environment, private HOME/all XDG and existing owned-bin-only child PATH. No host
+services/configuration/interfaces, user jobs/state, real credentials or external
+application targets. Existing authenticated loopback fixture and event barriers,
+real unchanged **5000 ms** request limit, unchanged TLS/progress/cancellation
+policy. Outer guard stays **120 s TERM / 15 s KILL**, never reached. Constructor
+resolution/open and in-memory bookkeeping are observation overhead only; no
+sleep, signal injection beyond the requested owner SIGTERM or forced transport
+fault. No production preload/default or host loader configuration.
+
+Each collector reaches **ECHILD**, no children/listeners/fixture scratch and
+**zero forced cleanup kills**. Adopted whole-fixture children have raw statuses
+**9, 0**, not all exit-0 children. Namespace teardown completes. Host `/proc/*/exe`
+check finds no live OUT executable. `artifact-cleanup.json` proves removal of the
+private Blood store, every CLI/helper/preload binary, HOME/XDG, private Nix cache
+and temp. Only inactive source/scripts, numeric-only files, safe summaries/traces
+and gate/hash logs remain. Prior retained evidence is untouched. t41 can remove
+new OUT after independent review with
+`rm -rf -- /tmp/ns-cli-curl-code-t41.5GrmKj`.
+
+**Conditional next step, not an implemented fix:** if changing stop/error behavior
+is requested, first decide destructive-poll ownership/loss semantics for a
+successful native-0 reply received after stop versus a native-28 failure with a
+server-dequeued batch. Preserve fresh approval/parse precedence, unconditional
+worker join, child cleanup, one deferred release and exact failure outputs unless
+an explicitly reviewed policy changes them. Do not silently convert native 28 to
+clean stopped output, retry/replay the consumed batch, or discard a successful
+batch based only on SIGTERM/EINTR. Release **200** is not queue redelivery, durable
+state or lease-recovery proof; none was read back here. No broader parity,
+unit/native/workspace/held-mode regression, PTY/install/release/platform or
+persistence matrix rerun. **t41 independently verifies before push.**
