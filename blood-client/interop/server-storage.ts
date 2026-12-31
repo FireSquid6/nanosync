@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,9 @@ import { OwnerOperations } from '../../packages/server-core/src/index.ts';
 import { LocalFilesystem } from '../../packages/server-object-storage/src/index.ts';
 
 const binary = process.argv[2];
-if (!binary) throw new Error('usage: bun blood-client/interop/server-storage.ts BLOOD_SERVER_PREVIEW');
+if (!binary) throw new Error('usage: bun blood-client/interop/server-storage.ts BINARY [--cli-populated]');
+const cliPopulated = process.argv[3] === '--cli-populated';
+assert(process.argv.length === 3 || (process.argv.length === 4 && cliPopulated));
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-storage-'));
 const directory = join(scratch, 'server');
 const client = join(scratch, 'client');
@@ -43,6 +45,7 @@ function metadata<T>(run: (database: ServerMetadataDatabase) => T): T {
 }
 
 async function startPreview() {
+  if (cliPopulated) return startCli();
   const child = Bun.spawn([resolve(binary!), '--disposable-existing', directory, '--port', '0'], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
@@ -79,6 +82,24 @@ async function startPreview() {
 }
 
 async function refusedStart() {
+  if (cliPopulated) {
+    const lease = join(directory, '.sync-owner');
+    const before = existsSync(lease) ? readFileSync(lease) : undefined;
+    const child = spawnCli();
+    const [status, output, errors] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+    assert.equal(status, 2);
+    assert.equal(output, '');
+    assert.equal(errors, '{"ok":false,"code":"OPERATION_FAILED","message":"Server startup refused unsafe, busy or unavailable storage.","exitCode":2}\n');
+    if (before) {
+      assert.deepEqual(readFileSync(lease), before);
+      console.log('server-storage: copied CLI ownership-contended second launch refused + live lease unchanged');
+    } else {
+      assert(!existsSync(lease));
+    }
+    return;
+  }
   const child = Bun.spawn([resolve(binary!), '--disposable-existing', directory, '--port', '0'], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
@@ -88,6 +109,86 @@ async function refusedStart() {
   assert.notEqual(status, 0, 'unsafe startup must fail');
   assert.equal(output, '');
   assert.match(errors, /refused|ownership/);
+}
+
+const cliPort = 7342;
+const cliAddress = `http://127.0.0.1:${cliPort}`;
+const cliBin = join(scratch, 'copied prefix with spaces', 'bin');
+const cliCwd = join(scratch, 'outside checkout');
+const cliEnv: Record<string, string> = { PATH: cliBin, NANOSYNC_LEGACY_CLI: '/absent/legacy-nanosync' };
+
+function prepareCli() {
+  assert.equal(Bun.version, '1.4.2');
+  mkdirSync(cliBin, { recursive: true, mode: 0o700 });
+  mkdirSync(cliCwd, { mode: 0o700 });
+  copyFileSync(resolve(binary!), join(cliBin, 'nanosync'));
+  chmodSync(join(cliBin, 'nanosync'), 0o700);
+  for (const name of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+    cliEnv[name] = join(scratch, name);
+    mkdirSync(cliEnv[name]!, { mode: 0o700 });
+  }
+}
+
+function spawnCli() {
+  return Bun.spawn([join(cliBin, 'nanosync'), 'server', 'run', '--server-dir', directory,
+    '--host', '127.0.0.1', '--port', String(cliPort), '--non-interactive', '--json'], {
+    cwd: cliCwd, env: cliEnv, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+}
+
+async function listenerReleased() {
+  await new Promise<void>((accept, reject) => {
+    const socket = createConnection(cliPort, '127.0.0.1');
+    socket.once('connect', () => { socket.destroy(); reject(Error('listener still reachable')); });
+    socket.once('error', error => {
+      if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') accept();
+      else reject(Error('unexpected listener probe failure'));
+    });
+  });
+}
+
+async function startCli() {
+  await listenerReleased();
+  assert(!existsSync(join(directory, '.sync-owner')));
+  const child = spawnCli();
+  const listening = `Server listening at ${cliAddress}/\n`;
+  const ready = Promise.withResolvers<void>();
+  const output = new Response(child.stdout).text();
+  const errors = (async () => {
+    let text = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of child.stderr) {
+      text += decoder.decode(bytes, { stream: true });
+      if (text === listening) ready.resolve();
+    }
+    return text + decoder.decode();
+  })();
+  try {
+    await Promise.race([ready.promise, child.exited.then(() => { throw Error('CLI exited before readiness'); })]);
+    const health = await fetch(`${cliAddress}/v1/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { protocolVersion: 1, status: 'ok' });
+    const proc = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+    const starttime = proc.slice(proc.lastIndexOf(') ') + 2).trim().split(/\s+/)[19];
+    assert(starttime && /^[1-9]\d*$/.test(starttime));
+    assert.equal(readFileSync(join(directory, '.sync-owner'), 'utf8'), `${child.pid}:${starttime}\n`);
+    console.log('server-storage: copied CLI exact readiness + health + live ownership passed');
+    return { url: cliAddress, async stop() {
+      child.kill('SIGTERM');
+      assert.equal(await child.exited, 0);
+      assert.equal(await output, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+      assert.equal(await errors, listening);
+      await listenerReleased();
+      assert(!existsSync(join(directory, '.sync-owner')));
+      console.log('server-storage: copied CLI exact stop + listener/ownership release passed');
+    } };
+  } catch (error) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+    await output;
+    await errors;
+    throw error;
+  }
 }
 
 async function loopbackPort(): Promise<number> {
@@ -125,6 +226,7 @@ function uploadHeaders(object: EncryptedObject, key: string) {
 }
 
 try {
+  if (cliPopulated) prepareCli();
   mkdirSync(directory, { mode: 0o700 });
   mkdirSync(client, { mode: 0o700 });
   writeFileSync(join(directory, 'pepper.hex'), 'a'.repeat(64), { mode: 0o600 });
