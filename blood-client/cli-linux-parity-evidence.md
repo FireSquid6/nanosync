@@ -4080,3 +4080,241 @@ Remove only this owned OUT after independent review. No active probe is left.
 Not rerun: full/default offline matrix, specialized key/signal PTYs, Blood
 check/lint/tests, installer, other platforms or wider CLI/server suites. This
 bounded fixture/evidence result does not close broader parity or prompt-EOF work.
+
+## Ordinary vault-create hidden confirmation Ctrl-C at clean `67abfae`
+
+**Four cases passed, and t41 independently reran all four plus the 12 owner-init checks.**
+Started clean at `67abfae796a0151616d0f53b9ef621aba7da52aa`. Executed
+`git fetch origin blood-rewrite`, then `git merge --ff-only origin/blood-rewrite`
+(already up to date); HEAD equals the freshly fetched tracking branch. Read the
+checklist's open prompt gate, `cli-hidden-pty.py`, hidden owner-init evidence,
+forward add-vault and genesis-only deletion evidence, existing setup fixtures,
+both normal create/init callers, provisioning/ownership and prompt helpers.
+
+`git diff --quiet fe20891 -- packages bun.lock package.json` passes: the ordinary
+legacy oracle is this checkout's unchanged `packages/cli/src/main.ts`, not an
+installed legacy release. Its Git blob is
+`c9087cc00e597cf41fa99dd4bfaa2e32fbd06a93`; `bun.lock` is
+`659b4f5a14f8a4549631e779982b5712797e0715`, identical to `fe20891`.
+No dependencies were installed, removed or updated; existing node_modules was
+read-only during runtime. Only the opt-in fixture, this evidence and checklist
+change. No product/prompt/style/runtime/default/pin changes, host services,
+mobile, agents, goals, staging, commit or push.
+
+### Command and prerequisite gate
+
+Actual options are `server vaults create --name <name> [--recovery-output <file>]`
+plus common/server-directory flags. **Omit `--recovery-output`** to reach the real
+hidden recovery-key acknowledgement; this is not an owner-password prompt.
+Both human and JSON normal entry reach the same label:
+`Retype vault recovery key to confirm you saved it`. No prerequisite divergence
+was observed, so all four cancellation cases ran; no helper prompt substitution.
+
+New opt-in `interop/cli-hidden-pty.py CLI BUN --vault-cancel` reuses its existing
+PTY/session/controlling-terminal runner, copied-prefix ELF, sanitized errors,
+disclosure self-check and disposable HOME/XDG/CWD. The only shared PTY additions
+are an in-memory answer callback for synthetic genesis setup and key-03 observation
+for the existing pidfd/waitid exit check. Other mode defaults remain unchanged.
+
+Setup invokes ordinary **legacy** commands, in a private template directory:
+
+```text
+<BUN> <repo>/packages/cli/src/main.ts server --server-dir <template> init --json
+<BUN> <repo>/packages/cli/src/main.ts server --server-dir <template> vaults create --name existing-genesis --json
+```
+
+Init's synthetic random password exists only in memory and is sent twice over
+the hidden controlling PTY. No password argv/env/input file/log. Genesis creation
+captures its generated synthetic recovery delivery only in memory, validates its
+display shape and answers the hidden confirmation over that same PTY. Neither
+raw output nor the recovery value is retained/logged, even on failure. Exact init
+JSON and successful genesis identity/name are checked privately. All setup termios
+snapshots restore. No real secrets or personal state are used.
+
+A fresh private filesystem copy of the closed legacy template is made for **each**
+implementation/output mode: four disjoint server roots, one existing genesis vault
+each. These are requested disposable state copies, not retained database backups.
+Before/after each case, both real CLIs run `server --server-dir <copy> vaults view
+--json --non-interactive` and `server --server-dir <copy> admin storage --json
+--non-interactive`; their successful JSON data must agree. A failed paired public
+state prerequisite stops the fixture, without speculative cancellation attribution.
+
+The cancellation command is exactly:
+
+```text
+<BUN> <repo>/packages/cli/src/main.ts server --server-dir <copy> vaults create --name cancelled-addition [--json]
+<copied prefix with spaces>/bin/nanosync server --server-dir <other-copy> vaults create --name cancelled-addition [--json]
+```
+
+No `--yes`, `--non-interactive`, recovery output, password option or environment
+secret bypasses the tested prompt. Native PATH contains only the copied ELF;
+legacy fallback points to `/absent/legacy-nanosync`. Children run outside the
+checkout with a constructed environment, `TERM=xterm-256color`, `NO_COLOR=1`,
+and `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`.
+
+### Exact observations and preservation boundary
+
+Before writing the exact PTY byte **03**, the runner observes the confirmation
+label **and both ECHO/ECHONL disabled**. No synthetic `send_signal(SIGINT)`, Enter,
+recovery answer or EOF is sent in the cancellation cases. Pidfd readiness and
+`waitid(WEXITED|WNOWAIT)` report **CLD_EXITED=1, status 130**, then normal child
+reaping reports returncode **130** in all four cases: not signal death or a guard's
+cleanup result. Full `tcgetattr` arrays equal the saved arrays before any harness
+cleanup; changed attribute indices are empty. Sixty-second limits are finite hang
+guards only; no sleeps, latency assertions or inferred readiness delays.
+
+| Mode, independently for legacy and Blood | Exact terminal error suffix | Other output |
+| --- | --- | --- |
+| Human | `Error [INTERRUPTED]: User force closed the prompt with SIGINT\r\n` | stdout PTY; piped stderr empty |
+| JSON | `{"ok":false,"code":"INTERRUPTED","message":"User force closed the prompt with SIGINT","exitCode":130}\r\n` | stderr PTY; piped stdout empty |
+
+Both piped captures are empty in all four cases. Error suffixes are constructed
+and compared exactly, not emitted from unvalidated captured bytes. Recovery
+explanation/delivery and decorated prompt bytes are captured/discarded, not logged
+or compared as presentation parity. The fixture also checks the setup password
+absent from every captured stream. The generated recovery key is intentionally
+shown by the CLI in its private synthetic PTY: no false claim that it is absent.
+
+The final run's existing vault is `8e3bff92-deff-4551-bce7-1b631511ad5b`,
+`existing-genesis`, sequence **1**, unchanged after each cancellation. Both CLIs'
+public storage result remains exactly:
+
+```json
+{"total":1,"unchecked":1,"verified":0,"missing":0,"corrupt":0,"ciphertextBytes":396}
+```
+
+Read-only SQLite (`mode=ro`, `PRAGMA query_only=ON`) additionally projects only
+`object_catalog(vault_id,object_id,object_type,ciphertext_length,integrity_status)`
+and `server_state(vault_id,current_head_revision_id,current_sequence)`, ordered
+by public IDs. Exactly one manifest/catalog row and one sequence-1 head remain.
+No credential columns, verifier/pepper/recovery values or DB-content hashes are
+selected. SHA-256 of just the public vault/storage/catalog/head projection is
+**`1a2344db18553fd033b13324ac08710f874d30172ab09a1755fe58709a1a8a74`**
+before/after all four final cases. This is not a hash of the database or secrets.
+The one existing object path/inode/size/mtime also remains equal per case; no object
+bytes are opened/hashed by the collector. No extra object, public vault, catalog
+row or head appears. `.nanosync-tmp` is empty and `.sync-owner*` absent at every
+pre/post state observation; HOME/all XDG/CWD stay empty.
+
+**Not whole-directory/receipt nonmutation:** both create implementations save a
+prepared encrypted creation receipt before delivering recovery. Cancellation is
+before publication, not before receipt preparation. The copied template's
+`owner-creation.json` can be replaced; it is not an ownership/storage stage. No
+receipt contents are read by the collector, and no receipt/DB/journal-byte or
+ciphertext-byte preservation, retry/recovery or secure-erasure claim is made.
+
+### Pinned build, runtime isolation and reproduction
+
+Private **0700** OUT: **`/tmp/ns-cli-vault-cancel.h8V5xz`**. One fresh optimized
+ordinary `nanosync_cli.main` build, `BLOOD_CPU=generic`, offline pinned Blood
+**0.0.23 #304e45c1**, store vintage **ce5d0f30**, isolated Blood store and copied
+package cache. Bun **1.4.2**, Python **3.14.7**. No dependency installation,
+tool updates or patched entry points. Build command from checkout root (use a
+fresh OUT and recreate compiler/cache directories for a new build):
+
+```sh
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-vault-cancel.XXXXXX)
+mkdir -m700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+ /usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --setenv HOME "$OUT/home" --setenv XDG_CONFIG_HOME "$OUT/config" --setenv XDG_CACHE_HOME "$OUT/cache" \
+ --setenv XDG_DATA_HOME "$OUT/data" --setenv XDG_STATE_HOME "$OUT/state" --setenv XDG_RUNTIME_DIR "$OUT/runtime" \
+ -- nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build.log" 2>&1
+```
+
+Fresh ELF SHA-256:
+`a95b53f02a47249860a0f03a8aeedc0fff7ee3208e3358fd52f3ca3711661f5e`.
+Fixture SHA-256:
+`c05aeb06a4568273f59f760eb61d75efcca00a8146dd453aef2314b943b3ad9f`.
+Linux x86-64 stripped dynamic PIE, GNU/Linux **3.10.0** annotation,
+**x86-64-baseline** ISA note, direct GLIBC requirements through **2.42**;
+interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+`abi.log` retains full `file`, `readelf -h -l -d -n -V`, `ldd` and artifact hashes.
+Direct dependencies: libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4,
+unistring 5, libc, all resolved. The ELF's checkout output-lib RUNPATH is absent
+inside runtime, which resolves captured Nix paths instead. This is a copied-prefix
+**Nix-host preview**, not an installed release, portable artifact, CPU floor or
+GC-retention qualification.
+
+`runtime-roots` is the unique `/nix/store/<root>` paths from CLI/Bun `ldd`, pinned
+Bun/Python and gcc-lib roots. `nix path-info --offline -r` produces the **49-path**
+`runtime-closure`; `nix store verify --offline --no-trust` passes. Retained executed
+`run.sh` takes a log label and optionally `owner-init`, and runs this exact bounded
+runtime arrangement (`mounts` has `--ro-bind "$store" "$store"` for each closure
+path; normal `mode=(--vault-cancel)`, regression `mode=()`):
+
+```sh
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+/usr/bin/strace -ff -o "$OUT/$label-network" -e trace=socket,socketpair,bind,listen,connect,accept,accept4 \
+ /usr/bin/bwrap --unshare-all --die-with-parent --new-session --clearenv \
+ "${mounts[@]}" --proc /proc --dev /dev --tmpfs /tmp \
+ --ro-bind "$PWD/packages" /repo/packages --ro-bind "$PWD/node_modules" /repo/node_modules \
+ --ro-bind "$PWD/package.json" /repo/package.json \
+ --ro-bind "$PWD/blood-client/interop/cli-hidden-pty.py" /repo/blood-client/interop/cli-hidden-pty.py \
+ --ro-bind "$OUT/nanosync" /input/nanosync \
+ --setenv HOME /tmp --setenv PATH /absent --setenv LC_ALL C.UTF-8 \
+ --setenv LD_LIBRARY_PATH /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib:/nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib/lib \
+ --chdir /tmp -- "$PYTHON" /repo/blood-client/interop/cli-hidden-pty.py /input/nanosync "$BUN" "${mode[@]}" \
+ > "$OUT/$label.log" 2> "$OUT/$label.stderr"
+```
+
+No writable checkout, host HOME/tmp/etc, user state or Nix socket is exposed at
+runtime. Socket metadata traces contain **only three bwrap namespace-setup calls
+per invocation**: AF_UNIX datagram socket, AF_NETLINK route socket and its bind.
+No IP socket, connect/listen/accept or application network activity; no payload
+tracing, server run, daemon or service launch.
+
+### Verification and teardown
+
+| Check | Result / retained log |
+| --- | --- |
+| Initial new mode | 4 cases pass; `vault-cancel.log`, empty outer stderr |
+| Public-digest follow-up | 4 fresh cases pass; `vault-cancel-public-digest.log`, empty outer stderr |
+| Final new mode with explicit read-only DB close | 4 fresh cases pass; `vault-cancel-final.log`, empty outer stderr |
+| Existing default hidden owner-init regression | 12 cases pass; `owner-init-regression.log`, empty outer stderr |
+| AST, final codehygiene invocation | Pass/exit 0; `hygiene-final.json`; no new-function findings, existing matrix findings remain |
+| Source/locks/index/whitespace | Protected packages + locks unchanged, unstaged only; `cleanup.log` |
+| Report/socket/owned-process checker | Pass; executed `verify.py`, `verification.json` |
+
+The initial new-mode run passed all state/termios assertions. Before the final
+fresh run, wrapped a new long assertion and excluded per-copy inode metadata from
+the *reported digest* so that it hashes only the intended common public projection.
+Object metadata remains in the unchanged-before/after assertion; no expectation
+was weakened. A final fresh invocation also verifies explicit closing of the
+collector's read-only SQLite connection, rather than relying on CPython refcount
+cleanup. The prior final-labelled logs/traces were renamed `vault-cancel-public-digest*`
+and retained, not counted twice. An initial ABI collector called bare `bun` outside PATH and printed
+command-not-found while continuing; corrected final `abi.log` uses absolute pinned
+Bun and `bash -eu`, with all commands successful. No missing tool was installed or
+substituted. Codehygiene 0.5.0 advertises 0.8.0; no update performed.
+
+All PTY/subprocess children are waited/reaped (kill/wait only in failure cleanup);
+TemporaryDirectory removes template/copies, successful synthetic credential state,
+receipts, HOME/XDG/CWD and copied prefix. Namespace exit destroys private tmpfs.
+The separate checker validates expected reports, empty outer stderr, three allowed
+setup socket calls per run, absent logged scratch and no surviving owned executable.
+No raw streams, synthetic password/recovery files or usable fixture state remain.
+Removed only this run's compiler/cache/HOME/XDG and temporary OUT pointer:
+
+```sh
+bash "$OUT/run.sh" vault-cancel-final
+bash "$OUT/run.sh" owner-init-regression owner-init
+"$PYTHON" "$OUT/verify.py" "$OUT" > "$OUT/verification.json"
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- /tmp/ns-cli-vault-cancel-current
+git diff --quiet fe20891 -- packages bun.lock package.json
+git diff --exit-code HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock flake.nix flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Only the inactive ELF, runner/checker scripts, safe summaries, ABI, closure, hygiene and payload-free metadata logs remained in OUT for review. t41 verified the ELF and fixture hashes and reran `bash "$OUT/run.sh" t41-vault-cancel-final` and `bash "$OUT/run.sh" t41-owner-init-regression owner-init`. The same report/trace checker scoped to those two labels passed: all 16 cases, empty outer stderr, only the three namespace setup socket calls per run, no scratch or live owned executable. The coordinator then removed only `/tmp/ns-cli-vault-cancel.h8V5xz` and checked its absence. Existing dependencies
+preserved. Not rerun: other key/signal/EOF modes, full CLI/workspace suites, Blood
+check/lint/tests (no Blood source changes), release/installer, other platforms or
+mobile. No active-prompt EOF or installed-release proof, general cancellation,
+receipt recovery/retry or wider parity gate closure is claimed.

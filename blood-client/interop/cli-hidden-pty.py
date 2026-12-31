@@ -1,4 +1,5 @@
 """Disposable real-command PTYs. Never print captured output, even on failure."""
+from contextlib import closing
 import errno
 import fcntl
 import hashlib
@@ -6,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import select
 import shutil
@@ -70,6 +72,8 @@ def terminal(command, arguments, environment, work, answers, *, hidden=True, obs
                     require(bool(block), 'prompt stream closed')
                     transcript += block
             consumed = len(transcript)
+            if callable(answer):
+                answer = answer(transcript)
             if isinstance(answer, int):
                 require(answer == signal.SIGTERM and observation is not None, 'unsupported signal action')
                 observation['bytesAtSignal'] = len(transcript)
@@ -77,6 +81,10 @@ def terminal(command, arguments, environment, work, answers, *, hidden=True, obs
                 observation['echonlAtSignal'] = bool(flags & termios.ECHONL)
                 process.send_signal(answer)
             else:
+                if answer == b'\x03' and observation is not None:
+                    observation.update(bytesAtSignal=len(transcript), inputHex='03',
+                                       echoAtKey=bool(flags & termios.ECHO),
+                                       echonlAtKey=bool(flags & termios.ECHONL))
                 if answer == b'\x04' and observation is not None:
                     attributes = termios.tcgetattr(slave)
                     observation.update(bytesAtSignal=len(transcript),
@@ -361,13 +369,143 @@ def verify_stdin_eof(commands, environment, work, root):
     print(json.dumps({'stdinEOFChecks': 8}), flush=True)
 
 
+def recovery_answer(transcript):
+    matches = re.findall(rb'Vault recovery key: ((?:[a-z2-7]{5}-){11}[a-z2-7]{4})', transcript)
+    require(len(matches) == 1, 'expected one synthetic recovery delivery; transcript discarded')
+    return matches[0] + b'\n'
+
+
+def vault_public_state(commands, environment, work, server):
+    reports = []
+    for arguments in [['vaults', 'view'], ['admin', 'storage']]:
+        paired = []
+        for _, command in commands:
+            result = subprocess.run(
+                command + ['server', '--server-dir', str(server)] + arguments +
+                ['--json', '--non-interactive'], cwd=work, env=environment,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            require(result.returncode == 0 and result.stderr == b'',
+                    'public state prerequisite failed; captured streams discarded')
+            envelope = json.loads(result.stdout)
+            require(envelope['ok'] is True and envelope['code'] == 'OK',
+                    'public state envelope differs')
+            paired.append(envelope['data'])
+        require(paired[0] == paired[1], 'paired public state prerequisite differs')
+        reports.append(paired[0])
+    vaults, storage = reports
+    require(set(vaults) == {'vaults'} and len(vaults['vaults']) == 1,
+            'expected one existing genesis vault')
+    require(set(vaults['vaults'][0]) == {'vaultId', 'name', 'sequence'} and
+            vaults['vaults'][0]['name'] == 'existing-genesis' and
+            vaults['vaults'][0]['sequence'] == 1, 'existing vault public fields differ')
+    require(set(storage) == {'total', 'unchecked', 'verified', 'missing', 'corrupt',
+                             'ciphertextBytes'} and storage['total'] == 1 and
+            storage['ciphertextBytes'] > 0, 'expected one catalogued genesis manifest')
+    metadata_uri = (server / 'metadata.sqlite').as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(metadata_uri, uri=True)) as database:
+        database.execute('PRAGMA query_only=ON')
+        catalog = database.execute(
+            'SELECT vault_id,object_id,object_type,ciphertext_length,integrity_status '
+            'FROM object_catalog ORDER BY vault_id,object_id').fetchall()
+        heads = database.execute(
+            'SELECT vault_id,current_head_revision_id,current_sequence '
+            'FROM server_state ORDER BY vault_id').fetchall()
+    require(len(catalog) == len(heads) == 1 and catalog[0][2] == 'manifest' and
+            heads[0][2] == 1, 'genesis public catalog/head projection differs')
+    objects = server / 'objects'
+    files = [item for item in objects.rglob('*') if item.is_file()]
+    require(len(files) == 1, 'unexpected extra object or owned storage stage')
+    require(not list((objects / '.nanosync-tmp').iterdir()), 'owned storage stage survives')
+    require(not list(server.glob('.sync-owner*')), 'server ownership survives command exit')
+    inventory = [(str(item.relative_to(objects)), item.stat().st_ino,
+                  item.stat().st_size, item.stat().st_mtime_ns) for item in files]
+    return {'vaults': vaults, 'storage': storage, 'catalog': catalog, 'heads': heads,
+            'objectMetadata': inventory}
+
+
+def verify_vault_cancel(commands, environment, work, root):
+    global phase
+    phase = 'vault-cancel/legacy-template-init'
+    template = root / 'legacy template'
+    template.mkdir(mode=0o700)
+    password = secrets.token_hex(24).encode()
+    arguments = ['server', '--server-dir', str(template)]
+    status, stdout, stderr, transcript, restored = terminal(
+        commands[0][1], arguments + ['init', '--json'], environment, work,
+        [(b'Owner password', password + b'\n'),
+         (b'Confirm owner password', password + b'\n')])
+    no_disclosure([stdout, stderr, transcript], [password])
+    initialized = {'ok': True, 'code': 'OK', 'data': {
+        'initialized': True, 'serverDirectory': str(template)}}
+    require(status == 0 and stderr == b'' and restored and
+            stdout == json.dumps(initialized, separators=(',', ':')).encode() + b'\n',
+            'legacy template initialization prerequisite differs')
+    phase = 'vault-cancel/legacy-template-genesis'
+    marker = b'Retype vault recovery key to confirm you saved it'
+    status, stdout, stderr, transcript, restored = terminal(
+        commands[0][1], arguments + ['vaults', 'create', '--name', 'existing-genesis', '--json'],
+        environment, work, [(marker, recovery_answer)])
+    no_disclosure([stdout, stderr, transcript], [password])
+    require(status == 0 and stderr == b'' and restored, 'legacy genesis prerequisite failed')
+    result = json.loads(stdout)
+    require(result['ok'] is True and result['code'] == 'OK' and
+            result['data']['name'] == 'existing-genesis', 'legacy genesis result differs')
+    baseline = vault_public_state(commands, environment, work, template)
+    require(baseline['vaults']['vaults'][0]['vaultId'] == result['data']['vaultId'],
+            'genesis identity differs')
+    checked = 0
+    for implementation, command in commands:
+        for machine in [False, True]:
+            phase = f'vault-cancel/{implementation}/{machine}'
+            server = root / f'cancel-{implementation}-{machine}'
+            shutil.copytree(template, server)
+            before = vault_public_state(commands, environment, work, server)
+            require(before['vaults'] == baseline['vaults'] and before['catalog'] == baseline['catalog'],
+                    'disjoint fixture copy differs')
+            observation = {}
+            status, stdout, stderr, transcript, restored = terminal(
+                command, ['server', '--server-dir', str(server), 'vaults', 'create',
+                          '--name', 'cancelled-addition'] + (['--json'] if machine else []),
+                environment, work, [(marker, b'\x03')], observation=observation)
+            no_disclosure([stdout, stderr, transcript], [password])
+            recovery_answer(transcript)  # Validate delivery without retaining or logging its value.
+            require(status == 130 and observation['waitidCode'] == os.CLD_EXITED and
+                    observation['waitidStatus'] == 130, 'Ctrl-C process outcome differs')
+            require(restored and observation['changedAttributeIndices'] == [] and
+                    not observation['echoAtKey'] and not observation['echonlAtKey'],
+                    'hidden readiness or full terminal restoration differs')
+            require(stdout == stderr == b'', 'unexpected piped cancellation output')
+            message = 'User force closed the prompt with SIGINT'
+            envelope = {'ok': False, 'code': 'INTERRUPTED', 'message': message, 'exitCode': 130}
+            suffix = (json.dumps(envelope, separators=(',', ':')) if machine else
+                      f'Error [INTERRUPTED]: {message}').encode() + b'\r\n'
+            require(transcript.endswith(suffix), 'exact cancellation envelope/suffix differs')
+            after = vault_public_state(commands, environment, work, server)
+            require(before == after,
+                    'cancellation changed public catalog/state or existing object metadata')
+            projection = {key: value for key, value in before.items() if key != 'objectMetadata'}
+            digest = hashlib.sha256(json.dumps(projection, sort_keys=True).encode()).hexdigest()
+            require(not list((root / 'home').rglob('*')) and not list(work.iterdir()),
+                    'HOME/XDG/CWD mutation')
+            print(json.dumps({'implementation': implementation, 'json': machine, 'inputHex': '03',
+                              'exit': status, 'waitidCode': observation['waitidCode'],
+                              'waitidStatus': observation['waitidStatus'], 'hiddenReady': True,
+                              'terminalRestored': restored, 'exactErrorSuffix': suffix.decode(),
+                              'pipedStdout': '', 'pipedStderr': '', 'publicStateUnchanged': True,
+                              'publicProjectionSHA256': digest, 'vaults': before['vaults'],
+                              'storage': before['storage'], 'noOwnedStages': True}), flush=True)
+            checked += 1
+    print(json.dumps({'vaultCancellationChecks': checked}), flush=True)
+
+
 def main():
     global phase
     sigterm = sys.argv[3:] == ['--sigterm']
     ctrl_d = sys.argv[3:] == ['--ctrl-d']
     stdin_eof = sys.argv[3:] == ['--stdin-eof']
-    require(len(sys.argv) == 3 or sigterm or ctrl_d or stdin_eof,
-            'usage: cli-hidden-pty.py CLI BUN [--sigterm|--ctrl-d|--stdin-eof]')
+    vault_cancel = sys.argv[3:] == ['--vault-cancel']
+    require(len(sys.argv) == 3 or sigterm or ctrl_d or stdin_eof or vault_cancel,
+            'usage: cli-hidden-pty.py CLI BUN [--sigterm|--ctrl-d|--stdin-eof|--vault-cancel]')
     binary, bun = (Path(argument).resolve() for argument in sys.argv[1:3])
     # Regression self-check: even a failing disclosure assertion carries no raw bytes.
     sentinel = b'fixture-disclosure-self-check'
@@ -394,6 +532,10 @@ def main():
         for name in ['CONFIG', 'STATE', 'CACHE', 'RUNTIME', 'DATA']:
             environment['XDG_' + name + '_HOME' if name != 'RUNTIME' else 'XDG_RUNTIME_DIR'] = str(home / name.lower())
         commands = [('bun', [str(bun), str(REPO / 'packages/cli/src/main.ts')]), ('native', [str(cli)])]
+        if vault_cancel:
+            environment['BUN_RUNTIME_TRANSPILER_CACHE_PATH'] = '0'
+            verify_vault_cancel(commands, environment, work, root)
+            require(list(prefix.iterdir()) == [cli], 'unexpected copied-prefix files')
         if sigterm:
             verify_sigterm(commands, environment, work, root)
         if ctrl_d:
@@ -404,7 +546,8 @@ def main():
         if stdin_eof:
             verify_stdin_eof(commands, environment, work, root)
             require(list(prefix.iterdir()) == [cli], 'unexpected installed files')
-        for implementation, command in [] if sigterm or ctrl_d or stdin_eof else commands:
+        for implementation, command in (
+                [] if sigterm or ctrl_d or stdin_eof or vault_cancel else commands):
             for machine in [False, True]:
                 for outcome in ['mismatch', 'match', 'interrupt']:
                     phase = f'{implementation}/{machine}/{outcome}'
