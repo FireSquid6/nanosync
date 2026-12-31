@@ -25,12 +25,21 @@ static int checked_hash_final(EVP_MD_CTX *hash, unsigned char *out, unsigned int
 #include <sys/socket.h>
 static ssize_t checked_send(int fd, const void *data, size_t size, int flags);
 static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
+static ssize_t stream_recv(int fd, void *data, size_t size, int flags);
+static void *stream_malloc(size_t size);
+static int stream_clock(clockid_t clock, struct timespec *now);
+#define recv stream_recv
+#define malloc stream_malloc
+#define clock_gettime stream_clock
 #define send checked_send
 #define pread checked_pread
 #include "../server-storage/transport.c"
 #include "../server-storage/assets.c"
 #undef send
 #undef pread
+#undef recv
+#undef malloc
+#undef clock_gettime
 #include <assert.h>
 #include <sys/wait.h>
 
@@ -570,7 +579,235 @@ static void ordinary_chunk_checks(int writer, struct server_disk *disk, int base
     }
 }
 
+static int stream_testing;
+static int64_t stream_now = 1000;
+static size_t stream_expected_read, stream_body_allocations;
+
+static int stream_clock(clockid_t clock, struct timespec *now) {
+    if (!stream_testing || clock != CLOCK_MONOTONIC) return clock_gettime(clock, now);
+    now->tv_sec = stream_now / 1000;
+    now->tv_nsec = (stream_now % 1000) * 1000000;
+    return 0;
+}
+
+static void *stream_malloc(size_t size) {
+    if (stream_testing) stream_body_allocations++;
+    return malloc(size);
+}
+
+static ssize_t stream_recv(int fd, void *data, size_t size, int flags) {
+    if (stream_testing) assert(size <= RECEIVE_SCRATCH);
+    if (stream_expected_read) {
+        assert(stream_expected_read <= size);
+        int mode = fcntl(fd, F_GETFL);
+        assert(mode >= 0 && !fcntl(fd, F_SETFL, mode & ~O_NONBLOCK));
+        assert(recv(fd, data, stream_expected_read, MSG_PEEK | MSG_WAITALL) ==
+            (ssize_t)stream_expected_read);
+        assert(!fcntl(fd, F_SETFL, mode));
+        stream_expected_read = 0;
+    }
+    return recv(fd, data, size, flags);
+}
+
+struct stream_stage {
+    struct staged_write write;
+    size_t calls, largest;
+    int disposals, fail_append;
+};
+
+static int stream_append(void *context, const unsigned char *bytes, size_t size) {
+    struct stream_stage *stage = context;
+    assert(size && size <= RECEIVE_SCRATCH && size <= 65536);
+    stage->calls++;
+    if (size > stage->largest) stage->largest = size;
+    if (stage->fail_append) return -EIO;
+    return staged_write_append(&stage->write, bytes, size);
+}
+
+static int stream_dispose(void *context) {
+    struct stream_stage *stage = context;
+    assert(stage->disposals++ == 0);
+    return staged_write_abort(&stage->write);
+}
+
+static void stream_send(int client, const unsigned char *bytes, size_t length) {
+    while (length) {
+        ssize_t size = send(client, bytes, length, MSG_NOSIGNAL);
+        if (size < 0 && errno == EINTR) continue;
+        assert(size > 0);
+        bytes += size;
+        length -= (size_t)size;
+    }
+}
+
+// Positive fstat/open/read checks hold a real unpublished stage at both barriers.
+static void stream_held(struct ingress_handoff *handoff, struct stream_stage *stage,
+    const unsigned char *bytes, size_t length, int client) {
+    struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
+    assert(!slot->conn->body && !slot->conn->body_length && !stream_body_allocations);
+    assert(slot->parse.parser.data == slot->conn);
+    assert(slot->parse.parser.settings == &slot->parse.settings);
+    assert(slot->parse.settings.on_body == body_part);
+    assert(handoff->sink.received == length && stage->write.received == length);
+    assert(!stage->disposals && stage->write.file >= 0 && stage->write.parent >= 0);
+    struct stat info;
+    assert(!fstat(stage->write.file, &info) && info.st_size == (off_t)length && info.st_nlink == 1);
+    assert(fstatat(stage->write.parent, stage->write.leaf, &info, AT_SYMLINK_NOFOLLOW) == -1 &&
+        errno == ENOENT);
+    int file = openat(stage->write.disk->temporary, stage->write.staged, O_RDONLY | O_CLOEXEC);
+    assert(file >= 0);
+    unsigned char buffer[RECEIVE_SCRATCH];
+    size_t used = 0;
+    while (used < length) {
+        size_t piece = length - used;
+        if (piece > sizeof(buffer)) piece = sizeof(buffer);
+        assert(read(file, buffer, piece) == (ssize_t)piece);
+        assert(!memcmp(buffer, bytes + used, piece));
+        used += piece;
+    }
+    assert(!close(file));
+    unsigned char reply;
+    assert(recv(client, &reply, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    int64_t out[2];
+    assert(!ingress_handoff_next(handoff, out) && out[0] == -EBUSY);
+    assert(ingress_handoff_resume(handoff) == -EINVAL);
+}
+
+enum stream_case { STREAM_DONE, STREAM_EOF, STREAM_ABORT, STREAM_STOP,
+    STREAM_EXPIRE, STREAM_CLOSE, STREAM_IO_FAILURE };
+
+static void stream_exercise(int listener, struct server_disk *disk, enum stream_case action,
+    size_t length, size_t prefix) {
+    struct ingress_handoff handoff;
+    assert(!ingress_handoff_open(&handoff, listener));
+    struct sockaddr_in address;
+    socklen_t address_size = sizeof(address);
+    assert(!getsockname(listener, (struct sockaddr *)&address, &address_size));
+    int client = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(client >= 0 && !connect(client, (struct sockaddr *)&address, address_size));
+    unsigned char bytes[70003];
+    assert(length <= sizeof(bytes));
+    for (size_t index = 0; index < length; index++) bytes[index] = (unsigned char)('a' + index % 26);
+    char headers[1024];
+    int header_size = snprintf(headers, sizeof(headers),
+        "PUT /v1/objects/chunk/"
+        "1111111111111111111111111111111111111111111111111111111111111111 HTTP/1.1\r\n"
+        "Host: localhost\r\nContent-Length: %zu\r\n"
+        "Authorization: test-only-not-a-credential\r\n\r\n", length);
+    assert(header_size > 0 && (size_t)header_size + prefix <= RECEIVE_SCRATCH);
+    stream_send(client, (const unsigned char *)headers, (size_t)header_size);
+    stream_send(client, bytes, prefix);
+    stream_expected_read = (size_t)header_size + prefix;
+    int64_t out[2];
+    do { assert(!ingress_handoff_next(&handoff, out)); } while (out[0] == -EAGAIN);
+    assert(out[0] == -EINPROGRESS && !stream_expected_read);
+    struct receive_slot *slot = &handoff.owner->slots[handoff.slot];
+    int socket = slot->conn->fd;
+    int64_t deadline = slot->deadline;
+    size_t total = slot->parse.total;
+    assert(!slot->conn->body && !stream_body_allocations);
+    assert(handoff.state.tail_size == prefix && !memcmp(handoff.state.tail, bytes, prefix));
+
+    // Caller selects only this framing-eligible slot. No auth/transaction/finish is invoked.
+    struct stream_stage stage = {0};
+    assert(!staged_write_begin(&stage.write, disk, "unpublished-stream", length));
+    int file = stage.write.file, parent = stage.write.parent;
+    assert(!ingress_stream_begin(&handoff, &stage, stream_append, stream_dispose));
+    assert(ingress_stream_begin(&handoff, &stage, stream_append, stream_dispose) == -EINVAL);
+    enum ingress_stream_result result = ingress_stream_step(&handoff);
+    assert(result == (prefix == length ? INGRESS_STREAM_COMPLETE : INGRESS_STREAM_INPUT));
+    assert(slot->parse.total == total && slot->deadline == deadline);
+    stream_held(&handoff, &stage, bytes, prefix, client);
+    puts("STREAM_ACTUAL_STAGE_PREFIX_HELD_NO_BODY_HEAP_NO_PUBLICATION");
+    if (prefix < length) {
+        size_t calls = stage.calls;
+        assert(ingress_stream_step(&handoff) == INGRESS_STREAM_INPUT && stage.calls == calls);
+        assert(handoff.sink.received == prefix && slot->deadline == deadline);
+    }
+
+    if (action == STREAM_DONE) {
+        size_t sent = prefix;
+        while (sent < length) {
+            size_t piece = length - sent;
+            if (piece > RECEIVE_SCRATCH) piece = RECEIVE_SCRATCH;
+            stream_send(client, bytes + sent, piece);
+            stream_expected_read = piece;
+            result = ingress_stream_step(&handoff);
+            sent += piece;
+            assert(result == (sent == length ? INGRESS_STREAM_COMPLETE : INGRESS_STREAM_INPUT));
+            assert(slot->deadline == deadline && handoff.sink.received == sent);
+            assert(slot->parse.parser.data == slot->conn && !slot->conn->body);
+        }
+        assert(result == INGRESS_STREAM_COMPLETE && stage.calls && stage.largest <= RECEIVE_SCRATCH);
+        assert(slot->parse.total == (size_t)header_size + length);
+        stream_held(&handoff, &stage, bytes, length, client);
+        size_t calls = stage.calls;
+        assert(ingress_stream_step(&handoff) == INGRESS_STREAM_COMPLETE && stage.calls == calls);
+        puts("STREAM_DISTINCT_COMPLETE_EXACT_STAGE_HELD_NO_REQUEST_NO_PUBLICATION");
+        assert(!ingress_handoff_abort(&handoff));
+    } else if (action == STREAM_ABORT) assert(!ingress_handoff_abort(&handoff));
+    else if (action == STREAM_CLOSE) ingress_handoff_close(&handoff);
+    else {
+        int error = -EBADMSG;
+        if (action == STREAM_EOF) assert(!shutdown(client, SHUT_WR));
+        if (action == STREAM_STOP) { assert(!raise(SIGTERM)); error = -ECANCELED; }
+        if (action == STREAM_EXPIRE) { stream_now = deadline; error = -ETIMEDOUT; }
+        if (action == STREAM_IO_FAILURE) {
+            stage.fail_append = 1;
+            stream_send(client, bytes + prefix, 1);
+            stream_expected_read = 1;
+            error = -EIO;
+        }
+        assert(ingress_stream_step(&handoff) == INGRESS_STREAM_FAILED);
+        assert(handoff.sink.error == error);
+        stopping = 0;
+    }
+    assert(stage.disposals == 1 && stage.write.file == -1 && stage.write.parent == -1);
+    assert(fcntl(socket, F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(file, F_GETFD) == -1 && errno == EBADF);
+    assert(fcntl(parent, F_GETFD) == -1 && errno == EBADF);
+    assert(faccessat(disk->temporary, stage.write.staged, F_OK, 0) == -1 && errno == ENOENT);
+    assert(faccessat(disk->objects, "unpublished-stream", F_OK, 0) == -1 && errno == ENOENT);
+    assert(handoff.slot == -1 && !handoff.state.tail && !handoff.state.tail_size);
+    for (size_t index = 0; index < sizeof(handoff.input); index++) assert(!handoff.input[index]);
+
+    int sentinel = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(sentinel >= 0 && ingress_handoff_abort(&handoff) == -EINVAL);
+    assert(ingress_stream_step(&handoff) == INGRESS_STREAM_FAILED);
+    ingress_handoff_close(&handoff);
+    ingress_handoff_close(&handoff);
+    assert(stage.disposals == 1 && fcntl(sentinel, F_GETFD) >= 0);
+    assert(!close(sentinel) && !close(client) && fcntl(listener, F_GETFD) >= 0);
+}
+
+static void streaming_checks(void) {
+    int baseline = descriptor_count();
+    char directory[] = "/tmp/nanosync-stream-test-XXXXXX";
+    assert(mkdtemp(directory));
+    int root = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(root >= 0 && !mkdirat(root, "stages", 0700));
+    int temporary = openat(root, "stages", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(temporary >= 0);
+    struct server_disk disk = { .objects = root, .temporary = temporary };
+
+    stream_testing = 1;
+    int64_t packed = nanosync_server_listen(0);
+    assert(packed >= 0);
+    int listener = packed >> 16;
+    for (enum stream_case action = STREAM_DONE; action <= STREAM_IO_FAILURE; action++)
+        stream_exercise(listener, &disk, action, 70003, 513);
+    stream_exercise(listener, &disk, STREAM_DONE, 97, 0);
+    stream_exercise(listener, &disk, STREAM_DONE, 97, 97);
+
+    assert(!close(listener) && !close(temporary));
+    assert(!unlinkat(root, "stages", AT_REMOVEDIR) && !close(root) && !rmdir(directory));
+    stream_testing = 0;
+    assert(!stream_body_allocations && descriptor_count() == baseline);
+    puts("PRIVATE_NATIVE_STREAM_STAGE_BOUNDED_EXACT_EOF_ABORT_STOP_EXPIRY_CLEAN_PASS");
+}
+
 int main(void) {
+    streaming_checks();
     char directory[] = "/tmp/nanosync-read-test-XXXXXX";
     assert(mkdtemp(directory));
     int parent = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

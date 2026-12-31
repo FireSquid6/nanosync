@@ -561,16 +561,36 @@ struct ingress {
 };
 _Static_assert(RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024, "receive aggregate cap");
 
+// Private sink ownership transfers only on successful stream_begin. Its stable context and
+// borrowed disk must outlive close/abort; dispose must abort, never publish, exactly once.
+enum ingress_stream_result {
+    INGRESS_STREAM_INPUT, INGRESS_STREAM_COMPLETE, INGRESS_STREAM_FAILED
+};
+struct ingress_sink {
+    void *context;
+    int (*append)(void *, const unsigned char *, size_t);
+    int (*dispose)(void *);
+    size_t expected, received;
+    int error;
+    enum ingress_stream_result terminal;
+};
+
 // Exclusive private owner; keep at a stable address until close, never mix with public next.
 // Its scratch replaces (not supplements) next's stack read buffer. No fd escapes at READY.
 struct ingress_handoff {
     struct ingress *owner;
     struct admission_state state;
     int slot;
+    struct ingress_sink sink;
     char input[RECEIVE_SCRATCH];
 };
 
 static void ingress_handoff_release(struct ingress_handoff *handoff) {
+    if (handoff->sink.dispose) {
+        int result = handoff->sink.dispose(handoff->sink.context);
+        if (!handoff->sink.error) handoff->sink.error = result;
+        handoff->sink.dispose = NULL;
+    }
     OPENSSL_cleanse(handoff->input, sizeof(handoff->input));
     OPENSSL_cleanse(&handoff->state, sizeof(handoff->state));
     handoff->slot = -1;
@@ -688,7 +708,8 @@ static enum request_parse_result admission_terminal(enum admission_result result
 }
 
 static __attribute__((unused)) int ingress_handoff_resume(struct ingress_handoff *handoff) {
-    if (handoff->slot < 0 || handoff->state.phase != ADMISSION_PAUSED) return -EINVAL;
+    if (handoff->slot < 0 || handoff->sink.append ||
+        handoff->state.phase != ADMISSION_PAUSED) return -EINVAL;
     struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
     int64_t now = monotonic_ms();
     if (stopping || now < 0) {
@@ -706,6 +727,83 @@ static __attribute__((unused)) int ingress_handoff_resume(struct ingress_handoff
     slot->terminal = admission_terminal(admission_resume(&slot->parse, &handoff->state));
     ingress_handoff_release(handoff);
     return 0;
+}
+
+// Only body/message callbacks run in this scope, after ordinary eligible headers paused.
+// Never alias conn->body or depend on connection/context layout. Restore before returning.
+static int ingress_stream_body(llhttp_t *parser, const char *text, size_t size) {
+    struct ingress_sink *sink = parser->data;
+    if (size > RECEIVE_SCRATCH || sink->received > sink->expected ||
+        size > sink->expected - sink->received) {
+        sink->error = -EFBIG;
+        return HPE_USER;
+    }
+    if (!size) return 0;
+    sink->error = sink->append(sink->context, (const unsigned char *)text, size);
+    if (sink->error) return HPE_USER;
+    sink->received += size;
+    return 0;
+}
+
+// Test-only caller choice, not authorization. Rejection leaves the sink caller-owned.
+// Success owns its disposal even on later parse failure; completion retains both resources
+// until private abort/close. No buffered Request, write transaction, reply or publication.
+static __attribute__((unused)) int ingress_stream_begin(struct ingress_handoff *handoff,
+    void *context, int (*append)(void *, const unsigned char *, size_t),
+    int (*dispose)(void *)) {
+    if (!handoff->owner || handoff->slot < 0 || handoff->sink.append ||
+        handoff->state.phase != ADMISSION_PAUSED || !context || !append || !dispose)
+        return -EINVAL;
+    struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
+    handoff->sink = (struct ingress_sink){ .context = context, .append = append,
+        .dispose = dispose, .expected = slot->conn->body_capacity };
+    return 0;
+}
+
+static enum ingress_stream_result ingress_stream_fail(struct ingress_handoff *handoff,
+    int error) {
+    handoff->sink.error = error;
+    handoff->sink.terminal = INGRESS_STREAM_FAILED;
+    ingress_handoff_abort(handoff);
+    return INGRESS_STREAM_FAILED;
+}
+
+// One bounded nonblocking receive per step; while selected, no other slot uses this scratch.
+static __attribute__((unused)) enum ingress_stream_result ingress_stream_step(
+    struct ingress_handoff *handoff) {
+    struct ingress_sink *sink = &handoff->sink;
+    if (!sink->append || handoff->slot < 0) return INGRESS_STREAM_FAILED;
+    struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
+    int64_t now = monotonic_ms();
+    if (stopping) return ingress_stream_fail(handoff, -ECANCELED);
+    if (now < 0) return ingress_stream_fail(handoff, -EIO);
+    if (now >= slot->deadline) return ingress_stream_fail(handoff, -ETIMEDOUT);
+    if (sink->terminal == INGRESS_STREAM_COMPLETE) return sink->terminal;
+    int paused = handoff->state.phase == ADMISSION_PAUSED;
+    ssize_t size = 0;
+    if (!paused) {
+        size = recv(slot->conn->fd, handoff->input, RECEIVE_SCRATCH, MSG_DONTWAIT);
+        if (size < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            return INGRESS_STREAM_INPUT;
+        if (size <= 0) return ingress_stream_fail(handoff, size ? -errno : -EBADMSG);
+    }
+    void *saved_data = slot->parse.parser.data;
+    llhttp_data_cb saved_body = slot->parse.settings.on_body;
+    slot->parse.parser.data = sink;
+    slot->parse.settings.on_body = ingress_stream_body;
+    enum request_parse_result result = paused
+        ? admission_terminal(admission_resume(&slot->parse, &handoff->state))
+        : request_parse_feed(&slot->parse, handoff->input, (size_t)size);
+    slot->parse.parser.data = saved_data;
+    slot->parse.settings.on_body = saved_body;
+    OPENSSL_cleanse(handoff->input, sizeof(handoff->input));
+    if (result == REQUEST_REFUSED)
+        return ingress_stream_fail(handoff, sink->error ? sink->error : -EBADMSG);
+    if (result == REQUEST_COMPLETE) {
+        if (sink->received != sink->expected) return ingress_stream_fail(handoff, -EBADMSG);
+        sink->terminal = INGRESS_STREAM_COMPLETE;
+    }
+    return sink->terminal;
 }
 
 extern int64_t nanosync_server_asset(const char *path, unsigned char *out, uint64_t capacity);
@@ -930,6 +1028,12 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
 // READY retains the socket/connection and one borrowed scratch suffix until disposition.
 static __attribute__((unused)) void *ingress_handoff_next(struct ingress_handoff *handoff,
     int64_t *out) {
+    if (handoff->sink.append) {
+        // A selected stream can never escape as an empty/partial buffered Request.
+        out[0] = -EBUSY;
+        out[1] = 0;
+        return NULL;
+    }
     void *result = ingress_next(handoff->owner, out, 2, handoff->input, handoff);
     if (handoff->slot >= 0 && !handoff->owner->slots[handoff->slot].conn)
         ingress_handoff_release(handoff);
