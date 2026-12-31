@@ -656,6 +656,7 @@ int32_t nanosync_server_cleanup(void *handle, const char *vault, int32_t legacy)
 
 int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
     struct server_disk *disk = handle;
+    if (nanosync_server_stop_requested()) return -ECANCELED;
     char leaf[256];
     int parent = object_parent(disk, key, leaf, 1);
     if (parent < 0) return parent;
@@ -668,18 +669,24 @@ int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *
     }
     snprintf(staged, sizeof(staged), "%d-%.8s-%.4s-%.4s-%.4s-%.12s",
              getpid(), hex, hex+8, hex+12, hex+16, hex+20);
+    if (nanosync_server_stop_requested()) { close(parent); return -ECANCELED; }
     int file = openat(disk->temporary, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (file < 0) { close(parent); return -errno; }
     int result = fchmod(file, 0600) ? -errno : 0;
     uint64_t used = 0;
     while (!result && used < length) {
-        ssize_t size = write(file, data + used, length - used);
+        if (nanosync_server_stop_requested()) { result = -ECANCELED; break; }
+        size_t chunk = length - used > 65536 ? 65536 : (size_t)(length - used);
+        ssize_t size = write(file, data + used, chunk);
         if (size < 0 && errno == EINTR) continue;
         if (size <= 0) { result = size ? -errno : -EIO; break; }
         used += size;
     }
+    if (!result && nanosync_server_stop_requested()) result = -ECANCELED;
     if (!result && fsync(file)) result = -errno;
     if (close(file) && !result) result = -errno;
+    // Once linked, finish the existing publication cleanup even if stopping.
+    if (!result && nanosync_server_stop_requested()) result = -ECANCELED;
     if (!result && linkat(disk->temporary, staged, parent, leaf, 0)) result = -errno;
     if (unlinkat(disk->temporary, staged, 0) && !result) result = -errno;
     if ((fsync(parent) || fsync(disk->temporary)) && !result) result = -errno;
