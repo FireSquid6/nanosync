@@ -1,5 +1,6 @@
 # Opt-in disposable two-login proof; no host shares or direct user-manager start.
-{ binary, normalCli ? false }:
+{ binary, normalCli ? false, serviceRecovery ? false }:
+assert serviceRecovery -> normalCli;
 let
   nixpkgs = (builtins.getFlake (toString ../.)).inputs.nixpkgs;
   pkgs = nixpkgs.legacyPackages.x86_64-linux;
@@ -10,7 +11,8 @@ let
     cp ${builtins.path { path = binary; name = "daemon-preview"; }} $out/bin/daemon-preview
   '';
   fixture = "${pkgs.python3}/bin/python3 -I -u ${./daemon-login-vm.py} ${daemon}/bin/daemon-preview ${./daemon-service-vm.py}";
-  mode = pkgs.lib.optionalString normalCli " normal-cli";
+  mode = pkgs.lib.optionalString normalCli " normal-cli"
+    + pkgs.lib.optionalString serviceRecovery " service-recovery";
   machine = import (nixpkgs + "/nixos") {
     system = "x86_64-linux";
     configuration = { lib, pkgs, ... }: {

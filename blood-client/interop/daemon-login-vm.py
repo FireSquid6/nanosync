@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import socket
+import stat
+import struct
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -27,11 +30,98 @@ def system_property(unit, name):
     return command("systemctl", "show", unit, "--property=" + name, "--value")
 
 
+def daemon_identity(helper, daemon_pid, arguments):
+    expected_arguments = [str(helper.EXECUTABLE), *arguments, "--client-dir", str(helper.CLIENT)]
+    assert Path(f"/proc/{daemon_pid}/cmdline").read_bytes().split(b"\0") == [
+        item.encode() for item in expected_arguments] + [b""]
+    assert Path(f"/proc/{daemon_pid}").stat().st_uid == 1000
+    assert Path(f"/proc/{daemon_pid}/exe").resolve() == helper.EXECUTABLE
+    assert "user@1000.service/app.slice/nanosync.service" in Path(
+        f"/proc/{daemon_pid}/cgroup").read_text()
+    print("EXACT_DAEMON_ARGV", expected_arguments, flush=True)
+
+
+def lease_identity(helper, daemon_pid):
+    fields = Path(f"/proc/{daemon_pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    start_ticks = fields[19]  # /proc stat field 22; suffix begins at field 3.
+    expected = f"{daemon_pid}:{start_ticks}\n"
+    assert helper.OWNER.read_text() == expected
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.connect(str(helper.SOCKET))
+        credentials = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    assert credentials == (daemon_pid, os.getuid(), os.getgid()), credentials
+    payload = json.loads(command(str(helper.EXECUTABLE), "client", "status",
+                                 "--client-dir", str(helper.CLIENT), "--json"))
+    assert payload == {"ok": True, "code": "OK", "data": {"points": []}}, payload
+    print("CLI_STATUS_AND_LISTENER", daemon_pid, expected.strip(), credentials, flush=True)
+    return expected
+
+
+def automatic_recovery(helper, journal, daemon_pid, announcement, arguments, manager):
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text()
+    old_owner = lease_identity(helper, daemon_pid)
+    restarts = int(helper.property_value("NRestarts"))
+    assert restarts == 0
+    # Held descriptors prevent inode reuse from disguising stale-path replacement.
+    owner_fd = os.open(helper.OWNER, os.O_RDONLY | os.O_NOFOLLOW)
+    socket_fd = os.open(helper.SOCKET, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        old_socket = os.fstat(socket_fd)
+        assert stat.S_ISSOCK(old_socket.st_mode)
+        helper.control("kill", "--kill-whom=main", "--signal=SIGKILL", helper.UNIT)
+        for line in journal.stdout:
+            record = json.loads(line)
+            print("RECOVERY_JOURNAL", record.get("MESSAGE"), flush=True)
+            main_pid = int(helper.property_value("MainPID"))
+            assert main_pid in (0, daemon_pid), "replacement started before stale-state barrier"
+            if main_pid != 0 or helper.property_value("SubState") != "auto-restart":
+                continue
+            assert helper.property_value("ExecMainCode") == "2"
+            assert helper.property_value("ExecMainStatus") == "9"
+            assert helper.property_value("Result") == "signal"
+            assert int(helper.property_value("NRestarts")) == restarts
+            assert not Path(f"/proc/{daemon_pid}").exists()
+            assert helper.OWNER.read_text() == old_owner
+            assert helper.OWNER.stat().st_ino == os.fstat(owner_fd).st_ino
+            assert helper.SOCKET.stat().st_ino == old_socket.st_ino
+            with socket.socket(socket.AF_UNIX) as probe:
+                try:
+                    probe.connect(str(helper.SOCKET))
+                except ConnectionRefusedError:
+                    print("STALE_OWNER_SOCKET", old_owner.strip(), "MainPID=0 auto-restart SIGKILL", flush=True)
+                else:
+                    raise AssertionError("dead service socket accepted a connection")
+            break
+        else:
+            raise AssertionError("journal ended before manager/stale-state barrier")
+        replacement = helper.ready(journal, previous=daemon_pid, announcement=announcement)
+        daemon_identity(helper, replacement, arguments)
+        new_owner = lease_identity(helper, replacement)
+        assert replacement != daemon_pid and new_owner != old_owner
+        assert helper.OWNER.stat().st_ino != os.fstat(owner_fd).st_ino
+        assert helper.SOCKET.stat().st_ino != old_socket.st_ino
+        assert helper.property_value("ActiveState") == "active"
+        assert helper.property_value("SubState") == "running"
+        assert int(helper.property_value("MainPID")) == replacement
+        assert int(helper.property_value("NRestarts")) == restarts + 1
+        assert int(system_property("user@1000.service", "MainPID")) == manager
+        assert Path("/proc/sys/kernel/random/boot_id").read_text() == boot_id
+        print("AUTOMATIC_CLI_SIGKILL_RECOVERY", daemon_pid, "->", replacement,
+              "leases", old_owner.strip(), new_owner.strip(), "NRestarts=1",
+              "boot", boot_id.strip(), "manager", manager, flush=True)
+        return replacement
+    finally:
+        os.close(socket_fd)
+        os.close(owner_fd)
+
+
 def login():
     guard(1000)
     assert Path.home() == Path("/home/verifier")
     helper = SimpleNamespace(**runpy.run_path(sys.argv[2]))
-    normal_cli = sys.argv[4:] == ["normal-cli"]
+    assert sys.argv[4:] in ([], ["normal-cli"], ["normal-cli", "service-recovery"])
+    normal_cli = "normal-cli" in sys.argv[4:]
+    recovery = "service-recovery" in sys.argv[4:]
     if normal_cli:
         helper.EXECUTABLE = Path.home() / "private %$/bin/nanosync"
     arguments = ["client", "daemon"] if normal_cli else []
@@ -101,16 +191,15 @@ def login():
          "--output=json", "--no-pager"], stdout=subprocess.PIPE, text=True)
     try:
         daemon_pid = helper.ready(journal, announcement=announcement)
-        expected_arguments = [str(helper.EXECUTABLE), *arguments, "--client-dir", str(helper.CLIENT)]
-        assert Path(f"/proc/{daemon_pid}/cmdline").read_bytes().split(b"\0") == [
-            item.encode() for item in expected_arguments] + [b""]
-        print("EXACT_DAEMON_ARGV", expected_arguments, flush=True)
-        assert Path(f"/proc/{daemon_pid}").stat().st_uid == 1000
-        assert Path(f"/proc/{daemon_pid}/exe").resolve() == helper.EXECUTABLE
-        assert "user@1000.service/app.slice/nanosync.service" in Path(
-            f"/proc/{daemon_pid}/cgroup").read_text()
+        daemon_identity(helper, daemon_pid, arguments)
         assert helper.property_value("NRestarts") == "0"
         print("SECOND_LOGIN_AUTOSTART", session, "manager", manager, "daemon", daemon_pid, flush=True)
+        if recovery:
+            generated = unit.read_bytes()
+            assert b"Restart=on-failure\nRestartSec=5\n" in generated
+            daemon_pid = automatic_recovery(
+                helper, journal, daemon_pid, announcement, arguments, manager)
+            assert unit.read_bytes() == generated and unit.stat().st_ino == previous["inode"]
         helper.stopped()
         if normal_cli:
             output = []
@@ -183,6 +272,8 @@ def orchestrate():
     assert system_property("user@1000.service", "ActiveState") == "inactive"
     assert not Path("/run/user/1000").exists()
     assert system_property("serial-getty@ttyS0.service", "Restart") == "no"
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text()
+    print("INITIAL_BOOT_ID", boot_id.strip(), flush=True)
     journal = subprocess.Popen(
         ["journalctl", "-b", "--follow", "--no-tail", "--output=json", "--no-pager"],
         stdout=subprocess.PIPE, text=True)
@@ -192,6 +283,7 @@ def orchestrate():
         logout_barrier(journal, False)
         command("systemctl", "start", "serial-getty@ttyS0.service")
         logout_barrier(journal, True)
+        assert Path("/proc/sys/kernel/random/boot_id").read_text() == boot_id
         print("DAEMON_LOGIN_VM_PASS", flush=True)
     finally:
         journal.terminate()
