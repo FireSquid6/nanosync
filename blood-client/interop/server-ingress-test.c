@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include "../server-storage/transport.c"
+#include "../server-storage/assets.c"
 
 static int peer(int listener) {
     struct sockaddr_in address;

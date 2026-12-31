@@ -39,6 +39,7 @@ struct server_connection {
     uint32_t error;
     uint32_t body_capacity;
     uint32_t range_empty;
+    uint32_t unselected_header;
 };
 struct request_parse {
     llhttp_settings_t settings;
@@ -167,9 +168,11 @@ static int header_end(llhttp_t *parser) {
         "x-nanosync-object-format-version",
         "x-nanosync-ciphertext-sha256", "idempotency-key", "range", "transfer-encoding", "expect",
         "x-nanosync-bootstrap-authorization", "host", "origin", "cookie", "x-nanosync-csrf", "" };
+    int selected = 0;
     for (size_t index = 2; index < PEER; index++) {
         if (strlen(names[index]) != conn->field_length ||
             strncasecmp(conn->field, names[index], conn->field_length)) continue;
+        selected = 1;
         if (conn->lengths[index] || (index == RANGE && conn->range_empty)) return HPE_USER;
         if (conn->value_length == 0) {
             if (index != RANGE || !download_path(parser, conn->fields[PATH])) return HPE_USER;
@@ -178,6 +181,7 @@ static int header_end(llhttp_t *parser) {
         memcpy(conn->fields[index], conn->value, conn->value_length);
         conn->lengths[index] = conn->value_length;
     }
+    if (!selected) conn->unselected_header = 1;
     conn->field_length = conn->value_length = 0;
     return 0;
 }
@@ -507,11 +511,46 @@ static void *ingress_take(struct ingress *owner, unsigned index, int complete, i
     return NULL;
 }
 
+extern int64_t nanosync_server_asset(const char *path, unsigned char *out, uint64_t capacity);
+
+static int index_host(const char *host) {
+    size_t label = 0;
+    unsigned char prior = 0;
+    for (; *host && *host != ':'; host++) {
+        unsigned char byte = *host;
+        int alnum = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9');
+        if (byte == '.') {
+            if (!label || prior == '-') return 0;
+            label = 0;
+        } else {
+            if ((!alnum && byte != '-') || (!label && byte == '-') || ++label > 63) return 0;
+        }
+        prior = byte;
+    }
+    if (!label || prior == '-') return 0;
+    if (!*host) return 1;
+    unsigned port = 0;
+    const char *start = ++host;
+    for (; *host; host++) {
+        if (*host < '0' || *host > '9' || host - start >= 5) return 0;
+        port = port * 10 + (unsigned)(*host - '0');
+    }
+    return host != start && port > 0 && port <= 65535;
+}
+
 // Exact bodyless reads only; Blood retains all head/browser authority checks.
 static int ingress_plain_read(const struct receive_slot *slot) {
     const struct server_connection *conn = slot->conn;
     if (slot->terminal != REQUEST_COMPLETE || strcmp(conn->fields[METHOD], "GET") ||
         conn->body_length) return 0;
+    int index_page = !strcmp(conn->fields[PATH], "/admin");
+    if (index_page) {
+        // shortcut: only the small embedded index, revisit admission if it grows beyond 4 KiB.
+        int64_t size = nanosync_server_asset("/admin", NULL, 0);
+        if (size <= 0 || size > 4096 || conn->unselected_header ||
+            !index_host(conn->fields[HOST])) return 0;
+    }
     int head = !strcmp(conn->fields[PATH], "/v1/head");
     int browser_read = !strcmp(conn->fields[PATH], "/admin/api/session") ||
         !strcmp(conn->fields[PATH], "/admin/api/activity");
@@ -519,11 +558,12 @@ static int ingress_plain_read(const struct receive_slot *slot) {
         if (!conn->lengths[AUTHORIZATION]) return 0;
     } else if (browser_read) {
         if (!conn->lengths[COOKIE]) return 0;
-    } else if (strcmp(conn->fields[PATH], "/v1/health") &&
+    } else if (!index_page && strcmp(conn->fields[PATH], "/v1/health") &&
                strcmp(conn->fields[PATH], "/v1/capabilities")) return 0;
     for (unsigned index = AUTHORIZATION; index < PEER; index++) {
         if (index == HOST || (head && (index == AUTHORIZATION || index == VAULT)) ||
-            (browser_read && (index == ORIGIN || index == COOKIE || index == CSRF))) continue;
+            (browser_read && (index == ORIGIN || index == COOKIE || index == CSRF)) ||
+            (index_page && (index == ORIGIN || index == COOKIE))) continue;
         if (index == CONTENT_LENGTH && !strcmp(conn->fields[index], "0")) continue;
         if (conn->lengths[index]) return 0;
     }

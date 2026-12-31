@@ -7,6 +7,7 @@ static void checked_cleanse(void *pointer, size_t size);
 #define malloc checked_malloc
 #define OPENSSL_cleanse checked_cleanse
 #include "../server-storage/transport.c"
+#include "../server-storage/assets.c"
 #undef malloc
 #undef OPENSSL_cleanse
 #include <assert.h>

@@ -4,6 +4,20 @@ import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
+import { adminAssets } from '../../packages/admin-ui/generated/assets.ts';
+
+// Raw request avoids fetch's automatic extra headers; completion requires socket EOF.
+async function indexReply(url: string, headers = '', host = new URL(url).host) {
+  const address = new URL(url);
+  return new Promise<Buffer>((resolve, reject) => {
+    const peer = connect({ host: '127.0.0.1', port: Number(address.port) });
+    const parts: Buffer[] = [];
+    peer.once('error', reject);
+    peer.once('connect', () => peer.write(`GET /admin HTTP/1.1\r\nHost: ${host}\r\n${headers}\r\n`));
+    peer.on('data', bytes => { assert(Buffer.isBuffer(bytes)); parts.push(bytes); });
+    peer.once('end', () => { peer.destroy(); resolve(Buffer.concat(parts)); });
+  });
+}
 
 // Public response only; never include credentials in assertion payloads.
 export async function publicHead(url: string, token: string, vault?: string) {
@@ -88,6 +102,10 @@ export async function queuedHealth(
       return response.text();
     };
     let activity = '';
+    const indexVariants = () => ['', `Origin: ${url}\r\nCookie: ${cookie}\r\n`];
+    const indexReplies: Buffer[] = [];
+    let foreignIndex: Buffer | undefined;
+    let wrongHostIndex: Buffer | undefined;
     if (sessionPassword) {
       const login = await fetch(new URL('/admin/api/session', url), {
         method: 'POST', headers: { origin: url, 'content-type': 'application/json',
@@ -105,6 +123,41 @@ export async function queuedHealth(
       activity = await readActivity(false);
       assert(activity === '{"protocolVersion":1,"activity":[]}', 'expected empty bootstrap activity');
       assert(await readActivity(true) === activity, 'baseline activity variants differ; suppressed');
+    }
+    if (!observer) {
+      const html = adminAssets['/admin']!.body;
+      assert.equal(Buffer.byteLength(html), 468);
+      assert(Buffer.byteLength(html) <= 4096);
+      const variants = sessionPassword ? indexVariants() : [''];
+      for (const headers of variants) {
+        const reply = await indexReply(url, headers);
+        const split = reply.indexOf('\r\n\r\n');
+        assert(split > 0);
+        const header = reply.subarray(0, split).toString();
+        assert(header.startsWith(`HTTP/1.1 ${sessionPassword ? 200 : 404} Response\r\n`));
+        assert(header.includes('Cache-Control: no-store\r\n') || header.endsWith('Cache-Control: no-store'));
+        assert(header.includes('Connection: close\r\n'));
+        if (sessionPassword) {
+          assert(header.includes('Content-Type: text/html; charset=utf-8\r\n'));
+          assert(header.includes(`Content-Length: ${Buffer.byteLength(html)}\r\n`));
+          assert(header.includes('X-Content-Type-Options: nosniff\r\n'));
+          assert(header.includes('Referrer-Policy: no-referrer\r\n'));
+          assert(header.includes('Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n'));
+          assert(header.includes("Content-Security-Policy: default-src 'self'; script-src 'self'; " +
+            "style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
+            "base-uri 'none'; form-action 'self'\r\n"));
+          assert(reply.subarray(split + 4).equals(Buffer.from(html)), 'embedded index differs; suppressed');
+        }
+        indexReplies.push(reply);
+      }
+      if (sessionPassword) {
+        foreignIndex = await indexReply(url, 'Origin: http://foreign.invalid\r\n');
+        wrongHostIndex = await indexReply(url, '', 'foreign.invalid');
+        for (const reply of [foreignIndex, wrongHostIndex])
+          assert(reply.toString().startsWith('HTTP/1.1 403 Response\r\n'));
+        const authorization = await indexReply(url, 'Authorization: Bearer fixture\r\n');
+        assert(authorization.toString().startsWith('HTTP/1.1 401 Response\r\n'));
+      }
     }
     if (expectedHead) {
       assert.deepEqual(await publicHead(url, token), expectedHead);
@@ -195,6 +248,24 @@ export async function queuedHealth(
       assert(await readActivity(true) === activity, 'pending activity variants differ; suppressed');
       assert(!fileDone, 'activity must complete before explicit file release');
       console.log('exact empty activity/no-store before and pending file; cookie and Origin/CSRF variants');
+    }
+
+    if (!observer) {
+      const variants = sessionPassword ? indexVariants() : [''];
+      for (const [index, headers] of variants.entries()) {
+        const reply = await indexReply(url, headers);
+        assert(reply.equals(indexReplies[index]!), 'pending index wire response differs; suppressed');
+        assert(!fileDone, 'index headers/body/EOF must complete before explicit file release');
+      }
+      if (sessionPassword) {
+        assert((await indexReply(url, 'Origin: http://foreign.invalid\r\n')).equals(foreignIndex!));
+        assert((await indexReply(url, '', 'foreign.invalid')).equals(wrongHostIndex!));
+        assert(!fileDone, 'browser rejections must complete while file held');
+      }
+      console.log(sessionPassword
+        ? 'exact embedded 468-byte index/full headers/EOF before and pending file; ' +
+          'Host/Origin rejection retained'
+        : 'browser disabled: exact 404 before and pending file');
     }
 
     if (observer) {

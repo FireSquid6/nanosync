@@ -28,6 +28,7 @@ static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
 #define send checked_send
 #define pread checked_pread
 #include "../server-storage/transport.c"
+#include "../server-storage/assets.c"
 #undef send
 #undef pread
 #include <assert.h>

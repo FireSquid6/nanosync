@@ -473,6 +473,10 @@ try {
       process.env.NS_TEST_EGRESS_GUARD,
       { ...bloodCapabilities, webAdministration: { enabled: true } }, false, head, ownerPassword);
     assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'controlled queued file with browser disabled';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
+      process.env.NS_TEST_EGRESS_GUARD, bloodCapabilities);
+    assert(!existsSync(join(directory, '.sync-owner')));
   }
   stage = 'offline benign missing/corrupt fixture';
   const release = acquireServerStorage(directory);

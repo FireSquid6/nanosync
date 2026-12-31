@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <poll.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -12,6 +13,8 @@ static int checked_poll(struct pollfd *fds, nfds_t count, int timeout);
 static int checked_close(int fd);
 static ssize_t checked_send(int fd, const void *data, size_t size, int flags);
 static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
+static int64_t checked_asset(const char *path, unsigned char *out, uint64_t capacity);
+#define nanosync_server_asset checked_asset
 #define calloc checked_calloc
 #define clock_gettime checked_clock
 #define poll checked_poll
@@ -25,6 +28,14 @@ static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
 #undef close
 #undef send
 #undef pread
+#undef nanosync_server_asset
+#include "../server-storage/assets.c"
+
+static int64_t asset_size_override = -2;
+static int64_t checked_asset(const char *path, unsigned char *out, uint64_t capacity) {
+    assert(!strcmp(path, "/admin") && !out && !capacity);
+    return asset_size_override == -2 ? nanosync_server_asset(path, out, capacity) : asset_size_override;
+}
 
 static int64_t clock_ms = 1000;
 static int polls, sends, reads, fail_poll, fail_send, fail_read, fail_allocation, fail_clock;
@@ -176,16 +187,18 @@ int main(void) {
     nanosync_server_connection_close(done);
     close(health[0]); close(health[1]);
 
-    const char *read_paths[] = { "/v1/head", "/admin/api/session", "/admin/api/activity" };
+    const char *read_paths[] = { "/v1/head", "/admin/api/session", "/admin/api/activity", "/admin" };
     const char *authority_headers[] = {
         "Authorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n",
         "Cookie: nanosync_admin=fixture\r\n",
-        "Cookie: nanosync_admin=fixture\r\n"
+        "Cookie: nanosync_admin=fixture\r\n",
+        ""
     };
     const char *optional_headers[] = {
         "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n",
         "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n",
-        "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n"
+        "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n",
+        "Origin: http://local\r\nCookie: nanosync_admin=fixture\r\nContent-Length: 0\r\n"
     };
     for (size_t path = 0; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
         for (unsigned variant = 0; variant < 2; variant++) {
@@ -254,7 +267,6 @@ int main(void) {
         "GET /v1/capabilities HTTP/1.1\r\nHost: loc\xc3\xa4l\r\n\r\n",
         "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nx",
         "GET /v1/capabilities HTTP/1.1\r\nHost: local\r\n",
-        "GET /admin HTTP/1.1\r\nHost: local\r\n\r\n",
         "GET /v1/bootstrap/status HTTP/1.1\r\nHost: local\r\n\r\n",
         "GET /v1/head HTTP/1.1\r\nHost: local\r\n\r\n"
     };
@@ -294,7 +306,7 @@ int main(void) {
         "X-Nanosync-Bootstrap-Authorization: fixture\r\n",
         "Origin: http://loc\xc3\xa4l\r\n", "X-Nanosync-CSRF: fixt\xc3\xbcre\r\n"
     };
-    for (size_t path = 1; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
+    for (size_t path = 1; path < 3; path++) {
         for (size_t index = 0; index < sizeof(session_variants) / sizeof(*session_variants); index++) {
             char request[512];
             int length = snprintf(request, sizeof(request),
@@ -332,6 +344,64 @@ int main(void) {
     for (size_t index = 0; index < sizeof(deferred_sessions) / sizeof(*deferred_sessions); index++) {
         pair(health);
         seed(&owner->slots[0], health[0], deferred_sessions[index]);
+        assert(!ingress_plain_read(&owner->slots[0]));
+        ingress_clear(owner);
+        close(health[1]);
+    }
+
+    // Index-only admission uses the real embedded asset, not a fixed claimed size.
+    int64_t index_size = nanosync_server_asset("/admin", NULL, 0);
+    assert(index_size == 468 && nanosync_server_asset_type("/admin") == 1);
+    const int64_t sizes[] = { -1, 0, 1, 4096, 4097 };
+    for (size_t index = 0; index < sizeof(sizes) / sizeof(*sizes); index++) {
+        pair(health);
+        seed(&owner->slots[0], health[0], "GET /admin HTTP/1.1\r\nHost: local\r\n\r\n");
+        asset_size_override = sizes[index];
+        assert(ingress_plain_read(&owner->slots[0]) == (sizes[index] > 0 && sizes[index] <= 4096));
+        ingress_clear(owner);
+        close(health[1]);
+    }
+    asset_size_override = -2;
+    const char *index_headers[] = {
+        "", "Origin: http://local\r\n", "Cookie: nanosync_admin=fixture\r\n",
+        "Content-Length: 0\r\n",
+        "Content-Length: 00\r\n", "X-Nanosync-CSRF: fixture\r\n",
+        "Authorization: Bearer fixture\r\n", "Content-Type: text/html\r\n",
+        "Accept: text/html\r\n", "Connection: close\r\n", "X-Extra: fixture\r\n",
+        "Cookie: fixture\r\nCookie: fixture\r\n", "Host: local\r\n",
+        "Origin: http://local\r\nOrigin: http://local\r\n",
+        "Cookie:\r\n", "Origin: http://loc\xc3\xa4l\r\n", "Range: bytes=0-1\r\n"
+    };
+    for (size_t index = 0; index < sizeof(index_headers) / sizeof(*index_headers); index++) {
+        char request[512];
+        int length = snprintf(request, sizeof(request),
+            "GET /admin HTTP/1.1\r\nHost: local\r\n%s\r\n", index_headers[index]);
+        assert(length > 0 && (size_t)length < sizeof(request));
+        pair(health);
+        seed(&owner->slots[0], health[0], request);
+        assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
+        ingress_clear(owner);
+        close(health[1]);
+    }
+    const char *index_deferred[] = {
+        "GET /admin? HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /admin/ HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /admin/login HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /admin/assets/admin-ghadpp2h.js HTTP/1.1\r\nHost: local\r\n\r\n",
+        "HEAD /admin HTTP/1.1\r\nHost: local\r\n\r\n",
+        "POST /admin HTTP/1.1\r\nHost: local\r\n\r\n",
+        "GET /admin HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\nx",
+        "GET /admin HTTP/1.1\r\nHost: local\r\n",
+        "GET /admin HTTP/1.1\r\nHost: local\r\n\r\nextra",
+        "GET /admin HTTP/1.1\r\nHost: local:bad\r\n\r\n",
+        "GET /admin HTTP/1.1\r\nHost: local:65536\r\n\r\n",
+        "GET /admin HTTP/1.1\r\nHost: -local\r\n\r\n",
+        "GET /admin HTTP/1.1\r\nHost: local..host\r\n\r\n",
+        "GET /admin HTTP/1.1\r\nHost: loc\xc3\xa4l\r\n\r\n"
+    };
+    for (size_t index = 0; index < sizeof(index_deferred) / sizeof(*index_deferred); index++) {
+        pair(health);
+        seed(&owner->slots[0], health[0], index_deferred[index]);
         assert(!ingress_plain_read(&owner->slots[0]));
         ingress_clear(owner);
         close(health[1]);
