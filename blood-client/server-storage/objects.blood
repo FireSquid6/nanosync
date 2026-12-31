@@ -2,17 +2,7 @@ namespace nanosync_server_storage
 
 pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request, kind: nanosync_protocol.ObjectKind, id: str) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
-    if request.protocol_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_PROTOCOL_VERSION" } }
-    if request.object_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" } }
-    let length = std.num.parse_u64(request.content_length) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
-    if "$length" != request.content_length || length == 0 || !nanosync_protocol.valid_hex256(request.checksum) ||
-        !nanosync_protocol.valid_idempotency_key(request.idempotency_key) {
-        fail Error.Api { status: 400, code: "MALFORMED_REQUEST" }
-    }
-    let maximum = if kind == .Chunk { nanosync_protocol.CHUNK_SIZE + 96 } else { OBJECT_LIMIT }
-    let minimum: u64 = if kind == .Chunk { 97 } else { 109 }
-    if length > maximum { fail Error.Api { status: 413, code: "OBJECT_LIMIT_EXCEEDED" } }
-    if length < minimum { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+    let length = upload_length(request, kind)?
     let request_digest = digest(std.text.join(["put-object-v1", identity.vault.clone(), kind_text(kind), id.clone(), "$length", request.checksum.clone(), "1"], "\0"))?
     let operation = operation(identity, "put-object-v1")
     control(database, "BEGIN IMMEDIATE")?
@@ -42,6 +32,39 @@ pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity
     persist_result(database, identity, TerminalRecord { operation, key: request.idempotency_key.clone(), digest: request_digest, result: result.clone(), outcome: "success" })?
     control(database, "COMMIT")?
     json_reply(result, if stored { 201 } else { 200 })
+}
+
+priv fn object_target(path: str) -> (nanosync_protocol.ObjectKind, str) fails { Error } {
+    let parts = path.split("/")
+    if parts.len() != 5 || parts[0] != "" || parts[1] != "v1" || parts[2] != "objects" {
+        fail Error.Api { status: 404, code: "NOT_FOUND" }
+    }
+    object_name(parts[3], parts[4])?
+}
+
+priv fn object_name(name: str, id: str) -> (nanosync_protocol.ObjectKind, str) fails { Error } {
+    let kind: nanosync_protocol.ObjectKind = match name {
+        "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate,
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    if !nanosync_protocol.valid_hex256(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    (kind, id.clone())
+}
+
+// Header-only and read-only; a successful decision is not publication authority.
+priv fn upload_length(request: Request, kind: nanosync_protocol.ObjectKind) -> u64 fails { Error } {
+    if request.protocol_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_PROTOCOL_VERSION" } }
+    if request.object_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" } }
+    let length = std.num.parse_u64(request.content_length) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if "$length" != request.content_length || length == 0 || !nanosync_protocol.valid_hex256(request.checksum) ||
+        !nanosync_protocol.valid_idempotency_key(request.idempotency_key) {
+        fail Error.Api { status: 400, code: "MALFORMED_REQUEST" }
+    }
+    let maximum = if kind == .Chunk { nanosync_protocol.CHUNK_SIZE + 96 } else { OBJECT_LIMIT }
+    let minimum: u64 = if kind == .Chunk { 97 } else { 109 }
+    if length > maximum { fail Error.Api { status: 413, code: "OBJECT_LIMIT_EXCEEDED" } }
+    if length < minimum { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+    length
 }
 
 priv fn validate_upload_result(result: str) fails { Error } {

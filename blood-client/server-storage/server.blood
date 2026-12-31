@@ -64,12 +64,7 @@ priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut 
         return revision_reply(database, identity, parts[3])?
     }
     if parts.len() == 5 && parts[2] == "objects" {
-        let kind: nanosync_protocol.ObjectKind = match parts[3] {
-            "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate,
-            _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
-        }
-        let id = parts[4]
-        if !nanosync_protocol.valid_hex256(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        let (kind, id) = object_target(path)?
         if request.method == "PUT" { return upload(database, disk, identity, request, kind, id)? }
         if request.method == "GET" { return download(database, disk, identity, request, kind, id)? }
         fail Error.Api { status: 405, code: "MALFORMED_REQUEST" }

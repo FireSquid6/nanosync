@@ -62,11 +62,6 @@ pub fn bootstrap_route(database: nanosync_sqlite.Database, disk: Disk, state: Au
     method(request, "PUT")?
     bootstrap_authorize(state, request)?
     let identity = bootstrap_context(database)?
-    let kind: nanosync_protocol.ObjectKind = match parts[4] {
-        "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate,
-        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
-    }
-    let id = parts[5]
-    if !nanosync_protocol.valid_hex256(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let (kind, id) = object_name(parts[4], parts[5])?
     upload(database, disk, identity, request, kind, id)?
 }
