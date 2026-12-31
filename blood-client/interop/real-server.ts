@@ -395,18 +395,30 @@ try {
     const schedulePath = join(schedulerClient, 'sync-schedule.json');
     const schedule = { [binding.connectionId]: { paused: false, lastSuccess: null } };
     writeFileSync(schedulePath, JSON.stringify(schedule), { mode: 0o600 });
-    const daemon = Bun.spawn([resolve(daemonBinary), '--client-dir', schedulerClient], {
-      cwd: scratch, stdout: 'pipe', stderr: 'inherit',
+    const cliDaemon = process.argv[4] === '--cli-daemon';
+    const daemonArgs = cliDaemon ? ['client', 'daemon', '--json', '--non-interactive'] : [];
+    const daemon = Bun.spawn([resolve(daemonBinary), ...daemonArgs, '--client-dir', schedulerClient], {
+      cwd: scratch, stdout: 'pipe', stderr: 'pipe',
     });
-    const ready = daemon.stdout.getReader();
+    const ready = (cliDaemon ? daemon.stderr : daemon.stdout).getReader();
+    const result = new Response(cliDaemon ? daemon.stdout : daemon.stderr).text();
     try {
-      assert.equal(new TextDecoder().decode((await ready.read()).value), 'ready\n');
+      const announcement = cliDaemon
+        ? `Client daemon listening at ${join(schedulerClient, 'daemon', 'control.sock')}\n` : 'ready\n';
+      let received = '';
+      while (!received.endsWith('\n')) {
+        const chunk = await ready.read();
+        assert(!chunk.done, 'daemon exited before readiness');
+        received += new TextDecoder().decode(chunk.value);
+        assert(received.length <= announcement.length, 'unexpected daemon readiness output');
+      }
+      assert.equal(received, announcement);
       const status = await daemonRequest(schedulerClient, 'status', {});
       assert.equal(status.points.length, 1);
       const point = status.points[0]!;
       assert.equal(point.connectionId, binding.connectionId);
       assert.equal(point.error, null);
-      assert.equal(typeof point.lastSuccess, 'number');
+      // Readiness precedes the initial full pass; only a completed sync proves success.
       const paused = await daemonRequest(schedulerClient, 'points.pause', {
         connectionId: binding.connectionId,
       });
@@ -420,6 +432,15 @@ try {
       const current = await legacy.manifest(synced.revisionId, master);
       assert.equal(current.manifest.entries.find(entry => entry.id === textId && entry.kind === 'file')?.sha256,
         createHash('sha256').update(manualBytes).digest('hex'));
+      const completed = (await daemonRequest(schedulerClient, 'status', {})).points
+        .find(item => item.connectionId === binding.connectionId)!;
+      assert.equal(completed.error, null);
+      assert.equal(completed.running, false);
+      assert.equal(completed.paused, true);
+      assert.equal(typeof completed.lastSuccess, 'number');
+      assert(Number.isSafeInteger(completed.lastSuccess) && completed.lastSuccess! >= 0);
+      assert.deepEqual(JSON.parse(readFileSync(schedulePath, 'utf8'))[binding.connectionId],
+        { paused: true, lastSuccess: completed.lastSuccess });
       // The bootstrap fixture creates an unnamed vault; name it for the vault-list check.
       const { ServerMetadataDatabase } = await import('../../packages/server-metadata/src/index.ts');
       const metadata = new ServerMetadataDatabase(join(serverDir, 'metadata.sqlite'));
@@ -467,8 +488,12 @@ try {
       const bindings = await daemonRequest(schedulerClient, 'points.list', {});
       assert.deepEqual(bindings.bindings.find(item => item.connectionId === connected.connectionId),
         { ...connected, serverAlias: 'fixture' });
-      assert.equal(readFileSync(join(connectRoot, 'moved-and-edited.txt'), 'utf8'), manualBytes);
+      // Connect publishes the binding before background hydration completes.
       await daemonRequest(schedulerClient, 'points.pause', { connectionId: connected.connectionId });
+      const hydrated = await daemonRequest(schedulerClient, 'sync', { path: connectRoot });
+      assert.equal(hydrated.revisionId, synced.revisionId);
+      assert.equal(hydrated.sequence, synced.sequence);
+      assert.equal(readFileSync(join(connectRoot, 'moved-and-edited.txt'), 'utf8'), manualBytes);
       const differentKey = saved.masterKey === '00'.repeat(32) ? 'ff'.repeat(32) : '00'.repeat(32);
       const conflictingRecord = { ...keyRecord, masterKey: differentKey };
       writeFileSync(keyPath, JSON.stringify(conflictingRecord));
@@ -476,10 +501,13 @@ try {
       assert.deepEqual(JSON.parse(readFileSync(keyPath, 'utf8')), conflictingRecord);
       daemon.kill('SIGTERM');
       assert.equal(await daemon.exited, 0);
+      assert.equal(await result, cliDaemon ? '{"ok":true,"code":"OK","data":{"stopped":true}}\n' : '');
+      assert.equal((await ready.read()).done, true);
       assert(!existsSync(join(schedulerClient, 'daemon', '.sync-owner')));
       assert(!existsSync(join(schedulerClient, 'daemon', 'control.sock')));
       const savedSchedule = JSON.parse(readFileSync(schedulePath, 'utf8'));
-      assert.equal(savedSchedule[binding.connectionId].paused, true);
+      assert.deepEqual(savedSchedule[binding.connectionId],
+        { paused: true, lastSuccess: completed.lastSuccess });
     } finally {
       daemon.kill();
       await daemon.exited;
