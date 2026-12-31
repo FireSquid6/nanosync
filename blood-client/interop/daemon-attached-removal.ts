@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { createConnection } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { daemonRequest, daemonSocketPath } from '../../packages/cli/src/daemon-rpc.ts';
+import { acquireSyncLock } from '../../packages/cli/src/sync-lock.ts';
 
 assert.equal(Bun.version, '1.4.2');
 assert.equal(process.argv[2], '--reconstructed-local-seed');
@@ -21,14 +22,17 @@ function file(path: string, value: string) {
   directory(dirname(path));
   writeFileSync(path, value, { mode: 0o600, flag: 'wx' });
 }
-function snapshot(root: string): Record<string, string> {
+function snapshot(root: string, includeOwners = false): Record<string, string> {
   const result: Record<string, string> = {};
   function visit(path: string) {
     for (const name of readdirSync(path).sort()) {
       const full = join(path, name);
       const stat = lstatSync(full);
-      if (stat.isDirectory()) visit(full);
-      else if (!stat.isSocket() && name !== '.sync-owner') {
+      if (stat.isDirectory()) {
+        if (includeOwners) result[full.slice(root.length + 1)] = `directory:${stat.mode & 0o777}`;
+        visit(full);
+      }
+      else if (!stat.isSocket() && (includeOwners || name !== '.sync-owner')) {
         assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid!());
         result[full.slice(root.length + 1)] = `${stat.mode & 0o777}:${createHash('sha256').update(readFileSync(full)).digest('hex')}`;
       }
@@ -89,7 +93,7 @@ async function run(kind: 'legacy' | 'blood') {
     }
     return text;
   })();
-  async function projection(remaining: typeof bindings, servers: typeof registrations) {
+  async function projection(remaining: typeof bindings, servers: typeof registrations, held = false) {
     assert.deepEqual(await daemonRequest(client, 'points.list', {}), { bindings: remaining.map(binding => ({
       ...binding, serverAlias: binding.serverId === selected ? 'selected' : 'control',
     })) });
@@ -97,6 +101,12 @@ async function run(kind: 'legacy' | 'blood') {
       connections: servers.map(info => ({ serverId: info.serverId, alias: info.name, url: info.baseUrl,
         deviceId: info.deviceId, status: 'approved' })), pending: [],
     });
+    if (held && kind === 'blood') {
+      await assert.rejects(daemonRequest(client, 'status', {}), {
+        code: 'OPERATION_FAILED', message: 'Could not read local sync status', exitCode: 2,
+      });
+      return;
+    }
     assert.deepEqual(await daemonRequest(client, 'status', {}), { points: remaining.map(binding => ({
       connectionId: binding.connectionId, paused: true, running: false, status: 'paused', error: null,
       lastSuccess: null, ...(kind === 'blood' ? { queued: false, openConflicts: 0 } : {}),
@@ -113,6 +123,51 @@ async function run(kind: 'legacy' | 'blood') {
       code: 'CONNECTION_IN_USE', message: 'Vaults remain attached; disconnect them or explicitly use --force', exitCode: 2,
     });
     assert.deepEqual(snapshot(home), seed);
+    await projection(pointOrder, serverOrder);
+    phase = `${kind}-lease`;
+    const replicas = bindings.slice(0, 2).map(binding => join(client, 'replicas', binding.connectionId));
+    const second = replicas[1]!;
+    const ownerPath = join(second, '.sync-owner');
+    const release = acquireSyncLock(second);
+    try {
+      const owner = readFileSync(ownerPath);
+      const proc = readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+      const starttime = proc.slice(proc.lastIndexOf(') ') + 2).trim().split(/\s+/)[19]!;
+      assert.match(starttime, /^[1-9]\d*$/);
+      assert.equal(owner.toString(), `${process.pid}:${starttime}\n`);
+      const identity = () => {
+        const stat = lstatSync(ownerPath);
+        assert(stat.isFile() && !stat.isSymbolicLink());
+        assert.equal(stat.uid, process.getuid!());
+        assert.equal(stat.mode & 0o7777, 0o600);
+        assert.equal(stat.nlink, 1);
+        return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
+      };
+      const current = identity();
+      assert.deepEqual(readdirSync(second).sort(), ['.sync-owner', 'chunks']);
+      assert.throws(() => acquireSyncLock(second), { message: 'another live process owns the sync ownership lock' });
+      assert.deepEqual(snapshot(home), seed);
+      const held = snapshot(home, true);
+      await projection(pointOrder, serverOrder, true);
+      phase = `${kind}-rollback`;
+      await assert.rejects(daemonRequest(client, 'connections.remove', { server: 'selected', force: true }), {
+        code: 'OPERATION_FAILED', exitCode: 2,
+        message: kind === 'legacy' ? 'another live process owns the sync ownership lock'
+          : 'Could not remove connection; check binding identity and active ownership',
+      });
+      assert.deepEqual(snapshot(home, true), held);
+      assert.deepEqual(readFileSync(ownerPath), owner);
+      assert.deepEqual(identity(), current);
+      await projection(pointOrder, serverOrder, true);
+      for (const path of [replicas[0]!, join(client, 'registry-lock')]) {
+        assert.deepEqual(readdirSync(path).filter(name => name.startsWith('.sync-owner')), []);
+        acquireSyncLock(path)();
+      }
+      assert.deepEqual(snapshot(home, true), held);
+    } finally { release(); }
+    phase = `${kind}-released`;
+    assert.deepEqual(snapshot(home), seed);
+    assert(!existsSync(ownerPath));
     await projection(pointOrder, serverOrder);
     phase = `${kind}-force`;
     assert.deepEqual(await daemonRequest(client, 'connections.remove', { server: 'selected', force: true }), {

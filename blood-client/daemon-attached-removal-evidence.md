@@ -52,3 +52,43 @@ rm -rf -- /tmp/ns-attached-removal-16a01e0
 ```
 
 The local ignored `.cache/daemon-attached-removal-16a01e0/` archive retains scripts, the static checker, safe verification labels and ABI inventory only. All broad parity/release gates remain open. This resolves only the earlier attached-removal **preflight** gap with paused reconstructed local records; no active/concurrent removal, real-server enrollment/hydration, full SQLite-artifact matrix or installed-service claim.
+
+## Bounded external-lease rollback from clean `0c36670`
+
+Extended only the standalone fixture; **paired final run and one independent coordinator replay passed**. The coordinator compared fixture and ELF hashes and ran the retained runner once; strict TS, ABI, kernel isolation and attached-removal labels matched, with no rebuild or broad rerun. No production, dependency, pin, scheduler fixture, default, host or mobile change; no agents, goals, commit or push. Existing reconstructed two-selected/one-control roots remain paused throughout. This is an external replica lease, **not live sync or held publication**.
+
+- Actual legacy `acquireSyncLock` in the live fixture holds the second selected UUID replica. Checks owner-only regular 0600/single-link file, exact `${PID}:${Linux starttime}\n` against the fixture's real `/proc/PID/stat` field 22, no staged owner, and legacy live-owner reacquisition refusal. Source-checked Blood `ownership.blood` accepts the same canonical record and private-file ABI; its public removal error intentionally does not expose internal Busy versus Unsafe.
+- While held, captures full directory/mode and regular-file/hash/mode inventory including current daemon/replica owners (sockets excluded), plus exact point/connection projections. Ordinary `connections.remove` with `force:true` must refuse with `OPERATION_FAILED`, exit 2: legacy `another live process owns the sync ownership lock`; Blood `Could not remove connection; check binding identity and active ownership`.
+- Exact held inventory unchanged after refusal: no selected or control record/marker/chunk/key/plaintext/schedule changes, no partial deletion or staging leak. Current external owner bytes, device/inode, size, mode, UID/link count, mtime and ctime unchanged. First selected replica and registry ownership absent and positively reacquirable/releasable while second remains held.
+- **Held-status distinction:** legacy still returns exact paused statuses. Blood idle status takes registry/replica ownership for conflict counts (`binding_status.blood`), so it returns exact `OPERATION_FAILED`, `Could not read local sync status`, exit 2 both before and after removal refusal. No invented zero/null conflict projection or safety bypass. After positive release both return the full original paused/not-running/null-error/null-success statuses; schedule bytes were unchanged throughout. This does not prove Blood status availability during external contention.
+- Then original forced success, exact selected cleanup, unchanged attached control/plaintext/keys, schedule reduction, SIGTERM/exit/stream assertions and namespace/host scratch/process cleanup all pass. No SQLite/WAL fixture, remote/auth/enrollment or active-removal claim.
+
+### Focused commands, ABI and retained replay
+
+Adapted archived `.cache/daemon-attached-removal-16a01e0` runner/checker, adding only lease/rollback/released failure phases and new owned OUT. One fresh offline pinned normal CLI build, Blood 0.0.23 / Clang 21.1.8 / Bun 1.4.2, private store/source copy, unchanged GitHub flake locks, no CPU/target overrides. Strict standalone TS has zero diagnostics. `readelf -h/-l` and `ldd`: Linux x86-64 ELF64 PIE, Nix glibc 2.44-25 interpreter, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3, curl 8.22.0; no missing libraries. Full inventory in retained `abi.txt`, not a portable/minimum-platform certification.
+
+```sh
+# Runner's fresh build, from private OUT/source:
+nix develop --offline --no-write-lock-file path:. --command \
+  blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+# Initial build/run:
+bash /tmp/ns-attached-removal-0c36670/run.sh
+# Final corrected expectation, same ELF, no rebuild:
+bash /tmp/ns-attached-removal-0c36670/run.sh --replay
+# t41: one independent replay (runner verifies tracked fixture/snapshot identity):
+bash /tmp/ns-attached-removal-0c36670/run.sh --replay
+# t41 cleanup after collecting result:
+rm -rf -- /tmp/ns-attached-removal-0c36670
+```
+
+First invocation passed strict TS/build/ELF/kernel checks and legacy but stopped at `blood-lease`, before Blood forced removal: the draft incorrectly expected successful Blood status while externally leased. Corrected only that expectation to the exact source-defined refusal; same ELF final `--replay` passed strict TS/ELF/kernel checks and `ATTACHED_REMOVAL_PASS`. No production defect established or changed. No raw child errors/state retained; runtime reports only allowlisted phase labels. Both actual namespace invocations verify distinct kernel net/PID identities, loopback-only bidirectional socket exchange, private tmpfs `/tmp`, empty `/sys`, hidden home, read-only checkout/build/runner, clear environment and private cwd. Timeout limits are hang guards only.
+
+Retained mode-0700 **`/tmp/ns-attached-removal-0c36670`** contains runner/checker, fixture snapshot, fresh source/store/ELF, standalone copied prefix, ABI and fixed phase records for t41; do not rebuild for replay. Local ignored `.cache/daemon-attached-removal-0c36670/` archives scripts/checker/ABI/phase labels. Hashes:
+
+```text
+fixture  5db1cea2a840de98a8481a1596997904f1e87200b05c42fd738521de7e0ca968
+runner   baea04e8648aeca1a76324b603b217386b4d47bd3034770d0258060c529d4ec7
+CLI ELF  e4ff0a881804311914009bc53129a7208b69fc1d3c572b7c1c11402fb2c5bf1d
+```
+
+`git diff --check` passed. Offline codehygiene 0.5.0 ran using existing Nix Python with NumPy (system Python lacked it); dense/layout findings retained for compact assertions and argv, not a clean-hygiene claim. Update 0.8.0 advertised, not installed. No broad matrix or parity checkbox closure; The coordinator removed the retained owned OUT directory after replay.
