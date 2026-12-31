@@ -283,13 +283,16 @@ static enum request_parse_result request_parse_feed(struct request_parse *state,
     return request_parse_execute(state, input, size);
 }
 
-// Private parser-only admission: no runtime opt-in, authority, stage or acknowledgement.
+// Private framing admission only: no authority, stage or acknowledgement.
 enum admission_phase { ADMISSION_HEADERS, ADMISSION_PAUSED, ADMISSION_BODY, ADMISSION_DONE };
-struct request_admission {
-    struct request_parse parse;
+struct admission_state {
     const char *tail;
     size_t tail_size;
     enum admission_phase phase;
+};
+struct request_admission {
+    struct request_parse parse;
+    struct admission_state state;
 };
 enum admission_result { ADMISSION_INPUT, ADMISSION_READY, ADMISSION_COMPLETE, ADMISSION_REFUSED };
 
@@ -313,12 +316,10 @@ static __attribute__((unused)) void request_admission_init(struct request_admiss
     struct server_connection *conn) {
     request_parse_init(&owner->parse, conn);
     owner->parse.settings.on_headers_complete = admission_headers_end;
-    owner->tail = NULL;
-    owner->tail_size = 0;
-    owner->phase = ADMISSION_HEADERS;
+    owner->state = (struct admission_state){ .phase = ADMISSION_HEADERS };
 }
 
-static enum admission_result admission_result(struct request_admission *owner,
+static enum admission_result admission_result(struct admission_state *owner,
     enum request_parse_result result) {
     if (result == REQUEST_NEEDS_INPUT) return ADMISSION_INPUT;
     owner->phase = ADMISSION_DONE;
@@ -326,15 +327,15 @@ static enum admission_result admission_result(struct request_admission *owner,
 }
 
 // The caller retains this input unchanged until resume or disposal; no body copy is made.
-static __attribute__((unused)) enum admission_result request_admission_feed(
-    struct request_admission *owner, const char *input, size_t size) {
+static enum admission_result admission_feed(struct request_parse *parse,
+    struct admission_state *owner, const char *input, size_t size) {
     if (owner->phase == ADMISSION_PAUSED || owner->phase == ADMISSION_DONE)
         return ADMISSION_REFUSED;
-    enum request_parse_result result = request_parse_feed(&owner->parse, input, size);
+    enum request_parse_result result = request_parse_feed(parse, input, size);
     if (owner->phase == ADMISSION_HEADERS &&
-        llhttp_get_errno(&owner->parse.parser) == HPE_PAUSED &&
-        admission_candidate(&owner->parse.parser)) {
-        const char *position = llhttp_get_error_pos(&owner->parse.parser);
+        llhttp_get_errno(&parse->parser) == HPE_PAUSED &&
+        admission_candidate(&parse->parser)) {
+        const char *position = llhttp_get_error_pos(&parse->parser);
         if (position < input || position > input + size) {
             owner->phase = ADMISSION_DONE;
             return ADMISSION_REFUSED;
@@ -347,17 +348,27 @@ static __attribute__((unused)) enum admission_result request_admission_feed(
     return admission_result(owner, result);
 }
 
-static __attribute__((unused)) enum admission_result request_admission_resume(
-    struct request_admission *owner) {
+static enum admission_result admission_resume(struct request_parse *parse,
+    struct admission_state *owner) {
     if (owner->phase != ADMISSION_PAUSED) return ADMISSION_REFUSED;
     const char *tail = owner->tail;
     size_t size = owner->tail_size;
     owner->tail = NULL;
     owner->tail_size = 0;
     owner->phase = ADMISSION_BODY;
-    llhttp_resume(&owner->parse.parser);
+    llhttp_resume(&parse->parser);
     // These bytes were counted at receipt; resubmit only llhttp's unread suffix, once.
-    return admission_result(owner, request_parse_execute(&owner->parse, tail, size));
+    return admission_result(owner, request_parse_execute(parse, tail, size));
+}
+
+static __attribute__((unused)) enum admission_result request_admission_feed(
+    struct request_admission *owner, const char *input, size_t size) {
+    return admission_feed(&owner->parse, &owner->state, input, size);
+}
+
+static __attribute__((unused)) enum admission_result request_admission_resume(
+    struct request_admission *owner) {
+    return admission_resume(&owner->parse, &owner->state);
 }
 
 static struct server_connection *request_new(int fd) {
@@ -527,6 +538,7 @@ void nanosync_server_connection_close(void *handle) {
 }
 
 #define RECEIVE_SLOTS 2
+#define RECEIVE_SCRATCH 16384
 #define FILE_HEADER_LIMIT 4096
 // Explicit worst-case heap ceiling, excluding allocator overhead; one body allocation per request.
 #define RECEIVE_HEAP_LIMIT \
@@ -548,6 +560,21 @@ struct ingress {
     unsigned char header[FILE_HEADER_LIMIT];
 };
 _Static_assert(RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024, "receive aggregate cap");
+
+// Exclusive private owner; keep at a stable address until close, never mix with public next.
+// Its scratch replaces (not supplements) next's stack read buffer. No fd escapes at READY.
+struct ingress_handoff {
+    struct ingress *owner;
+    struct admission_state state;
+    int slot;
+    char input[RECEIVE_SCRATCH];
+};
+
+static void ingress_handoff_release(struct ingress_handoff *handoff) {
+    OPENSSL_cleanse(handoff->input, sizeof(handoff->input));
+    OPENSSL_cleanse(&handoff->state, sizeof(handoff->state));
+    handoff->slot = -1;
+}
 
 static void ingress_file_close(struct ingress *owner) {
     if (owner->writing) {
@@ -630,6 +657,57 @@ static void *ingress_take(struct ingress *owner, unsigned index, int complete, i
     return NULL;
 }
 
+static __attribute__((unused)) int ingress_handoff_open(struct ingress_handoff *handoff,
+    int listener) {
+    memset(handoff, 0, sizeof(*handoff));
+    handoff->slot = -1;
+    handoff->owner = nanosync_server_ingress_open(listener);
+    return handoff->owner ? 0 : -EIO;
+}
+
+static __attribute__((unused)) void ingress_handoff_close(struct ingress_handoff *handoff) {
+    ingress_handoff_release(handoff);
+    if (handoff->owner) nanosync_server_ingress_close(handoff->owner);
+    handoff->owner = NULL;
+}
+
+// Explicit disposal transfers nothing, including on a second abort.
+static __attribute__((unused)) int ingress_handoff_abort(struct ingress_handoff *handoff) {
+    if (handoff->slot < 0) return -EINVAL;
+    struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
+    close(slot->conn->fd);
+    nanosync_server_connection_close(slot->conn);
+    OPENSSL_cleanse(slot, sizeof(*slot));
+    ingress_handoff_release(handoff);
+    return 0;
+}
+
+static enum request_parse_result admission_terminal(enum admission_result result) {
+    if (result == ADMISSION_COMPLETE) return REQUEST_COMPLETE;
+    return result == ADMISSION_INPUT ? REQUEST_NEEDS_INPUT : REQUEST_REFUSED;
+}
+
+static __attribute__((unused)) int ingress_handoff_resume(struct ingress_handoff *handoff) {
+    if (handoff->slot < 0 || handoff->state.phase != ADMISSION_PAUSED) return -EINVAL;
+    struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
+    int64_t now = monotonic_ms();
+    if (stopping || now < 0) {
+        ingress_clear(handoff->owner);
+        ingress_handoff_release(handoff);
+        return stopping ? -ECANCELED : -EIO;
+    }
+    if (now >= slot->deadline) {
+        slot->terminal = REQUEST_REFUSED;
+        ingress_handoff_release(handoff);
+        return -ETIMEDOUT;
+    }
+    // The same parser resumes in place; later body completion cannot become header-ready.
+    slot->parse.settings.on_headers_complete = headers_end;
+    slot->terminal = admission_terminal(admission_resume(&slot->parse, &handoff->state));
+    ingress_handoff_release(handoff);
+    return 0;
+}
+
 extern int64_t nanosync_server_asset(const char *path, unsigned char *out, uint64_t capacity);
 
 static int index_host(const char *host) {
@@ -695,8 +773,8 @@ static int ingress_plain_read(const struct receive_slot *slot) {
     return 1;
 }
 
-void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) {
-    struct ingress *owner = handle;
+static void *ingress_next(struct ingress *owner, int64_t *out, uint64_t length,
+    char *input, struct ingress_handoff *handoff) {
     if (length != 2) { ingress_clear(owner); return NULL; }
     out[0] = -EIO;
     out[1] = 0;
@@ -729,12 +807,18 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             struct receive_slot *slot = &owner->slots[index];
             polls[index] = (struct pollfd){ .fd = -1, .events = POLLIN };
             if (!slot->conn && slot->terminal == REQUEST_NEEDS_INPUT) { vacant = (int)index; continue; }
-            if (slot->terminal == REQUEST_NEEDS_INPUT && now >= slot->deadline)
+            if (slot->terminal == REQUEST_NEEDS_INPUT && now >= slot->deadline) {
                 slot->terminal = REQUEST_REFUSED;
+                if (handoff && handoff->slot == (int)index) ingress_handoff_release(handoff);
+            }
             if (slot->terminal != REQUEST_NEEDS_INPUT) {
                 if (!owner->writing || ingress_plain_read(slot))
                     return ingress_take(owner, index, slot->terminal == REQUEST_COMPLETE, out);
                 continue;
+            }
+            if (handoff && handoff->slot == (int)index) {
+                out[0] = -EINPROGRESS; // Private READY, not a descriptor transfer.
+                return NULL;
             }
             polls[index].fd = slot->conn->fd;
             if (slot->deadline < wake) wake = slot->deadline;
@@ -770,8 +854,7 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
                 slot->terminal = REQUEST_REFUSED;
                 continue;
             }
-            char input[16384];
-            ssize_t size = recv(slot->conn->fd, input, sizeof(input), MSG_DONTWAIT);
+            ssize_t size = recv(slot->conn->fd, input, RECEIVE_SCRATCH, MSG_DONTWAIT);
             if (size < 0 && errno == EINTR) continue;
             if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
                 !(polls[index].revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
@@ -780,8 +863,20 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
                 slot->terminal = REQUEST_REFUSED;
                 continue;
             }
-            enum request_parse_result result = request_parse_feed(&slot->parse, input, (size_t)size);
-            OPENSSL_cleanse(input, sizeof(input));
+            enum request_parse_result result;
+            if (handoff) {
+                handoff->state.phase = slot->parse.settings.on_headers_complete == admission_headers_end
+                    ? ADMISSION_HEADERS : ADMISSION_BODY;
+                enum admission_result admitted = admission_feed(&slot->parse, &handoff->state,
+                    input, (size_t)size);
+                if (admitted == ADMISSION_READY) {
+                    handoff->slot = (int)index;
+                    out[0] = -EINPROGRESS;
+                    return NULL;
+                }
+                result = admission_terminal(admitted);
+            } else result = request_parse_feed(&slot->parse, input, (size_t)size);
+            OPENSSL_cleanse(input, RECEIVE_SCRATCH);
             slot->terminal = result;
             if (result != REQUEST_NEEDS_INPUT && (!owner->writing || ingress_plain_read(slot)))
                 return ingress_take(owner, index, result == REQUEST_COMPLETE, out);
@@ -822,6 +917,21 @@ void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) 
             }
             slot->deadline = admitted + 10000;
             request_parse_init(&slot->parse, slot->conn);
+            if (handoff) slot->parse.settings.on_headers_complete = admission_headers_end;
         }
     }
+}
+
+void *nanosync_server_ingress_next(void *handle, int64_t *out, uint64_t length) {
+    char input[RECEIVE_SCRATCH];
+    return ingress_next(handle, out, length, input, NULL);
+}
+
+// READY retains the socket/connection and one borrowed scratch suffix until disposition.
+static __attribute__((unused)) void *ingress_handoff_next(struct ingress_handoff *handoff,
+    int64_t *out) {
+    void *result = ingress_next(handoff->owner, out, 2, handoff->input, handoff);
+    if (handoff->slot >= 0 && !handoff->owner->slots[handoff->slot].conn)
+        ingress_handoff_release(handoff);
+    return result;
 }

@@ -211,18 +211,18 @@ static void admission_offsets(void) {
 
             size_t received = header_size + body_size;
             assert(request_admission_feed(&owner, input + split, received - split) == ADMISSION_READY);
-            assert(owner.tail == input + header_size && owner.tail_size == body_size);
+            assert(owner.state.tail == input + header_size && owner.state.tail_size == body_size);
             assert(owner.parse.total == received);
             assert(!conn->body && !conn->body_length && conn->body_capacity == 11);
             assert(allocations == allocated && admission_body_calls == calls);
             assert(request_admission_feed(&owner, "ignored", 7) == ADMISSION_REFUSED);
-            assert(owner.parse.total == received && owner.tail_size == body_size);
+            assert(owner.parse.total == received && owner.state.tail_size == body_size);
             assert(!conn->body && admission_body_calls == calls);
 
             enum admission_result resumed = request_admission_resume(&owner);
             assert(resumed == (body_size < 11 ? ADMISSION_INPUT :
                 body_size == 11 ? ADMISSION_COMPLETE : ADMISSION_REFUSED));
-            assert(owner.parse.total == received && !owner.tail && !owner.tail_size);
+            assert(owner.parse.total == received && !owner.state.tail && !owner.state.tail_size);
             assert(request_admission_resume(&owner) == ADMISSION_REFUSED);
             if (body_size < 11) {
                 assert(llhttp_finish(&owner.parse.parser) == HPE_INVALID_EOF_STATE);
@@ -248,7 +248,7 @@ static void admission_bytewise_and_default(void) {
         assert(request_admission_feed(&owner, admission_header + offset, 1) == ADMISSION_INPUT);
     char final[] = "\nhello world";
     assert(request_admission_feed(&owner, final, sizeof(final) - 1) == ADMISSION_READY);
-    assert(owner.tail == final + 1 && owner.tail_size == 11);
+    assert(owner.state.tail == final + 1 && owner.state.tail_size == 11);
     assert(!conn->body && admission_body_calls == calls);
     final[0] = '!'; // The consumed prefix is not submitted again.
     assert(request_admission_resume(&owner) == ADMISSION_COMPLETE);
