@@ -658,42 +658,95 @@ int32_t nanosync_server_cleanup(void *handle, const char *vault, int32_t legacy)
     return 0;
 }
 
-int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
-    struct server_disk *disk = handle;
-    if (nanosync_server_stop_requested()) return -ECANCELED;
+// Noncopyable owner; disk and its caller's exclusive storage ownership must outlive it.
+struct staged_write {
+    struct server_disk *disk;
+    int parent, file, result;
+    uint64_t expected, received;
     char leaf[256];
-    int parent = object_parent(disk, key, leaf, 1);
-    if (parent < 0) return parent;
-    unsigned char random[16];
     char staged[96];
-    if (RAND_bytes(random, sizeof(random)) != 1) { close(parent); return -EIO; }
+};
+
+static int staged_write_begin(struct staged_write *owner, struct server_disk *disk,
+    const char *key, uint64_t expected) {
+    *owner = (struct staged_write){ .disk = disk, .parent = -1, .file = -1, .expected = expected };
+    if (nanosync_server_stop_requested()) return owner->result = -ECANCELED;
+    int parent = object_parent(disk, key, owner->leaf, 1);
+    if (parent < 0) return owner->result = parent;
+    unsigned char random[16];
+    if (RAND_bytes(random, sizeof(random)) != 1) { close(parent); return owner->result = -EIO; }
     char hex[33];
     for (size_t index = 0; index < sizeof(random); index++) {
         snprintf(hex + 2 * index, 3, "%02x", random[index]);
     }
-    snprintf(staged, sizeof(staged), "%d-%.8s-%.4s-%.4s-%.4s-%.12s",
+    snprintf(owner->staged, sizeof(owner->staged), "%d-%.8s-%.4s-%.4s-%.4s-%.12s",
              getpid(), hex, hex+8, hex+12, hex+16, hex+20);
-    if (nanosync_server_stop_requested()) { close(parent); return -ECANCELED; }
-    int file = openat(disk->temporary, staged, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (file < 0) { close(parent); return -errno; }
-    int result = fchmod(file, 0600) ? -errno : 0;
-    uint64_t used = 0;
-    while (!result && used < length) {
-        if (nanosync_server_stop_requested()) { result = -ECANCELED; break; }
-        size_t chunk = length - used > 65536 ? 65536 : (size_t)(length - used);
-        ssize_t size = write(file, data + used, chunk);
+    if (nanosync_server_stop_requested()) { close(parent); return owner->result = -ECANCELED; }
+    int file = openat(disk->temporary, owner->staged,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) { close(parent); return owner->result = -errno; }
+    owner->parent = parent;
+    owner->file = file;
+    if (fchmod(file, 0600)) owner->result = -errno;
+    return owner->result;
+}
+
+// A failed append is terminal; the caller must finish or abort, never retry it.
+static int staged_write_append(struct staged_write *owner, const unsigned char *data, size_t length) {
+    if (owner->result) return owner->result;
+    if (owner->file < 0) return owner->result = -EBADF;
+    if (length > 65536 || length > owner->expected - owner->received)
+        return owner->result = -EFBIG;
+    size_t used = 0;
+    while (used < length) {
+        if (nanosync_server_stop_requested()) return owner->result = -ECANCELED;
+        ssize_t size = write(owner->file, data + used, length - used);
         if (size < 0 && errno == EINTR) continue;
-        if (size <= 0) { result = size ? -errno : -EIO; break; }
+        if (size <= 0) return owner->result = size ? -errno : -EIO;
         used += size;
+        owner->received += size;
     }
-    if (!result && nanosync_server_stop_requested()) result = -ECANCELED;
-    if (!result && fsync(file)) result = -errno;
-    if (close(file) && !result) result = -errno;
+    return 0;
+}
+
+static int staged_write_release(struct staged_write *owner) {
+    if (owner->parent < 0) return owner->result;
+    if (unlinkat(owner->disk->temporary, owner->staged, 0) && !owner->result) owner->result = -errno;
+    if ((fsync(owner->parent) || fsync(owner->disk->temporary)) && !owner->result) owner->result = -errno;
+    close(owner->parent);
+    owner->parent = -1;
+    return owner->result;
+}
+
+static int staged_write_abort(struct staged_write *owner) {
+    if (owner->file >= 0) {
+        if (close(owner->file) && !owner->result) owner->result = -errno;
+        owner->file = -1;
+    }
+    return staged_write_release(owner);
+}
+
+static int staged_write_finish(struct staged_write *owner) {
+    if (owner->file < 0) return owner->result ? owner->result : -EBADF;
+    if (!owner->result && owner->received != owner->expected) owner->result = -EBADMSG;
+    if (!owner->result && nanosync_server_stop_requested()) owner->result = -ECANCELED;
+    if (!owner->result && fsync(owner->file)) owner->result = -errno;
+    if (close(owner->file) && !owner->result) owner->result = -errno;
+    owner->file = -1;
     // Once linked, finish the existing publication cleanup even if stopping.
-    if (!result && nanosync_server_stop_requested()) result = -ECANCELED;
-    if (!result && linkat(disk->temporary, staged, parent, leaf, 0)) result = -errno;
-    if (unlinkat(disk->temporary, staged, 0) && !result) result = -errno;
-    if ((fsync(parent) || fsync(disk->temporary)) && !result) result = -errno;
-    close(parent);
-    return result;
+    if (!owner->result && nanosync_server_stop_requested()) owner->result = -ECANCELED;
+    if (!owner->result && linkat(owner->disk->temporary, owner->staged, owner->parent, owner->leaf, 0))
+        owner->result = -errno;
+    return staged_write_release(owner);
+}
+
+int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
+    struct staged_write owner;
+    staged_write_begin(&owner, handle, key, length);
+    while (!owner.result && owner.received < length) {
+        size_t chunk = length - owner.received > 65536 ? 65536 : (size_t)(length - owner.received);
+        staged_write_append(&owner, data + owner.received, chunk);
+    }
+    if (owner.result) return staged_write_abort(&owner);
+    return staged_write_finish(&owner);
 }
