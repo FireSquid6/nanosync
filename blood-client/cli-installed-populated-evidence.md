@@ -1,4 +1,112 @@
-# Installed populated-state attempt at clean `69d779b`
+# Installed populated-state rehearsal resumed at clean `d2f6580`
+
+**Implementing run and independent coordinator replay passed. No release/cutover or completed gate.**
+One fresh offline build pair, selected check/lint, strict TypeScript, ABI/closure
+inspection and one isolated populated live run passed. No live correction/rerun
+was needed in the implementing run. The coordinator then used the exact approved replay inputs once without rebuilding.
+
+## Verified resumed result
+
+Restored the archived candidate without changing the historical archive. The
+observer now opens `f"{(self.server / 'metadata.sqlite').as_uri()}?mode=ro"` under
+`contextlib.closing`, closing the read-only connection before the next ordinary
+command. No production/installer/lock/dependency/crypto changes. The helper is
+byte-identical to the archived final helper, including verified port **17337**.
+Default and genesis-only flag selection/assertions remain intact; they were not
+separately runtime-tested.
+
+The one same installed path passed all six phases: legacy empty, legacy
+sequence-2 populated, Blood exact prior view, Blood-created separate sequence-1
+vault, refusal of implicit downgrade, and explicit legacy rollback reading both.
+Nine ordinary state commands, four installer calls, **30 exact help/error
+checks**; exact receipt/binary modes/hashes and refusal preservation passed.
+Original vault UUID `56f586b9-4bff-44da-9353-4d4b277d6cad` remained sequence 2;
+Blood-created UUID `0aa7f524-459c-45d7-aea6-0e25cc503259` remained sequence 1.
+
+At every populated boundary, original per-vault `server_state`, `revisions`,
+`revision_parents`, `revision_objects`, `object_catalog`, `recovery_wraps`,
+`upload_sessions`, `vault_creations` rows matched exactly, including head.
+Global `metadata_migrations`, `accounts`, `bootstrap_state`, `devices`,
+`password_sessions`, `enrollment_requests` rows matched exactly. Original three
+stored objects retained hashes, identity, owner, mode, links and size. Metadata
+DB identity/private mode stayed fixed, not its changing bytes. Existing pepper,
+bootstrap, password, recovery and seed-client credential files retained hashes,
+identities and private modes; only boolean observations were emitted, not secret
+values or their hashes. Disposable server/client/password/recovery state was
+removed; runtime tmp is empty and outer stderr is empty.
+
+Populated-mode command logging omits arbitrary streams. Failures emit only a
+fixed phase/classification and at most eight bounded fixture line coordinates,
+plus a numeric SQLite result code when supplied by SQLite. The outer verifier
+allowlists those fields and discards unrecognized output. No exception text is
+reported. Default/genesis-only logging remains as before.
+
+Observer self-check invoked the actual snapshot method on synthetic SQLite
+state: exact URI, `SQLITE_READONLY`, connection unusable after return, subsequent
+normal writer and no stray `?mode=ro` DB all passed. A separate failure-format
+check passed. The observer self-check's first draft had a Python mock parameter
+collision (`uri`); corrected only that test, not candidate/runtime, then passed.
+Initial hygiene under system Python lacked NumPy; existing pinned Python env
+ran it successfully without installation. Remaining hygiene findings are layout/
+long-line diagnostics, not a clean hygiene claim; no post-pass candidate edits.
+
+## Fresh artifacts and environment
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Legacy | `be081552306e7c6ee0097bf615fc902663aafa05e8720d692071494e24551da2` |
+| Blood | `d3708bf76eb648b7a1db3e22a42692bdba133c314e77e7a7d46d10afd2e7e612` |
+| Seed | `2a2860864bb9e45e93096f0b866e354c9840b0ed1231ca7d052b00ec540563c2` |
+
+Legacy freshly built from unchanged `fe20891` via pinned Bun 1.4.2,
+offline/frozen/ignore-scripts dependencies and unchanged binary build script.
+Blood freshly built using pinned 0.0.23, locked offline project shell, generic
+CPU, separate DB and copied package cache; identical output hash is not artifact
+reuse. Seed freshly compiled from the genuine legacy protocol helper. One seed
+build preparation command initially lacked the destination directory; creating
+that directory resolved it before compilation or any live run.
+
+Unchanged 106-path read-only verified Nix runtime closure; private bwrap net/PID
+namespaces, loopback only, absent host HOME/checkout/usr/etc/bin/Bun/Blood,
+installed-only CLI PATH and no source fallback. Synthetic local `v0.0.1`/`v0.0.2`
+assets only. All three loader/NEEDED inventories inspected; Blood requires
+GLIBC_2.42, Nix glibc 2.44 loader and Nix/checkout RUNPATH. This is a
+**Nix-closure-dependent local rehearsal**, not portable ABI qualification.
+
+## Evidence and independent replay handoff
+
+Historical `.cache/cli-installed-populated-69d779b/archive.sha256` reverified
+unchanged. New private `.cache/cli-installed-populated-d2f6580/` retains safe
+source/scripts, logs, observer/failure checks, ABI, input hashes, closure and
+verified public output. No secret fixture state archived.
+
+Short-lived private `/tmp/ns-cli-populated-resume.YLyZjR` retains the exact
+successful binaries and read-only fixture inputs for **one independent t41
+replay**, without rebuild or further candidate edits. `replay.sha256` pins the
+runner/verifier/source/help/installer/closure/ELFs. The coordinator verified every hash and the tracked fixture identity, ran once, and confirmed exit 0, empty outer stderr, all six state phases, 30 exact help/error checks, nine state commands, four installer calls and empty fixture tmp. The safe public result was retained in the ignored archive; the owned replay scratch and binaries were removed.
+
+```sh
+OUT=/tmp/ns-cli-populated-resume.YLyZjR
+# Already executed once each:
+bash "$OUT/build.sh"
+bash "$OUT/blood.sh" check nanosync_cli.main
+bash "$OUT/blood.sh" lint nanosync_cli.main
+# Strict tsc via pinned Node 24.22.2, same options as historical command below.
+# Seed: pinned Bun build --compile --target=bun-linux-x64
+#   blood-client/interop/cli-installed-populated.ts --outfile "$OUT/populated-seed"
+# inside the same offline legacy build sandbox.
+bash "$OUT/run.sh" > "$OUT/verification.json" 2> "$OUT/verification.stderr"
+# Independent coordinator replay, executed once before removing the owned OUT:
+(cd "$OUT" && sha256sum -c replay.sha256)
+bash "$OUT/run.sh" > "$OUT/t41.json" 2> "$OUT/t41.stderr"
+```
+
+No broad suites, dependency installation, host/mobile work, agents, goals,
+commits/push or release actions in the implementing run. Historical failed evidence below is preserved as history, not relabeled a pass.
+
+---
+
+# Historical installed populated-state attempt at clean `69d779b`
 
 **STOPPED_AT_RETRY_LIMIT — NOT a populated upgrade/rollback pass.**
 Only this evidence note remains changed. The tested candidate is archived locally;

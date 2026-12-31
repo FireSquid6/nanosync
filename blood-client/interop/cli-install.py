@@ -1,4 +1,5 @@
 """Offline Linux installer smoke; opt in to a legacy/Blood upgrade and rollback."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -8,9 +9,11 @@ import secrets
 import uuid
 import shutil
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import traceback
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -18,6 +21,8 @@ BASE_URL = "https://github.com/FireSquid6/nanosync/releases"
 ASSET = "nanosync-linux-x64"
 FIRST = "v0.0.1"
 SECOND = "v0.0.2"
+SAFE_REHEARSAL = False
+PHASE = "setup"
 
 
 def retrieve(arguments):
@@ -51,10 +56,14 @@ def digest(path):
 
 
 def run(command, environment, work):
+    global PHASE
+    PHASE = "installer-or-smoke"
     result = subprocess.run(command, env=environment, cwd=work, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=60)
-    print(json.dumps({"argv": list(map(str, command)), "exit": result.returncode,
-                      "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}))
+    record = {"argv": list(map(str, command)), "exit": result.returncode}
+    if not SAFE_REHEARSAL:
+        record.update(stdout=result.stdout.decode(), stderr=result.stderr.decode())
+    print(json.dumps(record))
     return result
 
 
@@ -83,7 +92,7 @@ def smoke(cli, environment, work):
 
 
 class InstalledState:
-    """Small genesis-only handoff through the one installer-owned path."""
+    """Handoff through the one installer-owned path; optional real populated seed."""
 
     def __init__(self, cli, environment, work, root):
         self.cli, self.environment, self.work = cli, {**environment, "PATH": str(cli.parent)}, work
@@ -96,8 +105,11 @@ class InstalledState:
         self.vaults = []
         self.protected = {}
         self.root = root
+        self.populated = None
 
     def invoke(self, arguments, expected=None):
+        global PHASE
+        PHASE = {"init": "state-init", "vaults": "state-vault-command"}[arguments[0]]
         # Do not use the logging runner: unverified output may contain recovery material.
         result = subprocess.run(
             [self.cli, "server", "--server-dir", str(self.server), "--non-interactive",
@@ -112,9 +124,13 @@ class InstalledState:
         return data
 
     def files(self):
+        global PHASE
+        PHASE = "protected-storage"
         # DB contents legitimately change on create; preserve its identity/mode, not its bytes.
         protected = [self.server / "metadata.sqlite", self.server / "pepper.hex",
-                     self.password, *self.root.glob("handoff-*-recovery")]
+                     self.password, *self.server.glob("bootstrap.hex"),
+                     *self.root.glob("handoff-*-recovery"),
+                     *[path for path in (self.root / "seed-client").rglob("*") if path.is_file()]]
         snapshot = {}
 
         for path in protected:
@@ -145,16 +161,74 @@ class InstalledState:
         self.vaults.append({"vaultId": identity, "name": name, "sequence": 1})
         self.files()
 
+    def population_snapshot(self):
+        identity = self.vaults[0]["vaultId"]
+        global PHASE
+        PHASE = "population-snapshot"
+        with closing(sqlite3.connect(
+                f"{(self.server / 'metadata.sqlite').as_uri()}?mode=ro", uri=True)) as database:
+            tables = ["server_state", "revisions", "revision_parents", "revision_objects",
+                      "object_catalog", "recovery_wraps", "upload_sessions", "vault_creations"]
+            metadata = {table: database.execute(
+                f"SELECT * FROM {table} WHERE vault_id=? ORDER BY rowid", (identity,)).fetchall()
+                        for table in tables}
+            for table in ["metadata_migrations", "accounts", "bootstrap_state", "devices",
+                          "password_sessions", "enrollment_requests"]:
+                metadata[table] = database.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            head = database.execute(
+                "SELECT current_head_revision_id,current_sequence FROM server_state WHERE vault_id=?",
+                (identity,)).fetchone()
+            assert head and head[0] and head[1] == 2, "populated head missing"
+            assert len(metadata["object_catalog"]) == 3 and len(metadata["revisions"]) == 2
+            assert len(metadata["revision_parents"]) == 1 and len(metadata["revision_objects"]) >= 3
+        objects = {}
+        for path in (self.server / "objects").rglob("*"):
+            if path.is_dir():
+                continue
+            info = path.lstat()
+            assert (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                    info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600)
+            objects[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                             info.st_nlink, info.st_size, digest(path))
+        return metadata, objects
+
+    def populate(self, seed):
+        global PHASE
+        PHASE = "protocol-seed"
+        result = subprocess.run(
+            [seed, self.server, self.root / "seed-client", self.password,
+             self.root / "handoff-0-recovery", self.vaults[0]["vaultId"]],
+            env=self.environment, cwd=self.work, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=60)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, b"POPULATED_SEQUENCE_2_READBACK_STOPPED\n", b""), "seed failed; output withheld"
+        self.vaults[0]["sequence"] = 2
+        self.populated = self.population_snapshot()
+        assert len(self.populated[1]) == 3, "expected two manifests and one chunk"
+        self.files()
+
     def view(self, phase):
         expected = {"vaults": sorted(self.vaults, key=lambda vault: vault["name"].lower())}
         self.invoke(["vaults", "view"], expected)
         self.files()
+        if self.populated is not None:
+            metadata, objects = self.population_snapshot()
+            assert metadata == self.populated[0], "original populated metadata changed"
+            assert all(objects.get(path) == value for path, value in self.populated[1].items()), (
+                "original stored objects changed")
+        observation = {}
+        if self.populated is not None:
+            assert any((self.root / "seed-client") in path.parents for path in self.protected)
+            assert self.root / "handoff-0-recovery" in self.protected
+            observation = {"credential_recovery_storage_preserved": True,
+                           "original_metadata_objects_preserved": True}
         print(json.dumps({"phase": phase, "installed_path": str(self.cli), **expected,
-                          "protected_files_unchanged": True, "private_modes": True}))
+                          "protected_files_unchanged": True, "private_modes": True, **observation}))
 
 
-def exercise(first, second, *, upgrade_rollback=False, state_handoff=False):
+def exercise(first, second, *, upgrade_rollback=False, state_handoff=False, populated_seed=None):
     assert not state_handoff or upgrade_rollback, "state handoff requires --upgrade-rollback"
+    assert populated_seed is None or state_handoff, "populated seed requires --state-handoff"
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     for binary in [first, second]:
         header = binary.read_bytes()[:20]
@@ -234,7 +308,9 @@ def exercise(first, second, *, upgrade_rollback=False, state_handoff=False):
         state = InstalledState(cli, environment, work, root) if state_handoff else None
         if state is not None:
             state.initialize()
-            state.create("handoff-legacy-genesis")
+            state.create("handoff-legacy-populated" if populated_seed else "handoff-legacy-genesis")
+            if populated_seed is not None:
+                state.populate(populated_seed)
             state.view("legacy-created")
         if not upgrade_rollback:
             install(overrides={"PATH": f"{cli.parent}:{tools}"})
@@ -268,8 +344,13 @@ def exercise(first, second, *, upgrade_rollback=False, state_handoff=False):
             smoke(cli, environment, work)
             if state is not None:
                 state.view("legacy-explicit-rollback-both")
-                print("PASS: installed genesis-only state handoff; two exact IDs/names/sequence-1 heads; "
-                      "first vault unchanged; protected non-DB bytes and file identities/modes preserved")
+                if populated_seed is not None:
+                    print("PASS: installed populated legacy -> Blood -> legacy handoff; sequence-2 head, "
+                          "catalog/references and stored object identities/hashes unchanged; "
+                          "Blood-created vault retained; credential/recovery identities/private modes preserved")
+                else:
+                    print("PASS: installed genesis-only state handoff; two exact IDs/names/sequence-1 heads; "
+                          "first vault unchanged; protected non-DB bytes and file identities/modes preserved")
         else:
             checksum = root / "assets" / SECOND / (ASSET + ".sha256")
             checksum.write_text(f"{'0' * 64}  {ASSET}\n")
@@ -336,8 +417,31 @@ if __name__ == "__main__":
         state_handoff = arguments[:1] == ["--state-handoff"]
         if state_handoff:
             arguments = arguments[1:]
+        populated_seed = None
+        if arguments[:1] == ["--populated-seed"]:
+            populated_seed = Path(arguments[1]).resolve(strict=True)
+            arguments = arguments[2:]
         assert len(arguments) == 2, (
             "Usage: python3 cli-install.py FIRST_BLOOD_CLI SECOND_BLOOD_CLI\n"
-            "   or: python3 cli-install.py --upgrade-rollback [--state-handoff] LEGACY_CLI BLOOD_CLI")
-        exercise(*[Path(argument).resolve(strict=True) for argument in arguments],
-                 upgrade_rollback=upgrade_rollback, state_handoff=state_handoff)
+            "   or: python3 cli-install.py --upgrade-rollback [--state-handoff "
+            "[--populated-seed EXECUTABLE]] LEGACY_CLI BLOOD_CLI")
+        SAFE_REHEARSAL = populated_seed is not None
+        try:
+            exercise(*[Path(argument).resolve(strict=True) for argument in arguments],
+                     upgrade_rollback=upgrade_rollback, state_handoff=state_handoff,
+                     populated_seed=populated_seed)
+        except Exception as error:
+            if not SAFE_REHEARSAL:
+                raise
+            classification = "SQLITE" if isinstance(error, sqlite3.Error) else "HARNESS_FAILURE"
+            frames = traceback.extract_tb(error.__traceback__)
+            coordinates = [frame.lineno for frame in frames
+                           if frame.filename == __file__ and 0 < frame.lineno < 10000][-8:]
+            record = {"failed": True, "phase": PHASE, "classification": classification,
+                      "coordinates": coordinates}
+            if isinstance(error, sqlite3.Error):
+                code = getattr(error, "sqlite_errorcode", None)
+                if isinstance(code, int) and 0 < code < 65536:
+                    record["sqlite_code"] = code
+            print(json.dumps(record), file=sys.stderr)
+            sys.exit(1)
