@@ -1,6 +1,6 @@
 # Bounded DAEMON scheduler verification
 
-Latest attempt: [blocked single unattached registration removal at clean `950c2b7`](#blocked-single-unattached-registration-removal-at-clean-950c2b7); no new runtime result is established. Latest passing slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
+Latest follow-up: [preflight-stopped ordering/diagnostic candidate at clean `20ad667`](#orderingdiagnostic-follow-up-at-clean-20ad667--preflight-stop); tracked fixture unchanged, no new runtime result. Earlier attempt: [blocked single unattached registration removal at clean `950c2b7`](#blocked-single-unattached-registration-removal-at-clean-950c2b7); no new runtime result is established. Latest passing slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
 
 ## Result and scope
 
@@ -604,3 +604,59 @@ The coordinator verified the archived fixture SHA-256 above and reran it once wi
 A concrete fixture hypothesis to check next: the draft appends alias `disposable unattached` after `scheduler` in the expected array, whereas Blood's `daemon/rpc_connections.blood` sorts registrations by name. Legacy obtains registration order from `readdirSync` in `packages/cli/src/vault-client.ts`. This is a source-level inconsistency with that expected array, not a runtime attribution or a proposed product sorting change. Keep exact envelope validation and add fixed method/phase diagnostics before testing a corrected expectation.
 
 The fresh wrapper directory and all `ns-daemon-disjoint-diagnostic-*` build roots were absent after exit, and the tracked fixture remained unchanged. No raw listing, credential, or child output was retained. No passing removal or inner fixture teardown is claimed.
+
+## Ordering/diagnostic follow-up at clean `20ad667` — preflight stop
+
+**NOT RUN / NOT INTEGRATED.** Started clean at `20ad667e2e6380fb5313628a6332744fc2c72cca`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned already up to date. No fetch or remote-freshness claim. Verified the archived `950c2b7` draft SHA-256 `c2f506fe062f1e01982645ed07fde41eb4a5f58a87260f9f8d0bfc957087ea8a` before copying it to ignored `.cache/daemon-disjoint-followup-20ad667/daemon-scheduler.ts`. No runtime, packages, locks, pins, defaults, host/service/mobile/release settings, agents, staging, commit/push or goals changed. **t41 checked the filename-order source, all four archive digests, unchanged tracked fixture and absence of owned build roots. No runtime rerun.**
+
+### Source-defined order, not a product sorting change
+
+The earlier hypothesis needs a correction: `daemon/rpc_connections.blood:37` sorts **directory-entry filenames**, not the decoded registration alias. `packages/cli/src/vault-client.ts:19` maps `readdirSync` without an explicit sort, and ordinary `daemon.ts` maps those records to public summaries. Source does not guarantee insertion order or a portable legacy directory order. Changing the alias alone therefore cannot establish the desired expectation.
+
+The archived candidate uses valid synthetic alias `z-disposable-unattached`, lexically after `scheduler`, and retains the distinct fixed server/device IDs and exclusive noncolliding seed guards. For each listing it first requires the exact complete registry filename inventory to match the expected known public summaries. It then constructs the **expected** connections array in sorted filename order for Blood or the actual read-only `readdirSync` order for legacy, according to the respective implementation. It does not derive expectations from replies, sort responses, accept a set/length-only comparison, or discard fields. Complete HTTP status, LF/body framing, exact envelope/list content, credential exclusions and protected-file diffs remain. The paired active-binding comparison removes only the already-exactly-validated disposable server **by identity**, not a presumed last position. This is not a new runtime order guarantee.
+
+The candidate retains the entire old fixture, positive exact Blood `DAEMON_BUSY` probe after removal write/connect, real accepted-publication gates, actual successful sync/removal awaits, legacy removal and exact changed lists **before** gate release, paused/saved state, proposal/owner/head checks, ordinary exits and cleanup. These remain **unverified candidate assertions**, not new evidence.
+
+Fixed phase/method labels now cover every listing caller and removal publication/submission/probe/release boundaries. A top-level catch emits only `DAEMON_DISJOINT_PHASE <fixed-phase>:<fixed-method>` and sets failure status, then runs the existing `finally`. The planned wrapper accepts only an exact finite allowlist of those labels; synthetic allowlisted/unknown/trailing-data self-checks are embedded. It never forwards or writes captured child streams, raw errors, envelopes, credentials or scratch paths. The wrapper was prepared but **never executed**, so its self-check execution, sandbox/runtime phase diagnostics and teardown are not claimed as passing.
+
+### Exact preflight outcome — stop, no live retry
+
+Pinned Bun syntax transformation passed (`CANDIDATE_SYNTAX_PASS`). The first nonzero preflight was **`preflight-codehygiene`**, exit 1: offline codehygiene 0.5.0 reported dense-line/layout/duplicate-block findings in the inherited large fixture and wrapper, including new expected-array and identity-filter lines. No formatting/refactor retry was made. It advertised 0.8.0; nothing was updated or installed.
+
+A subsequent read-only strict compiler-API comparison also exited 1, localized as **`preflight-typescript:TS2345:526`** in the archived follow-up candidate. Exact options are root `tsconfig.json` plus `lib = [lib.esnext.d.ts, lib.dom.d.ts, lib.dom.iterable.d.ts]` and `types = [bun]`, using the same original fixture path/import resolution for both sources through a compiler-host read override. The tracked fixture has 11 diagnostics under these options; the draft has those same 11 plus TS2345 at `expectedListings['connections.list'].connections.push(disposableSummary)`: the disposable summary's `serverId: string` is not assignable to the UUID-shaped template-literal type inferred from `randomUUID()` in the existing expected array. That push is inherited from the failed draft, not introduced by this ordering edit. This is a failed preflight comparison, **not** the earlier runtime listing failure's attribution. The 11-count here is not the earlier differently configured nine-diagnostic result.
+
+No follow-up edit, repeated check, fresh Blood build, bwrap preflight or complete fixture invocation followed. No runtime failure phase, Blood busy result, held removal, sync result, six-line stdout, empty stderr or inner cleanup pass is claimed. Tracked fixture remains byte-identical to HEAD; candidate integration and integrated/draft identity validation are deliberately **not applicable**, since a complete pass was not obtained.
+
+### Commands, planned ABI boundary, digests and cleanup
+
+All commands below ran from `/home/firesquid/worktrees/nanosync/parity-cli`; scripts are inactive ignored review artifacts, not new installed tools:
+
+```sh
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+DRAFT=.cache/daemon-disjoint-followup-20ad667
+# prepare.py extracts the embedded paused-reopen wrapper, not another runtime harness.
+"$PYTHON" "$DRAFT/prepare.py"
+"$BUN" -e 'const source = await Bun.file(".cache/daemon-disjoint-followup-20ad667/daemon-scheduler.ts").text(); new Bun.Transpiler({loader:"ts"}).transformSync(source); console.log("CANDIDATE_SYNTAX_PASS")'
+"$PYTHON" /home/firesquid/.pi/agent/skills/codehygiene "$DRAFT/daemon-scheduler.ts" "$DRAFT/wrapper.py" --check --no-color
+"$BUN" "$DRAFT/typecheck.ts"
+# NOT EXECUTED; would build fresh offline and invoke the complete old+new fixture once:
+# "$PYTHON" "$DRAFT/wrapper.py"
+```
+
+`prepare.py` preserves all embedded fresh mode-0700 build/store, digest/ABI, timeout-only hang guard, kernel net/PID/tmp/proc/sys/home/environment isolation and cleanup checks. It changes only the fixed status/prefix to `DAEMON_DISJOINT_FOLLOWUP` / `ns-daemon-disjoint-followup-`, prepends the same three disjoint/paired/normal held-listing success lines recorded above, adds the exact finite phase/method extractor, and adds a read-only bind of the archived candidate onto `ROOT/blood-client/interop/daemon-scheduler.ts` after the wrapper bind. This keeps the original module-resolution path without modifying the tracked file. No child streams are retained by the prepared wrapper. The planned six-line success contract is unchanged from the failed draft.
+
+The **unexecuted** build argv/ABI contract remains the embedded wrapper's `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`, `nix develop --offline --no-write-lock-file path:. --command bash -ec ...`, Blood 0.0.23 / Clang 21.1.8, fresh `blood --db "$1/store" build nanosync_interop.main -o "$1/interop"` and `... nanosync_daemon_preview.main -o "$1/daemon-preview"`, with no CPU/target override. Its expected interop/preview digests remain `39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412` / `f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`. Planned `readelf -h/-l` and `ldd` checks still require ELF64 x86-64 dynamic PIE, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`, glibc 2.44-25, OpenSSL 3.5.8, SQLite 3.53.3 and llhttp 9.4.3. **No fresh ABI/build verification occurred in this follow-up.** Pinned Bun bytes still hash to `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`; no release/portability claim.
+
+Retained local SHA-256 review manifest:
+
+| Artifact under `.cache/daemon-disjoint-followup-20ad667/` | SHA-256 |
+| --- | --- |
+| `daemon-scheduler.ts` (unintegrated candidate) | `f3a55831a4ad3672f6c5d590631608275e3381e190e2bcb3896cf4d01b538e48` |
+| `prepare.py` (exclusive wrapper reconstruction) | `77a3c11ebe4b49bd7e30794dd6f32a2d250d3d532deffab9d081cdd6dc46d443` |
+| `wrapper.py` (not executed) | `9551341c366906802e39ae605b8e8b1de800e2f26c9e7315efd4743034328e96` |
+| `typecheck.ts` | `8e6529d8b4fe1fefab62c54bba7577ae11706f333878f54b322ad0cc250ad210` |
+
+Tracked `interop/daemon-scheduler.ts` and `git show HEAD:blood-client/interop/daemon-scheduler.ts` both hash to `4bc7948189b8c6adb86a0e7cdda406e259b766a6051241c2b80f0c94eef01564`. Original archive digest is unchanged. No runtime/build roots, daemon/server/proxy/listeners/leases, runtime scratch, VM or child streams were created or retained; no `ns-daemon-disjoint-followup-*` build root exists. Only inactive candidate/reconstruction/typecheck scripts remain in the mode-0700 ignored directory for t41. After review it can be removed with `rm -rf -- .cache/daemon-disjoint-followup-20ad667`, leaving the original archive untouched. Final source/lock/pin scope and `git diff --check` are checked separately; no fixture or preflight retry.
+
+Only this evidence and the checklist are integrated as working-tree documentation edits. All actual CLI/Client daemon/Server/release gates remain open. No broader attached/disjoint batch-removal semantics decision, responsiveness, service/login/reboot, release/mobile/host installation or parity certification is made.
