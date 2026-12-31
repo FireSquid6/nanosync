@@ -37,6 +37,7 @@ struct server_connection {
     size_t body_length;
     uint32_t error;
     uint32_t body_capacity;
+    uint32_t range_empty;
 };
 struct request_parse {
     llhttp_settings_t settings;
@@ -136,6 +137,25 @@ static int value_part(llhttp_t *parser, const char *text, size_t size) {
     conn->header_bytes += size;
     return conn->header_bytes <= 16384 ? 0 : HPE_USER;
 }
+// Match only the validated GET download paths in server.blood, including its query stripping.
+static int download_path(llhttp_t *parser, const char *path) {
+    if (llhttp_get_method(parser) != HTTP_GET) return 0;
+    static const char *prefixes[] = {
+        "/v1/objects/chunk/", "/v1/objects/manifest/", "/v1/objects/revision-private/"
+    };
+    for (size_t index = 0; index < sizeof(prefixes) / sizeof(*prefixes); index++) {
+        size_t prefix = strlen(prefixes[index]);
+        if (strncmp(path, prefixes[index], prefix)) continue;
+        const char *id = path + prefix;
+        if (strcspn(id, "?") != 64) return 0;
+        for (size_t digit = 0; digit < 64; digit++)
+            if (!((id[digit] >= '0' && id[digit] <= '9') ||
+                  (id[digit] >= 'a' && id[digit] <= 'f'))) return 0;
+        return 1;
+    }
+    return 0;
+}
+
 static int header_end(llhttp_t *parser) {
     struct server_connection *conn = parser->data;
     while (conn->value_length && (conn->value[conn->value_length - 1] == ' ' ||
@@ -148,7 +168,11 @@ static int header_end(llhttp_t *parser) {
     for (size_t index = 2; index < PEER; index++) {
         if (strlen(names[index]) != conn->field_length ||
             strncasecmp(conn->field, names[index], conn->field_length)) continue;
-        if (conn->lengths[index] || conn->value_length == 0) return HPE_USER;
+        if (conn->lengths[index] || (index == RANGE && conn->range_empty)) return HPE_USER;
+        if (conn->value_length == 0) {
+            if (index != RANGE || !download_path(parser, conn->fields[PATH])) return HPE_USER;
+            conn->range_empty = 1;
+        }
         memcpy(conn->fields[index], conn->value, conn->value_length);
         conn->lengths[index] = conn->value_length;
     }
@@ -257,6 +281,13 @@ void *nanosync_server_request(int32_t fd, uint32_t *error, uint64_t error_length
 }
 int32_t nanosync_server_field(void *handle, uint32_t index, char *out, uint64_t capacity) {
     struct server_connection *conn = handle;
+    // Synthetic field 19 carries typed empty-Range presence, not substituted header text.
+    if (index == FIELD_COUNT) {
+        if (!conn->range_empty) return 0;
+        if (capacity < 1) return -EINVAL;
+        out[0] = '1';
+        return 1;
+    }
     if (index >= FIELD_COUNT || conn->lengths[index] > capacity) return -EINVAL;
     if (conn->lengths[index]) memcpy(out, conn->fields[index], conn->lengths[index]);
     return conn->lengths[index];

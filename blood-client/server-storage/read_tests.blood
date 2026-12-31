@@ -77,8 +77,8 @@ test "positive supported catalog ranges reject before disk and leave integrity u
             let bytes: Vec<u8> = Vec.filled(length, 0)
             read_catalog(database, length, ZERO_DIGEST)?
             for state in ["missing", "corrupt"] {
-                for range in ["bytes=$length-", "bytes=6-5", "bytes=-0", "bytes=bad"] {
-                    let reply = download(database, disk, identity, Request { method: "GET", path: "", range: range.clone() }, .Manifest, ZERO_DIGEST)?
+                for range in ["", "bytes=$length-", "bytes=6-5", "bytes=-0", "bytes=bad"] {
+                    let reply = download(database, disk, identity, Request { method: "GET", path: "", range: range.clone(), range_empty: range.is_empty() }, .Manifest, ZERO_DIGEST)?
                     assert(reply.status == 416 && reply.file == -1)
                     assert(reply.body == std.bytes.of_str("{\"protocolVersion\":1,\"code\":\"MALFORMED_REQUEST\",\"message\":\"Request failed\"}"))
                     assert(reply.headers == "Content-Type: application/json; charset=utf-8\r\nContent-Range: bytes */$length\r\n")

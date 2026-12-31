@@ -115,7 +115,7 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
     if length > EXISTING_READ_LIMIT.to_i64() { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
     // Only positive, supported catalog lengths may reject a range before touching disk.
     let range: (u64, u64) = if length > 0 {
-        byte_range(request.range, length.to_u64()) catch {
+        byte_range(request.range, length.to_u64(), request.range_empty) catch {
             Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */$length\r\n"),
             _ => ?,
         }
@@ -133,7 +133,7 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
         fail Error.Api { status: 503, code: "UNAVAILABLE" }
     }
     let (start, end) = if length > 0 { range } else {
-        byte_range(request.range, body.len()) catch {
+        byte_range(request.range, body.len(), request.range_empty) catch {
             Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */${body.len()}\r\n"),
             _ => ?,
         }
@@ -179,7 +179,8 @@ priv fn mark_unavailable(database: nanosync_sqlite.Database, identity: Identity,
     execute(database, "UPDATE object_catalog SET integrity_status=?,integrity_checked_at_ms=? WHERE vault_id=? AND object_id=?", [state.clone(), "${now()?}", identity.vault.clone(), id.clone()])?
 }
 
-pub fn byte_range(range: str, length: u64) -> (u64, u64) fails { Error } {
+pub fn byte_range(range: str, length: u64, explicitly_empty: bool = false) -> (u64, u64) fails { Error } {
+    if explicitly_empty { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
     if range.is_empty() { return (0, length) }
     if !range.starts_with("bytes=") { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
     let value = range[6..range.len()].clone()

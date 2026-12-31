@@ -126,6 +126,63 @@ static void allocation_failure(void) {
     nanosync_server_connection_close(conn);
 }
 
+static void empty_range_fields(void) {
+    const char *id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    struct { const char *method, *route, *headers; int complete, empty; } cases[] = {
+        { "GET", "chunk", "", 1, 0 },
+        { "GET", "chunk", "Range:\r\n", 1, 1 },
+        { "GET", "manifest", "Range:   \r\n", 1, 1 },
+        { "GET", "revision-private", "rAnGe: \t\r\n", 1, 1 },
+        { "GET", "chunk", "Range: bytes=1-2\r\n", 1, 0 },
+        { "GET", "chunk", "Range:\r\nRange:\r\n", 0, 1 },
+        { "GET", "chunk", "Range:\r\nRange: bytes=1-2\r\n", 0, 1 },
+        { "GET", "chunk", "Range: bytes=1-2\r\nRange:\r\n", 0, 0 },
+        { "GET", "chunk", "Range: bytes=1-2\r\nRange: bytes=3-4\r\n", 0, 0 },
+        { "GET", "chunk", "Content-Type:\r\n", 0, 0 },
+        { "GET", "chunk", "Authorization:   \r\n", 0, 0 },
+        { "PUT", "chunk", "Range:\r\n", 0, 0 },
+        { "HEAD", "chunk", "Range:\r\n", 0, 0 },
+        { "GET", "other", "Range:\r\n", 0, 0 },
+    };
+    for (size_t index = 0; index < sizeof(cases) / sizeof(*cases); index++) {
+        char input[512];
+        int size = snprintf(input, sizeof(input),
+            "%s /v1/objects/%s/%s?ordinary=1 HTTP/1.1\r\nHost: localhost\r\n%s\r\n",
+            cases[index].method, cases[index].route, id, cases[index].headers);
+        assert(size > 0 && (size_t)size < sizeof(input));
+        struct server_connection *conn = connection();
+        struct request_parse state;
+        request_parse_init(&state, conn);
+        enum request_parse_result result = REQUEST_NEEDS_INPUT;
+        for (int offset = 0; offset < size && result == REQUEST_NEEDS_INPUT; offset++)
+            result = request_parse_feed(&state, input + offset, 1);
+        assert(result == (cases[index].complete ? REQUEST_COMPLETE : REQUEST_REFUSED));
+        assert(conn->range_empty == (uint32_t)cases[index].empty);
+        char presence = 0;
+        assert(nanosync_server_field(conn, FIELD_COUNT, &presence, 1) == cases[index].empty);
+        if (cases[index].empty) {
+            assert(presence == '1' && conn->lengths[RANGE] == 0);
+            assert(nanosync_server_field(conn, FIELD_COUNT, NULL, 0) == -EINVAL);
+        }
+        nanosync_server_connection_close(conn);
+    }
+    const char *paths[] = { "/v1/health", "/v1/objects/presence", "/v1/objects/chunk/abc",
+        "/v1/objects/chunk/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF",
+        "/v1/objects/chunk/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/extra" };
+    for (size_t index = 0; index < sizeof(paths) / sizeof(*paths); index++) {
+        char input[256];
+        int size = snprintf(input, sizeof(input),
+            "GET %s HTTP/1.1\r\nHost: localhost\r\nRange:\r\n\r\n", paths[index]);
+        assert(size > 0 && (size_t)size < sizeof(input));
+        struct server_connection *conn = connection();
+        struct request_parse state;
+        request_parse_init(&state, conn);
+        assert(request_parse_feed(&state, input, (size_t)size) == REQUEST_REFUSED);
+        assert(!conn->range_empty);
+        nanosync_server_connection_close(conn);
+    }
+}
+
 int main(void) {
     const char *fragments[] = {
         "PO", "ST /fix", "ture HTTP/1.", "1\r\nHo", "st: local", "host\r\n",
@@ -184,8 +241,10 @@ int main(void) {
     early_close(input, length - strlen("hello world"), 0);
     early_close(input, strlen("POST /fixture HTTP/1.1\r\nHost: localhost\r\n"), 0);
     allocation_failure();
-    assert(RECEIVE_HEAP_LIMIT == 16889240 && RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024);
+    empty_range_fields();
+    assert(RECEIVE_HEAP_LIMIT == 16889256 && RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024);
     puts("incremental exact fields/body; deferred single 0/11/4097/limit capacity and exact copy; "
-        "allocation refusal and header/partial-body EOF cleansing; unchanged heap cap");
+        "allocation refusal and header/partial-body EOF cleansing; "
+        "download-only empty-Range presence, unrelated/duplicate refusals; heap cap <=17 MiB");
     return 0;
 }

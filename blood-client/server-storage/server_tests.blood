@@ -10,6 +10,7 @@ priv const REVISION: str = "11111111-1111-4111-8111-111111111111"
 
 test "server byte ranges include suffixes and refuse unsatisfiable or multiple ranges" {
     assert(byte_range("", 100)? == (0, 100))
+    assert((try byte_range("", 100, true)).is_err())
     assert(byte_range("bytes=2-5", 100)? == (2, 6))
     assert(byte_range("bytes=90-", 100)? == (90, 100))
     assert(byte_range("bytes=-7", 100)? == (93, 100))

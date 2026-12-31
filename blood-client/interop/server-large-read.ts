@@ -154,6 +154,74 @@ async function healthy(url: string) {
   assert.deepEqual(await response.json(), { protocolVersion: 1, status: 'ok' });
 }
 
+// Write the field verbatim: pinned Fetch/node:http may normalize or reject empty values.
+async function emptyRangeReply(
+  url: string, path: string, token: string | undefined, vault: string, range: string,
+) {
+  const address = new URL(url);
+  const wire = await new Promise<Buffer>((accept, reject) => {
+    const chunks: Buffer[] = [];
+    const socket = connect({ host: address.hostname, port: Number(address.port) });
+    socket.on('connect', () => socket.write(`GET ${path} HTTP/1.1\r\n` +
+      `Host: ${address.host}\r\n` + (token ? `Authorization: Bearer ${token}\r\n` : '') +
+      `X-Nanosync-Vault-Id: ${vault}\r\nRange:${range}\r\nConnection: close\r\n\r\n`));
+    socket.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    socket.on('error', reject);
+    socket.on('end', () => accept(Buffer.concat(chunks)));
+  });
+
+  const boundary = wire.indexOf('\r\n\r\n');
+  assert(boundary >= 0);
+  const lines = wire.subarray(0, boundary).toString().split('\r\n');
+  const headers = Object.fromEntries(lines.slice(1).map(line => {
+    const colon = line.indexOf(':');
+    assert(colon > 0);
+    return [line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim()];
+  }));
+  const body = wire.subarray(boundary + 4);
+  assert.equal(headers['transfer-encoding'], undefined);
+  assert.equal(Number(headers['content-length']), body.length);
+  return { status: Number(lines[0]!.split(' ')[1]), headers, body };
+}
+
+async function emptyRanges(
+  url: string, token: string, vault: string, object: EncryptedObject, native: boolean,
+) {
+  const length = object.frame.length;
+  const path = `/v1/objects/${object.reference.objectType}/${object.reference.objectId}`;
+  const missing = `/v1/objects/${object.reference.objectType}/${'0'.repeat(64)}`;
+  assert(missing !== path);
+  const capped = native && length > 67_108_864;
+  const targets = [
+    { name: 'known', path, token, status: capped ? 503 : 416,
+      code: capped ? 'UNAVAILABLE' : 'MALFORMED_REQUEST',
+      message: 'Requested byte range is not satisfiable' },
+    { name: 'unauthorized', path, token: undefined, status: 401,
+      code: 'UNAUTHORIZED', message: 'Authorization is required' },
+    { name: 'missing', path: missing, token, status: 404,
+      code: 'NOT_FOUND', message: 'Object not found' },
+  ];
+  for (const target of targets) {
+    for (const range of ['', '   ']) {
+      const result = await emptyRangeReply(url, target.path, target.token, vault, range);
+      assert.equal(result.status, target.status);
+      assert.deepEqual(JSON.parse(result.body.toString()), {
+        protocolVersion: 1, code: target.code, message: native ? 'Request failed' : target.message,
+      });
+      const contentRange = target.status === 416 ? `bytes */${length}` : undefined;
+      assert.equal(result.headers['content-range'], contentRange);
+      assert.equal(result.headers['x-nanosync-ciphertext-sha256'], undefined);
+      for (const header of ['authorization', 'set-cookie', 'x-nanosync-csrf']) {
+        assert.equal(result.headers[header], undefined);
+      }
+
+      console.log(`${stage}: ${target.name} explicit ${range ? 'spaces' : 'empty'} Range` +
+        ` status=${result.status} code=${target.code} content-range=${contentRange ?? 'absent'}` +
+        ` bytes=${result.body.length}; exact JSON, no ciphertext`);
+    }
+  }
+}
+
 async function invalidRanges(
   url: string, token: string, vault: string, object: EncryptedObject, capped: boolean,
 ) {
@@ -349,6 +417,10 @@ try {
     console.log('observer ownership lease released');
     return;
   }
+  stage = 'legacy explicit Range';
+  await emptyRanges(legacy.url, saved.token, saved.vaultId, control, false);
+  await emptyRanges(legacy.url, saved.token, saved.vaultId, large, false);
+  await emptyRanges(legacy.url, saved.token, saved.vaultId, boundaries.at(-1)!, false);
   stage = 'legacy range controls';
   await rangeControls(legacy.url, saved.token, saved.vaultId, control);
   stage = 'legacy large';
@@ -366,6 +438,10 @@ try {
   await healthy(preview.url);
   const blood = new HttpRemote({ ...saved, baseUrl: preview.url, fetch, retries: 0 });
   assert.deepEqual(await blood.capabilities(), bloodCapabilities);
+  stage = 'Blood explicit Range';
+  await emptyRanges(preview.url, saved.token, saved.vaultId, control, true);
+  await emptyRanges(preview.url, saved.token, saved.vaultId, large, true);
+  await emptyRanges(preview.url, saved.token, saved.vaultId, boundaries.at(-1)!, true);
   stage = 'Blood range controls';
   await rangeControls(preview.url, saved.token, saved.vaultId, control);
   stage = 'Blood large';
