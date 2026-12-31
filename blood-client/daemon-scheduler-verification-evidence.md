@@ -367,3 +367,62 @@ except Exception:
 Offline codehygiene exited 0; its new-range layout/duplicate-block/long-label findings were retained to preserve the prior checks and keep this bounded reopen invariant group explicit, not a clean-hygiene claim. The scratch wrapper's offline check also exited 0 with nine dense-line findings on explicit argv/constants, retained for exact reproduction. It advertised 0.8.0; no update or installation was performed. No separately selected Blood unit tests were rerun. No installed/release parity, retry matrix or other gate is claimed. t41 verified both source digests, extracted the embedded wrapper to a fresh owned directory, and independently ran it: fresh builds, exact `DAEMON_PAUSED_REOPEN_PASS`, exit 0, empty wrapper stderr and cleanup all passed.
 
 Post-run Python checks required the embedded source bytes to equal the executed wrapper and its recorded SHA-256, scanned host `/proc/[0-9]*/cmdline` for exact wrapper/fixture argv entries (none), then unlinked the owned wrapper and required absence. These returned only `EVIDENCE_WRAPPER_EXACT_MATCH`, `WRAPPER_CODEHYGIENE_EXIT 0`, the fixed finding counts and `OWNED_WRAPPER_REMOVED_NO_EXACT_ARGV_REMAINS`. Initial documentation `git diff --check` found one extra blank line at EOF; it was removed before the final clean check. Final diff is confined to this evidence and 33 added fixture lines, with no prior fixture assertion deleted.
+
+## Ordinary held-publication listings at clean e383a5c
+
+Started clean at `e383a5c`, fetched origin, and `git merge --ff-only origin/blood-rewrite` reported already up to date at that same revision. An initial FF-only merge against the unrelated `origin/main` refused without changes; no merge/rebase/reset followed. Only the test fixture, this evidence and its checklist link change. No production code, dependencies, pins, defaults, host configuration, agents, installs, staging, commit, push or goals. Unrelated reboot evidence was not changed or exercised. t41 independently rebuilt and reran the final fixture; see below.
+
+### Exact scope and assertions
+
+Read `daemon/README.md` registry/responsiveness limits, baseline `packages/cli/src/daemon.ts`, RPC definitions and binding/status serializers, and existing scheduler/queue/owner evidence. The owner fixture already compares exact **idle** legacy/Blood listings, but has no shared active-publication harness; the queue fixture only checks lengths. No second active legacy harness was added. This is **Blood real foreground listing evidence only**, not full baseline comparison, registry-mutation/disjoint-removal parity, service/install or release certification. All checklist gates remain open.
+
+`interop/daemon-scheduler.ts` adds no mutation and retains every prior cancellation/replay/drain/failure/reopen check:
+
+1. After the existing completed ordinary-preview sync, read both listings using ordinary v1 POST `/rpc` requests over its private Unix socket. Capture the **entire** response until HTTP end, require HTTP 200 and exactly one LF-terminated JSON envelope, and deep-compare the whole envelope (including top-level keys) against `{ok: true, result: expected}`. No field selection or length-only test can hide extras. The ordinary socket authenticates the same UID in the native listener; the existing client/socket mode checks remain.
+2. Exact `points.list` result is `{bindings: [{version: 1, connectionId: id, root, serverId, vaultId: saved.vaultId, deviceId: saved.deviceId, serverAlias: 'scheduler'}]}`. Exact `connections.list` result is `{connections: [{serverId, alias: 'scheduler', url: proxy.url.origin, deviceId: saved.deviceId, status: 'approved'}], pending: []}`. IDs, path and URL are the existing synthetic fixture values, never printed. This tests one registered point/approved server and an empty pending list, not pending-enrollment variants.
+3. Reuse the existing `advanced`/`held` promise barrier after upstream acceptance, before its reply reaches the ordinary preview. Require the real remote head sequence to exceed the drained baseline; retain both registry and replica owner records matching the actual preview PID/start-time format. Real `status` must report this point `running: true`, `openConflicts: null` both before and after both complete listing replies, which must equal the drained envelopes exactly. Owner records must remain byte-identical. The reply stays held throughout; no step/test RPC or mutation is introduced in this block.
+4. Each complete listing wire string must omit the actual token, hex master key, base64/base64url key; its bytes must omit both raw key and decoded token. Whole-envelope equality additionally forbids credential fields, extra NDJSON/event frames or any other unexpected field/value. Assertion diagnostics and child streams stay inside the capture wrapper; no responses/credentials are forwarded or retained.
+5. Only after those validations, run the unchanged SIGTERM with the publication reply still held: clean preview exit, frozen proposal retention, local-file retention and ownership release. Then resolve the held reply and keep the original stepped byte-identical replay/no-second-advance assertions. The later **ordinary preview**, after its existing paused successful sync, must return identical complete listing envelopes again. These deterministic listings—not dynamic timestamps/status—are compared across the drained before/after states. There is no new stepped call in the listing checks.
+
+### Actual one-run execution
+
+One fresh build and one complete extended fixture invocation passed, with no retry or expectation patch. Same pinned offline build environment, exact Nix build argv, unchanged GitHub lock revisions, ABI/interpreter/library checks and no target/CPU overrides as the preceding paused-reopen wrapper. Both fresh binaries matched:
+
+- Interop `39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412`.
+- Daemon preview `f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`.
+- Extended fixture `91d4c8979ea444f267306438b5be54a0eb845d74a5a6a10025f22091787381b3`.
+- Executed owned wrapper `4699613b437a114dae75c77be863ee1c300ebda723f0ce4cfb4ac4f5e9696ca2`.
+
+The wrapper is the complete embedded `paused-reopen-wrapper-source` above with **only** the three substitutions below. This reuses its exact fresh store/build, digest/ABI, real namespace preflight, private read-only mounts, timeout-only hang guard, stream capture, scratch/process checks and teardown rather than retaining another large harness. From the repository root, the actual extraction/execution commands were:
+
+```sh
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+"$PYTHON" - <<'PY'
+from pathlib import Path
+source = Path('blood-client/daemon-scheduler-verification-evidence.md').read_text().split('<!-- paused-reopen-wrapper-source -->\n```python\n', 1)[1].split('\n```', 1)[0] + '\n'
+source = source.replace('DAEMON_PAUSED_REOPEN', 'DAEMON_HELD_LISTINGS').replace('ns-daemon-paused-reopen-', 'ns-daemon-held-listings-')
+source = source.replace("EXPECTED = (\n", "EXPECTED = (\n    'daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged\\n'\n")
+path = Path('/tmp/nanosync-daemon-held-listings.py')
+with path.open('x') as target:
+    target.write(source)
+print('OWNED_WRAPPER_CREATED')
+PY
+"$PYTHON" /tmp/nanosync-daemon-held-listings.py 2>/dev/null
+```
+
+The extraction returned `OWNED_WRAPPER_CREATED`; wrapper execution returned only `DAEMON_HELD_LISTINGS_PASS`, exit 0. Outer wrapper stderr was discarded, not independently certified empty. Build exit 0; bwrap/runtime exit 0. The **fixture** exit was 0, its stderr exactly empty, and its entire stdout matched these bytes including final LF:
+
+```text
+daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged
+daemon-scheduler: normal paused full-sync failure retained success and schedule
+daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared
+daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed; idle/local/remote/retry/recovery/pause/manual/restart, real preview observer, accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified
+```
+
+Actual kernel preflight checked distinct net/PID namespaces, only loopback, empty private `/sys`, and real loopback bidirectional socket traffic. Runtime used the exact preceding bwrap argv with this owned wrapper and fresh build root: kernel `--unshare-net --unshare-pid`, private tmpfs `/tmp`, hidden `/home`, empty `/sys`, private `/proc` and `/dev`, read-only repository/build/wrapper, clear environment. No sleeps, latency assertions or interface configuration; the 300-second hang guard did not fire. Offline refers to pinned builds; runtime additionally had kernel network isolation.
+
+The fixture awaited each preview exit 0, exact readiness/drain output, empty stderr, removed daemon ownership/socket; retained proposal replay and drained apply checks passed. Final ordinary socket connections rejected with `ENOENT`, and replica/registry ownership absence remained checked. `finally` released the hold, stopped proxy/server and removed scratch. The wrapper required no scheduler scratch and no processes beyond its actual ancestor chain in the PID namespace, then removed its fresh build/store root and checked no exact owned binary/fixture argv remained on the host.
+
+Offline codehygiene exited 0 for fixture and wrapper. The only new-range fixture finding was the long fixed success banner; retained to keep exact output explicit. Ten wrapper dense-line findings on explicit constants/argv were retained for reproducibility, not a clean-hygiene claim. Other fixture findings were outside added ranges; no unrelated cleanup. No separately selected Blood unit tests were rerun.
+
+Post-run Python reconstructed those three wrapper substitutions and required byte equality with the executed wrapper, checked both recorded source digests, scanned host `/proc/[0-9]*/cmdline` for exact wrapper/fixture argv entries (none), required no `/tmp/ns-daemon-held-listings-*` build root, then unlinked only the owned wrapper and required absence. Results were exactly `EVIDENCE_WRAPPER_FIXTURE_EXACT_MATCH` and `OWNED_WRAPPER_BUILD_REMOVED_NO_EXACT_ARGV_REMAINS`, exit 0. `git diff --check` and `git diff --exit-code -- flake.nix flake.lock blood-client/flake.nix blood-client/flake.lock blood-client/package.lock` passed. Before integration, t41 made the new JSON parsing and envelope assertions fail with fixed labels rather than dumping an unexpected response, without relaxing the whole-envelope comparison. Final fixture SHA-256: `51f40388389cba2566747aa4a0f419e798f90344055f63f55585c778a733094f`. t41 reconstructed the same wrapper (matching its digest) in a fresh owned directory and ran it with captured streams: exact `DAEMON_HELD_LISTINGS_PASS`, exit 0, empty wrapper stderr, identical binary digests, full fixture and teardown passed. The coordinator wrapper directory was removed and checked absent.

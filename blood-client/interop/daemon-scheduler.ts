@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { request } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Database } from 'bun:sqlite';
 import { daemonRequest, daemonSocketPath } from '../../packages/cli/src/daemon-rpc.ts';
 import { runServer } from '../../packages/cli/src/server.ts';
@@ -250,6 +251,56 @@ try {
   await daemonRequest(client, 'sync', { path: root });
   assert.equal(rows('SELECT count(*) AS count FROM proposals')[0]?.count, 0);
 
+  const expectedListings = {
+    'points.list': { bindings: [{ version: 1, connectionId: id, root, serverId,
+      vaultId: saved.vaultId, deviceId: saved.deviceId, serverAlias: 'scheduler' }] },
+    'connections.list': { connections: [{ serverId, alias: 'scheduler', url: proxy.url.origin,
+      deviceId: saved.deviceId, status: 'approved' }], pending: [] },
+  };
+  async function listings() {
+    const replies = [];
+    for (const method of ['points.list', 'connections.list'] as const) {
+      const body = JSON.stringify({ version: 1, method, params: {} });
+      const text = await new Promise<string>((resolve, reject) => {
+        const outgoing = request({
+          socketPath: daemonSocketPath(client), method: 'POST', path: '/rpc', agent: false,
+          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+        }, response => {
+          let text = '';
+          response.setEncoding('utf8');
+          response.on('data', chunk => { text += chunk; });
+          response.on('error', reject);
+          response.on('end', () => {
+            if (response.statusCode !== 200) reject(new Error('listing HTTP status'));
+            else resolve(text);
+          });
+        });
+        outgoing.on('error', reject);
+        outgoing.end(body);
+      });
+      assert(text.endsWith('\n') && text.split('\n').length === 2, 'one complete listing envelope');
+      for (const secret of [saved.token, saved.masterKey, master.toString('base64'),
+        master.toString('base64url')]) {
+        assert(!text.includes(secret), 'listing must not emit credential bytes');
+      }
+      const bytes = Buffer.from(text);
+      assert(!bytes.includes(master), 'listing must not emit raw vault key');
+      assert(!bytes.includes(Buffer.from(saved.token, 'base64url')), 'listing must not emit raw token');
+      let reply: unknown;
+      try {
+        reply = JSON.parse(text);
+      } catch {
+        throw new Error("invalid listing JSON; response discarded");
+      }
+      assert(isDeepStrictEqual(reply, { ok: true, result: expectedListings[method] }),
+        "listing envelope differs; response discarded");
+      replies.push(reply);
+    }
+    return replies;
+  }
+  const drainedListings = await listings();
+  const beforeAccepted = await remote.head();
+
   // Cancel after the real server accepted a publication but before its reply reached the daemon.
   advanced = Promise.withResolvers<void>();
   held = Promise.withResolvers<void>();
@@ -260,6 +311,17 @@ try {
     child.process.exited.then(() => { throw new Error('preview exited'); }),
   ]);
   const accepted = await remote.head();
+  assert(accepted.sequence > beforeAccepted.sequence);
+  const ownerPaths = [join(state, '.sync-owner'), join(client, 'registry-lock', '.sync-owner')];
+  const owners = ownerPaths.map(path => readFileSync(path, 'utf8'));
+  for (const owner of owners) assert.match(owner, new RegExp(`^${child.process.pid}:[1-9][0-9]*\\n$`));
+  for (const phase of ['before', 'after']) {
+    const busy = await status();
+    assert.equal(busy.running, true, phase);
+    assert.equal((busy as typeof busy & { openConflicts: number | null }).openConflicts, null);
+    if (phase === 'before') assert.deepEqual(await listings(), drainedListings);
+  }
+  assert.deepEqual(ownerPaths.map(path => readFileSync(path, 'utf8')), owners);
   const frozen = rows('SELECT request_json FROM proposals');
   assert.equal(frozen.length, 1);
   assert.equal(frozen[0]?.request_json, lastAdvance);
@@ -323,6 +385,7 @@ try {
   await child.ready;
   assert.deepEqual(await daemonRequest(client, 'points.pause', { connectionId: id }), { paused: true });
   await daemonRequest(client, 'sync', { path: root });
+  assert.deepEqual(await listings(), drainedListings);
   const beforeFailure = await status();
   assert.equal(beforeFailure.paused, true);
   assert.equal(beforeFailure.running, false);
@@ -398,6 +461,7 @@ try {
   assert.equal(failedHeads - failuresBefore, 1);
   assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
   child = undefined;
+  console.log('daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged');
   console.log('daemon-scheduler: normal paused full-sync failure retained success and schedule');
   console.log('daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared');
   console.log('daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed;'
