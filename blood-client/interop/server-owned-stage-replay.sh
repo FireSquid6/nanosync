@@ -8,7 +8,15 @@ export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
 BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/libexec/blood/blood
 BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
 BASE=a4062d666b74f536651033f566b0fb8e6f5d9d5e
-ARTIFACT=${1:-"$ROOT/.cache/server-owned-mixed-a4062d6"}
+FIXTURE=server-owned-stage.ts
+DEFAULT_ARTIFACT=server-owned-mixed-a4062d6
+if [[ ${NS_TEST_LARGE_MANIFEST:-} == true ]]; then
+    BASE=9e42db7a93a9d9da5f48f959eae1def5ba254860
+    FIXTURE=server-large-read.ts
+    DEFAULT_ARTIFACT=server-large-manifest-9e42db7
+fi
+export FIXTURE
+ARTIFACT=${1:-"$ROOT/.cache/$DEFAULT_ARTIFACT"}
 mkdir -p -- "$ARTIFACT"
 ARTIFACT=$(realpath "$ARTIFACT")
 OUT=$(mktemp -d /tmp/ns-owned-stage.XXXXXX)
@@ -78,11 +86,11 @@ PY
     "$OUT/reply-check"
     (cd "$ROOT"; "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext \
         --moduleResolution Bundler --allowImportingTsExtensions --skipLibCheck --strict \
-        --types bun --lib ESNext,DOM,DOM.Iterable,DOM.AsyncIterable blood-client/interop/server-owned-stage.ts)
+        --types bun --lib ESNext,DOM,DOM.Iterable,DOM.AsyncIterable "blood-client/interop/$FIXTURE")
     echo FOCUSED_TYPESCRIPT_PASS
     "$BLOOD" --db "$OUT/store" check nanosync_server_preview.main
     echo FOCUSED_CHECK_PASS
-    "$BLOOD" --db "$OUT/store" lint server-storage/owned_stage.blood server-storage/server.blood server-preview/main.blood
+    "$BLOOD" --db "$OUT/store" lint server-storage/owned_stage.blood server-storage/server.blood server-storage/objects.blood server-preview/main.blood
     echo FOCUSED_LINT_PASS
     "$BLOOD" --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview"
     echo PINNED_OFFLINE_BUILD_PASS
@@ -91,7 +99,21 @@ PY
     readelf -h -l -n "$OUT/server-preview" >> "$OUT/binary-abi.txt"
     ldd "$OUT/server-preview" >> "$OUT/binary-abi.txt"
     env -i HOME="$OUT/home" TMPDIR="$OUT/tmp" PATH="$PATH" \
-        "$BUN" "$ROOT/blood-client/interop/server-owned-stage.ts" "$OUT/server-preview"
+        ${NS_TEST_LARGE_MANIFEST:+NS_TEST_LARGE_MANIFEST=$NS_TEST_LARGE_MANIFEST} \
+        "$BUN" "$ROOT/blood-client/interop/$FIXTURE" "$OUT/server-preview" \
+        > "$OUT/runtime.stdout" 2> "$OUT/runtime.stderr"
+    test ! -s "$OUT/runtime.stderr"
+    if [[ ${NS_TEST_LARGE_MANIFEST:-} == true ]]; then
+        printf "%s\n" \
+            OPAQUE_MANIFEST_DEFAULT_8MIB_SAME_HEADERS_413_EOF_NO_BODY_NO_AUTHORITY_PASS \
+            OPAQUE_MANIFEST_9436780_STAGED_PREFIX_UNPUBLISHED_NO_AUTHORITY_NO_TRANSACTION_PASS \
+            OPAQUE_MANIFEST_EXACT_201_EOF_CATALOG_IDEMPOTENCY_COMMITTED_PASS \
+            OPAQUE_MANIFEST_AUTHENTICATED_EXACT_GET_9437292_READBACK_EOF_PASS \
+            OPAQUE_MANIFEST_SIGTERM_ZERO_LEASE_RELEASED_PASS \
+            "owned scratch removed; fixture runtimes stopped/reaped" > "$OUT/expected.stdout"
+        cmp "$OUT/expected.stdout" "$OUT/runtime.stdout"
+    fi
+    cat "$OUT/runtime.stdout"
     echo REAL_OWNER_LOOPBACK_PASS
     # Only these tool caches may outlive their commands, inside this owned scratch.
     rm -rf -- "$OUT/tmp/blood-publish-$(id -u)" "$OUT/tmp/node-compile-cache"
@@ -101,11 +123,14 @@ PY
     ') > "$ARTIFACT/focused.log" 2>&1
 grep -E '^(target (datalayout|triple)|define .*@ns_preview_)' "$OUT/bridge.ll" > "$ARTIFACT/bridge-abi.txt"
 cp "$OUT/binary-abi.txt" "$ARTIFACT/binary-abi.txt"
+cp "$OUT/runtime.stdout" "$OUT/runtime.stderr" "$ARTIFACT/"
 : > "$ARTIFACT/overlay.diff"
-for source in server-storage/server.blood server-storage/package.blood server-preview/main.blood; do
+for source in server-storage/server.blood server-storage/package.blood server-preview/main.blood \
+    server-storage/transport.c server-storage/objects.blood; do
     diff -u "$ROOT/blood-client/$source" "$OUT/src/blood-client/$source" >> "$ARTIFACT/overlay.diff" || test "$?" = 1
 done
-sha256sum blood-client/interop/server-owned-stage{.c,.blood.in,.ts,-overlay.py,-replay.sh,-reply-check.c.in} \
+sha256sum blood-client/interop/server-large-read.ts \
+    blood-client/interop/server-owned-stage{.c,.blood.in,.ts,-overlay.py,-replay.sh,-reply-check.c.in} \
     blood-client/server-storage/{server.blood,disk.c,transport.c,objects.blood,package.blood} \
     blood-client/server-preview/{main.blood,package.blood} \
     blood-client/{flake.nix,flake.lock,package.lock} > "$ARTIFACT/source.sha256"

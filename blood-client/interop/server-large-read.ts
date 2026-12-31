@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { Database } from 'bun:sqlite';
+import { EventEmitter, once } from 'node:events';
 import { publicHead, queuedHealth } from './server-queued-health.ts';
 import { readShutdown } from './server-read-shutdown.ts';
 import { uploadIngress } from './server-upload-ingress.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, rmSync, unlinkSync, writeSync,
+  openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -24,6 +26,11 @@ assert(process.argv[2], 'usage: bun server-large-read.ts BINARY [--cli-server-ru
 assert(process.argv.length === 3 ||
   (process.argv.length === 4 && process.argv[3] === '--cli-server-run'));
 const cliServerRun = process.argv[3] === '--cli-server-run';
+const largeManifest = process.env.NS_TEST_LARGE_MANIFEST;
+assert(!largeManifest || (largeManifest === 'true' && !cliServerRun &&
+  Object.keys(process.env).every(key => !key.startsWith('NS_TEST_') || key === 'NS_TEST_LARGE_MANIFEST')));
+const stageEvents = new EventEmitter();
+const stageTrace: string[] = [];
 const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const ordinaryChunk = process.env.NS_TEST_ORDINARY_CHUNK;
 assert(!ordinaryChunk || (ordinaryChunk === 'true' && observer && !cliServerRun &&
@@ -126,9 +133,10 @@ async function startCli(integrityFailures: boolean) {
   }
 }
 
-async function startPreview(integrityFailures = false) {
+async function startPreview(integrityFailures = false, staged = false) {
   if (cliServerRun) return startCli(integrityFailures);
-  const child = Bun.spawn([binary, '--disposable-existing', directory, '--port', '0'], {
+  const child = Bun.spawn([binary, '--disposable-existing', directory, '--port', '0',
+    ...(staged ? ['--staged-upload-test'] : [])], {
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
   const ready = Promise.withResolvers<string>();
@@ -140,20 +148,49 @@ async function startPreview(integrityFailures = false) {
     }
     return text;
   })();
-  const errors = new Response(child.stderr).text();
+  let stopped = false;
+  child.exited.then(() => { stopped = true; stageEvents.emit('progress'); });
+  const errors = (async () => {
+    let text = '';
+    let pending = '';
+    for await (const bytes of child.stderr) {
+      const part = new TextDecoder().decode(bytes);
+      text += part;
+      if (!staged) continue;
+      pending += part;
+      while (pending.includes('\n')) {
+        const boundary = pending.indexOf('\n');
+        stageTrace.push(pending.slice(0, boundary));
+        pending = pending.slice(boundary + 1);
+        stageEvents.emit('progress');
+      }
+    }
+    assert.equal(pending, '');
+    return text;
+  })();
   try {
     const url = await Promise.race([
       ready.promise,
       child.exited.then(() => { throw Error('preview exited before readiness'); }),
     ]);
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
-    return { url, async stop() {
+    return { url, async waitStage(line: string) {
+      while (!stageTrace.includes(line)) {
+        assert(!stopped, 'preview exited before stage barrier');
+        await once(stageEvents, 'progress');
+      }
+    }, async stop() {
       child.kill('SIGTERM');
       const status = await child.exited;
       const stdout = await output;
       const stderr = await errors;
       assert.equal(status, 0);
       assert(stdout === url + '\n', 'unexpected preview stdout (not printed)');
+      if (staged) {
+        assert.equal(stderr, 'PREVIEW_STAGE_BEGIN\nPREVIEW_STAGE_PREFIX\nPREVIEW_STAGE_TAIL_HELD\n' +
+          'PREVIEW_STAGE_COMPLETE\nPREVIEW_RELEASE stages=1 inspections=1 publications=1 disposals=1\n');
+        return;
+      }
       const lines = stderr.trim().split('\n').filter(Boolean);
       assert(integrityFailures
         ? lines.length > 0 && lines.every(line => line === 'Integrity failures: missing=1, corrupt=1')
@@ -390,6 +427,128 @@ try {
   stage = 'encrypt/upload';
   const saved = credentials(client);
   const master = Buffer.from(saved.masterKey, 'hex');
+  if (largeManifest) {
+    stage = 'opaque manifest provenance';
+    const object = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
+    master.fill(0);
+    assert.equal(object.frame.length, 9_437_292);
+    assert.equal(object.reference.objectType, 'manifest');
+    assert.equal(object.reference.ciphertextChecksum, createHash('sha256').update(object.frame).digest('hex'));
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    const database = new Database(join(directory, 'metadata.sqlite'), { readwrite: true, create: false });
+    const sockets = new Set<ReturnType<typeof connect>>();
+    const path = `/v1/objects/manifest/${object.reference.objectId}`;
+    const header = `PUT ${path} HTTP/1.1\r\nHost: localhost\r\n` +
+      `Authorization: Bearer ${saved.token}\r\nX-Nanosync-Vault-Id: ${saved.vaultId}\r\n` +
+      `Content-Length: ${object.frame.length}\r\nX-Nanosync-Protocol-Version: 1\r\n` +
+      `X-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Ciphertext-Sha256: ${object.reference.ciphertextChecksum}\r\n` +
+      'Idempotency-Key: large-stage-opaque\r\n\r\n';
+    const exchange = (url: string, headers: string, prefix = new Uint8Array()) => {
+      const address = new URL(url);
+      const socket = connect({ host: address.hostname, port: Number(address.port) });
+      sockets.add(socket);
+      const chunks: Buffer[] = [];
+      const done = new Promise<Buffer>((accept, reject) => {
+        socket.on('data', bytes => chunks.push(Buffer.from(bytes)));
+        socket.once('error', reject);
+        socket.once('end', () => accept(Buffer.concat(chunks)));
+        socket.once('close', () => sockets.delete(socket));
+      });
+      socket.once('connect', () => socket.write(Buffer.concat([Buffer.from(headers), prefix])));
+      return { socket, done, received: () => Buffer.concat(chunks).length };
+    };
+    const exactJson = (status: number, body: string) => Buffer.from(
+      `HTTP/1.1 ${status} Response\r\nContent-Type: application/json; charset=utf-8\r\n` +
+      `Content-Length: ${body.length}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n${body}`);
+    const snapshot = () => JSON.stringify([
+      database.query('SELECT vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,' +
+        'object_format_version,durable_created_at_ms FROM object_catalog ORDER BY rowid').all(),
+      ...['idempotency_records', 'server_state', 'password_sessions', 'upload_sessions']
+        .map(table => database.query(`SELECT * FROM ${table} ORDER BY rowid`).all()),
+    ]);
+    const stageDirectory = join(directory, 'objects', '.nanosync-tmp');
+    try {
+      const before = snapshot();
+      stage = 'ordinary default 8 MiB header-only rejection';
+      preview = await startPreview();
+      const caps = await (await fetch(new URL('/v1/capabilities', preview.url))).json();
+      assert.equal(caps.limits.maximumObjectCiphertextBytes, 8_388_608);
+      assert.deepEqual(await exchange(preview.url, header).done, exactJson(413,
+        '{"protocolVersion":1,"code":"OBJECT_LIMIT_EXCEEDED","message":"Request failed"}'));
+      assert.equal(snapshot(), before);
+      assert(!existsSync(objectPath(object)));
+      assert.deepEqual(readdirSync(stageDirectory), []);
+      await preview.stop(); preview = undefined;
+      assert(!existsSync(join(directory, '.sync-owner')));
+      console.log('OPAQUE_MANIFEST_DEFAULT_8MIB_SAME_HEADERS_413_EOF_NO_BODY_NO_AUTHORITY_PASS');
+
+      stage = 'opt-in staged opaque manifest prefix';
+      preview = await startPreview(false, true);
+      assert.deepEqual(await (await fetch(new URL('/v1/capabilities', preview.url))).json(), caps);
+      const upload = exchange(preview.url, header, object.frame.subarray(0, -512));
+      assert('waitStage' in preview);
+      await preview.waitStage('PREVIEW_STAGE_TAIL_HELD');
+      assert.deepEqual(stageTrace, ['PREVIEW_STAGE_BEGIN', 'PREVIEW_STAGE_PREFIX', 'PREVIEW_STAGE_TAIL_HELD']);
+      const names = readdirSync(stageDirectory);
+      assert.equal(names.length, 1);
+      const stagedPath = join(stageDirectory, names[0]!);
+      assert.equal(statSync(stagedPath).size, object.frame.length - 512);
+      assert(statSync(stagedPath).size > 8_388_608);
+      assert(!existsSync(objectPath(object)));
+      assert.equal(snapshot(), before);
+      database.exec('BEGIN IMMEDIATE'); database.exec('ROLLBACK');
+      await healthy(preview.url);
+      assert.equal(upload.received(), 0);
+      assert(!upload.socket.destroyed);
+      assert.equal(snapshot(), before);
+      console.log('OPAQUE_MANIFEST_9436780_STAGED_PREFIX_UNPUBLISHED_NO_AUTHORITY_NO_TRANSACTION_PASS');
+
+      stage = 'exact staged 201 and committed authority';
+      upload.socket.end(object.frame.subarray(-512));
+      assert.deepEqual(await upload.done, exactJson(201, '{"protocolVersion":1,"status":"stored"}'));
+      await preview.waitStage('PREVIEW_RELEASE stages=1 inspections=1 publications=1 disposals=1');
+      assert.deepEqual(readdirSync(stageDirectory), []);
+      assert.deepEqual(database.query('SELECT vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,' +
+        'object_format_version FROM object_catalog WHERE object_id=?').all(object.reference.objectId), [{ vault_id: saved.vaultId,
+        object_id: object.reference.objectId, object_type: 'manifest',
+        ciphertext_checksum: object.reference.ciphertextChecksum, ciphertext_length: object.frame.length,
+        object_format_version: 1 }]);
+      assert.deepEqual(database.query('SELECT idempotency_key,outcome,result_json FROM idempotency_records ' +
+        'WHERE idempotency_key=?').all('large-stage-opaque'), [{
+        idempotency_key: 'large-stage-opaque', outcome: 'success', result_json: '{"protocolVersion":1,"status":"stored"}',
+      }]);
+      const committed = JSON.parse(snapshot());
+      assert.deepEqual(committed[0].slice(0, -1), JSON.parse(before)[0]);
+      assert.deepEqual(committed[1].slice(0, -1), JSON.parse(before)[1]);
+      assert.deepEqual(committed.slice(2), JSON.parse(before).slice(2));
+      database.exec('BEGIN IMMEDIATE'); database.exec('ROLLBACK');
+      console.log('OPAQUE_MANIFEST_EXACT_201_EOF_CATALOG_IDEMPOTENCY_COMMITTED_PASS');
+
+      stage = 'authenticated exact GET/readback/EOF';
+      const read = await exchange(preview.url, `GET ${path} HTTP/1.1\r\nHost: localhost\r\n` +
+        `Authorization: Bearer ${saved.token}\r\nX-Nanosync-Vault-Id: ${saved.vaultId}\r\n\r\n`).done;
+      const getHeader = 'HTTP/1.1 200 Response\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n' +
+        'X-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Object-Type: manifest\r\n' +
+        `X-Nanosync-Ciphertext-Sha256: ${object.reference.ciphertextChecksum}\r\nContent-Length: ${object.frame.length}\r\n` +
+        'Connection: close\r\nCache-Control: no-store\r\n\r\n';
+      assert.deepEqual(read, Buffer.concat([Buffer.from(getHeader), object.frame]));
+      assert.deepEqual(readFileSync(objectPath(object)), Buffer.from(object.frame));
+      const stats = lstatSync(objectPath(object));
+      assert(stats.isFile() && stats.uid === process.geteuid!());
+      assert.equal(stats.mode & 0o7777, 0o600);
+      assert.equal(stats.nlink, 1);
+      assert.equal(stats.size, object.frame.length);
+      console.log('OPAQUE_MANIFEST_AUTHENTICATED_EXACT_GET_9437292_READBACK_EOF_PASS');
+      await preview.stop(); preview = undefined;
+      assert(!existsSync(join(directory, '.sync-owner')));
+      console.log('OPAQUE_MANIFEST_SIGTERM_ZERO_LEASE_RELEASED_PASS');
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      database.close();
+    }
+    return;
+  }
   if (ordinaryChunk) {
     stage = 'ordinary chunk generation';
     const plaintext = new Uint8Array(4 * 1024 * 1024);

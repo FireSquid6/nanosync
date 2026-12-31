@@ -1,5 +1,6 @@
 """Apply only to an archived disposable blood-client source tree."""
 from pathlib import Path
+import os
 
 
 def replace(path, old, new, count=1):
@@ -8,6 +9,54 @@ def replace(path, old, new, count=1):
     assert text.count(old) == count, (path, old, text.count(old))
     target.write_text(text.replace(old, new))
 
+
+# Only this archived opt-in fixture can admit the single oversized manifest.
+if os.environ.get("NS_TEST_LARGE_MANIFEST") == "true":
+    replace("server-storage/transport.c", "static int admission_headers_end(llhttp_t *parser) {", """#define PREVIEW_MANIFEST_LENGTH UINT64_C(9437292)
+#define PREVIEW_STAGE_MAX UINT64_C(10485760)
+_Static_assert(PREVIEW_STAGE_MAX <= UINT32_MAX - 32768, "private capacity and header budget fit");
+_Static_assert(PREVIEW_MANIFEST_LENGTH <= PREVIEW_STAGE_MAX, "bounded private frame");
+static enum request_parse_result preview_stream_feed(struct request_parse *state,
+    const char *input, size_t size) {
+    const size_t budget = PREVIEW_MANIFEST_LENGTH + 32768;
+    if (state->total > budget || size > budget - state->total) return REQUEST_REFUSED;
+    state->total += size;
+    llhttp_errno_t result = llhttp_execute(&state->parser, input, size);
+    if (result == HPE_PAUSED && llhttp_get_error_pos(&state->parser) == input + size)
+        return REQUEST_COMPLETE;
+    return result == HPE_OK ? REQUEST_NEEDS_INPUT : REQUEST_REFUSED;
+}
+static int admission_headers_end(llhttp_t *parser) {
+    struct server_connection *conn = parser->data;
+    uint64_t length = parser->content_length;
+    if (length > BODY_LIMIT && length <= PREVIEW_STAGE_MAX && length <= UINT32_MAX &&
+        length == PREVIEW_MANIFEST_LENGTH && llhttp_get_method(parser) == HTTP_PUT &&
+        object_path(conn->fields[PATH]) && !strncmp(conn->fields[PATH], "/v1/objects/manifest/", 21) &&
+        !strcmp(conn->fields[CONTENT_LENGTH], "9437292") &&
+        !strcmp(conn->fields[IDEMPOTENCY_KEY], "large-stage-opaque")) {
+        // Run every ordinary framing check, then pause before any body callback.
+        parser->content_length = 0;
+        int result = headers_end(parser);
+        parser->content_length = length;
+        if (result) return result;
+        conn->body_capacity = (uint32_t)length;
+        return admission_candidate(parser) ? HPE_PAUSED : HPE_USER;
+    }""")
+    replace("server-storage/transport.c",
+            ": request_parse_feed(&slot->parse, handoff->input, (size_t)size);",
+            """: (sink->expected == PREVIEW_MANIFEST_LENGTH
+            ? preview_stream_feed(&slot->parse, handoff->input, (size_t)size)
+            : request_parse_feed(&slot->parse, handoff->input, (size_t)size));""")
+    replace("server-storage/transport.c", "    if (conn->body_length > conn->body_capacity ||",
+            "    if (conn->body_capacity > BODY_LIMIT || conn->body_length > conn->body_capacity ||")
+    replace("server-storage/objects.blood",
+            "    let maximum = if kind == .Chunk { nanosync_protocol.CHUNK_SIZE + 96 } else { OBJECT_LIMIT }",
+            """    let private_manifest = request.method == "PUT" && kind == .Manifest &&
+        !request.path.contains("?") &&
+        request.idempotency_key == "large-stage-opaque" && length == 9_437_292
+    let maximum = if private_manifest { 10_485_760 } else {
+        if kind == .Chunk { nanosync_protocol.CHUNK_SIZE + 96 } else { OBJECT_LIMIT }
+    }""")
 
 replace("server-storage/package.blood",
         'c_sources: ["disk.c", "transport.c", "password.c", "assets.c"]',

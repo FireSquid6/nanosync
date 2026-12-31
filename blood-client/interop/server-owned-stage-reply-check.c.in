@@ -13,7 +13,46 @@ static int check_dispose(void *context) {
     return 0;
 }
 
+#ifdef PREVIEW_STAGE_MAX
+static void large_manifest_admission_check(void) {
+    _Static_assert(BODY_LIMIT == 8388608, "shipping body limit unchanged");
+    _Static_assert(RECEIVE_HEAP_LIMIT == 16889256, "shipping receive heap unchanged");
+    const char *lengths[] = { "9437292", "9437293", "10485761", "4294967296", "18446744073709551615" };
+    for (unsigned index = 0; index < sizeof(lengths) / sizeof(*lengths); index++) {
+        char header[1024];
+        int size = snprintf(header, sizeof(header), "PUT /v1/objects/manifest/%064d HTTP/1.1\r\n"
+            "Host: localhost\r\nContent-Length: %s\r\nIdempotency-Key: large-stage-opaque\r\n\r\n", 0, lengths[index]);
+        assert(size > 0 && (size_t)size < sizeof(header));
+        struct server_connection *conn = calloc(1, sizeof(*conn));
+        assert(conn);
+        struct request_admission admission;
+        request_admission_init(&admission, conn);
+        assert(request_admission_feed(&admission, header, (size_t)size) ==
+            (index ? ADMISSION_REFUSED : ADMISSION_READY));
+        assert(!conn->body && !conn->body_length);
+        if (!index) {
+            assert(conn->body_capacity == PREVIEW_MANIFEST_LENGTH);
+            assert(request_admission_resume(&admission) == ADMISSION_INPUT);
+            assert(request_admission_feed(&admission, "x", 1) == ADMISSION_REFUSED);
+            assert(!conn->body); // No enlarged buffered fallback after admission.
+        }
+        nanosync_server_connection_close(conn);
+        conn = calloc(1, sizeof(*conn));
+        assert(conn);
+        struct request_parse ordinary;
+        request_parse_init(&ordinary, conn);
+        assert(request_parse_feed(&ordinary, header, (size_t)size) == REQUEST_REFUSED);
+        assert(conn->error == 1 && !conn->body);
+        nanosync_server_connection_close(conn);
+    }
+    puts("OPAQUE_MANIFEST_BOUNDED_WIDTH_DEFAULT_SECONDARY_NO_BUFFERED_FALLBACK_PASS");
+}
+#endif
+
 int main(void) {
+#ifdef PREVIEW_STAGE_MAX
+    large_manifest_admission_check();
+#endif
     static const unsigned char response[] =
         "HTTP/1.1 201 Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     for (int terminal = 0; terminal < 3; terminal++) {
