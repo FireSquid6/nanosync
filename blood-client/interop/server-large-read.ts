@@ -28,6 +28,9 @@ const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const readHold = process.env.NS_TEST_READ_HOLD;
 const uploadObserver = process.env.NS_TEST_UPLOAD_INGRESS;
 const uploadEarlyEof = process.env.NS_TEST_UPLOAD_EARLY_EOF;
+const dualUpload = process.env.NS_TEST_DUAL_UPLOAD;
+assert(!dualUpload || (dualUpload === 'true' && uploadObserver && !uploadEarlyEof),
+  'dual upload mode requires the receive observer and excludes early EOF');
 assert(!uploadEarlyEof || (uploadEarlyEof === 'true' && uploadObserver),
   'early EOF mode requires the upload receive observer');
 assert(!uploadObserver || (!observer && !readHold && !process.env.NS_TEST_EGRESS_GUARD &&
@@ -388,12 +391,20 @@ try {
     const plaintext = new Uint8Array(4 * 1024 * 1024);
     for (let index = 0; index < plaintext.length; index++) plaintext[index] = index % 251;
     const object = await encryptChunk(plaintext, master, saved.vaultId);
+    let secondObject: EncryptedObject | undefined;
+    if (dualUpload) {
+      plaintext[0] = 251;
+      secondObject = await encryptChunk(plaintext, master, saved.vaultId);
+      assert.notEqual(secondObject.reference.objectId, object.reference.objectId);
+      assert(!Buffer.from(secondObject.frame).equals(Buffer.from(object.frame)));
+    }
     master.fill(0);
     await legacy.stop(); legacy = undefined;
     assert(!existsSync(join(directory, '.sync-owner')));
     console.log('ORDINARY_BOOTSTRAP_COMPLETE_LEGACY_STOPPED');
     await uploadIngress(cliServerRun ? cliBinary : binary, directory, saved.token, saved.vaultId,
-      object, resolve(uploadObserver), cliServerRun ? cliEnvironment : undefined, !!uploadEarlyEof);
+      object, resolve(uploadObserver), cliServerRun ? cliEnvironment : undefined, !!uploadEarlyEof,
+      secondObject);
     assert(!existsSync(join(directory, '.sync-owner')));
     return;
   }

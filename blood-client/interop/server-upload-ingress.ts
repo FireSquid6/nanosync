@@ -47,7 +47,9 @@ function response(wire: Buffer, status: number) {
 export async function uploadIngress(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject,
   observer: string, cliEnvironment?: Record<string, string>, earlyEof = false,
+  secondObject?: EncryptedObject,
 ) {
+  assert(!(earlyEof && secondObject));
   const args = cliEnvironment
     ? ['server', 'run', '--server-dir', root, '--non-interactive',
       '--host', '127.0.0.1', '--port', '7341']
@@ -107,12 +109,16 @@ export async function uploadIngress(
     assert.equal(frame.length, object.reference.ciphertextLength);
     assert(frame.length > 1024 * 1024 && frame.length <= 8_388_608);
     const path = `/v1/objects/${object.reference.objectType}/${object.reference.objectId}`;
-    const header = Buffer.from(`PUT ${path} HTTP/1.1\r\n` +
-      `Host: ${new URL(url).host}\r\nAuthorization: Bearer ${token}\r\n` +
-      `X-Nanosync-Vault-Id: ${vault}\r\nContent-Length: ${frame.length}\r\n` +
-      'X-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\n' +
-      `X-Nanosync-Ciphertext-Sha256: ${object.reference.ciphertextChecksum}\r\n` +
-      'Idempotency-Key: authorized-upload-ingress-single-chunk\r\nConnection: close\r\n\r\n');
+    function uploadHeader(source: EncryptedObject, key: string) {
+      const reference = source.reference;
+      return Buffer.from(`PUT /v1/objects/${reference.objectType}/${reference.objectId} HTTP/1.1\r\n` +
+        `Host: ${new URL(url).host}\r\nAuthorization: Bearer ${token}\r\n` +
+        `X-Nanosync-Vault-Id: ${vault}\r\nContent-Length: ${source.frame.length}\r\n` +
+        'X-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\n' +
+        `X-Nanosync-Ciphertext-Sha256: ${reference.ciphertextChecksum}\r\n` +
+        `Idempotency-Key: ${key}\r\nConnection: close\r\n\r\n`);
+    }
+    const header = uploadHeader(object, 'authorized-upload-ingress-single-chunk');
     const prefix = 65536;
     let sent = prefix;
     const upload = peer(url, 4096);
@@ -135,7 +141,51 @@ export async function uploadIngress(
       `Host: ${new URL(url).host}\r\nAuthorization: Bearer ${token}\r\n` +
       `X-Nanosync-Vault-Id: ${vault}\r\nConnection: close\r\n\r\n`);
     let expectedReceived: number;
-    if (earlyEof) {
+    if (secondObject) {
+      const secondFrame = Buffer.from(secondObject.frame);
+      assert.equal(secondFrame.length, secondObject.reference.ciphertextLength);
+      assert(secondFrame.length > prefix && secondFrame.length <= 8_388_608);
+      assert.notEqual(secondObject.reference.objectId, object.reference.objectId);
+      assert(!secondFrame.equals(frame));
+      const secondHeader = uploadHeader(secondObject, 'authorized-upload-ingress-second-chunk');
+      const second = peer(url, 4096);
+      peers.push(second);
+      const secondPremature = second.done.then(() => {
+        throw Error('second upload completed before remainder');
+      });
+      await Promise.race([second.ready, secondPremature, premature, earlyExit]);
+      second.socket.write(Buffer.concat([secondHeader, secondFrame.subarray(0, prefix)]));
+      await Promise.race([
+        readCount(header.length + prefix + secondHeader.length + prefix),
+        secondPremature, premature,
+      ]);
+      assert.equal(sent, prefix);
+      assert.equal(upload.bytes, 0);
+      assert(!upload.ended && !upload.socket.destroyed);
+      assert.equal(second.bytes, 0);
+      assert(!second.ended && !second.socket.destroyed);
+      console.log('DUAL_UPLOAD_BOTH_NATIVE_HEADERS_AND_65536_PREFIXES_RECEIVED');
+
+      second.socket.write(secondFrame.subarray(prefix));
+      const secondStored = response(await Promise.race([second.done, premature, earlyExit]), 201);
+      assert.equal(secondStored.body.toString(), '{"protocolVersion":1,"status":"stored"}');
+      await Promise.race([
+        readCount(header.length + prefix + secondHeader.length + secondFrame.length), premature,
+      ]);
+      assert.equal(sent, prefix);
+      assert.equal(upload.bytes, 0);
+      assert(!upload.ended && !upload.socket.destroyed);
+      console.log('DUAL_UPLOAD_B_EXACT_201_EOF_A_PARTIAL_NO_RESPONSE');
+
+      released.resolve();
+      upload.socket.write(frame.subarray(prefix));
+      sent = frame.length;
+      const firstStored = response(await Promise.race([upload.done, earlyExit]), 201);
+      assert.equal(firstStored.body.toString(), '{"protocolVersion":1,"status":"stored"}');
+      expectedReceived = header.length + sent + secondHeader.length + secondFrame.length;
+      await readCount(expectedReceived);
+      console.log('DUAL_UPLOAD_A_REMAINDER_NATIVE_RECEIVED_EXACT_201_EOF');
+    } else if (earlyEof) {
       released.resolve();
       upload.socket.end();
       const refused = response(await Promise.race([upload.done, earlyExit]), 400);
@@ -206,16 +256,25 @@ export async function uploadIngress(
       expectedReceived = header.length + frame.length + healthHeader.length;
     }
 
-    const readback = peer(url, frame.length + 8192);
-    peers.push(readback);
-    await Promise.race([readback.ready, readback.done, earlyExit]);
-    readback.socket.write(getHeader);
-    const downloaded = response(await Promise.race([readback.done, earlyExit]), 200);
-    assert.equal(downloaded.headers.get('x-nanosync-ciphertext-sha256'),
-      object.reference.ciphertextChecksum);
-    assert(downloaded.body.equals(frame), 'stored readback differs');
-    await readCount(expectedReceived + getHeader.length);
-    console.log('AUTHORIZED_READBACK_EXACT_CIPHERTEXT_200_EOF');
+    for (const source of secondObject ? [object, secondObject] : [object]) {
+      const snapshot = Buffer.from(source.frame);
+      const reference = source.reference;
+      const readHeader = Buffer.from(
+        `GET /v1/objects/${reference.objectType}/${reference.objectId} HTTP/1.1\r\n` +
+        `Host: ${new URL(url).host}\r\nAuthorization: Bearer ${token}\r\n` +
+        `X-Nanosync-Vault-Id: ${vault}\r\nConnection: close\r\n\r\n`);
+      const readback = peer(url, snapshot.length + 8192);
+      peers.push(readback);
+      await Promise.race([readback.ready, readback.done, earlyExit]);
+      readback.socket.write(readHeader);
+      const downloaded = response(await Promise.race([readback.done, earlyExit]), 200);
+      assert.equal(downloaded.headers.get('x-nanosync-ciphertext-sha256'),
+        reference.ciphertextChecksum);
+      assert(downloaded.body.equals(snapshot), 'stored readback differs');
+      expectedReceived += readHeader.length;
+      await readCount(expectedReceived);
+      console.log('AUTHORIZED_READBACK_EXACT_CIPHERTEXT_200_EOF');
+    }
 
     assert(child.kill('SIGTERM'));
     assert.equal(await exited, 0);
