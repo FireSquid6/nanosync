@@ -1,6 +1,6 @@
 # Bounded DAEMON scheduler verification
 
-Latest slice: [ordinary paused reopen at clean `ec81dfa`](#ordinary-paused-reopen-at-clean-ec81dfa). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
+Latest slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
 
 ## Result and scope
 
@@ -426,3 +426,112 @@ The fixture awaited each preview exit 0, exact readiness/drain output, empty std
 Offline codehygiene exited 0 for fixture and wrapper. The only new-range fixture finding was the long fixed success banner; retained to keep exact output explicit. Ten wrapper dense-line findings on explicit constants/argv were retained for reproducibility, not a clean-hygiene claim. Other fixture findings were outside added ranges; no unrelated cleanup. No separately selected Blood unit tests were rerun.
 
 Post-run Python reconstructed those three wrapper substitutions and required byte equality with the executed wrapper, checked both recorded source digests, scanned host `/proc/[0-9]*/cmdline` for exact wrapper/fixture argv entries (none), required no `/tmp/ns-daemon-held-listings-*` build root, then unlinked only the owned wrapper and required absence. Results were exactly `EVIDENCE_WRAPPER_FIXTURE_EXACT_MATCH` and `OWNED_WRAPPER_BUILD_REMOVED_NO_EXACT_ARGV_REMAINS`, exit 0. `git diff --check` and `git diff --exit-code -- flake.nix flake.lock blood-client/flake.nix blood-client/flake.lock blood-client/package.lock` passed. Before integration, t41 made the new JSON parsing and envelope assertions fail with fixed labels rather than dumping an unexpected response, without relaxing the whole-envelope comparison. Final fixture SHA-256: `51f40388389cba2566747aa4a0f419e798f90344055f63f55585c778a733094f`. t41 reconstructed the same wrapper (matching its digest) in a fresh owned directory and ran it with captured streams: exact `DAEMON_HELD_LISTINGS_PASS`, exit 0, empty wrapper stderr, identical binary digests, full fixture and teardown passed. The coordinator wrapper directory was removed and checked absent.
+
+## Paired ordinary legacy/Blood held listings at clean 78940e3
+
+Started with an empty `git status --short` at `78940e30477182ac1dfe0c8a837bbaa4650265ea`. `git fetch origin` succeeded; fetched `origin/blood-rewrite` equals HEAD, and `git merge --ff-only origin/blood-rewrite` reported already up to date. Only the existing scheduler fixture, this evidence and its checklist paragraph change. **t41 independently verified both source digests and the unchanged legacy baseline, then rebuilt and reran the final fixture in a fresh owned directory. Exact `DAEMON_PAIRED_LISTINGS_PASS`, exit 0, empty wrapper stderr, and cleanup passed.** No agents, goals, staging, commit, push, runtime/default/safety changes or new engine/harness.
+
+### Baseline, exact entry point and compatible state
+
+`git diff --quiet fe20891 HEAD -- packages bun.lock package.json` passed. Git objects at both revisions are identical:
+
+| Scope | Git object at both `fe20891` and `78940e3` |
+| --- | --- |
+| Entire `packages/` tree | `c34d9663cd398e355bde3df97835ed7d4dde8f85` |
+| `bun.lock` | `659b4f5a14f8a4549631e779982b5712797e0715` |
+| `package.json` | `a8dc7a90db1f3bdaa2411e12c23bcfc8973bec0b` |
+
+Inspection of untouched `packages/cli/src/main.ts` establishes that **`daemon run` is not its command**. The exact ordinary foreground argv is:
+
+```sh
+"$BUN" packages/cli/src/main.ts client daemon --client-dir "$CLIENT" --json --non-interactive
+```
+
+`$CLIENT` is the existing disposable fixture directory, never printed. No service flag, wrapper entry point, direct `startDaemon` call, environment override or runtime change is used. JSON mode sends its ordinary readiness message to stderr, not stdout. The reused launcher awaits exactly `Client daemon listening at <socket>\n` in captured stderr. Normal SIGTERM must exit 0, with exactly that sole stderr line and stdout exactly `{"ok":true,"code":"OK","data":{"stopped":true}}\n`; streams are not forwarded. Existing Blood launch modes retain all old exit/readiness/drain/stderr assertions.
+
+Read the legacy binding/marker discovery, server/key records, scheduler persistence, `SyncRunner` and `ClientLocal` schema checks alongside Blood replica schema/ledger and daemon contracts. Both use the same seven exact replica migrations and legacy-format identity, ownership, binding and pause state. Live handoff then succeeds without migration shims, copying/replacing the binding, resetting the replica or changing scheduler defaults. This is one disposable compatible state, not universal migration certification.
+
+### Event barriers and exact paired result
+
+The prior Blood held-publication block remains an ordinary preview case followed by its original cancellation and stepped replay. It now retains its actual two listing envelopes and explicitly checks that neither the sync promise nor the proxy hold promise has settled before/after the complete replies. All previous running/null-conflict, owner-record, frozen-proposal, cancellation, replay, mutation-drain, failure and reopen assertions remain in their original semantic scopes. This does **not** relabel Blood's existing cancellation as a successful released RPC.
+
+After the final ordinary Blood preview has exited, its socket really rejects with `ENOENT`, replica/registry owners are absent and the entire schedule still equals the saved paused bytes. Only then does ordinary legacy launch on that exact client directory, marker, binding, worktree, keys, server/proxy and replica. Its normal status must be paused and not running; persisted schedule must still equal the saved bytes. Its complete drained listings must equal the actual held Blood envelopes.
+
+Legacy has **no `Sync admitted.` event**. `SyncRunner.syncOnce()` emits the existing `Connecting to server and checking sync state...` then `Scanning local files for changes...` only when real work enters the runner; the fixture uses those exact first two progress events as the admission evidence, not an invented Blood event. Saved pause excludes automatic watcher/poll work, so the new synthetic `legacy held publication\n` edit and single ordinary manual `sync` own this pass. No step/test RPC, pause/resume, registry mutation or fake clock runs while legacy is alive.
+
+A newly armed `advanced`/`held` barrier in the **same proxy** holds the response only after forwarding `/v1/head/advance` upstream and reading its entire actual response. A direct real-server `head` query must observe sequence advancement beyond the legacy pre-edit head. A race rejects early final success, sync failure or daemon exit rather than silently waiting on a nonexistent admission/publication event. Before and after **both complete** list replies, ordinary legacy status must remain paused/running and both the actual sync promise and the proxy release promise must remain unresolved. No latency/deadline assertion or sleep is used.
+
+The same existing wire validator reads HTTP through `end`, requires HTTP 200, one LF-terminated NDJSON envelope, and exact whole-envelope equality with the existing public results:
+
+- `points.list`: `{ok: true, result: {bindings: [{version: 1, connectionId: id, root, serverId, vaultId, deviceId, serverAlias: 'scheduler'}]}}`.
+- `connections.list`: `{ok: true, result: {connections: [{serverId, alias: 'scheduler', url: proxyOrigin, deviceId, status: 'approved'}], pending: []}}`.
+
+These use the **same actual synthetic IDs/path/URL** across both processes, not normalized substitutes or length-only comparisons. Whole envelopes match each other and the existing exact expected objects. Each raw complete listing string/byte buffer is independently checked for actual token, hex/base64/base64url master key, raw master key and decoded token absence. Unexpected response JSON/envelopes and legacy streams fail with fixed discard labels, not raw wire/credential/error dumps. Legacy status is checked only for its supported paused/running fields; Blood-only `queued`/`openConflicts` are not imposed on legacy.
+
+Only after the held comparisons does the fixture resolve the new gate, await the actual **successful final legacy sync RPC**, require its revision/sequence to equal the independently observed accepted head and its last progress event to be `Sync complete.`. It checks not running, the new local bytes, empty proposal journal and absent replica/registry owners. Then ordinary SIGTERM/exit/output/daemon-owner/socket checks pass, a real socket connection rejects `ENOENT`, and persisted pause remains true. A new success may update `lastSuccess`; this case deliberately does not demand the old schedule bytes after successful legacy sync.
+
+### Execution, ABI, safe output and cleanup
+
+Two complete wrapper invocations passed, each with fresh pinned offline interop/preview builds and one complete fixture invocation. The first live run passed. An additional strict TypeScript check then exposed existing baseline diagnostics plus one new untyped query-row access. Only the new zero-proposal assertion was expressed as exact row-array equality instead; no runtime expectation was relaxed. The final source was rebuilt/rerun successfully. There was no failed live capture, layout/event/ABI blocker, sleep, timing retry or expectation patch.
+
+Pinned tools, build argv, offline environment and both binary ABI/library checks are exactly the embedded paused-reopen wrapper above: Bun **1.4.2**, Blood **0.0.23**, Clang **21.1.8**, `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`, `nix develop --offline --no-write-lock-file path:.`, fresh mode-0700 build/store root, no CPU/target override. Flake and package locks remain unchanged; upstream GitHub revisions are those recorded above. Build exits 0. Each fresh binary again matches:
+
+- Interop SHA-256: `39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412`.
+- Ordinary Blood preview SHA-256: `f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`.
+- Final extended fixture SHA-256: `4bc7948189b8c6adb86a0e7cdda406e259b766a6051241c2b80f0c94eef01564`.
+- Executed reused wrapper SHA-256: `0bc8936bef0c4f674e37d67630afc81b88372f9d9b5789ce568ad6342f6b6659`.
+- Pinned Bun SHA-256: `ac843c714f798f3c89062f96310e256d6afd23c000a5f929344036c8bc7fb39f`.
+
+Captured `readelf -h/-l` and `ldd` verify both Blood binaries as Linux x86_64 ELF64 dynamic PIE with interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`, glibc **2.44-25**, OpenSSL **3.5.8**, SQLite **3.53.3**, llhttp **9.4.3**. Separate captured checks verify pinned Bun as x86_64 ELF64 **EXEC**, with that same interpreter and glibc. No ABI error or missing dependency; not portability/support-floor certification.
+
+The reused bwrap invocation has distinct kernel net/PID namespaces, private tmpfs `/tmp`, hidden `/home`, read-only repo/build/wrapper at original paths, empty `/sys`, private `/proc`/`/dev`, clear environment and only the pinned Bun launch. Preflight checks only `lo` and real bidirectional loopback traffic without interface configuration. The 300-second timeout is an outer hang guard only and did not fire. Offline builds and kernel-isolated runtime are separate guarantees.
+
+Each full fixture exited 0, stderr was exactly empty, and stdout matched these **five fixed lines byte-for-byte including final LF**, without forwarding captured child output:
+
+```text
+daemon-scheduler: paired ordinary legacy/Blood held accepted-publication listings exact and credential-free; legacy released sync succeeded
+daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged
+daemon-scheduler: normal paused full-sync failure retained success and schedule
+daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared
+daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed; idle/local/remote/retry/recovery/pause/manual/restart, real preview observer, accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified
+```
+
+Each outer invocation captured wrapper stdout/stderr and required exact `DAEMON_PAIRED_LISTINGS_PASS\n`, exit 0 and empty stderr, publishing only `DAEMON_PAIRED_LISTINGS_PASS`. No raw streams, client state or logs are retained. Fixture `finally` released any hold, stopped proxy/server and removed scratch; the wrapper required no `ns-scheduler-*` scratch and no namespace processes beyond its actual ancestor chain. After bwrap returned, it removed its owned build/store root, required absence and checked no exact owned binary/fixture argv remained on the host. Final wrapper removal and exact evidence/source checks are recorded below.
+
+Strict TypeScript does **not** pass cleanly: a compiler-API comparison against `git show 78940e3:blood-client/interop/daemon-scheduler.ts`, using the same strict options and imported sources, required the sorted diagnostic code/message multiset to be identical: **nine pre-existing diagnostics**, no added diagnostic. They concern the pre-existing Blood-specific status extension and untyped SQLite result fields. No legacy type/runtime or old assertion was altered to hide them. Offline codehygiene exited 0 on fixture and wrapper; new dense output/argv and adjacent invariant-group layout findings were retained rather than refactoring historical test scopes. It advertised 0.8.0; no update/install. Separately selected Blood unit tests were not rerun.
+
+### Exact wrapper reconstruction and invocation
+
+Reuse the complete embedded `paused-reopen-wrapper-source` above, not a second harness. The following is the actual extraction/transformation (the coordinate addition exposes only a bounded validated numeric source location on failure):
+
+```sh
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+"$PYTHON" - <<'PY'
+from pathlib import Path
+source = Path('blood-client/daemon-scheduler-verification-evidence.md').read_text().split('<!-- paused-reopen-wrapper-source -->\n```python\n', 1)[1].split('\n```', 1)[0] + '\n'
+source = source.replace('DAEMON_PAUSED_REOPEN', 'DAEMON_PAIRED_LISTINGS').replace('ns-daemon-paused-reopen-', 'ns-daemon-paired-listings-')
+source = source.replace('EXPECTED = (\n', "EXPECTED = (\n    'daemon-scheduler: paired ordinary legacy/Blood held accepted-publication listings exact and credential-free; legacy released sync succeeded\\n'\n    'daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged\\n'")
+# A failed fixture reports only a validated numeric source coordinate, never child output.
+source = source.replace("    require(result.returncode == 0)\n    stage = 'fixture-stdout'", "    if result.returncode != 0:\n        frames = re.findall(rb'(?m)^\\s+at [^\\n]*blood-client/interop/daemon-scheduler\\.ts:([0-9]{1,4}):([0-9]{1,4})\\)?$', result.stderr)\n        if frames:\n            row, column = map(int, frames[0])\n            if 1 <= row <= len(Path(ROOT + '/blood-client/interop/daemon-scheduler.ts').read_text().splitlines()) and 1 <= column <= 1000:\n                stage = f'fixture-exit:{row}:{column}'\n        require(False)\n    stage = 'fixture-stdout'")
+source = source.replace("            require(False)\n        require(result.stdout", "            coordinate = re.fullmatch(rb'DAEMON_PAIRED_LISTINGS_BLOCKED (fixture-exit:[0-9]{1,4}:[0-9]{1,4})\\n', result.stdout)\n            if coordinate:\n                stage = coordinate[1].decode()\n            require(False)\n        require(result.stdout")
+path = Path('/tmp/nanosync-daemon-paired-listings.py')
+with path.open('x') as target:
+    target.write(source)
+compile(source, str(path), 'exec')
+print('OWNED_WRAPPER_CREATED')
+PY
+"$PYTHON" - <<'PY'
+import re, subprocess
+result = subprocess.run(['/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3', '/tmp/nanosync-daemon-paired-listings.py'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if result.stdout == b'DAEMON_PAIRED_LISTINGS_PASS\n' and result.returncode == 0 and not result.stderr:
+    print('DAEMON_PAIRED_LISTINGS_PASS')
+else:
+    match = re.fullmatch(rb'DAEMON_PAIRED_LISTINGS_BLOCKED ([a-z-]+(?::[0-9]{1,4}:[0-9]{1,4})?)\n', result.stdout)
+    print(result.stdout.decode().strip() if match else 'DAEMON_PAIRED_LISTINGS_BLOCKED outer-capture')
+    raise SystemExit(1)
+PY
+```
+
+Post-run checks executed the reconstruction prefix from this new evidence section and required byte equality with the actual executed wrapper plus both recorded wrapper/final-fixture SHA-256 values: `EVIDENCE_WRAPPER_FIXTURE_EXACT_MATCH`. They required no owned `ns-daemon-paired-listings-*` build root and no host `/proc` argv entry exactly matching the wrapper, fixture or ordinary legacy entry point; only the owned wrapper was unlinked and absence asserted: `OWNED_WRAPPER_BUILD_REMOVED_NO_EXACT_ARGV_REMAINS`. Both checks exited 0. `git diff --check` and unchanged-package/lock/pin diff checks passed. Final modified paths are only `interop/daemon-scheduler.ts`, this evidence and `FULL-PARITY-CHECKLIST.md`, unstaged.
+
+All CLI, Client daemon, Server and release checklist gates remain open. This is a bounded single-binding, approved-connection/empty-pending-list foreground parity slice only. No mutation-RPC/disjoint-removal responsiveness, service/login/reboot, supported release/platform, mobile, full parity or cutover certification; no host settings or personal state touched.

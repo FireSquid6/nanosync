@@ -40,11 +40,15 @@ async function port() {
   return address.port;
 }
 
-function launch(controlled: boolean, drainGate?: string) {
-  const args = drainGate ? [interop, 'scheduler-drain-host', drainGate]
+function launch(controlled: boolean | 'legacy', drainGate?: string) {
+  const legacy = controlled === 'legacy';
+  const listening = `Client daemon listening at ${daemonSocketPath(client)}\n`;
+  const args = legacy ? [globalThis.process.execPath, 'packages/cli/src/main.ts', 'client', 'daemon',
+    '--client-dir', client, '--json', '--non-interactive']
+    : drainGate ? [interop, 'scheduler-drain-host', drainGate]
     : controlled ? [interop, 'scheduler-host'] : [preview, '--client-dir', client];
   const process = Bun.spawn(args, {
-    stdin: controlled ? new Blob([JSON.stringify(client)]) : 'ignore', stdout: 'pipe', stderr: 'pipe',
+    stdin: controlled === true ? new Blob([JSON.stringify(client)]) : 'ignore', stdout: 'pipe', stderr: 'pipe',
   });
   const ready = Promise.withResolvers<void>();
   const mutation = Promise.withResolvers<void>();
@@ -57,21 +61,36 @@ function launch(controlled: boolean, drainGate?: string) {
     }
     return text;
   })();
-  const errors = new Response(process.stderr).text();
+  const errors = (async () => {
+    let text = '';
+    for await (const bytes of process.stderr) {
+      text += new TextDecoder().decode(bytes);
+      if (legacy && text === listening) ready.resolve();
+    }
+    return text;
+  })();
   return {
     process,
     mutation: Promise.race([mutation.promise, process.exited.then(() => {
       if (drainGate) throw new Error('daemon exited before apply checkpoint');
     })]),
     ready: Promise.race([ready.promise, process.exited.then(async status => {
+      if (legacy) throw new Error('legacy daemon exited before readiness; streams discarded');
       throw new Error(`daemon exited before ready (${status}): ${await errors}`);
     })]),
     async stop(sendSignal = true) {
       if (sendSignal) process.kill('SIGTERM');
-      assert.equal(await process.exited, 0, await errors);
-      assert.equal(await errors, '');
-      const expected = drainGate ? 'ready\nmutation-ready\nmutation-drained\n' : 'ready\n';
-      assert.equal(await output, expected);
+      if (legacy) {
+        assert.equal(await process.exited, 0, 'legacy daemon exit');
+        assert(await errors === listening, 'legacy daemon diagnostics differ; discarded');
+        assert(await output === '{"ok":true,"code":"OK","data":{"stopped":true}}\n',
+          'legacy daemon final output differs; discarded');
+      } else {
+        assert.equal(await process.exited, 0, await errors);
+        assert.equal(await errors, '');
+        const expected = drainGate ? 'ready\nmutation-ready\nmutation-drained\n' : 'ready\n';
+        assert.equal(await output, expected);
+      }
       assert(!existsSync(join(client, 'daemon', '.sync-owner')));
       assert(!existsSync(daemonSocketPath(client)));
     },
@@ -305,7 +324,11 @@ try {
   advanced = Promise.withResolvers<void>();
   held = Promise.withResolvers<void>();
   writeFileSync(note, 'accepted cancellation\n');
-  const pending = daemonRequest(client, 'sync', { path: root }).catch(() => undefined);
+  let bloodSettled = false;
+  const pending = daemonRequest(client, 'sync', { path: root }).catch(() => undefined)
+    .finally(() => { bloodSettled = true; });
+  let bloodReleased = false;
+  void held.promise.then(() => { bloodReleased = true; });
   await Promise.race([
     advanced.promise,
     child.process.exited.then(() => { throw new Error('preview exited'); }),
@@ -315,11 +338,17 @@ try {
   const ownerPaths = [join(state, '.sync-owner'), join(client, 'registry-lock', '.sync-owner')];
   const owners = ownerPaths.map(path => readFileSync(path, 'utf8'));
   for (const owner of owners) assert.match(owner, new RegExp(`^${child.process.pid}:[1-9][0-9]*\\n$`));
+  let bloodHeldListings: unknown;
   for (const phase of ['before', 'after']) {
+    assert(!bloodSettled && !bloodReleased, 'Blood sync and publication reply remain held');
     const busy = await status();
     assert.equal(busy.running, true, phase);
     assert.equal((busy as typeof busy & { openConflicts: number | null }).openConflicts, null);
-    if (phase === 'before') assert.deepEqual(await listings(), drainedListings);
+    if (phase === 'before') {
+      bloodHeldListings = await listings();
+      assert.deepEqual(bloodHeldListings, drainedListings);
+    }
+    assert(!bloodSettled && !bloodReleased, 'Blood sync and publication reply remain held');
   }
   assert.deepEqual(ownerPaths.map(path => readFileSync(path, 'utf8')), owners);
   const frozen = rows('SELECT request_json FROM proposals');
@@ -461,6 +490,70 @@ try {
   assert.equal(failedHeads - failuresBefore, 1);
   assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
   child = undefined;
+
+  // Handoff only after ordinary Blood exit, with the same compatible replica and saved pause.
+  child = launch('legacy');
+  await child.ready;
+  const legacyPaused = await status();
+  assert.equal(legacyPaused.paused, true);
+  assert.equal(legacyPaused.running, false);
+  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
+  assert(isDeepStrictEqual(await listings(), bloodHeldListings), 'legacy drained listings differ; discarded');
+  const legacyBefore = await remote.head();
+  advanced = Promise.withResolvers<void>();
+  held = Promise.withResolvers<void>();
+  let legacyReleased = false;
+  void held.promise.then(() => { legacyReleased = true; });
+  let legacySettled = false;
+  const legacyAdmission = Promise.withResolvers<void>();
+  const legacyProgress: string[] = [];
+  writeFileSync(note, 'legacy held publication\n');
+  const legacySync = daemonRequest(client, 'sync', { path: root }, undefined, event => {
+    if (event.event === 'progress') {
+      legacyProgress.push(event.message);
+      if (event.message === 'Connecting to server and checking sync state...') legacyAdmission.resolve();
+    }
+  }).finally(() => { legacySettled = true; });
+  await Promise.race([
+    Promise.all([legacyAdmission.promise, advanced.promise]),
+    legacySync.then(() => { throw new Error('legacy sync completed before held publication'); }),
+    child.process.exited.then(() => { throw new Error('legacy exited before held publication'); }),
+  ]);
+  const legacyAccepted = await remote.head();
+  assert(legacyAccepted.sequence > legacyBefore.sequence, 'legacy publication accepted upstream');
+  assert(isDeepStrictEqual(legacyProgress.slice(0, 2), [
+    'Connecting to server and checking sync state...', 'Scanning local files for changes...',
+  ]), 'legacy runner admission differs; events discarded');
+  for (const phase of ['before', 'after']) {
+    assert(!legacySettled && !legacyReleased, 'legacy sync and publication reply remain held');
+    const busy = await status();
+    assert.equal(busy.paused, true, phase);
+    assert.equal(busy.running, true, phase);
+    if (phase === 'before') {
+      assert(isDeepStrictEqual(await listings(), bloodHeldListings), 'paired held listings differ; discarded');
+    }
+    assert(!legacySettled && !legacyReleased, 'legacy sync and publication reply remain held');
+  }
+  held.resolve();
+  held = undefined;
+  const legacyResult = await legacySync;
+  assert.equal(legacyResult.revisionId, legacyAccepted.revisionId);
+  assert.equal(legacyResult.sequence, legacyAccepted.sequence);
+  assert.equal(legacyProgress.at(-1), 'Sync complete.');
+  assert.equal((await status()).running, false);
+  assert.equal(readFileSync(note, 'utf8'), 'legacy held publication\n');
+  assert.deepEqual(rows('SELECT count(*) AS count FROM proposals'), [{ count: 0 }]);
+  assert(!existsSync(join(state, '.sync-owner')));
+  assert(!existsSync(join(client, 'registry-lock', '.sync-owner')));
+  await child.stop();
+  await assert.rejects(new Promise<void>((resolve, reject) => {
+    const socket = createConnection(daemonSocketPath(client));
+    socket.once('error', reject);
+    socket.once('connect', () => { socket.destroy(); resolve(); });
+  }), { code: 'ENOENT' });
+  assert.equal(JSON.parse(readFileSync(schedulePath, 'utf8'))[id].paused, true);
+  child = undefined;
+  console.log('daemon-scheduler: paired ordinary legacy/Blood held accepted-publication listings exact and credential-free; legacy released sync succeeded');
   console.log('daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged');
   console.log('daemon-scheduler: normal paused full-sync failure retained success and schedule');
   console.log('daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared');
