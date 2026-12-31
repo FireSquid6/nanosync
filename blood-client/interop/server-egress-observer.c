@@ -31,6 +31,14 @@ ssize_t send(int fd, const void *buffer, size_t size, int flags) {
         reported++;
         assert(write(3, "P", 1) == 1);
     }
+    if (reported == 3 && pending_poll && fd != file_socket && result > 0 &&
+        (size_t)result == size && size >= 23 && !memcmp(buffer, "HTTP/1.1 200 Response\r\n", 23) &&
+        memmem(buffer, size, "Content-Type: text/html; charset=utf-8\r\n", 40) &&
+        memmem(buffer, size, "Content-Length: 468\r\n", 21) &&
+        memmem(buffer, size, "\r\n\r\n", 4) && !header_left && body_sent < body_length) {
+        reported++;
+        assert(write(3, "I", 1) == 1);
+    }
     if (fd == file_socket && result > 0) {
         size_t written = (size_t)result;
         size_t header = written < header_left ? written : header_left;

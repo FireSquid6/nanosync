@@ -423,9 +423,10 @@ try {
   if (observer) {
     await legacy.stop(); legacy = undefined;
     assert(!existsSync(join(directory, '.sync-owner')));
-    stage = 'observed real socket backpressure + health/capabilities + full drain';
+    stage = 'observed real socket backpressure + health/capabilities + optional browser + full drain';
     await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
-      observer, bloodCapabilities, true);
+      observer, process.env.NS_TEST_INDEX_CHROMIUM
+        ? { ...bloodCapabilities, webAdministration: { enabled: true } } : bloodCapabilities, true);
     assert(!existsSync(join(directory, '.sync-owner')));
     console.log('observer ownership lease released');
     return;

@@ -37,9 +37,10 @@ export async function queuedHealth(
   sessionPassword?: string,
 ) {
   assert(!sessionPassword || !observer, 'session coverage requires controlled readiness');
+  const browserIndex = !!process.env.NS_TEST_INDEX_CHROMIUM && (observer || !!sessionPassword);
   const expectedHead = head ? { ...head, cacheControl: 'no-store' } : undefined;
   const child = spawn(binary, ['--disposable-existing', root, '--port', '0',
-    ...(sessionPassword ? ['--web-ui'] : [])], {
+    ...(sessionPassword || browserIndex ? ['--web-ui'] : [])], {
     env: { ...process.env, LD_PRELOAD: guard }, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise<number | null>((resolve, reject) => {
@@ -47,7 +48,6 @@ export async function queuedHealth(
     child.once('close', resolve);
   });
   const ready = Promise.withResolvers<string>();
-  const browserIndex = !!process.env.NS_TEST_INDEX_CHROMIUM && !!sessionPassword;
   let phase = 'PREVIEW_READY';
   const mark = (next: string) => { phase = next; if (browserIndex) console.log(`BEFORE_${phase}`); };
   const done = () => { if (browserIndex) console.log(`AFTER_${phase}`); };
@@ -63,6 +63,8 @@ export async function queuedHealth(
   const barrier = Promise.withResolvers<void>();
   const pendingHealth = Promise.withResolvers<void>();
   const pendingCapabilities = Promise.withResolvers<void>();
+  const pendingIndex = Promise.withResolvers<void>();
+  let indexHeaders = 0;
   let pendingResponses = 0;
   (child.stdio[3] as Readable).on('data', bytes => {
     for (const event of bytes.toString()) {
@@ -70,6 +72,11 @@ export async function queuedHealth(
         assert(++pendingResponses <= 2);
         if (pendingResponses === 1) pendingHealth.resolve();
         else pendingCapabilities.resolve();
+      } else if (observer && browserIndex && event === 'I') {
+        assert.equal(pendingResponses, 2);
+        assert.equal(++indexHeaders, 1);
+        pendingIndex.resolve();
+        console.log('OBSERVER_INDEX_HEADER_PENDING_FILE');
       } else {
         assert.equal(event, observer ? 'B' : 'H');
         barrier.resolve();
@@ -174,15 +181,16 @@ export async function queuedHealth(
       mark('CHROMIUM_LAUNCH');
       const { chromium } = await import('@playwright/test');
       browser = await chromium.launch({ headless: true,
-        executablePath: process.env.NS_TEST_INDEX_CHROMIUM });
+        executablePath: process.env.NS_TEST_INDEX_CHROMIUM, timeout: observer ? 0 : 30_000 });
       done();
       mark('IDLE_CONTEXT');
       const idle = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      if (observer) idle.setDefaultTimeout(0);
       const idlePage = await idle.newPage();
       done();
       mark('IDLE_ADMIN_COMMIT');
       const response = await idlePage.goto(new URL('/admin', url).href,
-        { waitUntil: 'commit', timeout: 5000 });
+        { waitUntil: 'commit', timeout: observer ? 0 : 5000 });
       assert(response && response.status() === 200);
       console.log('IDLE_ADMIN_STATUS_200');
       assert(response.request().isNavigationRequest());
@@ -201,13 +209,14 @@ export async function queuedHealth(
       done();
       mark('HELD_CONTEXT');
       const held = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      if (observer) held.setDefaultTimeout(0);
       page = await held.newPage();
       page.on('request', request => {
         if (request.isNavigationRequest() && request.frame() === page!.mainFrame())
           console.log('HELD_MAIN_REQUEST_OBSERVED');
       });
       done();
-      mark('GUARD_PREARMED_FILE_START');
+      mark(observer ? 'OBSERVER_FILE_START' : 'GUARD_PREARMED_FILE_START');
     }
     const body = Promise.withResolvers<Buffer>();
     const parts: Buffer[] = [];
@@ -256,9 +265,12 @@ export async function queuedHealth(
     });
     input.once('end', () => { fileDone = true; body.resolve(Buffer.concat(parts)); });
 
-    if (browserIndex) { done(); mark('POSITIVE_GUARD'); }
+    if (browserIndex) { done(); mark(observer ? 'POSITIVE_KERNEL_POLL' : 'POSITIVE_GUARD'); }
     await Promise.race([barrier.promise, earlyExit]);
-    if (browserIndex) { assert(!fileDone); done(); mark('HELD_OLD_RAW_REGRESSIONS'); }
+    if (browserIndex) {
+      assert(!fileDone); done();
+      mark(observer ? 'HELD_HEALTH_CAPABILITIES' : 'HELD_OLD_RAW_REGRESSIONS');
+    }
     if (observer) assert(paused && input.isPaused() && !fileDone,
       'real nonwritable observation must follow client pause after verified header/body prefix');
     if (observer) console.log('observer reported real file-socket nonwritable poll');
@@ -321,7 +333,7 @@ export async function queuedHealth(
       mark('HELD_ADMIN_COMMIT');
       assert(page && !fileDone);
       const response = await page.goto(new URL('/admin', url).href,
-        { waitUntil: 'commit', timeout: 5000 });
+        { waitUntil: 'commit', timeout: observer ? 0 : 5000 });
       assert(response && response.status() === 200);
       console.log('HELD_ADMIN_STATUS_200');
       assert(response.request().isNavigationRequest());
@@ -336,6 +348,12 @@ export async function queuedHealth(
       assert(response.headers()['connection'] === 'close');
       assert(response.headers()['content-length'] === '468');
       assert(!fileDone);
+      if (observer) {
+        await Promise.race([pendingIndex.promise, earlyExit]);
+        assert(input.isPaused() && paused && !fileDone);
+        assert.equal(received, pausedBytes);
+        console.log('OBSERVER_EXACT_MAIN_DOCUMENT_COMPLETE_BEFORE_READER_RESUME');
+      }
       done();
       mark('CHROMIUM_CLOSE');
       await browser!.close(); browser = undefined;
