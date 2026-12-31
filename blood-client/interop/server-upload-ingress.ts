@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { Database } from 'bun:sqlite';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -45,7 +46,7 @@ function response(wire: Buffer, status: number) {
 
 export async function uploadIngress(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject,
-  observer: string, cliEnvironment?: Record<string, string>,
+  observer: string, cliEnvironment?: Record<string, string>, earlyEof = false,
 ) {
   const args = cliEnvironment
     ? ['server', 'run', '--server-dir', root, '--non-interactive',
@@ -116,41 +117,95 @@ export async function uploadIngress(
     let sent = prefix;
     const upload = peer(url, 4096);
     peers.push(upload);
-    const premature = upload.done.then(() => { throw Error('upload completed before release'); });
-    await Promise.race([upload.ready, premature, earlyExit]);
+    const released = Promise.withResolvers<void>();
+    const premature = upload.done.then(() => {
+      throw Error('upload completed before release');
+    });
+    // Detach the pre-release sentinel after deliberate EOF; the real result is checked below.
+    const beforeRelease = Promise.race([premature, released.promise]);
+    await Promise.race([upload.ready, beforeRelease, earlyExit]);
     upload.socket.write(Buffer.concat([header, frame.subarray(0, prefix)]));
-    await Promise.race([readCount(header.length + prefix), premature]);
+    await Promise.race([readCount(header.length + prefix), beforeRelease]);
     assert.equal(sent, prefix);
     assert.equal(upload.bytes, 0);
     assert(!upload.ended && !upload.socket.destroyed);
     console.log('UPLOAD_NATIVE_HEADER_AND_65536_BODY_BYTES_RECEIVED');
 
-    const healthHeader = Buffer.from(`GET /v1/health HTTP/1.1\r\n` +
-      `Host: ${new URL(url).host}\r\nConnection: close\r\n\r\n`);
-    const health = peer(url, 4096);
-    peers.push(health);
-    await Promise.race([health.ready, health.done, premature, earlyExit]);
-    health.socket.write(healthHeader);
-    const healthReply = await Promise.race([health.done, premature, earlyExit]);
-    const healthResponse = response(healthReply, 200);
-    assert.equal(healthResponse.body.toString(), '{"protocolVersion":1,"status":"ok"}');
-    await Promise.race([readCount(header.length + prefix + healthHeader.length), premature]);
-    assert.equal(sent, prefix);
-    assert.equal(upload.bytes, 0);
-    assert(!upload.ended && !upload.socket.destroyed);
-    console.log('HEALTH_EXACT_200_EOF_WHILE_UPLOAD_PARTIAL_NO_RESPONSE');
-
-    upload.socket.write(frame.subarray(prefix));
-    sent = frame.length;
-    const storedReply = await Promise.race([upload.done, earlyExit]);
-    const stored = response(storedReply, 201);
-    assert.equal(stored.body.toString(), '{"protocolVersion":1,"status":"stored"}');
-    await readCount(header.length + sent + healthHeader.length);
-    console.log('UPLOAD_REMAINDER_NATIVE_RECEIVED_EXACT_201_STORED');
-
     const getHeader = Buffer.from(`GET ${path} HTTP/1.1\r\n` +
       `Host: ${new URL(url).host}\r\nAuthorization: Bearer ${token}\r\n` +
       `X-Nanosync-Vault-Id: ${vault}\r\nConnection: close\r\n\r\n`);
+    let expectedReceived: number;
+    if (earlyEof) {
+      released.resolve();
+      upload.socket.end();
+      const refused = response(await Promise.race([upload.done, earlyExit]), 400);
+      assert.equal(refused.body.toString(),
+        '{"protocolVersion":1,"code":"MALFORMED_REQUEST","message":"Request failed"}');
+      await readCount(header.length + prefix);
+      console.log('UPLOAD_WRITE_HALF_CLOSED_EXACT_400_MALFORMED_REQUEST_EOF');
+
+      const absent = peer(url, 4096);
+      peers.push(absent);
+      await Promise.race([absent.ready, absent.done, earlyExit]);
+      absent.socket.write(getHeader);
+      const missing = response(await Promise.race([absent.done, earlyExit]), 404);
+      assert.equal(missing.body.toString(),
+        '{"protocolVersion":1,"code":"NOT_FOUND","message":"Request failed"}');
+      await readCount(header.length + prefix + getHeader.length);
+
+      // Only public selected counts; never read credentials, receipts or schema contents.
+      const database = new Database(join(root, 'metadata.sqlite'), { readonly: true });
+      try {
+        const catalog = database.query('SELECT count(*) AS count FROM object_catalog ' +
+          'WHERE vault_id=? AND object_id=?').get(vault, object.reference.objectId);
+        const consumed = database.query('SELECT count(*) AS count FROM idempotency_records ' +
+          'WHERE operation=? AND idempotency_key=?').get(`put-object-v1.${vault}`,
+          'authorized-upload-ingress-single-chunk');
+        assert.deepEqual(catalog, { count: 0 });
+        assert.deepEqual(consumed, { count: 0 });
+      } finally { database.close(); }
+      const id = object.reference.objectId;
+      assert(!existsSync(join(root, 'objects', 'v1', vault,
+        object.reference.objectType, id.slice(0, 2), id)));
+      assert.deepEqual(readdirSync(join(root, 'objects', '.nanosync-tmp')), []);
+      console.log('BEFORE_RETRY_AUTHORIZED_404_NO_CATALOG_PUBLICATION_STAGE_OR_KEY_RESULT');
+
+      const retry = peer(url, 4096);
+      peers.push(retry);
+      await Promise.race([retry.ready, retry.done, earlyExit]);
+      retry.socket.end(Buffer.concat([header, frame]));
+      const stored = response(await Promise.race([retry.done, earlyExit]), 201);
+      assert.equal(stored.body.toString(), '{"protocolVersion":1,"status":"stored"}');
+      expectedReceived = header.length + prefix + getHeader.length + header.length + frame.length;
+      await readCount(expectedReceived);
+      console.log('INDEPENDENT_SAME_KEY_ORIGINAL_FRAME_EXACT_201_STORED');
+    } else {
+      const healthHeader = Buffer.from(`GET /v1/health HTTP/1.1\r\n` +
+        `Host: ${new URL(url).host}\r\nConnection: close\r\n\r\n`);
+      const health = peer(url, 4096);
+      peers.push(health);
+      await Promise.race([health.ready, health.done, premature, earlyExit]);
+      health.socket.write(healthHeader);
+      const healthReply = await Promise.race([health.done, premature, earlyExit]);
+      const healthResponse = response(healthReply, 200);
+      assert.equal(healthResponse.body.toString(), '{"protocolVersion":1,"status":"ok"}');
+      await Promise.race([readCount(header.length + prefix + healthHeader.length), premature]);
+      assert.equal(sent, prefix);
+      assert.equal(upload.bytes, 0);
+      assert(!upload.ended && !upload.socket.destroyed);
+      console.log('HEALTH_EXACT_200_EOF_WHILE_UPLOAD_PARTIAL_NO_RESPONSE');
+
+      upload.socket.write(frame.subarray(prefix));
+      sent = frame.length;
+      const storedReply = await Promise.race([upload.done, earlyExit]);
+      const stored = response(storedReply, 201);
+      assert.equal(stored.body.toString(), '{"protocolVersion":1,"status":"stored"}');
+      await readCount(header.length + sent + healthHeader.length);
+      console.log('UPLOAD_REMAINDER_NATIVE_RECEIVED_EXACT_201_STORED');
+
+      expectedReceived = header.length + frame.length + healthHeader.length;
+    }
+
     const readback = peer(url, frame.length + 8192);
     peers.push(readback);
     await Promise.race([readback.ready, readback.done, earlyExit]);
@@ -159,7 +214,7 @@ export async function uploadIngress(
     assert.equal(downloaded.headers.get('x-nanosync-ciphertext-sha256'),
       object.reference.ciphertextChecksum);
     assert(downloaded.body.equals(frame), 'stored readback differs');
-    await readCount(header.length + frame.length + healthHeader.length + getHeader.length);
+    await readCount(expectedReceived + getHeader.length);
     console.log('AUTHORIZED_READBACK_EXACT_CIPHERTEXT_200_EOF');
 
     assert(child.kill('SIGTERM'));

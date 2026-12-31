@@ -27,6 +27,9 @@ const cliServerRun = process.argv[3] === '--cli-server-run';
 const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const readHold = process.env.NS_TEST_READ_HOLD;
 const uploadObserver = process.env.NS_TEST_UPLOAD_INGRESS;
+const uploadEarlyEof = process.env.NS_TEST_UPLOAD_EARLY_EOF;
+assert(!uploadEarlyEof || (uploadEarlyEof === 'true' && uploadObserver),
+  'early EOF mode requires the upload receive observer');
 assert(!uploadObserver || (!observer && !readHold && !process.env.NS_TEST_EGRESS_GUARD &&
   !process.env.NS_TEST_INDEX_CHROMIUM && !process.env.NS_TEST_FRONTEND_GET));
 assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD && !readHold));
@@ -390,7 +393,7 @@ try {
     assert(!existsSync(join(directory, '.sync-owner')));
     console.log('ORDINARY_BOOTSTRAP_COMPLETE_LEGACY_STOPPED');
     await uploadIngress(cliServerRun ? cliBinary : binary, directory, saved.token, saved.vaultId,
-      object, resolve(uploadObserver), cliServerRun ? cliEnvironment : undefined);
+      object, resolve(uploadObserver), cliServerRun ? cliEnvironment : undefined, !!uploadEarlyEof);
     assert(!existsSync(join(directory, '.sync-owner')));
     return;
   }
