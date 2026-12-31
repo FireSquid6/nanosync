@@ -2,6 +2,8 @@
 
 The [single scratch-home alternative after `c00dd93`](#scratch-home-alternative-after-clean-c00dd93) passed its offline small-closure prerequisite and reached an ordinary guest reboot request, but stalled during shutdown. No second boot/login was observed; owned QEMU/disk cleanup passed. Docs only; t41 checked the retained console and cleanup.
 
+The [diagnostic preparation at `7d4d109`](#diagnostic-preparation-at-clean-7d4d109--blocked-before-launch) stopped before launch on an erroneous output-identity evaluation command. No build, disk, guest, shutdown phase or second boot resulted; no retry. Independent t41 verification of this preparation is **pending**, not claimed.
+
 ## Earlier writable-root preparation at clean `b90ee0a` — blocked before guest launch
 
 **No reboot pass; docs only.** On minibox-one in
@@ -333,3 +335,166 @@ real credential, host store/share/certificate exposure, tool installation,
 dependency/pin/default/production/mobile change or guest-fixture integration.
 No repeat login/lifecycle/full-matrix test, supported-release/distribution,
 lingering, reboot or all-gates claim. **All broad checklist gates stay open.**
+
+## Diagnostic preparation at clean `7d4d109` — blocked before launch
+
+**Zero guest invocations; no diagnostic reboot result.** Started with a clean
+tracked tree at `7d4d109b0987fd342b4fd5f355773be3d78ca479`, identical to the
+locally recorded `origin/blood-rewrite`. No fetch or ff-only merge was performed;
+no new remote-freshness claim. Read the scratch-home evidence, ignored Nix,
+controller, shared login verifier, disk runner/checks and exact cached launcher,
+and the [normal CLI two-login PASS](daemon-cli-login-evidence.md#bounded-normal-cli-follow-up-at-clean-0388209).
+The older scratch-home design uses the **preview**, not that normal CLI binary.
+Neither previous proof nor its fixtures/evidence was changed.
+
+### Proposed diagnostic-only delta, not executed
+
+Prepared only ignored `.cache/daemon-reboot-diagnostic-7d4d109/` (UID-owned,
+mode 0700). Reused the original scratch-home `draft/` by a relative symlink,
+and copied its guarded runner/selfcheck. The only proposed guest delta is the
+existing launcher's `QEMU_KERNEL_PARAMS` append point:
+
+```text
+systemd.log_level=debug systemd.log_color=0
+```
+
+Read the cached systemd 261.3 manual, specifically `systemd(1)` kernel-command-line
+log controls, and `systemd-shutdown(8)`, from
+`/nix/store/5a4cfg1jccaagjxkdbfr5gvmah0476ls-systemd-261.3-man/share/man/`.
+No debug shell, kernel-wide `debug`, reboot override, service/target policy,
+timeout, mount/integrity bypass or shutdown hook was added. Kept the existing
+log target: changing it to console could remove journal events consumed by the
+original logout barrier. No claim that these parameters reach a particular
+shutdown phase without an observed run.
+
+The unexecuted runner draft discards raw console lines instead of retaining or
+printing debug dumps, maps exact fixed shutdown messages to an allowlist, and
+retains only a changed-boot-ID count rather than boot IDs. It keeps the existing
+540-second inner wait below Herdr's 600-second guard and owned-group teardown.
+The generic inherited selfcheck passed AST/import safety, no sleeps,
+exclusive/no-follow refusal, regular/private/single-link checks and host guard
+refusal. **The new phase filter was not separately tested or runtime validated**;
+this draft is not a certified runner or a supported run recipe.
+
+Static inspection only: original tmpfs root, copied read-only EROFS lower
+store, no host store/directories/certificates, `-nic none`, same PAM/getty and
+journal-driven logout protocol. Same 128 MiB exclusively created regular-file
+scratch guard, `/proc/self/fd` formatting/attachment, virtio serial and ext4 label,
+guest-only `/home` mount and root-private phase state; same fsync/sync followed
+by ordinary `systemctl reboot`. No normal/forced reboot was invoked. Nothing
+was allocated, formatted, mounted or attached, so these are retained design
+properties, **not new runtime observations**.
+
+### Exact preflight and first blocker
+
+From repository root, with `umask 077`:
+
+```sh
+mkdir -m700 .cache/daemon-reboot-diagnostic-7d4d109
+cp .cache/daemon-reboot-scratch-vm/{run.py,selfcheck.py} \
+  .cache/daemon-reboot-diagnostic-7d4d109/
+hc exec --timeout 600 --cwd "$PWD" bash -ec '
+/nix/var/nix/profiles/default/bin/nix build --dry-run --offline \
+  --no-write-lock-file --impure \
+  --file .cache/daemon-reboot-scratch-vm/draft/daemon-reboot-vm.nix \
+  --argstr binary "$PWD/.cache/daemon-reboot-scratch-vm/daemon-preview" \
+  --out-link .cache/daemon-reboot-diagnostic-7d4d109/result \
+  > .cache/daemon-reboot-diagnostic-7d4d109/nix-dry-run.log 2>&1'
+```
+
+Exit 0; the log contains only the existing missing Nix channels-path warning,
+**no pending-derivation or fetch list**. No actual build command followed; no
+fetcher, package compilation, download, install, pin or lockfile change.
+The diagnostic append would be runtime-only, requiring no new closure pieces.
+
+After editing only the ignored runner draft, created the relative `draft`
+symlink and a `result` symlink to the prior cached
+`/nix/store/dlrnjpcnfmh957i90il7gvp5841qma3l-nixos-vm`. The next prerequisite
+was intended to verify that current evaluation selected that exact output:
+
+```sh
+/nix/var/nix/profiles/default/bin/nix eval --raw --offline \
+  --no-write-lock-file --impure \
+  --file .cache/daemon-reboot-scratch-vm/draft/daemon-reboot-vm.nix \
+  --argstr binary "$PWD/.cache/daemon-reboot-scratch-vm/daemon-preview" \
+  --apply 'x: x.outPath' \
+  > .cache/daemon-reboot-diagnostic-7d4d109/evaluated-output.txt
+```
+
+**Failed**, leaving empty output: `expected a set but found a function`, at
+`x: x.outPath`; the reported function is the draft file's line-2 argument
+lambda. This is an **incorrect preflight command**, not an observed missing
+closure, guest/mount/daemon failure or explanation for the earlier shutdown
+stall. Stopped here: no corrected command, retry, alternative build or VM run.
+The surrounding preparation shell was not fail-fast; it continued only the
+already-listed launcher copy, ABI read and import/guard selfcheck, not a build
+or guest invocation. `output-identity-error.txt` records the observed stderr
+retrospectively, not as a redirected execution log.
+
+### ABI, unchanged launcher and cleanup boundary
+
+Copied and inspected exact launcher
+`/nix/store/1qjazj92zn1d2mc5j94rrha4ap3lply9-run-nixos-vm` into `launcher.sh`.
+It retains only copied-store/scratch drives, direct cached kernel/initrd,
+`-nic none`, `accel=kvm:tcg -cpu max`, no host exports, no `-no-reboot`;
+its generated virtiofs heading does not start any daemon. No launch occurred,
+so no accelerator or guest-version observation is claimed for this slice.
+The manually linked prior output was **not** certified by the failed evaluator.
+
+```sh
+readelf -h -l -d -n .cache/daemon-reboot-scratch-vm/daemon-preview \
+  > .cache/daemon-reboot-diagnostic-7d4d109/abi.txt
+sha256sum .cache/daemon-reboot-scratch-vm/daemon-preview
+python3 .cache/daemon-reboot-diagnostic-7d4d109/selfcheck.py \
+  > .cache/daemon-reboot-diagnostic-7d4d109/selfcheck.log
+```
+
+Preview digest remains
+`f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`.
+`abi.txt` is byte-identical to the prior scratch-home record: ELF64 x86-64 PIE,
+System V ABI 0, Linux ABI 3.10.0, x86-64-baseline; interpreter
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+NEEDED: `libllhttp.so.9.4`, `libsqlite3.so`, `libcurl.so.4`, `libcrypto.so.3`,
+`libunistring.so.5`, `libc.so.6`. Exact unchanged RUNPATH retained in `abi.txt`,
+including the unused checkout `blood-client/outputs/out/lib` entry; not exported.
+No binary rebuild, patch, ABI/CPU override or portability claim.
+
+Cleanup boundary: **no runtime directory, mkfs log, console, allocated disk,
+launcher PID or QEMU owned by this slice**. No kill/forced teardown was needed
+or performed. The selfcheck's temporary directory was removed. No guest
+halt/shutdown/reset phase or boot ID was observed (observed change count zero,
+not evidence of a successful same-boot run). No raw guest debug dump exists.
+`preflight-verification.json` records zero builds/guests/disks, absent artifacts,
+ABI/launcher/draft/log hashes, byte-identical tracked prerequisites, and exact
+prior scratch console/cleanup digest matches. `git diff --check` passed.
+
+`hc get t41` returned local `not_found`; no verifier or other agent was launched
+or messaged. The coordinator checked the retained dry-run and fixed the command before the diagnostic invocation below. Only documentation was integrated; earlier proofs remain intact.
+
+## One diagnostic guest run of the exact cached closure
+
+From the repository root, the corrected identity check called the Nix fixture with its argument rather than applying `.outPath` to the argument function. It exited 0 and returned the exact prior `/nix/store/dlrnjpcnfmh957i90il7gvp5841qma3l-nixos-vm`; the retained output symlink and binary digest matched. No VM derivation was built and no cache/package fetcher ran. A typo in the first coordinator shell/Python command caused a syntax error before any command or guest work; the corrected preflight and runtime below ran once.
+
+```sh
+NIX=/nix/var/nix/profiles/default/bin/nix
+DRAFT=$PWD/.cache/daemon-reboot-scratch-vm/draft/daemon-reboot-vm.nix
+BINARY=$PWD/.cache/daemon-reboot-scratch-vm/daemon-preview
+"$NIX" eval --raw --offline --no-write-lock-file --impure \
+  --expr "(import $DRAFT { binary = \"$BINARY\"; }).outPath"
+hc exec --timeout 600 --cwd "$PWD" /usr/bin/python3 \
+  .cache/daemon-reboot-diagnostic-7d4d109/run.py
+```
+
+Before launch, synthetic fixed-phase tests covered ANSI UI unmount, timed PID-1 shutdown, timed kernel restart and rejection of an unrelated line or extra text. The archived runner (SHA-256 `0572bf3d0ee5c19070ad79d8f85c601f73bae8212fead8561cc76611769508b2`) executed without modification. The actual QEMU host argv at the first boot observation confirmed `-nic none`, no `-no-reboot`, the diagnostic parameters appended to the kernel command line and fds to the guarded 128 MiB private scratch file. Same preview digest, ABI and copied-store configuration as above. The raw serial/debug stream was discarded in the runner; the retained `console.log` holds only these labels, in order:
+
+```text
+NORMAL_GUEST_REBOOT_REQUEST
+SHUTDOWN_RAMFS_GENERATED
+HOME_UNMOUNTED
+STORE_UNMOUNT_FAILED
+RO_STORE_UNMOUNTED
+```
+
+No allowlisted PID-1 late shutdown/reboot or kernel restart line was observed, and there was one first-boot observation, zero changed boot IDs, no second login or pass marker. The filter is deliberately incomplete: absence of a label is not proof that the corresponding code never ran. This corroborates a shutdown stall near the previous boundary; it does not establish that the failed `/nix/store` unmount caused it. No workaround, daemon change, forced guest reboot or second guest launch followed.
+
+The 540-second inner hang guard fired before the Herdr 600-second outer guard, killed only owned QEMU group **2234872**, reaped it and removed the private runtime, scratch disk and copied-store image. The runner returned 1; no capture errors, surviving process group, launcher or runtime remained. Cleanup SHA-256 `666cdfd91370fc984f5dc133e0e8c367a02abe17481b1469fdc3f255da1d6bb3`; fixed labels SHA-256 `523d237c36eaf708b1f6a2b0f23c32f7801fbf38699ed9ba11b9f0fb8d648395`. This was owned host cleanup after an incomplete shutdown, not graceful guest shutdown. Reboot, normal CLI across reboot, supported distro and release gates remain open.
