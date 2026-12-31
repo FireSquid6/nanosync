@@ -184,6 +184,174 @@ static void empty_range_fields(void) {
     }
 }
 
+static size_t admission_body_calls;
+static int admission_body(llhttp_t *parser, const char *text, size_t size) {
+    admission_body_calls++;
+    return body_part(parser, text, size);
+}
+
+static const char admission_header[] =
+    "PUT /v1/objects/chunk/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n";
+
+static void admission_offsets(void) {
+    char input[256];
+    size_t header_size = strlen(admission_header);
+    memcpy(input, admission_header, header_size);
+    memcpy(input + header_size, "hello world!", 12);
+    for (size_t split = 0; split < header_size; split++) {
+        for (size_t body_size = 0; body_size <= 12; body_size++) {
+            size_t allocated = allocations, calls = admission_body_calls;
+            struct server_connection *conn = connection();
+            struct request_admission owner;
+            request_admission_init(&owner, conn);
+            owner.parse.settings.on_body = admission_body;
+            assert(request_admission_resume(&owner) == ADMISSION_REFUSED);
+            if (split) assert(request_admission_feed(&owner, input, split) == ADMISSION_INPUT);
+
+            size_t received = header_size + body_size;
+            assert(request_admission_feed(&owner, input + split, received - split) == ADMISSION_READY);
+            assert(owner.tail == input + header_size && owner.tail_size == body_size);
+            assert(owner.parse.total == received);
+            assert(!conn->body && !conn->body_length && conn->body_capacity == 11);
+            assert(allocations == allocated && admission_body_calls == calls);
+            assert(request_admission_feed(&owner, "ignored", 7) == ADMISSION_REFUSED);
+            assert(owner.parse.total == received && owner.tail_size == body_size);
+            assert(!conn->body && admission_body_calls == calls);
+
+            enum admission_result resumed = request_admission_resume(&owner);
+            assert(resumed == (body_size < 11 ? ADMISSION_INPUT :
+                body_size == 11 ? ADMISSION_COMPLETE : ADMISSION_REFUSED));
+            assert(owner.parse.total == received && !owner.tail && !owner.tail_size);
+            assert(request_admission_resume(&owner) == ADMISSION_REFUSED);
+            if (body_size < 11) {
+                assert(llhttp_finish(&owner.parse.parser) == HPE_INVALID_EOF_STATE);
+                assert(request_admission_feed(&owner, input + header_size + body_size,
+                    11 - body_size) == ADMISSION_COMPLETE);
+                assert(owner.parse.total == header_size + 11);
+            }
+            assert(conn->body_length == 11 && allocations == allocated + 1);
+            assert(!memcmp(conn->body, "hello world", 11));
+            assert(request_admission_feed(&owner, "!", 1) == ADMISSION_REFUSED);
+            nanosync_server_connection_close(conn);
+        }
+    }
+}
+
+static void admission_bytewise_and_default(void) {
+    struct server_connection *conn = connection();
+    struct request_admission owner;
+    request_admission_init(&owner, conn);
+    owner.parse.settings.on_body = admission_body;
+    size_t header_size = strlen(admission_header), calls = admission_body_calls;
+    for (size_t offset = 0; offset < header_size - 1; offset++)
+        assert(request_admission_feed(&owner, admission_header + offset, 1) == ADMISSION_INPUT);
+    char final[] = "\nhello world";
+    assert(request_admission_feed(&owner, final, sizeof(final) - 1) == ADMISSION_READY);
+    assert(owner.tail == final + 1 && owner.tail_size == 11);
+    assert(!conn->body && admission_body_calls == calls);
+    final[0] = '!'; // The consumed prefix is not submitted again.
+    assert(request_admission_resume(&owner) == ADMISSION_COMPLETE);
+    assert(owner.parse.total == header_size + 11 && !memcmp(conn->body, "hello world", 11));
+    nanosync_server_connection_close(conn);
+
+    conn = connection();
+    struct request_parse buffered;
+    request_parse_init(&buffered, conn);
+    char input[256];
+    memcpy(input, admission_header, header_size);
+    memcpy(input + header_size, "hello world", 11);
+    assert(request_parse_feed(&buffered, input, header_size + 11) == REQUEST_COMPLETE);
+    assert(buffered.total == header_size + 11 && !memcmp(conn->body, "hello world", 11));
+    nanosync_server_connection_close(conn);
+}
+
+static void admission_disposal_and_limits(void) {
+    struct server_connection *conn = connection();
+    struct request_admission owner;
+    request_admission_init(&owner, conn);
+    size_t allocated = allocations;
+    assert(request_admission_feed(&owner, admission_header, strlen(admission_header)) == ADMISSION_READY);
+    // EOF/disconnect before authorization/resume just disposes the untouched connection.
+    assert(!conn->body && allocations == allocated);
+    nanosync_server_connection_close(conn);
+
+    conn = connection();
+    request_admission_init(&owner, conn);
+    assert(request_admission_feed(&owner, admission_header, strlen(admission_header)) == ADMISSION_READY);
+    assert(request_admission_resume(&owner) == ADMISSION_INPUT);
+    assert(!conn->body && allocations == allocated);
+    fail_allocation = 1;
+    assert(request_admission_feed(&owner, "hello", 5) == ADMISSION_REFUSED);
+    assert(!conn->body && !conn->body_length && !fail_allocation);
+    nanosync_server_connection_close(conn);
+
+    for (size_t tail_size = 0; tail_size <= 12; tail_size++) {
+        char input[256];
+        size_t header_size = strlen(admission_header);
+        memcpy(input, admission_header, header_size);
+        memcpy(input + header_size, "hello world!", 12);
+        conn = connection();
+        request_admission_init(&owner, conn);
+        owner.parse.total = BODY_LIMIT + 32768;
+        assert(request_admission_feed(&owner, input, header_size + tail_size) == ADMISSION_READY);
+        assert(!conn->body);
+        assert(request_admission_resume(&owner) ==
+            (tail_size == 11 ? ADMISSION_COMPLETE : ADMISSION_REFUSED));
+        assert(owner.parse.total == BODY_LIMIT + 32768 + header_size + tail_size);
+        nanosync_server_connection_close(conn);
+    }
+
+    for (size_t extra = 0; extra <= 1; extra++) {
+        conn = connection();
+        request_admission_init(&owner, conn);
+        assert(request_admission_feed(&owner, admission_header, strlen(admission_header)) == ADMISSION_READY);
+        assert(request_admission_resume(&owner) == ADMISSION_INPUT);
+        owner.parse.total = BODY_LIMIT + 32768;
+        assert(request_admission_feed(&owner, "hello world!", 11 + extra) ==
+            (extra ? ADMISSION_REFUSED : ADMISSION_COMPLETE));
+        assert(owner.parse.total == BODY_LIMIT + 32768 + 11 + extra);
+        nanosync_server_connection_close(conn);
+    }
+    conn = connection();
+    request_admission_init(&owner, conn);
+    owner.parse.total = BODY_LIMIT + 32769;
+    assert(request_admission_feed(&owner, admission_header, strlen(admission_header)) == ADMISSION_REFUSED);
+    assert(!conn->body && !conn->body_capacity);
+    nanosync_server_connection_close(conn);
+}
+
+static void admission_guards(void) {
+    const char *id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    struct { const char *method, *route, *version, *headers; enum admission_result expected; } cases[] = {
+        { "PUT", "chunk", "1.1", "Content-Length: 0\r\n", ADMISSION_COMPLETE },
+        { "PUT", "manifest", "1.1", "Content-Length: 11\r\n", ADMISSION_READY },
+        { "PUT", "revision-private", "1.1", "Content-Length: 11\r\n", ADMISSION_READY },
+        { "PUT", "chunk", "1.1", "Content-Length: 011\r\n", ADMISSION_INPUT },
+        { "POST", "chunk", "1.1", "Content-Length: 11\r\n", ADMISSION_INPUT },
+        { "PUT", "other", "1.1", "Content-Length: 11\r\n", ADMISSION_INPUT },
+        { "PUT", "chunk", "1.1", "", ADMISSION_COMPLETE },
+        { "PUT", "chunk", "1.0", "Content-Length: 11\r\n", ADMISSION_REFUSED },
+        { "PUT", "chunk", "1.1", "Transfer-Encoding: chunked\r\n", ADMISSION_REFUSED },
+        { "PUT", "chunk", "1.1", "Content-Length: 11\r\nExpect: 100-continue\r\n", ADMISSION_REFUSED },
+        { "PUT", "chunk", "1.1", "Content-Length: 11\r\nContent-Length: 11\r\n", ADMISSION_REFUSED },
+        { "PUT", "chunk", "1.1", "Content-Length: 8388609\r\n", ADMISSION_REFUSED },
+    };
+    for (size_t index = 0; index < sizeof(cases) / sizeof(*cases); index++) {
+        char input[512];
+        int size = snprintf(input, sizeof(input),
+            "%s /v1/objects/%s/%s HTTP/%s\r\nHost: localhost\r\n%s\r\n",
+            cases[index].method, cases[index].route, id, cases[index].version, cases[index].headers);
+        assert(size > 0 && (size_t)size < sizeof(input));
+        struct server_connection *conn = connection();
+        struct request_admission owner;
+        request_admission_init(&owner, conn);
+        assert(request_admission_feed(&owner, input, (size_t)size) == cases[index].expected);
+        assert(!conn->body && !conn->body_length);
+        nanosync_server_connection_close(conn);
+    }
+}
+
 int main(void) {
     const char *fragments[] = {
         "PO", "ST /fix", "ture HTTP/1.", "1\r\nHo", "st: local", "host\r\n",
@@ -243,9 +411,14 @@ int main(void) {
     early_close(input, strlen("POST /fixture HTTP/1.1\r\nHost: localhost\r\n"), 0);
     allocation_failure();
     empty_range_fields();
+    admission_offsets();
+    admission_bytewise_and_default();
+    admission_disposal_and_limits();
+    admission_guards();
     assert(RECEIVE_HEAP_LIMIT == 16889256 && RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024);
     puts("incremental exact fields/body; deferred single 0/11/4097/limit capacity and exact copy; "
         "allocation refusal and header/partial-body EOF cleansing; "
         "download-only empty-Range presence, unrelated/duplicate refusals; heap cap <=17 MiB");
+    puts("PRIVATE_ADMISSION_OFFSETS_RESUME_ONCE_EOF_TOTAL_GUARDS_PASS");
     return 0;
 }

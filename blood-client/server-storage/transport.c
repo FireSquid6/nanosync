@@ -143,9 +143,8 @@ static int value_part(llhttp_t *parser, const char *text, size_t size) {
     conn->header_bytes += size;
     return conn->header_bytes <= 16384 ? 0 : HPE_USER;
 }
-// Match only the validated GET download paths in server.blood, including its query stripping.
-static int download_path(llhttp_t *parser, const char *path) {
-    if (llhttp_get_method(parser) != HTTP_GET) return 0;
+// Match only the validated object paths in server.blood, including its query stripping.
+static int object_path(const char *path) {
     static const char *prefixes[] = {
         "/v1/objects/chunk/", "/v1/objects/manifest/", "/v1/objects/revision-private/"
     };
@@ -160,6 +159,10 @@ static int download_path(llhttp_t *parser, const char *path) {
         return 1;
     }
     return 0;
+}
+
+static int download_path(llhttp_t *parser, const char *path) {
+    return llhttp_get_method(parser) == HTTP_GET && object_path(path);
 }
 
 // Only measured initial navigation names; Blood ignores these inert hints.
@@ -263,16 +266,98 @@ static void request_parse_init(struct request_parse *state, struct server_connec
     state->parser.data = conn;
     state->total = 0;
 }
-static enum request_parse_result request_parse_feed(struct request_parse *state,
+static enum request_parse_result request_parse_execute(struct request_parse *state,
     const char *input, size_t size) {
-    if (state->total > BODY_LIMIT + 32768) return REQUEST_REFUSED;
-    state->total += size;
     llhttp_errno_t result = llhttp_execute(&state->parser, input, size);
     // Preserve completion precedence over the next-iteration total-budget check.
     if (result == HPE_PAUSED && llhttp_get_error_pos(&state->parser) == input + size)
         return REQUEST_COMPLETE;
     if (result != HPE_OK || state->total > BODY_LIMIT + 32768) return REQUEST_REFUSED;
     return REQUEST_NEEDS_INPUT;
+}
+
+static enum request_parse_result request_parse_feed(struct request_parse *state,
+    const char *input, size_t size) {
+    if (state->total > BODY_LIMIT + 32768) return REQUEST_REFUSED;
+    state->total += size;
+    return request_parse_execute(state, input, size);
+}
+
+// Private parser-only admission: no runtime opt-in, authority, stage or acknowledgement.
+enum admission_phase { ADMISSION_HEADERS, ADMISSION_PAUSED, ADMISSION_BODY, ADMISSION_DONE };
+struct request_admission {
+    struct request_parse parse;
+    const char *tail;
+    size_t tail_size;
+    enum admission_phase phase;
+};
+enum admission_result { ADMISSION_INPUT, ADMISSION_READY, ADMISSION_COMPLETE, ADMISSION_REFUSED };
+
+static int admission_candidate(llhttp_t *parser) {
+    struct server_connection *conn = parser->data;
+    if (llhttp_get_method(parser) != HTTP_PUT || !object_path(conn->fields[PATH]) ||
+        !conn->body_capacity) return 0;
+    char canonical[16];
+    snprintf(canonical, sizeof(canonical), "%u", conn->body_capacity);
+    return !strcmp(canonical, conn->fields[CONTENT_LENGTH]);
+}
+
+static int admission_headers_end(llhttp_t *parser) {
+    int result = headers_end(parser);
+    if (result) return result;
+    return admission_candidate(parser) ? HPE_PAUSED : 0;
+}
+
+// Unused in production until a separately reviewed authenticated handoff exists.
+static __attribute__((unused)) void request_admission_init(struct request_admission *owner,
+    struct server_connection *conn) {
+    request_parse_init(&owner->parse, conn);
+    owner->parse.settings.on_headers_complete = admission_headers_end;
+    owner->tail = NULL;
+    owner->tail_size = 0;
+    owner->phase = ADMISSION_HEADERS;
+}
+
+static enum admission_result admission_result(struct request_admission *owner,
+    enum request_parse_result result) {
+    if (result == REQUEST_NEEDS_INPUT) return ADMISSION_INPUT;
+    owner->phase = ADMISSION_DONE;
+    return result == REQUEST_COMPLETE ? ADMISSION_COMPLETE : ADMISSION_REFUSED;
+}
+
+// The caller retains this input unchanged until resume or disposal; no body copy is made.
+static __attribute__((unused)) enum admission_result request_admission_feed(
+    struct request_admission *owner, const char *input, size_t size) {
+    if (owner->phase == ADMISSION_PAUSED || owner->phase == ADMISSION_DONE)
+        return ADMISSION_REFUSED;
+    enum request_parse_result result = request_parse_feed(&owner->parse, input, size);
+    if (owner->phase == ADMISSION_HEADERS &&
+        llhttp_get_errno(&owner->parse.parser) == HPE_PAUSED &&
+        admission_candidate(&owner->parse.parser)) {
+        const char *position = llhttp_get_error_pos(&owner->parse.parser);
+        if (position < input || position > input + size) {
+            owner->phase = ADMISSION_DONE;
+            return ADMISSION_REFUSED;
+        }
+        owner->tail = position;
+        owner->tail_size = (size_t)(input + size - position);
+        owner->phase = ADMISSION_PAUSED;
+        return ADMISSION_READY;
+    }
+    return admission_result(owner, result);
+}
+
+static __attribute__((unused)) enum admission_result request_admission_resume(
+    struct request_admission *owner) {
+    if (owner->phase != ADMISSION_PAUSED) return ADMISSION_REFUSED;
+    const char *tail = owner->tail;
+    size_t size = owner->tail_size;
+    owner->tail = NULL;
+    owner->tail_size = 0;
+    owner->phase = ADMISSION_BODY;
+    llhttp_resume(&owner->parse.parser);
+    // These bytes were counted at receipt; resubmit only llhttp's unread suffix, once.
+    return admission_result(owner, request_parse_execute(&owner->parse, tail, size));
 }
 
 static struct server_connection *request_new(int fd) {
