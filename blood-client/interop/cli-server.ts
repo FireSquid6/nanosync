@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
-  + '|--file-rename|--file-symlink|--spawn-contract|--missing-executable|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--file-rename|--file-symlink|--file-ascii-class|--spawn-contract|--missing-executable|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
-  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--missing-executable', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--spawn-contract', '--missing-executable'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--spawn-contract', '--missing-executable', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--spawn-contract', '--missing-executable'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -586,9 +586,22 @@ async function ordinaryFixture() {
       const registration = server(fileClient, 'home');
       createConnection(fileClient, fileRoot, registration.serverId, vault.vaultId,
         registration.deviceId, false);
-      const source = join(fileRoot, 'owned-source.txt');
-      const created = join(fileRoot, 'owned-created.txt');
-      const unmatched = join(fileRoot, 'unmatched.txt');
+      const asciiClass = process.argv[4] === '--file-ascii-class';
+      const sourcePath = asciiClass ? `${'a'.repeat(180)}Z-source.txt` : 'owned-source.txt';
+      const createdPath = asciiClass ? `${'a'.repeat(180)}Z-created.txt` : 'owned-created.txt';
+      const unmatchedPath = asciiClass
+        ? [...Array<string>(15).fill('a'.repeat(230)), `${'a'.repeat(230)}.txt`].join('/')
+        : 'unmatched.txt';
+      const source = join(fileRoot, sourcePath);
+      const created = join(fileRoot, createdPath);
+      const unmatched = join(fileRoot, unmatchedPath);
+      if (asciiClass) {
+        for (const path of [source, created, unmatched]) {
+          assert(Buffer.byteLength(path) < 4096);
+          assert(path.split('/').every(component => Buffer.byteLength(component) < 255));
+        }
+        mkdirSync(join(fileRoot, ...unmatchedPath.split('/').slice(0, -1)), { recursive: true });
+      }
       writeFileSync(source, 'before\n');
       writeFileSync(unmatched, 'unmatched before\n');
       const rename = process.argv[4] === '--file-rename';
@@ -608,9 +621,19 @@ async function ordinaryFixture() {
       }
       const linkBefore = symlink ? lstatSync(link) : undefined;
       const events = ['update', 'create', 'delete'] as const;
-      const pattern = symlink
+      const pattern = asciiClass ? '[Z]' : symlink
         ? '^(owned-(source|created)\\.txt|owned-link/owned-target\\.txt)$'
         : '^owned-(source|created)\\.txt$';
+      if (asciiClass) {
+        const oracle = new RegExp(pattern);
+        assert.equal(oracle.flags, '');
+        for (const path of [sourcePath, createdPath]) assert(oracle.test(path));
+        for (const path of [unmatchedPath, 'nanosync-jobs.yaml', '.nanosync', 'file-ready',
+          'file-update', 'file-create', 'file-delete', 'wrong']) {
+          assert(!oracle.test(path));
+          assert(path.split('/').every(component => !oracle.test(component)));
+        }
+      }
       if (symlink) assert(new RegExp(pattern).test('owned-link/owned-target.txt'));
       const fileConfig = JSON.stringify({ jobs: {
         dev: [
@@ -674,7 +697,7 @@ async function ordinaryFixture() {
         else rmSync(created);
         await Promise.race([completions.get(`watch-${event}`)!.promise, unexpectedExit]);
         const result = readFileSync(join(fileRoot, `file-${event}`), 'utf8');
-        const path = event === 'update' ? 'owned-source.txt' : 'owned-created.txt';
+        const path = event === 'update' ? sourcePath : createdPath;
         assert.equal(result, `watch-${event}:${event}:${path}`);
         observed.push(result);
         assert(!existsSync(join(fileRoot, 'wrong')));
@@ -749,8 +772,13 @@ async function ordinaryFixture() {
       const stopped = { exit, out: output.trim(), diagnosticTail: diagnostics.trim().split('\n').at(-1) };
       console.log(JSON.stringify({ t41: 'paired file triggers', implementation, runner: watching.pid,
         group: 'dev', observed, diagnosticLines: expectedDiagnostics.length,
-        unmatched: { path: 'unmatched.txt', mutations: 1, starts: 0 },
-        unchanged: { path: 'owned-source.txt', laterScanGates: ['create', 'delete'], repeatStarts: 0 },
+        ...(asciiClass ? { variant: 'bare ASCII class', pattern, flags: '',
+          unmatchedBytes: Buffer.byteLength(unmatchedPath),
+          absoluteUnmatchedBytes: Buffer.byteLength(unmatched),
+          maxComponentBytes: Math.max(...unmatchedPath.split('/').map(component => Buffer.byteLength(component))),
+          matchingBasenameBytes: Buffer.byteLength(sourcePath) } : {}),
+        unmatched: { path: unmatchedPath, mutations: 1, starts: 0 },
+        unchanged: { path: sourcePath, laterScanGates: ['create', 'delete'], repeatStarts: 0 },
         otherGroupAbsent: true, stopped }));
       pairedResults.push([...observed, ...renameObserved]);
       assert.equal(exit, 0, diagnostics);

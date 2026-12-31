@@ -79,3 +79,44 @@ mobile, agent, goal or broader suite work was performed. No checklist gate close
 In a second fresh mode-0700 directory, t41 copied the same script and pinned package cache, created an empty private `fetcher-locks` directory, and added only `--bind "$OUT/fetcher-locks" "$HOME/.cache/nix/fetcher-locks"` to the existing networkless build namespace. The rest of the host filesystem and cache remained read-only. The build again returned exit 1 in `build-cli.log`, but its diagnostic did not match the safe read-only-filesystem, TypeScript, uncached-input or permission-denied labels. The raw log was discarded; no root cause is attributed to this second stop and no runtime or ABI check was reached. The temporary directory was removed and verified absent. No retry after that check.
 
 t41 archived the unchanged draft (`7bd55a1d9746eb9aa2051ddd9d16a2ee8f87dd3eef6c7e611544e772aac02933`) and original build script under ignored `.cache/cli-ascii-class-470d520/`, then restored the tracked fixture byte-for-byte to HEAD. This integrates evidence only. A future attempt needs a known-good pinned build environment with owned writable cache state and safe phase/error reporting, rather than broadening host access.
+
+## Verified normal job runners at clean d3d8b2b
+
+The archived candidate hash remained `7bd55a1d9746eb9aa2051ddd9d16a2ee8f87dd3eef6c7e611544e772aac02933`. An additional attempt moved Nix shell evaluation outside bwrap and kept compilation inside the networkless read-only mount tree. The shell reached the compiler-start checkpoint but returned 1 before the build checkpoints; diagnostic streams were discarded. Owned scratch was removed. No cause is inferred from that attempt.
+
+The existing **pinned offline host build** then passed, separately from the kernel-isolated application tests. Fresh mode-0700 scratch, copied Blood package cache, fresh store, generic CPU, no dependency or lock changes. The build used the existing offline flags and cached inputs; unlike runtime it was not in a private network namespace. Exact build commands from repository root, with `OUT` set to the new owned directory and `BLOOD_PKG_CACHE="$OUT/pkg-cache"` (copied as above):
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache"
+nix develop --offline --no-write-lock-file path:./blood-client --command bash -ec '
+  blood --version | grep -q 0.0.23
+  clang --version | grep -q 21.1.8
+  (cd blood-client && blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync")
+  clang -Wall -Wextra -Werror -O2 blood-client/interop/job-fixture.c -o "$1/job-fixture"
+' bash "$OUT"
+```
+
+CLI SHA-256 `81d1e18e4fd2a516d0d0c8dda0661ba7b642a18acd1dae54d7a463f851c42063`; native marker helper SHA-256 `3469c43e8c0fa72cfe18d4b965a2f491e6370d18b49f10db86e234896193cee4`. The CLI was checked with `readelf -h -l -n`: ELF64, x86-64-baseline ISA note, `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2` interpreter. Pinned Bun 1.4.2 path as above. This is a Nix-backed standalone build and normal CLI invocation, not a supported portable or released installation.
+
+For each execution, used the following namespace prefix; the first invocation adds `--ro-bind "$PWD/.cache/cli-ascii-class-470d520/cli-server.ts" "$PWD/blood-client/interop/cli-server.ts"` after the repository bind. For the second, copied the exact same bytes to the tracked path and dropped the overlay. Each invocation checked strict TypeScript and ran the live fixture using that same source:
+
+```sh
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --tmpfs /sys --proc /proc --dev /dev --ro-bind "$OUT" "$OUT" \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin --chdir "$PWD" "$@"
+}
+sandbox "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext \
+  --module ESNext --moduleResolution Bundler --allowImportingTsExtensions \
+  --esModuleInterop --skipLibCheck --strict --noUncheckedIndexedAccess --types bun \
+  blood-client/interop/cli-server.ts
+sandbox /usr/bin/timeout --signal=TERM --kill-after=10s 200s \
+  "$BUN" blood-client/interop/cli-server.ts "$OUT/nanosync" "$OUT/job-fixture" --file-ascii-class
+```
+
+The actual live invocation used a Python guard between timeout and Bun, requiring distinct network and PID namespace identities, only kernel interface `lo` and a successful TCP bind/connect/accept/byte exchange on `127.0.0.1`, then executing Bun in the same namespace. No sleeps or timing acceptance criteria were added. The guard and fixture used no external network access. The build directory/root/overlay were read-only at runtime and `/tmp` was fresh and disposable.
+
+Both strict TS checks and both complete fixture runs exited 0. Both legacy and Blood matched the exact `[Z]` update/create/delete marker sequence and paths in group `dev`. Each mutated the 3,699-byte nonmatching relative path with zero job starts; the unchanged matching file did not restart in later gated scans, and the other group never ran. Each job runner reported clean stop; fixture child/state teardown assertions passed. Child output stayed in captured memory; only fixed results were returned. Outer fixture stderr was **not empty** (2,151 bytes in each invocation, discarded and not attributed). The owned build directory and private namespaces were removed. The integrated fixture is byte-identical to the passing overlay. No pre-change live failure or hardware/installed-release parity is claimed.
