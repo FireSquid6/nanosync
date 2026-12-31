@@ -1,6 +1,6 @@
 # Bounded DAEMON scheduler verification
 
-Latest slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
+Latest attempt: [blocked single unattached registration removal at clean `950c2b7`](#blocked-single-unattached-registration-removal-at-clean-950c2b7); no new runtime result is established. Latest passing slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
 
 ## Result and scope
 
@@ -535,3 +535,60 @@ PY
 Post-run checks executed the reconstruction prefix from this new evidence section and required byte equality with the actual executed wrapper plus both recorded wrapper/final-fixture SHA-256 values: `EVIDENCE_WRAPPER_FIXTURE_EXACT_MATCH`. They required no owned `ns-daemon-paired-listings-*` build root and no host `/proc` argv entry exactly matching the wrapper, fixture or ordinary legacy entry point; only the owned wrapper was unlinked and absence asserted: `OWNED_WRAPPER_BUILD_REMOVED_NO_EXACT_ARGV_REMAINS`. Both checks exited 0. `git diff --check` and unchanged-package/lock/pin diff checks passed. Final modified paths are only `interop/daemon-scheduler.ts`, this evidence and `FULL-PARITY-CHECKLIST.md`, unstaged.
 
 All CLI, Client daemon, Server and release checklist gates remain open. This is a bounded single-binding, approved-connection/empty-pending-list foreground parity slice only. No mutation-RPC/disjoint-removal responsiveness, service/login/reboot, supported release/platform, mobile, full parity or cutover certification; no host settings or personal state touched.
+
+## Blocked single unattached registration removal at clean 950c2b7
+
+**STOPPED, not a parity result.** Started with clean `parity-cli` at `950c2b7756c013ba875ffbfaa3f66b6922b5cacf`; `git fetch origin` succeeded and fetched `origin/blood-rewrite` equaled HEAD. `git merge --ff-only origin/blood-rewrite` reported already up to date. `git diff --quiet fe20891 HEAD -- packages bun.lock package.json` passed. Production, host settings, pins, defaults and baseline packages remain untouched. No agents, staging, commit, push or goals. **t41 verified the failed draft digest and runtime artifact absence; no rerun.**
+
+### Intended candidate scope (not observed passes)
+
+Read the ordinary legacy dispatch and registry removal in `packages/cli/src/daemon.ts`, `connections.ts`, `sync-scheduler.ts`, the Blood coordinator sync admission/deferred-control path, `connection_remove.blood`, registry listing decoder, RPC types, and the existing scheduler/queue/owner fixtures. Legacy serializes mutations but `schedule.remove([])` waits for no attached operation; its ordinary runner holds a replica lease, not the global registry lease. Blood defers registry controls while its single worker is active; a waiting control causes sync to return exactly `DAEMON_BUSY` / `A control operation is waiting for synchronization to drain` before binding lookup. Neither static observation establishes the requested live comparison.
+
+The candidate changes only `interop/daemon-scheduler.ts`:
+
+- Reuses the existing synthetic private registration format from `daemon-owner.ts`, with a distinct fixed server/device identity, loopback port 1 and synthetic token; no key or binding is created for it. Seeds exclusively while daemons are stopped, with exclusive creation. One disposable record is selected per daemon; the same record is recreated only after ordinary Blood stops for the ordinary legacy handoff.
+- Requires one active binding with a different server identity and zero bindings for the selected record. Checks exact full listing envelopes including the added public summary. Existing whole-envelope/credential exclusions remain.
+- Adds an independent ordinary paused Blood manual publication after prior failure/reopen coverage. Preserves the earlier held-listing cancellation, frozen proposal, exact replay and apply-drain sections. Awaits the proxy's real upstream acceptance barrier; attempts removal without `force`, then creates the nonbinding-path sync probe only after the removal peer's connect and complete-write callbacks. The intended positive deferral proof is the exact control-waiting error, not an unsettled promise or elapsed time. A drained probe must instead give the exact no-binding error. No sync of the active root is submitted by the probe.
+- Intended held snapshots cover complete servers/keys/connections/pending file bytes, marker, note, schedule, proposal request, ownership and remote head; intended release awaits actual successful sync and removal, verifies only the selected registration file disappears from protected files, exact listings, applied head, empty proposals and ownership release. The existing ordinary legacy held case is extended to await actual removal and changed listings before release, then actual sync success and retained active point. Its handoff schedule expectation is captured after the new successful Blood pass, not the older pre-failure timestamp.
+
+These are **unverified assertions**, not evidence that seeding, admission ordering, removal, release or paired effects succeeded. Before integration, t41 archived the exact failed draft in the ignored `.cache/daemon-disjoint-remove-950c2b7/daemon-scheduler.ts`, verified its recorded digest, and restored the tracked fixture to `950c2b7`. Only documentation is integrated. Do not interpret its fixed success banner as observed output.
+
+### First failed run and reporting limitation
+
+One fresh offline build and one complete fixture invocation were attempted. No retry, expectation patch, safety-guard change or production edit followed. The only returned wrapper output was:
+
+```text
+DAEMON_DISJOINT_REMOVE_BLOCKED fixture-exit
+```
+
+Outer command exit was 1. This stage establishes that pinned builds, binary digest/ABI checks and actual kernel namespace preflight passed, but the complete fixture subprocess returned nonzero. It does **not** establish which assertion failed or that the new section was reached. Child diagnostics were captured in memory and discarded. The wrapper was mistakenly derived from the older paused-reopen wrapper without the later paired-listings validated source-coordinate extraction; consequently even a safe numeric failure location is unavailable. That diagnostic gap prevents a more concrete root-cause claim. Stop here rather than rerunning to discover it or claiming a deferral barrier on incomplete evidence. No raw credentials, state, responses or private paths were published or retained.
+
+Exact source digests at the attempted run:
+
+- Fixture: `c2f506fe062f1e01982645ed07fde41eb4a5f58a87260f9f8d0bfc957087ea8a`.
+- Wrapper: `d0f39444e314313cd81785e47547ccd3f30887882f1304768924c1ee237205a4`.
+- Fresh interop: `39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412`.
+- Fresh ordinary preview: `f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`.
+
+Build cwd was `/home/firesquid/worktrees/nanosync/parity-cli/blood-client`, using the exact pinned Bun/Python/Nix/Blood paths, GitHub lock revisions, fresh mode-0700 store/build root, offline `nix develop --offline --no-write-lock-file path:.` argv, Blood 0.0.23, Clang 21.1.8, and no target/CPU overrides in the embedded `paused-reopen-wrapper-source` above. Its two fresh digests and each captured `readelf -h`, `readelf -l`, `ldd` passed the unchanged ELF64 x86-64 dynamic PIE, exact Nix glibc interpreter and glibc/OpenSSL/SQLite/llhttp checks. This is not a release ABI claim.
+
+The actual wrapper was reconstructed from that embedded source with only the following replacements, using exclusive creation at `/tmp/nanosync-daemon-disjoint-remove.py`:
+
+```python
+source = source.replace('DAEMON_PAUSED_REOPEN', 'DAEMON_DISJOINT_REMOVE').replace('ns-daemon-paused-reopen-', 'ns-daemon-disjoint-remove-')
+source = source.replace('EXPECTED = (\n', "EXPECTED = (\n    'daemon-scheduler: one unattached registration removal deferred by Blood busy barrier, completed by legacy while held; both released syncs succeeded\\n'\n    'daemon-scheduler: paired ordinary legacy/Blood held accepted-publication listings exact and credential-free; legacy released sync succeeded\\n'\n    'daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged\\n'\n")
+```
+
+Actual invocation, from the repository root:
+
+```sh
+/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3 /tmp/nanosync-daemon-disjoint-remove.py 2>/dev/null
+```
+
+The wrapper used the exact embedded bwrap argv: actual `--unshare-net --unshare-pid`, hidden `/home`, private tmpfs `/tmp` and `/sys`, private proc/dev, clear environment and read-only original-path repo/build/wrapper mounts. Preflight passed distinct kernel net/PID identities, only `lo`, empty `/sys` and real loopback bidirectional traffic, without interface configuration. The 300-second timeout was an outer hang guard, not a test assertion. The sole fixture argv was pinned Bun plus `blood-client/interop/daemon-scheduler.ts`, fresh interop and fresh preview paths. Expected output was six fixed lines (the three inserted above, then the original paused-failure, paused-reopen and full-count lines); **neither complete stdout nor empty stderr passed verification**, since execution stopped at subprocess exit.
+
+### Cleanup and remaining blocker
+
+The namespace wrapper returned and its private namespace resources ended. The host wrapper's `finally` removed the owned fresh store/build root and checked its absence and exact binary/fixture argv nonexistence. A separate post-return check again required no `/tmp/ns-daemon-disjoint-remove-*` root and no exact owned wrapper/fixture argv in host `/proc`; returned `OWNED_BUILD_ABSENT_NO_EXACT_ARGV_REMAINS`. The fixture has its existing hold-release/child/proxy/server/scratch `finally`, but the wrapper's successful-runtime scratch/extra-process assertions were **not reached**, so no passing inner cleanup assertion is claimed. The owned wrapper was removed after digest/reconstruction checks; no raw logs retained.
+
+`git diff --check` passed before documentation. No follow-up fixture, unit-test, typecheck or readability run was attempted after the stop. First available blocker is a nonzero complete-fixture exit with no retained safe failure coordinate; the failing assertion/root cause remains unknown. Independent t41 review/verification must establish that before any live parity claim. All checklist gates remain open; no broad disjoint-attached batch, semantics decision, installed service, release, mobile or approval is included.
