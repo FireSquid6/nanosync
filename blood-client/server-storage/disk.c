@@ -448,42 +448,76 @@ static int object_open(void *handle, const char *key) {
     return file;
 }
 
-static int64_t inspect_file(int file, uint64_t expected, unsigned char *out) {
+struct file_inspect {
+    int file, done;
+    uint64_t expected, used;
+    int64_t result;
     struct stat info;
-    if (fstat(file, &info)) return -errno;
-    if (info.st_size < 0 || (uint64_t)info.st_size != expected)
-        return info.st_size < 0 ? -EIO : info.st_size;
-    int result = 0;
-    EVP_MD_CTX *hash = EVP_MD_CTX_new();
-    if (!hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1) result = -EIO;
-    uint64_t used = 0;
+    EVP_MD_CTX *hash;
+    unsigned char *out;
     unsigned char buffer[65536];
+};
+
+// Borrows the descriptor/output; also releases EVP state on an abandoned inspection.
+static void file_inspect_close(struct file_inspect *cursor) {
+    EVP_MD_CTX_free(cursor->hash);
+    cursor->hash = NULL;
+}
+
+static void file_inspect_init(struct file_inspect *cursor, int file, uint64_t expected,
+    unsigned char *out) {
+    *cursor = (struct file_inspect){ .file = file, .expected = expected, .out = out, .done = 1 };
+    if (fstat(file, &cursor->info)) { cursor->result = -errno; return; }
+    if (cursor->info.st_size < 0 || (uint64_t)cursor->info.st_size != expected) {
+        cursor->result = cursor->info.st_size < 0 ? -EIO : cursor->info.st_size;
+        return;
+    }
+    cursor->hash = EVP_MD_CTX_new();
     memset(out, 0, 112);
-    while (!result) {
-        size_t take_bytes = expected - used + 1;
-        if (take_bytes > sizeof(buffer)) take_bytes = sizeof(buffer);
-        ssize_t size = read(file, buffer, take_bytes);
-        if (size < 0 && errno == EINTR) continue;
-        if (size < 0) { result = -errno; break; }
-        if (!size) break;
-        size_t take = used < 80 ? 80 - used : 0;
+    if (!cursor->hash || EVP_DigestInit_ex(cursor->hash, EVP_sha256(), NULL) != 1) {
+        cursor->result = -EIO;
+        file_inspect_close(cursor);
+        return;
+    }
+    cursor->done = 0;
+}
+
+static void file_inspect_step(struct file_inspect *cursor) {
+    if (cursor->done) return;
+    size_t take_bytes = cursor->expected - cursor->used + 1;
+    if (take_bytes > sizeof(cursor->buffer)) take_bytes = sizeof(cursor->buffer);
+    ssize_t size = read(cursor->file, cursor->buffer, take_bytes);
+    if (size < 0 && errno == EINTR) return;
+    int result = size < 0 ? -errno : 0;
+    if (size > 0) {
+        size_t take = cursor->used < 80 ? 80 - cursor->used : 0;
         if (take > (size_t)size) take = size;
-        if (take) memcpy(out + used, buffer, take);
-        if (EVP_DigestUpdate(hash, buffer, size) != 1) { result = -EIO; break; }
-        used += size;
-        if (used > expected) break;
+        if (take) memcpy(cursor->out + cursor->used, cursor->buffer, take);
+        if (EVP_DigestUpdate(cursor->hash, cursor->buffer, size) != 1) result = -EIO;
+        if (!result) cursor->used += size;
+        if (!result && cursor->used <= cursor->expected) return;
     }
     unsigned int digest_length = 0;
-    if (!result && (EVP_DigestFinal_ex(hash, out + 80, &digest_length) != 1 || digest_length != 32))
-        result = -EIO;
-    EVP_MD_CTX_free(hash);
+    if (!result && (EVP_DigestFinal_ex(cursor->hash, cursor->out + 80, &digest_length) != 1 ||
+        digest_length != 32)) result = -EIO;
+    file_inspect_close(cursor);
     struct stat after;
-    if (!result && (private_stat(file, 0) || fstat(file, &after))) result = -EIO;
-    if (!result && (info.st_dev != after.st_dev || info.st_ino != after.st_ino ||
-        info.st_size != after.st_size || info.st_mtim.tv_sec != after.st_mtim.tv_sec ||
-        info.st_mtim.tv_nsec != after.st_mtim.tv_nsec || info.st_ctim.tv_sec != after.st_ctim.tv_sec ||
-        info.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) result = -EBADMSG;
-    return result ? result : (int64_t)used;
+    if (!result && (private_stat(cursor->file, 0) || fstat(cursor->file, &after))) result = -EIO;
+    const struct stat *info = &cursor->info;
+    if (!result && (info->st_dev != after.st_dev || info->st_ino != after.st_ino ||
+        info->st_size != after.st_size || info->st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        info->st_mtim.tv_nsec != after.st_mtim.tv_nsec || info->st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        info->st_ctim.tv_nsec != after.st_ctim.tv_nsec)) result = -EBADMSG;
+    cursor->result = result ? result : (int64_t)cursor->used;
+    cursor->done = 1;
+}
+
+static int64_t inspect_file(int file, uint64_t expected, unsigned char *out) {
+    struct file_inspect cursor;
+    file_inspect_init(&cursor, file, expected, out);
+    while (!cursor.done) file_inspect_step(&cursor);
+    file_inspect_close(&cursor);
+    return cursor.result;
 }
 
 int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected,

@@ -1,5 +1,10 @@
 // Functional same-descriptor checks on private synthetic files only.
+#define _GNU_SOURCE
+#include <unistd.h>
+static ssize_t checked_inspect_read(int fd, void *data, size_t size);
+#define read checked_inspect_read
 #include "../server-storage/disk.c"
+#undef read
 #undef _POSIX_C_SOURCE
 #include <sys/socket.h>
 static ssize_t checked_send(int fd, const void *data, size_t size, int flags);
@@ -11,6 +16,23 @@ static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
 #undef pread
 #include <assert.h>
 #include <sys/wait.h>
+
+static int inspect_inject, inspect_calls;
+static size_t inspect_limit;
+
+static ssize_t checked_inspect_read(int fd, void *data, size_t size) {
+    assert(size <= 65536);
+    inspect_calls++;
+    if (inspect_inject) {
+        int behavior = inspect_inject;
+        inspect_inject = 0;
+        if (behavior == 1) return 0;
+        errno = behavior;
+        return -1;
+    }
+    if (inspect_limit && size > inspect_limit) size = inspect_limit;
+    return read(fd, data, size);
+}
 
 static int inject, send_calls, read_calls, read_failure;
 static off_t read_offsets[4];
@@ -90,6 +112,82 @@ static void transfer(int file, uint64_t length, uint64_t start, uint64_t end) {
     int status;
     assert(waitpid(reader, &status, 0) == reader);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void inspect_checks(int writer, struct server_disk *disk, int baseline) {
+    const size_t length = 70003;
+    unsigned char bytes[70003], expected[112], actual[112];
+    for (size_t index = 0; index < length; index++) bytes[index] = (unsigned char)(index * 37);
+    assert(ftruncate(writer, (off_t)length) == 0);
+    assert(pwrite(writer, bytes, length, 0) == (ssize_t)length);
+    assert(nanosync_server_inspect(disk, "object", length, expected, sizeof(expected)) == length);
+    assert(memcmp(expected, bytes, 80) == 0);
+    unsigned int digest_length;
+    unsigned char digest[32];
+    assert(EVP_Digest(bytes, length, digest, &digest_length, EVP_sha256(), NULL) == 1);
+    assert(digest_length == 32 && memcmp(expected + 80, digest, 32) == 0);
+
+    const int behaviors[] = { 0, EINTR, 1, EIO, EAGAIN };
+    for (size_t index = 0; index < sizeof(behaviors) / sizeof(*behaviors); index++) {
+        int file = object_open(disk, "object");
+        assert(file >= 0);
+        struct file_inspect cursor;
+        file_inspect_init(&cursor, file, length, actual);
+        assert(!cursor.done && cursor.hash);
+        inspect_inject = behaviors[index];
+        inspect_limit = 37;
+        inspect_calls = 0;
+
+        for (unsigned steps = 0; !cursor.done; steps++) {
+            assert(steps < 2000);
+            int calls = inspect_calls;
+            uint64_t used = cursor.used;
+            file_inspect_step(&cursor);
+            assert(inspect_calls == calls + 1);
+            if (!steps && behaviors[index] == EINTR)
+                assert(!cursor.done && cursor.used == used && lseek(file, 0, SEEK_CUR) == 0);
+            assert(lseek(file, 0, SEEK_CUR) == (off_t)cursor.used);
+        }
+        int behavior = behaviors[index];
+        int64_t result = (int64_t)length;
+        if (behavior == 1) result = 0;
+        if (behavior == EIO || behavior == EAGAIN) result = -behavior;
+        assert(cursor.result == result && !cursor.hash);
+        if (!behavior || behavior == EINTR) assert(memcmp(actual, expected, 112) == 0);
+        int calls = inspect_calls;
+        file_inspect_step(&cursor);
+        assert(inspect_calls == calls && cursor.result == result);
+        file_inspect_close(&cursor);
+        assert(fcntl(file, F_GETFD) >= 0 && close(file) == 0);
+        assert(descriptor_count() == baseline);
+    }
+    inspect_limit = 0;
+
+    int file = object_open(disk, "object");
+    assert(file >= 0);
+    struct file_inspect cursor;
+    memset(actual, 0xa5, sizeof(actual));
+    file_inspect_init(&cursor, file, length + 1, actual);
+    assert(cursor.done && cursor.result == length && !cursor.hash && actual[0] == 0xa5);
+    file_inspect_close(&cursor);
+    file_inspect_init(&cursor, file, length, actual);
+    file_inspect_step(&cursor);
+    assert(!cursor.done && cursor.hash && cursor.used == 65536);
+    inspect_inject = 1;
+    file_inspect_step(&cursor);
+    assert(cursor.done && cursor.result == 65536 && !cursor.hash);
+    assert(EVP_Digest(bytes, 65536, digest, &digest_length, EVP_sha256(), NULL) == 1);
+    assert(memcmp(actual, bytes, 80) == 0 && memcmp(actual + 80, digest, 32) == 0);
+
+    assert(lseek(file, 0, SEEK_SET) == 0);
+    file_inspect_init(&cursor, file, length, actual);
+    file_inspect_step(&cursor);
+    assert(!cursor.done && cursor.hash && cursor.used == 65536);
+    file_inspect_close(&cursor);
+    file_inspect_close(&cursor);
+    assert(!cursor.hash && fcntl(file, F_GETFD) >= 0);
+    assert(close(file) == 0 && descriptor_count() == baseline);
+    assert(ftruncate(writer, 0) == 0);
 }
 
 static void cursor_checks(int writer, struct server_disk *disk, int baseline) {
@@ -221,6 +319,7 @@ int main(void) {
     assert(nanosync_server_read_open(&disk, "absent", 8388609, out, sizeof(out)) == -ENOENT);
     assert(nanosync_server_read_open(&disk, "object", 8388609, out, sizeof(out)) == -EBADMSG);
     assert(descriptor_count() == baseline);
+    inspect_checks(writer, &disk, baseline);
     const uint64_t lengths[] = { 8388609, 9437292, 67108864 };
     const char *digests[] = {
         "4459f957d031a8b782dfee09d2c7070a4b5e6c33130a8f20ac35393fd97fc57a",
@@ -230,6 +329,14 @@ int main(void) {
     for (size_t index = 0; index < sizeof(lengths) / sizeof(*lengths); index++) {
         uint64_t length = lengths[index];
         assert(ftruncate(writer, (off_t)length) == 0);
+
+        inspect_inject = EIO;
+        assert(nanosync_server_read_open(&disk, "object", length, out, sizeof(out)) == -EIO);
+        inspect_inject = 1;
+        assert(nanosync_server_read_open(&disk, "object", length, out, sizeof(out)) == -EBADMSG);
+        inspect_inject = EIO;
+        assert(nanosync_server_inspect(&disk, "object", length, out, sizeof(out)) == -EIO);
+        assert(descriptor_count() == baseline);
 
         int64_t opened = nanosync_server_read_open(&disk, "object", length, out, sizeof(out));
         assert(opened >= 0 && opened <= INT_MAX);
@@ -267,7 +374,8 @@ int main(void) {
     assert(unlinkat(parent, "object", 0) == 0);
     assert(close(parent) == 0);
     assert(rmdir(directory) == 0);
-    puts("read ceiling, exact SHA/length, positioned full/range, partial cursor/retry, "
+    puts("inspection step equality/known bytes/cleanup, read ceiling, exact SHA/length, "
+        "positioned full/range, partial cursor/retry, "
         "deadline/cancel/failure passed; "
         "scratch removed");
     return 0;
