@@ -79,10 +79,10 @@ process = subprocess.Popen(
     stdin=slave, stdout=subprocess.PIPE, stderr=slave, env=environment,
 )
 try:
-    transcript = read_until(master, process, b"Choose a server (--server) (number): ")
+    transcript = read_until(master, process, b"> 1) home:")
     assert b"1) home:" in transcript
     os.write(master, b"\n")
-    read_until(master, process, b"Choose a vault (--vault) (number): ")
+    read_until(master, process, b"Choose a vault (--vault) (Up/Down, Enter or number)")
     process.send_signal(signal.SIGINT)
     stdout, _ = process.communicate(timeout=30)
     assert process.returncode == 130 and stdout == b""

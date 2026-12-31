@@ -255,6 +255,128 @@ int32_t nanosync_cli_prompt(int32_t output, int32_t secret, const char *title, u
     return error ? -error : (int32_t)size;
 }
 
+static int selection_write(int output, const char *text, size_t size) {
+    while (size) {
+        if (interrupted) return EINTR;
+        ssize_t count = write(output, text, size);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count < 0 ? errno : EIO;
+        text += count;
+        size -= count;
+    }
+    return 0;
+}
+
+static int selection_draw(int output, const char *labels, size_t size, int selected,
+                          const char *number, size_t digits, int invalid) {
+    size_t start = 0;
+    for (int index = 0; index < selected; index++) {
+        while (start < size && labels[start++] != '\n') {}
+    }
+    size_t end = start;
+    while (end < size && labels[end] != '\n') end++;
+    char prefix[64];
+    int length = snprintf(prefix, sizeof(prefix), "\r\033[2K> %d) ", selected + 1);
+    int error = selection_write(output, prefix, (size_t)length);
+    if (!error) error = selection_write(output, labels + start, end - start);
+    if (!error && (digits || invalid)) {
+        error = selection_write(output, " | number: ", 11);
+        if (!error) error = selection_write(output, number, digits);
+        if (!error && invalid) error = selection_write(output, " (invalid)", 10);
+    }
+    return error;
+}
+
+int32_t nanosync_cli_choose(int32_t output, const char *title, uint64_t title_size,
+                            const char *labels, uint64_t labels_size) {
+    if (standalone_prompts) prompt_terminated = 0;
+    if (!isatty(0) || !isatty(output)) return -ENOTTY;
+    int choices = 0;
+    for (uint64_t index = 0; index < labels_size; index++) {
+        if (labels[index] == '\n') {
+            if (choices == INT32_MAX) return -EOVERFLOW;
+            choices++;
+        }
+    }
+    if (!choices || labels[labels_size - 1] != '\n') return -EINVAL;
+    struct termios saved, selection;
+    int status;
+    do { status = tcgetattr(0, &saved); } while (status && errno == EINTR);
+    if (status) return -errno;
+    selection = saved;
+    selection.c_lflag &= ~(ICANON | ECHO | ECHONL);
+    // Keep ISIG: Ctrl-C uses the existing handler, not a synthetic key event.
+    selection.c_cc[VMIN] = 1;
+    selection.c_cc[VTIME] = 0;
+    do { status = tcsetattr(0, TCSANOW, &selection); } while (status && errno == EINTR);
+    if (status) return -errno;
+    int selected = 0, escape = 0, invalid = 0, terminated = 0;
+    char number[32] = {0};
+    size_t digits = 0;
+    int error = selection_write(output, title, title_size);
+    if (!error) error = selection_draw(output, labels, labels_size, selected, number, digits, invalid);
+    if (error == EINTR) terminated = standalone_prompts && interrupted == SIGTERM;
+    while (!error) {
+        if (interrupted) {
+            terminated = standalone_prompts && interrupted == SIGTERM;
+            error = EINTR;
+            break;
+        }
+        unsigned char byte;
+        ssize_t count = read(0, &byte, 1);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { error = count < 0 ? errno : EINTR; break; }
+        // shortcut: ordinary CSI/SS3 Up/Down only; no filtering or full terminal key grammar.
+        if (escape) {
+            if (escape == 1 && (byte == '[' || byte == 'O')) { escape = 2; continue; }
+            if (escape == 2 && (byte == 'A' || byte == 'B')) {
+                selected = byte == 'A' ? (selected ? selected - 1 : choices - 1)
+                                       : (selected + 1 == choices ? 0 : selected + 1);
+                digits = 0;
+                invalid = 0;
+            } else { invalid = 1; }
+            escape = 0;
+        } else if (byte == 27) { escape = 1; continue;
+        } else if (byte == 4) { error = EINTR; break;
+        } else if (byte == '\n' || byte == '\r') {
+            if (!digits && !invalid) break;
+            number[digits] = 0;
+            char *end;
+            errno = 0;
+            unsigned long value = strtoul(number, &end, 10);
+            while (*end == ' ' || *end == '\t') end++;
+            if (!invalid && !errno && end != number && !*end && value && value <= (unsigned)choices) {
+                selected = (int)value - 1;
+                break;
+            }
+            digits = 0;
+            invalid = 0;
+            error = selection_write(output, "\nChoose one of the listed numbers.\n", 35);
+            if (error) {
+                if (error == EINTR) terminated = standalone_prompts && interrupted == SIGTERM;
+                break;
+            }
+        } else if (byte == 127 || byte == 8) {
+            if (digits) digits--;
+            if (!digits) invalid = 0;
+        } else if ((byte >= '0' && byte <= '9') || byte == ' ' || byte == '\t') {
+            if (digits < sizeof(number) - 1) number[digits++] = (char)byte;
+            else invalid = 1;
+        } else { invalid = 1; }
+        error = selection_draw(output, labels, labels_size, selected, number, digits, invalid);
+        if (error == EINTR) terminated = standalone_prompts && interrupted == SIGTERM;
+    }
+    if (!error) {
+        error = selection_write(output, "\n", 1);
+        if (error == EINTR) terminated = standalone_prompts && interrupted == SIGTERM;
+    }
+    // Always retry interrupted restoration, including Ctrl-C and non-standalone callers.
+    do { status = tcsetattr(0, TCSAFLUSH, &saved); } while (status && errno == EINTR);
+    if (status) { terminated = 0; error = errno; }
+    if (terminated) prompt_terminated = 1;
+    return error ? -error : selected;
+}
+
 static int32_t read_secret(const char *path, char *buffer, uint64_t capacity, int durable) {
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -errno;

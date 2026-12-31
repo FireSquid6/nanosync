@@ -50,15 +50,20 @@ pub fn choose(title: str, choices: Vec<Choice>, input: Invocation, empty: str) -
     needs { Native, std.sys.Env, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
     if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$title is required; supply its flag in scripts" } }
     if choices.is_empty() { fail Failure { code: "NOT_FOUND", message: empty.clone() } }
-    for index in 0..choices.len() { diagnostic("${index + 1}) ${readable(choices[index].name).replace("\n", " ")}", input.machine)? }
-    while true {
-        let answer = prompt("$title (number)", input)?
-        if answer.is_empty() { return choices[0].value.clone() }
-        let index = std.num.parse_u64(answer.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-        if index > 0 && index <= choices.len() { return choices[index - 1].value.clone() }
-        diagnostic("Choose one of the listed numbers.", input.machine)?
+    let labels: str = ""
+    for index in 0..choices.len() {
+        let name = readable(choices[index].name).replace("\n", " ")
+        diagnostic("${index + 1}) $name", input.machine)?
+        labels.push("$name\n")
     }
-    fail Failure { code: "CANCELLED", message: "selection cancelled" }
+    let heading = "${readable(title).replace("\n", " ")} (Up/Down, Enter or number)\n"
+    let index = Native.choose(if input.machine { 2 } else { 1 }, heading, labels)
+    if index == -std.os.EINTR {
+        let suffix = if Native.interrupted() == std.os.SIGINT { " with SIGINT" } else { "" }
+        fail Failure { code: "INTERRUPTED", message: "User force closed the prompt$suffix", exit_code: 130 }
+    }
+    if index < 0 || index.to_u64() >= choices.len() { fail Failure { code: "OPERATION_FAILED", message: "Could not read terminal selection." } }
+    choices[index.to_u64()].value.clone()
 }
 
 pub fn secret(input: Invocation, variable: str, flag: str, title: str, durable: bool = false) -> str

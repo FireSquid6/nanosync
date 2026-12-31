@@ -63,6 +63,7 @@ def controlling_terminal():
 
 def terminal(command, arguments, environment, work, label=None, redirected=False, actions=None):
     master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
     process = subprocess.Popen(
         command + arguments, cwd=work, env=environment, stdin=slave,
         preexec_fn=controlling_terminal,
@@ -85,6 +86,7 @@ def terminal(command, arguments, environment, work, label=None, redirected=False
             else:
                 os.write(master, answer)
         stdout, stderr = process.communicate(timeout=60)
+        require_private(termios.tcgetattr(slave) == saved, "terminal settings were not restored")
     finally:
         if process.poll() is None:
             process.kill()
@@ -603,14 +605,17 @@ def verify_server_selection(commands, environment, work, root):
                     (1, [], b"No\n"), (1, ["--json"], b"No\n")]
         for selected, flags, answer in refusals:
             target = vaults[selected]
-            selection = b"\n" if selected == 0 else (b"\x1b[B\n" if implementation == "bun" else b"2\n")
-            marker = b"Choose a vault (--vault)"
-            if implementation == "native":
-                marker += b" (number): "
+            markers = [(f"> {index + 1}) " if implementation == "native" else "❯ ").encode() +
+                       vault["name"].encode() for index, vault in enumerate(vaults)]
+            actions = [(markers[0], b"\n")]
+            if selected:
+                # Positive barriers require the selected-row pointer, not a name in the unselected list.
+                actions = [(markers[0], b"\x1b[B"), (markers[1], b"\x1b[A"),
+                           (markers[0], b"\x1b[B"), (markers[1], b"\n")]
+            actions.append((f"Type exact vault name: {target['name']}".encode(), answer))
             status, stdout, stderr, transcript = terminal(
                 command, local + ["vaults", "delete"] + flags,
-                {**environment, "TERM": "xterm-256color"}, work,
-                actions=[(marker, selection), (f"Type exact vault name: {target['name']}".encode(), answer)],
+                {**environment, "TERM": "xterm-256color"}, work, actions=actions,
             )
             assert status == 2 and stdout == stderr == b"", (status, stdout, stderr, transcript)
             warning = (f"PERMANENT deletion: {server} / {target['name']} / {target['vaultId']}. "
@@ -632,6 +637,38 @@ def verify_server_selection(commands, environment, work, root):
                               "stdout": "", "stderr": "", "selectedVault": target,
                               "stateFilesUnchanged": sorted(state), "transcript": transcript.decode()}))
             checked += 1
+        if implementation == "native":
+            for flags in [[], ["--json"]]:
+                for cancellation, expected in [(b"\x03", 130), (signal.SIGTERM, -signal.SIGTERM), (b"\x04", 130)]:
+                    status, stdout, stderr, transcript = terminal(
+                        command, local + ["vaults", "delete"] + flags,
+                        {**environment, "TERM": "xterm-256color"}, work,
+                        actions=[(b"> 1) t41-alpha-keep", b"\x1b[B"),
+                                 (b"> 2) t41-beta-decline", cancellation)],
+                    )
+                    require_private(status == expected and stdout == stderr == b"",
+                                    "selector cancellation status/stream mismatch")
+                    require_private(b"Type exact vault name:" not in transcript,
+                                    "cancelled selection reached exact-name confirmation")
+                    no_file_disclosure([transcript], secrets[0])
+                    require_private(all(secret not in transcript for secret in secrets), "secret disclosure")
+            for flags in [[], ["--json"]]:
+                status, stdout, stderr, transcript = terminal(
+                    command, local + ["vaults", "delete"] + flags,
+                    {**environment, "TERM": "xterm-256color"}, work,
+                    actions=[(b"> 1) t41-alpha-keep", b"0\n"),
+                             (b"Choose one of the listed numbers.", b"2\n"),
+                             (b"Type exact vault name: t41-beta-decline", b"No\n")],
+                )
+                require_private(status == 2 and stdout == stderr == b"" and
+                                b"vault name confirmation mismatch" in transcript,
+                                "numeric selection/refusal failed")
+                require_private(all(secret not in transcript for secret in secrets), "secret disclosure")
+            require_private(success(["vaults", "view"]) == before, "cancellation/numeric changed vaults")
+            require_private({str(path.relative_to(server)): hashlib.sha256(path.read_bytes()).hexdigest()
+                             for path in server.rglob("*") if path.is_file()} == state,
+                            "cancellation/numeric changed server bytes")
+            print("Native selector: six cancellation/EOF restorations and two numeric retry/refusals passed.")
     print(f"Real server selection/deletion refusals: {checked}; "
           "exact name safeguard, not Yes/No; state byte-identical.")
 

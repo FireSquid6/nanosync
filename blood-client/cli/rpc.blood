@@ -18,6 +18,7 @@ pub extern service Native {
     pub fn interactive(output: i32) -> i32 = "nanosync_cli_interactive"
     pub fn executable(path: std.ffi.CStr) -> i32 = "nanosync_cli_executable"
     pub fn prompt(output: i32, secret: i32, title: [u8], mut buffer: [u8]) -> i32 = "nanosync_cli_prompt"
+    pub fn choose(output: i32, title: [u8], labels: [u8]) -> i32 = "nanosync_cli_choose"
     pub fn secret(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret"
     pub fn secret_sync(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret_sync"
 }
