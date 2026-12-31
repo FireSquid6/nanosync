@@ -71,6 +71,69 @@ process-wide spawn exclusion for the shared RPC provider before changing this
 TU. The earlier independent `cli/jobs.c` condition-clock diagnostic below was
 not rechecked and is not a newly observed build failure. No parity gate closed.
 
+## Darwin job watchdog at clean `8b70d00`
+
+**Diagnostic overlay only; not integrated.** To isolate subsequent Darwin
+behavior, a temporary overlay excluded the Linux watchdog and refused timed
+jobs before spawn (`-ENOTSUP`). The overlay compiled, but dropping timed jobs
+would not meet the baseline. The production source is unchanged.
+
+The SDK declares `int pthread_cond_timedwait_relative_np(pthread_cond_t *,
+ pthread_mutex_t *, const struct timespec *)` (macOS 10.4+, libsystem_pthread).
+[Apple libpthread](https://github.com/apple-oss-distributions/libpthread/blob/42d026df5b07825070f60134b980a1ec2552dfee/src/pthread_cond.c#L152-L158)
+uses normalized seconds/nanoseconds as a relative interval, without converting
+through realtime. With a valid mutex it reacquires the lock before returning;
+a signal or spurious wake can return 0, timeout returns `ETIMEDOUT`, and invalid
+input can return `EINVAL`. A zero interval expires immediately. Recomputing from
+one absolute expiry handles those successful wakes, **but not system resume**:
+[psynch](https://github.com/apple-oss-distributions/libpthread/blob/42d026df5b07825070f60134b980a1ec2552dfee/kern/kern_synch.c#L1266-L1278)
+and [ulock](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/sys_ulock.c#L723-L748)
+use [Mach absolute-time kernel deadlines](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/clock.c#L1656-L1677).
+The SDK `clock_gettime(3)` documents that this clock omits system sleep, while
+Darwin `CLOCK_MONOTONIC` includes it. Resume need not signal the condition,
+so the watchdog could leave the job running after its monotonic expiry. No
+relative or realtime fallback was enabled; there is no Darwin expiry/wake
+behavior to test in this branch.
+
+Native macOS 27.2.1 arm64 (26B131), project-locked Clang 21.1.8 and Nix Apple
+SDK 14.4, target `arm64-apple-macosx15.0`. From `blood-client` with the diagnostic
+overlay applied (archived locally as `.cache/darwin-job-watchdog-8b70d00/jobs-probe.patch`):
+
+```sh
+nix develop path:. --offline --no-write-lock-file --command sh -e <<'SH'
+umask 077; ulimit -c 0
+OUT=$(mktemp -d /private/tmp/nanosync-darwin-jobs.XXXXXXXX)
+trap 'rm -rf -- "$OUT"' EXIT
+cc() { "$BLOOD_CC" --target=arm64-apple-macosx15.0 -Wall -Wextra -Werror -Wno-overriding-option "$@"; }
+cc -pthread -c cli/jobs.c -o "$OUT/jobs.o"
+file "$OUT/jobs.o"
+nm -gU "$OUT/jobs.o" | grep nanosync_cli_job_
+cc -pthread -x c - -x none "$OUT/jobs.o" -o "$OUT/refusal" <<'C'
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/wait.h>
+int32_t nanosync_cli_job_start(const char *, const char *, const char *, const char *, const char *, uint64_t, int32_t, uint64_t);
+int main(void) {
+    const char argv[] = "/usr/bin/true";
+    assert(nanosync_cli_job_start("/dev/null", "test", "manual", "", argv, sizeof(argv), 0, 1) == -ENOTSUP);
+    assert(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
+}
+C
+"$OUT/refusal"
+SH
+```
+
+Production-mode Mach-O arm64 object exports `_nanosync_cli_job_{start,kill,reap}`;
+refusal/no-child assertions passed without sleeps or elapsed-time thresholds.
+The existing group fixture did **not** pass its untimed reap assertion on Darwin:
+a scratch diagnostic reported `job_reap=-1` and used `waitpid(pid, ..., 0)` to
+reap the SIGKILLed leader; the fixture pipe reached EOF. That path is unchanged
+and was not fixed here. Scratch directories were removed and no fixture process
+remained. No Linux runtime, full CLI build, RPC, or Darwin job support is claimed.
+The host SDK exposes `NOTE_MACH_CONTINUOUS_TIME` for `EVFILT_TIMER`; a cancellable
+continuous-clock timer is a candidate, not verified against the pinned SDK or at runtime.
+
 ## Exact failure and reproduction
 
 From the repository root, with the existing Blood 0.0.23 on `PATH` and cached Nix
