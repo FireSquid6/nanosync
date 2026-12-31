@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
 import { adminAssets } from '../../packages/admin-ui/generated/assets.ts';
+import { ApiError, request as frontendRequest } from '../../packages/admin-ui/src/api.ts';
 
 // Raw request avoids fetch's automatic extra headers; completion requires socket EOF.
 async function indexReply(url: string, headers = '', host = new URL(url).host, path = '/admin') {
@@ -38,6 +39,9 @@ export async function queuedHealth(
 ) {
   assert(!sessionPassword || !observer, 'session coverage requires controlled readiness');
   const browserIndex = !!process.env.NS_TEST_INDEX_CHROMIUM && (observer || !!sessionPassword);
+  const browserGet = process.env.NS_TEST_FRONTEND_GET === 'true';
+  assert(!browserGet || (browserIndex && !!sessionPassword && !observer),
+    'frontend GET coverage requires Chromium, owner login and controlled readiness');
   const expectedHead = head ? { ...head, cacheControl: 'no-store' } : undefined;
   const child = spawn(binary, ['--disposable-existing', root, '--port', '0',
     ...(sessionPassword || browserIndex ? ['--web-ui'] : [])], {
@@ -93,7 +97,7 @@ export async function queuedHealth(
     done();
     if (observer) console.log('observer preview ready on isolated loopback');
     const address = new URL(url);
-    let cookie = '', csrf = '';
+    let cookie = '', csrf = '', loginCookie = '';
     const checkSession = async (includeHeaders: boolean) => {
       const response = await fetch(new URL('/admin/api/session', url), { headers: {
         cookie, ...(includeHeaders ? { origin: url, 'x-nanosync-csrf': csrf } : {}),
@@ -156,7 +160,8 @@ export async function queuedHealth(
       assert(result.protocolVersion === 1 && result.authenticated === true);
       assert(typeof result.csrfToken === 'string' && result.csrfToken.length > 0);
       csrf = result.csrfToken as string;
-      cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+      loginCookie = login.headers.get('set-cookie') ?? '';
+      cookie = loginCookie.split(';')[0]!;
       assert(cookie.startsWith('nanosync_admin=') && cookie.length > 15);
       await checkSession(false);
       await checkSession(true);
@@ -204,7 +209,74 @@ export async function queuedHealth(
       assert.deepEqual(await publicHead(url, token), expectedHead);
       assert.deepEqual(await publicHead(url, token, vault), expectedHead);
     }
-    if (browserIndex) {
+    const browserFrontend = async () => {
+      assert(page && browserGet);
+      for (const [index, path] of frontendPaths.entries()) {
+        mark(`BROWSER_${path.toUpperCase()}_GET`);
+        const target = new URL(`/admin/api/${path}`, url).href;
+        const responseReady: Promise<import('@playwright/test').Response> =
+          page.waitForResponse(response => response.url() === target);
+        // Execute the current helper, not a separately maintained copy of its fetch options.
+        const [response]: [import('@playwright/test').Response, void] = await Promise.all([responseReady,
+          page.evaluate(async ({ source, path, token }) => {
+            const request = eval(source) as typeof frontendRequest;
+            await request(path, 'GET', undefined, token);
+          }, { source: `(() => { ${ApiError.toString()}; return ${frontendRequest.toString()}; })()`,
+            path, token: path === 'session' ? '' : csrf }),
+        ]);
+        assert(await response.finished() === null, 'browser response did not finish');
+        const request = response.request();
+        const sent = await request.allHeaders();
+        assert(request.method() === 'GET' && request.postData() === null);
+        assert(request.resourceType() === 'fetch' && request.frame() === page.mainFrame());
+        assert(!request.redirectedFrom() && response.status() === 200);
+        assert(sent.cookie === cookie && sent['content-type'] === 'application/json' &&
+          sent['x-nanosync-csrf'] === (path === 'session' ? 'login' : csrf),
+        'browser ambient cookie/helper headers differ; suppressed');
+        assert(!sent.authorization && (!sent.origin || sent.origin === url));
+        const baseline = frontendReplies[index]!;
+        const split = baseline.indexOf('\r\n\r\n');
+        const expectedHeaders = Object.fromEntries(baseline.subarray(0, split).toString()
+          .split('\r\n').slice(1).map(line => {
+            const colon = line.indexOf(':');
+            return [line.slice(0, colon).toLowerCase(), line.slice(colon + 2)];
+          }));
+        assert(JSON.stringify(Object.entries(await response.allHeaders()).sort()) ===
+          JSON.stringify(Object.entries(expectedHeaders).sort()),
+        'browser full headers differ; suppressed');
+        assert((await response.body()).equals(baseline.subarray(split + 4)),
+          'browser complete public body differs; suppressed');
+        done();
+      }
+    };
+    if (browserIndex && browserGet) {
+      mark('CHROMIUM_LAUNCH');
+      const { chromium } = await import('@playwright/test');
+      browser = await chromium.launch({ headless: true,
+        executablePath: process.env.NS_TEST_INDEX_CHROMIUM });
+      done();
+      mark('IDLE_BROWSER_CONTEXT');
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      assert(loginCookie === `${cookie}; HttpOnly; SameSite=Strict; Path=/admin`,
+        'unexpected actual login cookie attributes; suppressed');
+      await context.addCookies([{ name: 'nanosync_admin', value: cookie.slice('nanosync_admin='.length),
+        domain: address.hostname, path: '/admin', httpOnly: true, sameSite: 'Strict', secure: false }]);
+      page = await context.newPage();
+      // No frontend assets execute or reach the server; target fetches are never routed/mocked.
+      const allowed = ['/admin', '/admin/api/session', '/admin/api/activity']
+        .map(path => new URL(path, url).href);
+      await page.route(target => !allowed.includes(target.href), route => route.abort());
+      const response = await page.goto(new URL('/admin', url).href, { waitUntil: 'load' });
+      assert(response && response.status() === 200);
+      assert((await response.body()).equals(Buffer.from(adminAssets['/admin']!.body)));
+      assert(await response.finished() === null);
+      assert(await page.evaluate(() => document.readyState) === 'complete');
+      assert(await page.evaluate(() => document.cookie) === '', 'cookie must remain HttpOnly');
+      done();
+      await browserFrontend();
+      mark('GUARD_PREARMED_FILE_START');
+    }
+    if (browserIndex && !browserGet) {
       mark('CHROMIUM_LAUNCH');
       const { chromium } = await import('@playwright/test');
       browser = await chromium.launch({ headless: true,
@@ -362,7 +434,18 @@ export async function queuedHealth(
         : 'browser disabled: exact 404 before and pending file');
     }
 
-    if (browserIndex) {
+    if (browserIndex && browserGet) {
+      done();
+      await browserFrontend();
+      assert(!fileDone, 'browser GETs must finish before file release');
+      console.log('BROWSER_SESSION_TRUE_EMPTY_ACTIVITY_COMPLETE_BEFORE_RELEASE');
+      mark('CHROMIUM_CLOSE');
+      await browser!.close(); browser = undefined;
+      assert(!fileDone);
+      done();
+      mark('FILE_RELEASE');
+    }
+    if (browserIndex && !browserGet) {
       done();
       mark('HELD_ADMIN_COMMIT');
       assert(page && !fileDone);

@@ -27,6 +27,10 @@ const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const readHold = process.env.NS_TEST_READ_HOLD;
 assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD && !readHold));
 assert(!readHold || !process.env.NS_TEST_EGRESS_GUARD);
+assert(!process.env.NS_TEST_FRONTEND_GET || process.env.NS_TEST_FRONTEND_GET === 'true');
+assert(!process.env.NS_TEST_FRONTEND_GET || (process.env.NS_TEST_INDEX_CHROMIUM &&
+  process.env.NS_TEST_EGRESS_GUARD && !observer && !readHold && !cliServerRun),
+'frontend GET mode requires guarded Chromium preview');
 const binary = resolve(process.argv[2]!);
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-large-read-'));
 const directory = join(scratch, 'server');
@@ -434,7 +438,7 @@ try {
   if (!!process.env.NS_TEST_INDEX_CHROMIUM) {
     await legacy.stop(); legacy = undefined;
     assert(!existsSync(join(directory, '.sync-owner')));
-    stage = 'guarded browser main document';
+    stage = process.env.NS_TEST_FRONTEND_GET ? 'guarded browser frontend GETs' : 'guarded browser main document';
     await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
       process.env.NS_TEST_EGRESS_GUARD!,
       { ...bloodCapabilities, webAdministration: { enabled: true } }, false, head, ownerPassword);

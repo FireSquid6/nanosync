@@ -1,5 +1,7 @@
 # Exact frontend GET headers during one guarded verified file
 
+Follow-up from `9c7a55c`: [actual Chromium session/activity GETs with the current frontend helper](server-browser-get-evidence.md). That test-only slice adds controlled-readiness, real ambient-cookie fetch evidence with page resources aborted; this document remains the historical raw-HTTP result.
+
 Started clean at `b4e37960babc5832814c79fd4f3f2f6f2fe08f4e`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned already up to date. No fetch/remote-freshness claim. **t41 independently rebuilt and reran the complete documented suite, matching the fixed output exactly with empty runner stderr and owned scratch removed.** No agents launched/contacted, goals, staging, commit or push.
 
 ## Bounded decision
