@@ -31,7 +31,7 @@ cp "$OUT/src/blood-client/server-storage/disk.c" "$OUT/base-disk.c"
 cp blood-client/server-storage/{disk.c,objects.blood,upload_final_tests.blood} "$OUT/src/blood-client/server-storage/"
 cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-private-upload.c "$OUT/src/blood-client/server-storage/private-upload.c"
-cp blood-client/interop/server-private-upload-tests.blood "$OUT/src/blood-client/server-storage/private_upload_tests.blood"
+cp blood-client/interop/server-private-upload-tests.blood.in "$OUT/src/blood-client/server-storage/private_upload_tests.blood"
 # The pinned base now contains this fixture too; load only the injected copy.
 rm "$OUT/src/blood-client/interop/server-private-upload-tests.blood"
 mkdir -m700 "$OUT/home" "$OUT/tmp"

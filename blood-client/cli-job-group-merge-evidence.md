@@ -183,3 +183,9 @@ owned compiler store/package cache; small inactive logs/scripts remain for one
 coordinator replay, after which the coordinator may remove this OUT. No agents,
 network services, actual jobs/argv, broad suite, dependencies, host/mobile changes,
 goals, staging, commits or push. **Blocked characterization, not CLI parity.**
+
+### Follow-up: ordinary workspace loading restored
+
+Both server overlays are now byte-identical `.blood.in` templates. Their runners copy them to `.blood` only inside their disposable archive and still remove the historical auto-discovered files from their pinned base. Templates compared byte-for-byte with `46373bb`; both runners passed `bash -n`. No parser or shipping server source changed.
+
+The coordinator reran the four exact Blood commands above once in fresh private scratch: **33 native tests passed**, `check cli`, `lint cli` (existing `choose` advice only), and probe build all exited 0. The emitted Linux x86-64 ELF64 probe uses the pinned Nix glibc 2.44-25 loader and SHA-256 `16377ecc3e8c7a3de7075f1016a4dc931bd6ecf4ad26d8b00ab56b7b59ee38a8`. With the same private net/PID/tmp isolation and pinned Bun as above, `bun blood-client/interop/job-configuration.ts "$OUT/job-probe" --nested-groups` then passed **20 paired cases: six agree, 14 explicitly refused**. These refusals remain open parity differences. Coordinator build/cache/probe scratch removed. Full server overlay replay and installed CLI/release matrix were not rerun.

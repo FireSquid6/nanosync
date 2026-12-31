@@ -26,7 +26,7 @@ mkdir "$OUT/src"
 git archive "$BASE" blood-client | tar -x -C "$OUT/src"
 cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-owned-stage.c "$OUT/src/blood-client/server-storage/owned-stage.c"
-cp blood-client/interop/server-owned-stage.blood "$OUT/src/blood-client/server-storage/owned_stage.blood"
+cp blood-client/interop/server-owned-stage.blood.in "$OUT/src/blood-client/server-storage/owned_stage.blood"
 # The prior actual-wire test is an overlay source, not a second definition to load here.
 rm "$OUT/src/blood-client/interop/server-private-upload-tests.blood" \
     "$OUT/src/blood-client/interop/server-owned-stage.blood"
