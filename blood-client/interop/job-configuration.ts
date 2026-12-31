@@ -266,7 +266,56 @@ function mergeCases(): Case[] {
   for (const body of [
     '<<: {<<: {name: x, command: [echo]}}',
     '<<: [{name: x, command: [echo]}, {<<: {name: later}}]',
-  ]) add(body, `jobs: {dev: [{${body}}]}`, true, 'refused');
+  ]) add(body, `jobs: {dev: [{${body}}]}`, true);
+  for (const body of [
+    '<<: [{<<: {name: x, command: [echo]}}, {name: later, command: [printf]}]',
+    '<<: [{name: x}, {<<: {name: deep, command: [echo]}}]',
+    '<<: {name: x, <<: {name: deep, command: [echo]}}',
+    '<<: {<<: {name: deep, command: [echo]}, name: x}',
+    'name: x, <<: {<<: {name: deep, command: [echo]}}',
+    '<<: {<<: [{name: x}, {name: later, command: [echo]}]}, <<: {name: last}',
+    '<<: {name: ignored, name: x, <<: {name: deep, command: [echo]}}',
+  ]) {
+    const source = `jobs: {dev: [{${body}}]}`;
+    const job = oracle({ mode: 'config', source }).groups.dev?.[0];
+    assert.equal(job?.name, 'x');
+    assert.deepEqual(job?.command, ['echo']);
+    add(`nested ${body}`, source, true);
+  }
+  for (const body of [
+    '<<: [{<<: {pattern: literal, events: [create]}}, {pattern: "[", events: [delete]}]',
+    '<<: {events: [create], <<: {pattern: literal, events: [read]}}',
+    'events: [create], <<: {<<: {pattern: literal, events: [delete]}}',
+  ]) {
+    const source = `jobs: {dev: [{name: x, command: [echo], file: {${body}}}]}`;
+    assert.deepEqual(oracle({ mode: 'config', source }).groups.dev?.[0]?.events, ['create']);
+    add(`nested file ${body}`, source, true);
+  }
+  for (const body of [
+    '<<: [{name: x, command: [echo]}, {<<: {unknown: x}}]',
+    'name: x, command: [echo], <<: {<<: null}',
+    'name: x, command: [echo], file: {pattern: literal, events: [create], <<: {<<: {unknown: x}}}',
+  ]) add(`nested invalid ${body}`, `jobs: {dev: [{${body}}]}`, false);
+  for (const file of [false, true]) {
+    for (const branching of [false, true]) {
+      const base = file ? 'pattern: literal, events: [create]' : 'name: x, command: [echo]';
+      const within = branching ? 12 : 31;
+      let source = `jobs: {defs: [&a0 {${base}}`;
+      for (let index = 1; index <= within + 1; index++) {
+        const previous = index - 1;
+        const merge = branching ? `[*a${previous}, *a${previous}]` : `*a${previous}`;
+        source += `,&a${index} {<<: ${merge}}`;
+      }
+      source += '], defs: [], dev: [';
+      for (const [label, index, gap] of [
+        ['within', within, undefined], ['over', within + 1, 'refused'],
+      ] as const) {
+        const job = file ? `{name: x, command: [echo], file: *a${index}}` : `*a${index}`;
+        add(`nested ${file ? 'file' : 'job'} ${branching ? 'work' : 'depth'} ${label}`,
+          `${source}${job}]}`, true, gap);
+      }
+    }
+  }
   for (const source of ['<<: {jobs: {dev: []}}', 'jobs: {<<: {dev: []}}']) {
     add('root/groups stay excluded', source, true, 'refused');
   }

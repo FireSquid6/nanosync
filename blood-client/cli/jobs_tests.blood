@@ -376,15 +376,73 @@ test "job YAML merges preserve schema validation and refuse expanded merge shape
         "<<: {name: x, command: [echo], file: {<<: {pattern: x, events: [create], unknown: x}}}",
         "<<: *missing", "<<: null", "<<: text", "<<: []", "<<: [null]",
         "<<: [{name: x, command: [echo]}, {unknown: x}]",
-        "<<: [{name: x, command: [echo]}, {<<: {name: later}}]",
         "name: x, command: [echo], <<: [text]", "name: x, command: [echo], <<: [[]]",
         "name: x, command: [echo], <<: null",
-        "<<: {<<: {name: x, command: [echo]}}",
     ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
     assert((try parse_jobs("jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}" )).is_err())
     assert((try parse_jobs("jobs: {dev: [&sample {<<: *sample, name: x, command: [echo]}]}" )).is_err())
     assert((try parse_jobs("<<: {jobs: {dev: []}}" )).is_err())
     assert((try parse_jobs("jobs: {<<: {dev: []}}" )).is_err())
+} }
+
+test "job YAML nested merges retain resolved source precedence" { provide { Native } {
+    for body in [
+        "<<: {<<: {name: x, command: [echo]}}",
+        "<<: [{<<: {name: x, command: [echo]}}, {name: later, command: [printf]}]",
+        "<<: [{name: x}, {<<: {name: deep, command: [echo]}}]",
+        "<<: {name: x, <<: {name: deep, command: [echo]}}",
+        "<<: {<<: {name: deep, command: [echo]}, name: x}",
+        "name: x, <<: {<<: {name: deep, command: [echo]}}",
+        "<<: {<<: [{name: x}, {name: later, command: [echo]}]}, <<: {name: last}",
+        "<<: {name: ignored, name: x, <<: {name: deep, command: [echo]}}",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{$body}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].name == "x" && jobs[0].argv == ["echo"])
+    }
+    for body in [
+        "<<: [{<<: {pattern: literal, events: [create]}}, {pattern: '[', events: [delete]}]",
+        "<<: {events: [create], <<: {pattern: literal, events: [read]}}",
+        "events: [create], <<: {<<: {pattern: literal, events: [delete]}}",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], file: {$body}}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].events == ["create"])
+        let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+        assert(match_job_pattern(pattern, "literal")?)
+    }
+    for body in [
+        "<<: [{name: x, command: [echo]}, {<<: {unknown: x}}]",
+        "name: x, command: [echo], <<: {<<: null}",
+        "name: x, command: [echo], <<: {<<: [private-sentinel]}",
+        "name: x, command: [echo], file: {pattern: literal, events: [create], <<: {<<: {unknown: x}}}",
+    ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
+} }
+
+test "job YAML nested alias depth and repeated expansion share hard bounds" { provide { Native } {
+    for file in [false, true] {
+        for branching in [false, true] {
+            let base = if file { "pattern: literal, events: [create]" } else { "name: x, command: [echo]" }
+            let source = "jobs: {defs: [&a0 {$base}"
+            let within: u64 = if branching { 12 } else { 31 }
+            for index in 1..=within + 1 {
+                let previous = index - 1
+                let merge = if branching { "[*a$previous, *a$previous]" } else { "*a$previous" }
+                source.push(",&a$index {<<: $merge}")
+            }
+            source.push("], defs: [], dev: [")
+            let accepted = if file { "{name: x, command: [echo], file: *a$within}" } else { "*a$within" }
+            assert(parse_jobs("$source$accepted]}")?.len() == 2)
+            let over = within + 1
+            let refused = if file { "{name: x, command: [echo], file: *a$over}" } else { "*a$over" }
+            let expected = if branching { "YAML merge work budget exceeded" } else { "YAML merge depth limit exceeded" }
+            parse_jobs("$source$refused]}") catch { Failure { code, message } => {
+                assert(code == "OPERATION_FAILED" && message == expected)
+                continue
+            } }
+            assert(false)
+        }
+    }
 } }
 
 test "job YAML repeated empty work is globally bounded across groups and file maps" { provide { Native } {

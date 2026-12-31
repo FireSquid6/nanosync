@@ -138,18 +138,19 @@ priv fn yaml_merge_charge(doc: yaml.Doc, node: yaml.NodeId, mut merge_budget: u6
     merge_budget -= work
 }
 
-priv fn yaml_merge_fields(doc: yaml.Doc, base: yaml.NodeId, allowed: Vec<str>, mut fields: Map<str, yaml.NodeId>, mut merge_budget: u64) fails { Failure } {
-    yaml_merge_charge(doc, base, mut merge_budget)?
-    // shortcut: nonrecursive mapping sources only; nested merges require separate parity work.
-    yaml_fields(doc, base, allowed)?
+priv fn yaml_merge_fields(doc: yaml.Doc, base: yaml.NodeId, allowed: Vec<str>, mut fields: Map<str, yaml.NodeId>, depth: u64, mut merge_budget: u64) fails { Failure } {
+    let inherited = yaml_job_fields(doc, base, allowed, depth, mut merge_budget)?
     for name in allowed {
         if !fields.contains(name) {
-            if doc.get(base, name) is .Some(value) { fields.insert(name.clone(), value) }
+            if inherited.lookup(name) is .Some(value) { fields.insert(name.clone(), value) }
         }
     }
 }
 
-priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, depth: u64, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+    if depth >= 32 { fail invalid_jobs("YAML merge depth limit exceeded") }
+    // Every source visit is charged, including shadowed fields and repeated aliases.
+    if depth > 0 { yaml_merge_charge(doc, node, mut merge_budget)? }
     if doc.kind(node) != .Map { fail invalid_jobs("Expected a YAML mapping") }
     let fields: Map<str, yaml.NodeId> = Map.new()
     let merges: Vec<yaml.NodeId> = []
@@ -165,7 +166,7 @@ priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, mut
         }
         child = doc.next_child(node, value)
     }
-    if !merges.is_empty() { yaml_merge_charge(doc, node, mut merge_budget)? }
+    if depth == 0 && !merges.is_empty() { yaml_merge_charge(doc, node, mut merge_budget)? }
     // Explicit last values are already present; merge sources fill gaps in encounter order.
     for merge in merges {
         let .Some(base) = doc.resolve(merge) else { fail invalid_jobs("Invalid YAML alias") }
@@ -175,12 +176,12 @@ priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, mut
             while member is .Some(item) {
                 let .Some(source) = doc.resolve(item) else { fail invalid_jobs("Invalid YAML alias") }
                 if !doc.is_null(source) {
-                    yaml_merge_fields(doc, source, allowed, mut fields, mut merge_budget)?
+                    yaml_merge_fields(doc, source, allowed, mut fields, depth + 1, mut merge_budget)?
                 }
                 member = doc.next_child(base, item)
             }
         } else {
-            yaml_merge_fields(doc, base, allowed, mut fields, mut merge_budget)?
+            yaml_merge_fields(doc, base, allowed, mut fields, depth + 1, mut merge_budget)?
         }
     }
     fields
@@ -204,7 +205,7 @@ priv fn yaml_strings(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> fails { Failu
 
 priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId, mut merge_budget: u64) -> Job needs { Native } fails { Failure } {
     let .Some(node) = doc.resolve(source_node) else { fail invalid_jobs("Invalid YAML alias") }
-    let fields = yaml_job_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"], mut merge_budget)?
+    let fields = yaml_job_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"], 0, mut merge_budget)?
     let name = yaml_string(doc, yaml_job_node(doc, fields, "name")?)?
     let argv = yaml_strings(doc, yaml_job_node(doc, fields, "command")?)?
     if !job_name(name) || argv.is_empty() || argv[0].is_empty() { fail invalid_jobs("Invalid job: unique name and nonempty command argv required") }
@@ -218,7 +219,7 @@ priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId, mut merge_budget: u64
         result.timeout_ms = .Some(number.to_u64())
     }
     if fields.contains("file") {
-        let file = yaml_job_fields(doc, yaml_job_node(doc, fields, "file")?, ["pattern", "events"], mut merge_budget)?
+        let file = yaml_job_fields(doc, yaml_job_node(doc, fields, "file")?, ["pattern", "events"], 0, mut merge_budget)?
         let pattern = yaml_string(doc, yaml_job_node(doc, file, "pattern")?)?
         result.pattern = .Some(compile_job_pattern(pattern)?)
         result.events = yaml_strings(doc, yaml_job_node(doc, file, "events")?)?
