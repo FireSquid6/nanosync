@@ -1,4 +1,8 @@
-# Registry / replica lease split: stopped on writer authority
+# Registry ownership feasibility
+
+Latest: [retained coordinator lease at clean `44ca20e`](#retained-coordinator-lease-at-clean-44ca20e-source-stop), stopped before implementation on off-owner preparation requirements. The historical lease-release audit below remains separate.
+
+## Registry / replica lease split: stopped on writer authority
 
 ## Boundary
 
@@ -98,3 +102,30 @@ Final docs-only scope and whitespace validation:
 git diff --check
 git status --short
 ```
+
+## Retained coordinator lease at clean 44ca20e: source stop
+
+Retaining the same exclusive registry lease throughout the worker's run would
+still exclude the legacy registry-only move writer. Directly moving acquisition
+to the coordinator was rejected: `ownership.blood::recover_owner` can enumerate
+and verify the entire staging directory before deciding whether an existing
+two-link owner record is live. Hoisting acquisition moves unbounded filesystem
+work onto the control owner; skipping that recovery would weaken safety.
+
+A worker-side handoff also cannot reuse `Started(Action)`: it is sent before
+`run_bound_io` takes the registry lease or reads the active binding and remote
+registration. Even deletion of an unrelated server file changes the servers
+directory ctime that `registration.blood` checks across the read. Disjoint
+selection itself uses the existing uncapped registration/binding inventories;
+a direct UUID unlink would skip ambiguity and attachment checks.
+
+A safe design needs worker-side acquisition and selection, an explicit
+lease/token/binding/read-complete handoff, and retention through drain, failed
+sends and shutdown. Other controls and uncertain or same-scope work still defer.
+Inline runs keep their own lease. Blood 0.0.23's offline `blood guide concurrency`
+confirms linear channel payloads and `close_drain`; no compiler impossibility
+or runtime result was inferred. Existing production code, fixtures and pins were
+checked unchanged (`git diff --exit-code -- blood-client/daemon blood-client/interop
+packages flake.nix flake.lock blood-client/flake.nix blood-client/flake.lock
+blood-client/package.lock bun.lock package.json`). `git diff --check` passed.
+No build, fixture process or new concurrency claim.
