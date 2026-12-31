@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { Database } from 'bun:sqlite';
+import { connect } from 'node:net';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -30,9 +32,11 @@ let phase: AuthPhase = 'setup';
 let failure: string | undefined;
 async function run() {
 const binary = resolve(process.argv[2] ?? '');
-assert(process.argv[2], 'usage: bun blood-client/interop/server-auth.ts BLOOD_SERVER_PREVIEW [--migration-only]');
-assert(process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === '--migration-only'));
-const migrationOnly = process.argv[3] === '--migration-only';
+assert(process.argv[2], 'usage: bun blood-client/interop/server-auth.ts BINARY [--migration-only|--cli-startup-migration-only]');
+const cliStartupMigration = process.argv[3] === '--cli-startup-migration-only';
+assert(process.argv.length === 3 || (process.argv.length === 4 &&
+  (process.argv[3] === '--migration-only' || cliStartupMigration)));
+const migrationOnly = process.argv[3] === '--migration-only' || cliStartupMigration;
 assert.equal(Bun.version, '1.4.2', 'use the pinned baseline Bun');
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-auth-'));
 const password = 'disposable auth fixture password';
@@ -107,6 +111,91 @@ async function start(root: string) {
     throw error;
   }
 }
+async function listenerReleased(port: number) {
+  await new Promise<void>((accept, reject) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    socket.once('connect', () => { socket.destroy(); reject(Error('listener still reachable')); });
+    socket.once('error', error => {
+      if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') accept();
+      else reject(Error('unexpected listener probe failure'));
+    });
+  });
+}
+
+async function startCli(root: string) {
+  const bin = join(scratch, 'copied prefix with spaces', 'bin');
+  const cwd = join(scratch, 'outside checkout');
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const cli = join(bin, 'nanosync');
+  copyFileSync(binary, cli);
+  chmodSync(cli, 0o700);
+  const env: Record<string, string> = { PATH: bin, NANOSYNC_LEGACY_CLI: '/absent/legacy-nanosync' };
+  for (const name of ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME']) {
+    env[name] = join(scratch, name);
+    mkdirSync(env[name]!, { mode: 0o700 });
+  }
+  const port = 7341;
+  await listenerReleased(port);
+  assert(!existsSync(join(root, '.sync-owner')));
+  const address = `http://127.0.0.1:${port}`;
+  const listening = `Server listening at ${address}/\n`;
+  const child = Bun.spawn([cli, 'server', 'run', '--server-dir', root,
+    '--host', '127.0.0.1', '--port', String(port), '--non-interactive', '--json'], {
+    cwd, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  const ready = Promise.withResolvers<void>();
+  const output = new Response(child.stdout).text();
+  const errors = (async () => {
+    let text = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of child.stderr) {
+      text += decoder.decode(bytes, { stream: true });
+      if (text === listening) ready.resolve();
+    }
+    return text + decoder.decode();
+  })();
+  try {
+    await Promise.race([ready.promise, child.exited.then(() => { throw Error('CLI exited before readiness'); })]);
+    const health = await fetch(`${address}/v1/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { protocolVersion: 1, status: 'ok' });
+    const proc = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+    const starttime = proc.slice(proc.lastIndexOf(') ') + 2).trim().split(/\s+/)[19];
+    assert(starttime && /^[1-9]\d*$/.test(starttime));
+    assert(readFileSync(join(root, '.sync-owner'), 'utf8') === `${child.pid}:${starttime}\n`,
+      'CLI must own the live storage lease');
+    upstream = address;
+    console.log('server-auth: copied CLI exact readiness + health passed');
+    return { async stop() {
+      child.kill('SIGTERM');
+      assert.equal(await child.exited, 0);
+      assert((await output) === '{"ok":true,"code":"OK","data":{"stopped":true}}\n',
+        'unexpected CLI stdout (not printed)');
+      assert((await errors) === listening, 'unexpected CLI stderr (not printed)');
+      await listenerReleased(port);
+      assert(!existsSync(join(root, '.sync-owner')));
+      console.log('server-auth: copied CLI exact stop + listener/ownership release passed');
+    } };
+  } catch (error) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+    await output;
+    await errors;
+    throw error;
+  }
+}
+
+function rawLedger(root: string) {
+  const database = new Database(join(root, 'metadata.sqlite'), { readonly: true });
+  try {
+    return database.query<{ version: number; name: string; checksum: string; applied_at_ms: number }, []>(
+      'SELECT * FROM metadata_migrations ORDER BY version',
+    ).all();
+  }
+  finally { database.close(); }
+}
+
 async function stop() { await running?.stop(); running = undefined; }
 async function restart(root: string) { await stop(); running = await start(root); }
 function metadata<T>(root: string, work: (database: ServerMetadataDatabase) => T): T {
@@ -367,7 +456,22 @@ async function migrationSequence() {
     ledger = legacyDb.all('SELECT * FROM metadata_migrations ORDER BY version');
   } finally { legacyDb.close(); }
   phase = 'migration-upgrade';
-  await command(upgraded, '--disposable-upgrade');
+  if (cliStartupMigration) {
+    const before = rawLedger(upgraded);
+    assert.deepEqual(before, ledger);
+    assert.deepEqual(before.map(row => row.version), [1, 2, 3, 4]);
+    console.log('server-auth: raw readonly populated v4 before first live startup passed');
+    running = await startCli(upgraded);
+    // No migration-capable helper may open the database before this startup proof.
+    const after = rawLedger(upgraded);
+    assert.deepEqual(after.map(row => row.version), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(after.slice(0, 4), ledger);
+    assert.deepEqual(after.map(({ version, name, checksum }) => ({ version, name, checksum })),
+      METADATA_MIGRATIONS.map(({ version, name, checksum }) => ({ version, name, checksum })));
+    console.log('server-auth: raw readonly startup ledger 1-6 + exact old prefix passed');
+  } else {
+    await command(upgraded, '--disposable-upgrade');
+  }
   phase = 'migration-preservation';
   const upgradedLedger = metadata(upgraded, database => database.all(
     'SELECT * FROM metadata_migrations WHERE version<=4 ORDER BY version',
@@ -378,7 +482,7 @@ async function migrationSequence() {
   ))!.credential_digest;
   assert.deepEqual(Buffer.from(preservedDigest), digest);
   phase = 'migration-auth';
-  running = await start(upgraded);
+  if (!cliStartupMigration) running = await start(upgraded);
   await status('/v1/head', 200, token);
   const legacyRemote = new HttpRemote({
     baseUrl: url, vaultId: legacyMaterial.input.vaultId, token, fetch, retries: 0,
@@ -399,8 +503,8 @@ async function migrationSequence() {
   });
   await stop();
   phase = 'typescript-reopen';
-  // Existing deployments without an independent proof remain usable, but initial authorization fails closed.
-  assert(!existsSync(join(upgraded, 'bootstrap.hex')));
+  // Ordinary CLI startup provisions a proof; explicit preview upgrade leaves it absent.
+  assert.equal(existsSync(join(upgraded, 'bootstrap.hex')), cliStartupMigration);
   const reservation = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('reserved') });
   const port = reservation.port!;
   await reservation.stop(true);
@@ -431,7 +535,9 @@ try {
   }
 }
 if (!failure) {
-  if (migrationOnly) {
+  if (cliStartupMigration) {
+    console.log('server-auth: CLI startup-only synthetic populated v4-to-v6 + digest/manifest + Argon2 upgrade + TypeScript handoff passed');
+  } else if (migrationOnly) {
     console.log('server-auth: migration-only populated v4-to-v6 upgrade + Argon2 upgrade + TypeScript handoff passed');
   } else {
     console.log('server-auth: fresh bootstrap + owner setup, real registration lost-reply resume,',
