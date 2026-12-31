@@ -113,7 +113,8 @@ direct dependency/lock entry was removed; `yaml` and `schedule` pins did not mov
 The C boundary enforces 4,096 source UTF-16 units, 65,536 bytecode bytes and 65,536 input
 UTF-16 units; Blood additionally bounds original UTF-8 source/input to 4,096/65,536 bytes
 before conversion/allocation. Except for the bounded 1–16-byte ASCII-alphanumeric literal path
-[below](#fixed-width-ascii-alphanumeric-follow-up-at-f20e766), every compile/match has a fresh context with at most 1 MiB
+[below](#fixed-width-ascii-alphanumeric-follow-up-at-f20e766) and the
+[bare ASCII class path](#bare-ascii-alphanumeric-class-slice-after-1f55984), every compile/match has a fresh context with at most 1 MiB
 live engine allocation payload and 4 MiB cumulative allocation requests (plus allocator
 headers). Compilation's stack callback refuses displacement above 64 KiB, requested stack
 space beyond that remainder, or more than 4,096 callback checks. Bounded source, buffers,
@@ -131,7 +132,7 @@ retry, fallback or partial answer is returned on exhaustion. Runtime failure pro
 through the existing child-stop and lease-release defers, without changing their code.
 
 Native tests inject allocation, stack-check and callback exhaustion on tiny benign inputs;
-a Blood test injects a zero callback allowance on the nonliteral `[z]` search, then verifies
+a Blood test injects a zero callback allowance on the engine-only `[z-z]` search, then verifies
 the normal allowance and a subsequent successful match. No catastrophic-backtracking
 payloads, sleeps or runtime-speed assertions are used.
 
@@ -144,7 +145,7 @@ payloads, sleeps or runtime-speed assertions are used.
 | Timestamp range | Blood timestamps are signed i64 nanoseconds (approximately 1677–2262); runner timers require nonnegative wall time. `0 0 9 * * * 2263` parses but yields no representable runs here, while Croner yields runs. A year-3000 ISO one-shot is refused. Covering Croner's year 1–9999 range requires a wider timestamp/dependency choice, not just grammar. |
 | Search/offset budgets | Each `next_job_cron` has at most 7100 calendar-month iterations and a shared allowance of 8192 real timezone lookups across seconds/months (not 8192 per candidate). After refusal, callbacks return a placeholder until the separately bounded pinned resolver returns, and its result is discarded; no placeholder UTC result escapes. Exhaustion fails, with no partial answer/retry at relaxed limits. Original offsets must fit ±64800 seconds and the seconds-adjusted callback must too: at offset −18h, nonzero seconds are deliberately refused. Boundary failures and unavailable clocks are unit-tested. |
 | Timezone certification | UTC, New York, Berlin, Lord Howe, Kathmandu and Apia agree for the tested transitions. The pinned scheduler probes offsets rather than carrying an IANA database. This is not exhaustive historical-transition, platform/tzdb or every-possible-callback certification. |
-| RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. ASCII alphanumeric sources of 1–16 bytes now use bounded fixed-width byte search, so `z` in 12,000 `a` characters returns false. All other sources retain the engine limits: even `[z]` on that input exceeds the deterministic execution allowance. Exhaustion reports an error, not false, and the runner stops/releases through existing cleanup. |
+| RegExp resource limits | Baseline-valid expressions can be refused: source above 4,096 UTF-8 bytes, compiled code above 65,536 bytes, input above 65,536 UTF-8 bytes, or engine allocation/stack/work exhaustion. ASCII alphanumeric sources of 1–16 bytes now use bounded fixed-width byte search, so `z` in 12,000 `a` characters returns false. Bare bracket classes with 1–16 ASCII-alphanumeric member bytes also use bounded membership search; `[z]` on that input now returns false. All other sources retain the engine limits: `[z-z]` on that input still exceeds the deterministic execution allowance. Exhaustion reports an error, not false, and the runner stops/releases through existing cleanup. |
 | RegExp certification scope | All 98 in-budget regexp syntax/semantics cases agree with Bun; no known accepted semantic difference remains in this matrix. This is not exhaustive ECMAScript/Test262 certification, nor a promise that every baseline-valid pattern fits the budgets. Blood strings are valid Unicode scalar UTF-8; literal unpaired-surrogate configuration values/paths and ill-formed filesystem bytes are not certified. ASCII regexp source escapes such as `\uD800` are supported; no flags option was added. |
 | YAML outside safe scalar keys | Untagged finite numeric keys must have magnitude ≤9007199254740991. Bun rounds `9007199254740993` to key `9007199254740992`, accepts `1e20` as a digit key, and coerces `0x10000000000000000`; Blood explicitly refuses these rather than promising general unsafe-number conversion. Scalar group keys explicitly resolving to `tag:yaml.org,2002:str` now retain decoded string text, including `!!str 01` → `01`, literal `true`/`null`, quoted forms, verbatim spelling and standard-URI handles (see the t41 slice below). The later bool/null slice adds only three lowercase plain spellings under their exact standard URIs; other typed spellings, other tag identities and collection keys remain refused, even where Bun accepts them. Tags elsewhere, merge keys, unpaired surrogates and general YAML value coercion remain unchanged/uncertified; existing alias/depth/node/size limits remain stricter than the oracle. |
 
@@ -979,3 +980,148 @@ dependency/default/other milestone changes, agents, staging/commit/push or goals
 No full workspace/live runner/other-platform or exhaustive legacy-date/IANA
 certification. Existing resource/range/concurrency limits and other refusals remain.
 **Parent verifies independently; this is bounded compatibility, not a cutover.**
+
+## Bare ASCII alphanumeric class slice after 1f55984
+
+Started clean at `1f5598424d3ce653808ed6cdd43e4340261e92ee`, equal to local
+`origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already
+up to date. No fetch/network or live-remote freshness claim. The actual legacy
+`packages/cli/src/jobs.ts` is byte-identical to `fe20891`, SHA-256
+`73e7d600a48069a1cdb03553bf664a8ef252591984cfea30e559a5ee14f2664d`.
+The existing oracle function still imports its `parseJobs`, uses supplied exact
+source in `new RegExp(expression).test(path)` and asserts Bun **1.4.2** / Croner
+**11.0.1**. Neither legacy code nor oracle function changed.
+
+### Exact eligibility, equivalence and bounded work
+
+Only a complete source of 3–18 bytes, first byte `[` and last byte `]`, with
+**every** interior byte in `0..9`, `A..Z` or `a..z`, selects the private `.Class`
+representation. Interior length counts source bytes, including duplicates, not
+unique members. `[z]`, `[A7z]` and sixteen repeated `z` bytes qualify; seventeen
+members do not. Empty classes, negation, ranges, escapes, Unicode, punctuation,
+anchors, quantifiers, compounds and surrounding whitespace still compile through
+QuickJS-NG unchanged. No trimming, rewriting, flag or boundary option was added.
+The shared ASCII predicate preserves the existing fixed-width literal eligibility.
+
+**Proof for valid Blood UTF-8 strings:** in a no-flag JavaScript RegExp, each of
+these interior characters is a literal ASCII UTF-16 code unit; the bare positive
+class is their union and `.test` succeeds iff some input unit is in that union.
+Duplicates do not change a union. The UTF-16 encoding of a non-ASCII Unicode scalar
+contains no ASCII unit, including astral surrogate pairs. Likewise no non-ASCII
+UTF-8 encoding contains an ASCII byte. Thus the set of ASCII units present in the
+JS input is exactly the set of ASCII bytes present in the Blood input. The nested
+byte scan returns true iff this intersection is nonempty, exactly the oracle's
+unanchored, case-sensitive boolean result. NUL, line breaks and Unicode surroundings
+cannot alter it. This proves this subset, not arbitrary regexp equivalence or
+ill-formed/unpaired-surrogate input support.
+
+The implementation reuses `str.byte` and ordinary byte-index loops, not a second
+regex engine or substring-rewrite trick. Pinned `blood show std.text.byte
+std.text.len` confirms direct `str_byte` / `str_len` intrinsics (`byte-library.txt`).
+Both loop indices strictly advance. For input n <= 65,536 and member count
+1 <= m <= 16, matching uses at most n*m <= **1,048,576 byte comparisons**:
+deterministic O(n*m), hence O(n * <=16), including complete negative scans and
+last-byte hits. Empty input returns false. It never slices/decodes/converts input,
+allocates capture storage, retries or consults elapsed time. Metadata retains the
+exact <=18-byte source in the existing `str` payload form (pinned Blood stores up
+to 23 bytes inline); no new vector, table or heap storage is needed. Matching uses
+only scalar counters and bytes beyond that metadata.
+
+The 4,096-byte source guard still runs before selection and the 65,536-byte input
+guard before all matching, even immediate hits. Everything else retains the original
+UTF-16 conversion, flags zero, bytecode validation before storage/execution,
+65,536-byte code cap, 1 MiB live / 4 MiB cumulative engine allocation caps,
+64 KiB stack displacement/request and 4,096 compile-check caps. Execution still
+allows one callback then refuses the second (20,000 selected polling points, not
+instructions/comparisons); exhaustion remains an error with no false result or
+fallback. Error strings and existing runner stop/lease cleanup are unchanged.
+The injected zero-poll test now uses excluded `[z-z]`, not newly eligible `[z]`.
+Public callers (`parse_job`, runner, probe), C/provider ABI and native code are
+unchanged. No job admission/approval/timer/process code was modified.
+
+### Fresh deterministic gates and t41 review artifacts
+
+Private retained OUT: **`/tmp/ns-parity-cli-class.w2DK7v`** (0700).
+
+| Gate | Result / log in OUT |
+| --- | --- |
+| Original complete matrix on clean baseline probe | **23,286 = 18,145 equality + 5,140 refusals + one range difference**; `matrix-before.log` |
+| Scoped native job/config/cron/pattern/timer suites | **56 executed/passed**, 0 failed/skipped/refused; `tests.log`; first pattern-only run also passed |
+| Extended complete paired matrix | **24,142 = 19,000 equality + 5,141 explicit refusals + one range difference**; `matrix.log` |
+| CLI/probe check, lint, builds | Passed; **0 lint findings**; `check.log`, `lint.log`, `build-{cli,probe}.log` |
+| Fresh unchanged C boundary fixture | Strict Clang build/run passed; `build-native-pattern.log`, `native-pattern.log` |
+| Strict TS/noUncheckedIndexedAccess | Passed; `tscheck.log` |
+| Codehygiene | No findings on changed TS lines; existing findings retained in `codehygiene.log`. Blood unsupported. Installed 0.5.0 advertises 0.8.0; no update |
+
+All previous matrix cases remain: the sole changed old expectation is `[z]` on
+12,000 `a` bytes, now equality instead of refusal. Of **856 added cases**, 854
+are equality checks and two are explicit unchanged-engine refusals (`[z-z]` and a
+17-member duplicate class on the same benign long miss). No other gap was waived.
+Tests cover all 62 eligible bytes, every length 1–16, duplicates, mixed case/digits,
+empty/short and long positive/negative paths, first/final hits, mixed Unicode/NUL/
+line tails, and each interior position replaced by excluded syntax. Native
+representation assertions check eligibility and fallback, including 1/16/17.
+Excluded classes retain short success and long engine exhaustion; the existing
+17-byte literal refusal, regexp semantic corpus and configuration/timezone matrix
+remain. There are no catastrophic payloads, sleeps or wall-clock speed assertions.
+
+Full-size paths cannot fit the probe's existing 65,536-byte JSON envelope. Separate
+paired boundary checks therefore use unchanged Bun oracle assertions for class
+miss/first/final hits at 65,536/65,537 characters, and native assertions for exact
+65,536-byte results and >65,536-byte refusal, including immediate hits. Existing
+source 4,096/4,097 and C validators are freshly tested (bad bytecode, zero/oversized
+length/capacity, excessive input/polls, allocation/stack/work injection). This is
+not a claimed end-to-end differential beyond the transport envelope.
+
+### Exact commands, ABI and cleanup
+
+From checkout root, using pre-existing dependency directories, with no install:
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=/tmp/ns-parity-cli-class.w2DK7v # mktemp -d /tmp/ns-parity-cli-class.XXXXXX; chmod 700
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+git merge --ff-only origin/blood-rewrite
+# Before edits:
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/probe-before")
+(cd blood-client && "$BUN" interop/job-configuration.ts "$OUT/probe-before")
+# After edits: exact commands/flags also retained in verify.sh and commands.log.
+bash "$OUT/verify.sh"
+(cd blood-client && blood --db "$OUT/store" show std.text.byte std.text.len)
+git diff --quiet fe20891 -- packages/cli/src/jobs.ts
+git diff --quiet 1f55984 -- packages bun.lock blood-client/{flake.nix,flake.lock,package.lock,cli/jobs_pattern.c,cli/rpc.blood,cli/package.blood,cli/jobs_config.blood,cli/jobs_run.blood,cli/jobs_fixture.blood}
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store"
+```
+
+`verify.sh` uses offline project `nix develop`, the private `--db "$OUT/store"`,
+`blood test cli/jobs_tests.blood cli/jobs_cron_tests.blood
+cli/jobs_pattern_tests.blood cli/jobs_timing_tests.blood --engine native`, scoped
+`check`/`lint nanosync_cli cli/jobs_fixture.blood`, CLI/probe builds, complete matrix,
+`clang -Wall -Wextra -Werror -O2 interop/job-pattern-test.c -lnanosync_regexp`,
+strict `tsc` and scoped hygiene. A library inspection additionally requested
+nonexistent `std.text.clone` (built-in operation, not a std definition); corrected
+byte/length inspection succeeded. No required tool or semantic gate was blocked.
+
+Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), bundled sysroot SHA-256
+`a03bbe161e9e86bcfdc99735ba41288688cd59157e6ce8d5674aa0b778cb42c4`.
+Fresh Linux x86-64 ELF64 PIE/SYSV binaries use the existing loader
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+no target/CPU override. `abi.txt` retains `uname`, versions, `file`, `readelf`,
+`ldd` and binary/pin/oracle hashes. CLI SHA-256
+`c9890bb98b7dc4936a6371cb928c042d90578fee48d5a941bbb686f26f59621c`;
+probe `e9ebf1d1403b6bdd068bb4ad86affb4b21d0f5f1d9314e7a929e9d168f3de73e`.
+Native signatures remain `int nanosync_cli_pattern_compile(const uint16_t *,
+size_t, uint8_t *, size_t)` and `int nanosync_cli_pattern_match(const uint8_t *,
+size_t, const uint16_t *, size_t, uint32_t)`; no C boundary or provider change.
+
+All owned oracle/probe children exited and were awaited; child PATH/legacy helper
+remain absent and configured argv stayed data. Removed only the owned scratch
+Blood store and temporary OUT-pointer file; inactive binaries, scripts and logs
+remained in OUT for review. t41 then ran the same verification script with a fresh owned OUT: 56 native tests, the standalone C test, 24,142 paired cases, CLI/probe builds with matching digests, check/lint and strict TypeScript passed. Both owned output directories were removed and checked absent. No live
+jobs/admission, hardware/host/mobile/desktop, packaging/defaults, dependencies/pins,
+network, agents, staging/commit/push or goals changed. Full workspace/live runner,
+other-platform and exhaustive ECMAScript gates were not run. **Narrow bounded
+compatibility only: no generalized RegExp parity, product approval or cutover.**

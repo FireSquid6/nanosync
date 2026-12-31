@@ -376,11 +376,44 @@ if (process.argv[2] === '--oracle') {
   cases.push({ label: 'RegExp first width above fixed verification retains engine work refusal',
     gap: 'refused',
     request: { mode: 'regex', expression: 'z'.repeat(17), paths: ['a'.repeat(12_000)] } });
-  cases.push({ label: 'RegExp bounded benign nonliteral search work', gap: 'refused',
-    request: { mode: 'regex', expression: '[z]', paths: ['a'.repeat(12_000)] } });
+  regex('[z]', ['a'.repeat(12_000)]);
+  for (const member of '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz') {
+    regex(`[${member}]`, ['', member, `é😀\0\n${member}λ`, 'é😀\0\nλ', '١７𝟟',
+      member.toLowerCase(), member.toUpperCase()]);
+  }
+  for (let width = 1; width <= 16; width++) {
+    for (const members of ['z'.repeat(width), 'A7zB8yC9xD0wE1vF'.slice(0, width)]) {
+      regex(`[${members}]`, ['', ...members, members.toLowerCase(), members.toUpperCase(),
+        'a', 'Z', '7', '７', '𝟟', 'é😀\0\nλ']);
+      regex(`[${members}]`, ['a'.repeat(12_000), 'a'.repeat(12_000) + members.at(-1)]);
+      regex(`[${members}]`, [members.at(-1) + 'a'.repeat(12_000),
+        'a'.repeat(12_000) + 'é😀\0\nλ', 'a'.repeat(12_000) + `é😀\0\n${members.at(-1)}λ`]);
+    }
+    for (let position = 0; position < width; position++) {
+      for (const excluded of ['_', '-', '^', 'é', '\\z']) {
+        regex(`[${'z'.repeat(position)}${excluded}${'z'.repeat(width - position - 1)}]`,
+          ['', 'z', excluded, 'a', 'é😀\0\n']);
+      }
+    }
+  }
+  for (const expression of ['[]', '[^z]', '[a-z]', '[z-z]', '[\\z]', '[é]', '[😀]',
+    '[z]a', '^[z]', '[z]+', '[z][A]', '[zzzzzzzzzzzzzzzzz]', ' [z]', '[z] ']) {
+    regex(expression, ['', 'z', 'Z', 'a', 'zz', 'za', 'é😀z', '\n']);
+  }
+  for (const expression of ['[z-z]', '[zzzzzzzzzzzzzzzzz]']) {
+    regex(expression, ['z' + 'a'.repeat(12_000)]);
+    cases.push({ label: `RegExp excluded class engine work ${expression}`, gap: 'refused',
+      request: { mode: 'regex', expression, paths: ['a'.repeat(12_000)] } });
+  }
 
   // The probe's 65536-byte JSON transport cannot carry a full-size path; paired native tests cover its cap.
   for (const length of [65_536, 65_537]) {
+    for (const expression of ['[z]', '[A7z]', '[zzzzzzzzzzzzzzzz]']) {
+      const boundary = oracle({ mode: 'regex', expression,
+        paths: ['a'.repeat(length), 'a'.repeat(length - 1) + 'z', 'z' + 'a'.repeat(length - 1)] });
+      assert(boundary.accepted);
+      assert.deepEqual(boundary.matches, [false, true, true]);
+    }
     for (let width = 1; width <= 16; width++) {
       const expression = 'a'.repeat(width - 1) + 'z';
       const boundary = oracle({ mode: 'regex', expression, paths: ['a'.repeat(length),
