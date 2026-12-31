@@ -27,7 +27,7 @@ const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const readHold = process.env.NS_TEST_READ_HOLD;
 assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD && !readHold));
 assert(!readHold || !process.env.NS_TEST_EGRESS_GUARD);
-assert(!process.env.NS_TEST_FRONTEND_GET || process.env.NS_TEST_FRONTEND_GET === 'true');
+assert(!process.env.NS_TEST_FRONTEND_GET || ['true', 'populated'].includes(process.env.NS_TEST_FRONTEND_GET));
 assert(!process.env.NS_TEST_FRONTEND_GET || (process.env.NS_TEST_INDEX_CHROMIUM &&
   process.env.NS_TEST_EGRESS_GUARD && !observer && !readHold && !cliServerRun),
 'frontend GET mode requires guarded Chromium preview');

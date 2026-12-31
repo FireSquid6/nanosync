@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { login as deviceLogin } from '../../packages/cli/src/client.ts';
+import { enroll } from '../../packages/cli/tests/support/legacy-fixture.ts';
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -39,7 +42,8 @@ export async function queuedHealth(
 ) {
   assert(!sessionPassword || !observer, 'session coverage requires controlled readiness');
   const browserIndex = !!process.env.NS_TEST_INDEX_CHROMIUM && (observer || !!sessionPassword);
-  const browserGet = process.env.NS_TEST_FRONTEND_GET === 'true';
+  const populated = process.env.NS_TEST_FRONTEND_GET === 'populated';
+  const browserGet = process.env.NS_TEST_FRONTEND_GET === 'true' || populated;
   assert(!browserGet || (browserIndex && !!sessionPassword && !observer),
     'frontend GET coverage requires Chromium, owner login and controlled readiness');
   const expectedHead = head ? { ...head, cacheControl: 'no-store' } : undefined;
@@ -119,6 +123,7 @@ export async function queuedHealth(
       assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
       return response.text();
     };
+    let activity = '';
     const frontendPaths = ['session', 'activity'];
     const frontendReplies: Buffer[] = [];
     const frontendReply = async (path: string) => {
@@ -132,7 +137,7 @@ export async function queuedHealth(
       const body = reply.subarray(split + 4).toString();
       const expected = path === 'session'
         ? `{"protocolVersion":1,"authenticated":true,"csrfToken":${JSON.stringify(csrf)}}`
-        : '{"protocolVersion":1,"activity":[]}';
+        : activity;
       assert(body === expected, 'frontend public result differs; suppressed');
 
       const expectedHeaders = ['HTTP/1.1 200 Response', 'Content-Type: application/json; charset=utf-8',
@@ -145,7 +150,6 @@ export async function queuedHealth(
       assert(headers === expectedHeaders.join('\r\n'), 'frontend full headers differ; suppressed');
       return reply;
     };
-    let activity = '';
     const indexVariants = () => ['', `Origin: ${url}\r\nCookie: ${cookie}\r\n`];
     const indexReplies: Buffer[] = [];
     let foreignIndex: Buffer | undefined;
@@ -168,7 +172,9 @@ export async function queuedHealth(
       activity = await readActivity(false);
       assert(activity === '{"protocolVersion":1,"activity":[]}', 'expected empty bootstrap activity');
       assert(await readActivity(true) === activity, 'baseline activity variants differ; suppressed');
-      for (const path of frontendPaths) frontendReplies.push(await frontendReply(path));
+      if (!populated) {
+        for (const path of frontendPaths) frontendReplies.push(await frontendReply(path));
+      }
     }
     if (!observer) {
       const html = adminAssets['/admin']!.body;
@@ -265,6 +271,17 @@ export async function queuedHealth(
       // No frontend assets execute or reach the server; target fetches are never routed/mocked.
       const allowed = ['/admin', '/admin/api/session', '/admin/api/activity']
         .map(path => new URL(path, url).href);
+      const targetDevice = populated ? randomUUID() : '';
+      const approvalPath = `devices/${targetDevice}/approve`;
+      if (populated) {
+        mark('BROWSER_APPROVAL_PENDING_SETUP');
+        assert(sessionPassword);
+        const pending = await enroll(url, await deviceLogin(url, sessionPassword), targetDevice);
+        assert(pending.status === 'pending', 'second enrollment must be pending');
+        allowed.push(new URL(`/admin/api/${approvalPath}`, url).href);
+        done();
+        mark('IDLE_BROWSER_PAGE');
+      }
       await page.route(target => !allowed.includes(target.href), route => route.abort());
       const response = await page.goto(new URL('/admin', url).href, { waitUntil: 'load' });
       assert(response && response.status() === 200);
@@ -273,6 +290,59 @@ export async function queuedHealth(
       assert(await page.evaluate(() => document.readyState) === 'complete');
       assert(await page.evaluate(() => document.cookie) === '', 'cookie must remain HttpOnly');
       done();
+      if (populated) {
+        mark('BROWSER_OWNER_APPROVAL');
+        let mutations = 0;
+        page.on('request', request => {
+          if (request.method() !== 'GET') mutations++;
+        });
+        const responseReady = page.waitForResponse(response =>
+          response.url() === new URL(`/admin/api/${approvalPath}`, url).href);
+        const [response, result] = await Promise.all([responseReady,
+          page.evaluate(async ({ source, path, token }) => {
+            const request = eval(source) as typeof frontendRequest;
+            return request(path, 'POST', {}, token);
+          }, { source: `(() => { ${ApiError.toString()}; return ${frontendRequest.toString()}; })()`,
+            path: approvalPath, token: csrf }),
+        ]);
+        assert(await response.finished() === null && response.status() === 200);
+        done();
+        mark('BROWSER_APPROVAL_RESPONSE');
+        assert(JSON.stringify(result) === JSON.stringify({ protocolVersion: 1, status: 'approve' }),
+          'approval public result differs; suppressed');
+        const request = response.request();
+        const sent = await request.allHeaders();
+        assert(request.method() === 'POST' && !request.redirectedFrom());
+        assert(request.resourceType() === 'fetch' && request.frame() === page.mainFrame());
+        assert(sent.cookie === cookie && sent.origin === url && sent['x-nanosync-csrf'] === csrf &&
+          sent['content-type'] === 'application/json' && !sent.authorization,
+        'approval authority headers differ; suppressed');
+        assert(request.postData() === JSON.stringify({}));
+        assert(mutations === 1, 'expected exactly one browser mutation');
+        done();
+        mark('BROWSER_APPROVAL_ACTIVITY');
+        activity = await readActivity(false);
+        const publicResult = JSON.parse(activity);
+        assert(Object.keys(publicResult).sort().join(',') === 'activity,protocolVersion' &&
+          publicResult.protocolVersion === 1 && Array.isArray(publicResult.activity) &&
+          publicResult.activity.length === 1, 'expected exactly one new public audit row');
+        const row = publicResult.activity[0];
+        assert(Number.isSafeInteger(row.sequence) && row.sequence > 0 &&
+          Number.isSafeInteger(row.occurredAtMs) && row.occurredAtMs > 0,
+        'expected server-selected sequence and time');
+        const expected = { protocolVersion: 1, activity: [{ sequence: row.sequence,
+          action: 'enrollment.approved', occurredAtMs: row.occurredAtMs, origin: 'browser',
+          actorId: null, targetId: targetDevice }] };
+        assert(activity === JSON.stringify(expected), 'exact intended public audit projection differs; suppressed');
+        assert(await readActivity(true) === activity, 'approval activity variants differ; suppressed');
+        await checkSession(true);
+        for (const path of frontendPaths) frontendReplies.push(await frontendReply(path));
+        done();
+        // Keep checking the same page through the held GETs; no second mutation is permitted.
+        page.on('request', request => {
+          assert(request.method() === 'GET', 'unexpected second browser mutation');
+        });
+      }
       await browserFrontend();
       mark('GUARD_PREARMED_FILE_START');
     }
@@ -406,13 +476,17 @@ export async function queuedHealth(
       assert(await readActivity(false) === activity, 'pending activity differs; suppressed');
       assert(await readActivity(true) === activity, 'pending activity variants differ; suppressed');
       assert(!fileDone, 'activity must complete before explicit file release');
-      console.log('exact empty activity/no-store before and pending file; cookie and Origin/CSRF variants');
+      console.log(populated
+        ? 'exact populated activity/no-store before and pending file; cookie and Origin/CSRF variants'
+        : 'exact empty activity/no-store before and pending file; cookie and Origin/CSRF variants');
       for (const [index, path] of frontendPaths.entries()) {
         assert((await frontendReply(path)).equals(frontendReplies[index]!),
           'frontend complete wire response differs; suppressed');
         assert(!fileDone, 'frontend headers/body/EOF must complete before explicit file release');
       }
-      console.log('frontend exact Content-Type/CSRF session and empty activity: ' +
+      console.log((populated
+        ? 'frontend exact Content-Type/CSRF session and populated activity: '
+        : 'frontend exact Content-Type/CSRF session and empty activity: ') +
         'strict public results/full headers/EOF identical before and during verified file hold');
     }
 
@@ -438,7 +512,8 @@ export async function queuedHealth(
       done();
       await browserFrontend();
       assert(!fileDone, 'browser GETs must finish before file release');
-      console.log('BROWSER_SESSION_TRUE_EMPTY_ACTIVITY_COMPLETE_BEFORE_RELEASE');
+      console.log(populated ? 'BROWSER_SESSION_TRUE_POPULATED_ACTIVITY_COMPLETE_BEFORE_RELEASE'
+        : 'BROWSER_SESSION_TRUE_EMPTY_ACTIVITY_COMPLETE_BEFORE_RELEASE');
       mark('CHROMIUM_CLOSE');
       await browser!.close(); browser = undefined;
       assert(!fileDone);
