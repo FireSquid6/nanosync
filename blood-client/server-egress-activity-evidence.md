@@ -1,5 +1,7 @@
 # Activity-only read during one queued file from 107c5d1
 
+Historical scope: Content-Type was deliberately excluded in this slice. The later [exact frontend-header follow-up from `b4e3796`](server-egress-frontend-json-evidence.md) changes only that admission for session/activity; the earlier empty-activity run remains non-frontend controlled-readiness evidence.
+
 Started clean at `107c5d14e593d7d9b21758350e20b071af3e18c0`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. No agents, goals, staging, commit or push. **t41 independently rebuilt and reran the ASan lifecycle guard and corrected paused-file activity fixture.**
 
 ## Stop and narrowed decision

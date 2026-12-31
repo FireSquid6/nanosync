@@ -7,13 +7,13 @@ import type { EncryptedObject } from '../../packages/sync-core/src/index.ts';
 import { adminAssets } from '../../packages/admin-ui/generated/assets.ts';
 
 // Raw request avoids fetch's automatic extra headers; completion requires socket EOF.
-async function indexReply(url: string, headers = '', host = new URL(url).host) {
+async function indexReply(url: string, headers = '', host = new URL(url).host, path = '/admin') {
   const address = new URL(url);
   return new Promise<Buffer>((resolve, reject) => {
     const peer = connect({ host: '127.0.0.1', port: Number(address.port) });
     const parts: Buffer[] = [];
     peer.once('error', reject);
-    peer.once('connect', () => peer.write(`GET /admin HTTP/1.1\r\nHost: ${host}\r\n${headers}\r\n`));
+    peer.once('connect', () => peer.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n${headers}\r\n`));
     peer.on('data', bytes => { assert(Buffer.isBuffer(bytes)); parts.push(bytes); });
     peer.once('end', () => { peer.destroy(); resolve(Buffer.concat(parts)); });
   });
@@ -115,6 +115,32 @@ export async function queuedHealth(
       assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
       return response.text();
     };
+    const frontendPaths = ['session', 'activity'];
+    const frontendReplies: Buffer[] = [];
+    const frontendReply = async (path: string) => {
+      const selectedHeaders = 'Content-Type: application/json\r\n' +
+        `X-Nanosync-CSRF: ${path === 'session' ? 'login' : csrf}\r\n`;
+      const reply = await indexReply(url, `Cookie: ${cookie}\r\n${selectedHeaders}`, address.host,
+        `/admin/api/${path}`);
+      const split = reply.indexOf('\r\n\r\n');
+      assert(split > 0);
+      const headers = reply.subarray(0, split).toString();
+      const body = reply.subarray(split + 4).toString();
+      const expected = path === 'session'
+        ? `{"protocolVersion":1,"authenticated":true,"csrfToken":${JSON.stringify(csrf)}}`
+        : '{"protocolVersion":1,"activity":[]}';
+      assert(body === expected, 'frontend public result differs; suppressed');
+
+      const expectedHeaders = ['HTTP/1.1 200 Response', 'Content-Type: application/json; charset=utf-8',
+        'X-Content-Type-Options: nosniff', 'Referrer-Policy: no-referrer',
+        'Permissions-Policy: camera=(), microphone=(), geolocation=()',
+        "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; " +
+          "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
+          "base-uri 'none'; form-action 'self'",
+        `Content-Length: ${Buffer.byteLength(body)}`, 'Connection: close', 'Cache-Control: no-store'];
+      assert(headers === expectedHeaders.join('\r\n'), 'frontend full headers differ; suppressed');
+      return reply;
+    };
     let activity = '';
     const indexVariants = () => ['', `Origin: ${url}\r\nCookie: ${cookie}\r\n`];
     const indexReplies: Buffer[] = [];
@@ -137,6 +163,7 @@ export async function queuedHealth(
       activity = await readActivity(false);
       assert(activity === '{"protocolVersion":1,"activity":[]}', 'expected empty bootstrap activity');
       assert(await readActivity(true) === activity, 'baseline activity variants differ; suppressed');
+      for (const path of frontendPaths) frontendReplies.push(await frontendReply(path));
     }
     if (!observer) {
       const html = adminAssets['/admin']!.body;
@@ -308,6 +335,13 @@ export async function queuedHealth(
       assert(await readActivity(true) === activity, 'pending activity variants differ; suppressed');
       assert(!fileDone, 'activity must complete before explicit file release');
       console.log('exact empty activity/no-store before and pending file; cookie and Origin/CSRF variants');
+      for (const [index, path] of frontendPaths.entries()) {
+        assert((await frontendReply(path)).equals(frontendReplies[index]!),
+          'frontend complete wire response differs; suppressed');
+        assert(!fileDone, 'frontend headers/body/EOF must complete before explicit file release');
+      }
+      console.log('frontend exact Content-Type/CSRF session and empty activity: ' +
+        'strict public results/full headers/EOF identical before and during verified file hold');
     }
 
     if (!observer) {

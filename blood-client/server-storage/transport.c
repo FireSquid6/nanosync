@@ -595,6 +595,8 @@ static int ingress_plain_read(const struct receive_slot *slot) {
         if (index == HOST || (head && (index == AUTHORIZATION || index == VAULT)) ||
             (browser_read && (index == ORIGIN || index == COOKIE || index == CSRF)) ||
             (index_page && (index == ORIGIN || index == COOKIE))) continue;
+        if (browser_read && index == CONTENT_TYPE &&
+            !strcmp(conn->fields[index], "application/json")) continue;
         if (index == CONTENT_LENGTH && !strcmp(conn->fields[index], "0")) continue;
         if (conn->lengths[index]) return 0;
     }

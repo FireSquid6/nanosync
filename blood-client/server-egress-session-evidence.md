@@ -1,5 +1,7 @@
 # Ordinary browser-session inspection during one queued file from 3dcdfeb
 
+Historical scope: Content-Type was deliberately excluded in this slice. The later [exact frontend-header follow-up from `b4e3796`](server-egress-frontend-json-evidence.md) changes only that admission for session/activity; it does not turn this earlier run into frontend or browser evidence.
+
 Started clean at `3dcdfeb2623238207b97539f9db54993dad56419`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch or remote-freshness claim. No agents, goals, staging, commit or push. **t41 independently rebuilt the corrected guard, preview and ASan fixture, and reran the exact session/head/large-read checks.**
 
 ## Exact memory-only decision

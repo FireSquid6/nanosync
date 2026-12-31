@@ -127,7 +127,7 @@ static void yield(struct ingress *owner) {
     int64_t out[2];
     assert(!nanosync_server_ingress_next(owner, out, 2) && out[0] == -EAGAIN);
 }
-static void classification(const char *path, const char *headers, int admitted) {
+static enum request_parse_result classification(const char *path, const char *headers, int admitted) {
     char request[8192];
     int length = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: local\r\n%s\r\n",
         path, headers);
@@ -135,7 +135,9 @@ static void classification(const char *path, const char *headers, int admitted) 
     struct receive_slot slot = {0};
     seed(&slot, -1, request);
     assert(ingress_plain_read(&slot) == admitted);
+    enum request_parse_result terminal = slot.terminal;
     nanosync_server_connection_close(slot.conn);
+    return terminal;
 }
 
 static void navigation_headers(void) {
@@ -196,8 +198,48 @@ static void navigation_headers(void) {
     classification("/admin", bounded, 0);
 }
 
+static void frontend_headers(void) {
+    const char *paths[] = { "/admin/api/session", "/admin/api/activity" };
+    const char *excluded[] = { "/admin", "/admin?", "/admin/api/devices", "/admin/api/vaults",
+        "/admin/api/session?", "/admin/api/session?view=1", "/admin/api/activity?",
+        "/admin/api/activity?limit=1", "/admin/api/session/",
+        "/admin/api/activity/", "/v1/health", "/v1/capabilities", "/v1/head" };
+    const char *headers = "Cookie: nanosync_admin=fixture\r\nContent-Type: application/json\r\n"
+        "X-Nanosync-CSRF: login\r\n";
+    const char *wrong_types[] = { "text/plain", "application/json; charset=utf-8",
+        "Application/JSON", "application/json, text/plain" };
+    for (size_t path = 0; path < sizeof(paths) / sizeof(*paths); path++) {
+        assert(classification(paths[path], headers, 1) == REQUEST_COMPLETE);
+        assert(classification(paths[path],
+            "Content-Type: application/json\r\nX-Nanosync-CSRF: login\r\n", 0) == REQUEST_COMPLETE);
+        char request[512];
+        snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: local\r\n"
+            "Cookie: fixture\r\nContent-Type: application/json\r\n"
+            "X-Nanosync-CSRF: fixture\r\nContent-Length: 1\r\n\r\nx", paths[path]);
+        struct receive_slot slot = {0};
+        seed(&slot, -1, request);
+        assert(slot.terminal == REQUEST_COMPLETE && slot.conn->body_length == 1);
+        assert(!ingress_plain_read(&slot));
+        nanosync_server_connection_close(slot.conn);
+        for (size_t type = 0; type < sizeof(wrong_types) / sizeof(*wrong_types); type++) {
+            char variant[512];
+            snprintf(variant, sizeof(variant), "Cookie: fixture\r\nContent-Type: %s\r\n"
+                "X-Nanosync-CSRF: fixture\r\n", wrong_types[type]);
+            assert(classification(paths[path], variant, 0) == REQUEST_COMPLETE);
+        }
+    }
+    for (size_t path = 0; path < sizeof(excluded) / sizeof(*excluded); path++)
+        assert(classification(excluded[path], headers, 0) == REQUEST_COMPLETE);
+    assert(classification("/admin", "Content-Type: application/json\r\n", 0) == REQUEST_COMPLETE);
+    assert(classification("/v1/health", "Content-Type: application/json\r\n", 0) == REQUEST_COMPLETE);
+    assert(classification("/v1/capabilities", "Content-Type: application/json\r\n", 0) == REQUEST_COMPLETE);
+    assert(classification("/v1/head", "Authorization: Bearer fixture\r\n"
+        "Content-Type: application/json\r\n", 0) == REQUEST_COMPLETE);
+}
+
 int main(void) {
     navigation_headers();
+    frontend_headers();
     char directory[] = "/tmp/nanosync-queued-native-XXXXXX";
     assert(mkdtemp(directory));
     char name[256];
@@ -272,11 +314,13 @@ int main(void) {
         "Accept: text/html\r\nConnection: keep-alive\r\nUser-Agent: inert hint\r\n")
     };
     for (size_t path = 0; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
-        for (unsigned variant = 0; variant < 4; variant++) {
+        for (unsigned variant = 0; variant < ((path == 1 || path == 2) ? 8u : 4u); variant++) {
             char request[512];
             int length = snprintf(request, sizeof(request),
-                "GET %s HTTP/1.1\r\nHost: local\r\n%s%s\r\n",
-                read_paths[path], authority_headers[path], (variant & 1) ? optional_headers[path] : "");
+                "GET %s HTTP/1.1\r\nHost: local\r\n%s%s%s%s\r\n",
+                read_paths[path], authority_headers[path], (variant & 1) ? optional_headers[path] : "",
+                (variant & 4) ? "Content-Type: application/json\r\n" : "",
+                (variant & 4) && !(variant & 1) ? "X-Nanosync-CSRF: login\r\n" : "");
             assert(length > 0 && (size_t)length < sizeof(request));
             pair(health);
             // Cover both terminal-handoff sites: pre-parsed and completion by recv.
@@ -371,8 +415,8 @@ int main(void) {
     // Benign representations test scheduling, never browser authentication.
     const char *session_variants[] = {
         "", "Origin: http://local\r\n", "X-Nanosync-CSRF: fixture\r\n",
-        "Content-Length: 0\r\n", "Content-Length: 00\r\n",
-        "Content-Type: application/json\r\n", "Authorization: Bearer fixture\r\n",
+        "Content-Length: 0\r\n", "Content-Type: application/json\r\n",
+        "Content-Length: 00\r\n", "Authorization: Bearer fixture\r\n",
         "X-Nanosync-Vault-Id: fixture\r\n", "Range: bytes=0-1\r\n",
         "X-Nanosync-Bootstrap-Authorization: fixture\r\n",
         "Origin: http://loc\xc3\xa4l\r\n", "X-Nanosync-CSRF: fixt\xc3\xbcre\r\n"
@@ -386,7 +430,7 @@ int main(void) {
             assert(length > 0 && (size_t)length < sizeof(request));
             pair(health);
             seed(&owner->slots[0], health[0], request);
-            assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
+            assert(ingress_plain_read(&owner->slots[0]) == (index < 5));
             ingress_clear(owner);
             close(health[1]);
         }
