@@ -64,3 +64,122 @@ Blood **0.0.23 #304e45c1**, store **ce5d0f30**, Clang **21.1.8**, Linux x86-64. 
 - Probe SHA-256: `16377ecc3e8c7a3de7075f1016a4dc931bd6ecf4ad26d8b00ab56b7b59ee38a8`
 
 All owned build/native/replay processes exited; no jobs, services, agents or live namespaces remain. Private tmp mounts disappeared with their processes. The coordinator ran the hash-checked replay once: strict TS, characterization, all 371 comparisons (47 explicit refusals) and hygiene passed. No coordinator rebuild or broader rerun. Owned replay scratch removed; local ignored `.cache/cli-group-merges-5bc3c32/` retains scripts, hashes and safe ABI/result metadata only. No mobile/other-platform, deps, goals, host changes, commits or push in the worker.
+
+## Nested group-source continuation at clean 46373bb — blocked, no acceptance change
+
+**Gap not closed.** Read the configuration report, this evidence, nested/root
+merge evidence, current parser/callers/tests, actual legacy `parseJobs` and
+installed Croner. Bun **1.4.2** / Croner **11.0.1** assertions remain unchanged.
+Only `interop/job-configuration.ts` and evidence changed. No Blood source,
+parser tests, approval/runner code, defaults, pins, grammar or budgets changed.
+
+### Exact ordering blocker
+
+Each raw source map in these two examples has unique explicit keys. Overlap
+between an explicit group and inherited groups is not a duplicate raw key.
+
+```yaml
+jobs: {<<: {a: [], <<: [{a: [], b: []}, {e: []}], b: []}, z: []}
+```
+
+Actual unchanged `parseJobs` order: **`b,e,a,z`**. Resolving that source with the
+existing forward effective-map machinery gives insertion order `a,b,e`;
+reversing it on inheritance instead produces **`e,b,a,z`**. Effective values
+alone do not preserve the insertion history needed by the pinned oracle.
+
+A second scratch hypothesis replayed raw pairs backwards, recursively using the
+opposite traversal direction for inherited sources and reversing source-sequence
+order, but looking up final values in the effective map. It also fails:
+
+```yaml
+jobs: {<<: {a: [], <<: {a: [], c: []}, b: []}, z: []}
+```
+
+Actual order: **`b,c,a,z`**; that hypothesis produces **`b,a,c,z`**. The retained
+scratch model fails an exact order assertion. No rule was added to special-case
+either witness. This falsifies these small reuse hypotheses, **not** a proof
+that no bounded resolver can exist. A proven source-pair/inheritance ordering
+algorithm, agreeing on overlaps while sharing the existing work allowance, is
+still missing; no partially characterized implementation was admitted.
+
+### Focused fixture and independent baseline build blocker
+
+New opt-in `--nested-groups` selects **20 fixed-label cases** for the existing
+paired comparator: direct/sequence nesting, both witnesses, destination positions,
+aliases, empty sources, final numeric order, explicit/first-source winners,
+duplicate/normalized-collision/null/alias/argv/unsafe-number guards. Nested
+acceptances remain marked `gap: 'refused'`, not parity successes. The existing
+`--merges`, full/default case sets, oracle function and version checks are unchanged.
+`--nested-groups-oracle` separately asserts and records actual legacy results,
+including exact original YAML strings; it explicitly makes no Blood comparison.
+
+The pinned native attempt cannot load this clean baseline workspace:
+
+- `interop/server-owned-stage.blood:79:21`: `unbound_name: object_target`.
+- `interop/server-private-upload-tests.blood:90:34`: `unbound_name: TEST_PRINCIPAL`.
+
+These unrelated files are outside ownership and were not edited, hidden or
+filtered from the workspace. Selected `test cli/jobs_tests.blood --engine native`
+exits **2** before selection (`executed=0`, `refused=1`); `check cli`, `lint cli`
+and probe `build` each exit **1** with the same load errors. No prior binary or
+reduced workspace substituted for a fresh probe. Therefore **no paired native
+run, effective-depth/work-bound certification, CLI build or new ABI exists** for
+this continuation. The original 33-test/371-case counts above are historical.
+
+### Exact commands, replay and cleanup
+
+Owned **0700** OUT: `/home/firesquid/.cache/ns-cli-nested-groups.VYixIk`.
+From checkout root:
+
+```sh
+OUT=/home/firesquid/.cache/ns-cli-nested-groups.VYixIk
+bash "$OUT/verify.sh"
+bash "$OUT/run.sh"
+git diff --quiet 46373bb -- blood-client/cli packages bun.lock \
+  blood-client/{flake.nix,flake.lock,package.lock,workspace.blood}
+git diff --check
+git diff --cached --exit-code
+rm -rf -- "$OUT/store" "$OUT/pkg-cache"
+```
+
+`verify.sh` records every gate exit rather than treating its final shell exit as
+a pass. It uses the unchanged project `nix develop --offline
+--no-write-lock-file path:./blood-client`, pinned Blood PATH, `BLOOD_OFFLINE=1`,
+`BLOOD_DAEMON=0`, command-local `BLOOD_CPU=generic`, private `--db "$OUT/store"`
+and copied package cache. Inside bwrap, exact Blood commands from `blood-client`:
+
+```sh
+blood --db "$OUT/store" test cli/jobs_tests.blood --engine native
+blood --db "$OUT/store" check cli
+blood --db "$OUT/store" lint cli
+blood --db "$OUT/store" build nanosync_job_configuration_fixture.main -o "$OUT/job-probe"
+```
+
+All use `--unshare-net --unshare-pid --die-with-parent --new-session`, private
+`/tmp`, `/sys`, `/proc`, `/dev`, hidden host home, read-only checkout/host and only
+owned writable OUT. Runtime additionally clears the environment, uses
+`PATH=/absent`, `TZ=UTC`, asserts distinct net/PID namespaces, and awaits children.
+Timeout is hang protection only. Offline Nix shell evaluation precedes the
+compiler sandbox, using the existing host Nix cache; no install or lock rewrite.
+
+**One coordinator replay:** `bash "$OUT/run.sh"` verifies input/protected-source
+hashes, runs strict TS/noUncheckedIndexedAccess, the **20-case oracle-only** mode
+and advisory hygiene. It does not rebuild, claim native pairs or close the gap.
+These three gates passed in the implementing run and one independent coordinator replay; hygiene has no findings on changed lines
+(Blood unsupported; existing findings retained). Logs: `results/{tscheck,
+oracle-nested-groups,hygiene}.log`; native failures: `{tests,check,lint,
+build-probe}.log`, exit summary `gate-exits.log`. Full commands are retained in
+`verify.sh`, `run.sh`, `runtime.py`; observations/scratch model are also retained.
+
+Tool identity: Blood **0.0.23 #304e45c1**, store **ce5d0f30**; Clang **21.1.8**;
+Linux **x86_64**. **No executable was emitted, so no ELF/loader/GLIBC/portable ABI
+qualification is claimed.** Protected-source hashes passed: exact approval bytes
+and equality code, unique/nonrecursive source refusal, final numeric ordering,
+32-depth/65,536-work limits and existing defaults remain byte-for-byte unchanged.
+This is static preservation, not a new runtime safety proof.
+
+All owned commands/children exited; private mounts disappeared. Removed only the
+owned compiler store/package cache; small inactive logs/scripts remain for one
+coordinator replay, after which the coordinator may remove this OUT. No agents,
+network services, actual jobs/argv, broad suite, dependencies, host/mobile changes,
+goals, staging, commits or push. **Blocked characterization, not CLI parity.**

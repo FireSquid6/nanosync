@@ -148,6 +148,60 @@ function compare(cases: Case[], expected: Result[], actual: Result[], zone: stri
   }
 }
 
+function nestedGroupCases(): Case[] {
+  const cases: Case[] = [];
+  for (const [label, body, order] of [
+    ['direct', '<<: {a: [], <<: {b: [], c: []}, d: []}', ['d', 'b', 'c', 'a']],
+    ['sequence', '<<: [{a: [], <<: [{b: [], c: []}, {d: [], e: []}], f: []}, {g: [], h: []}]',
+      ['f', 'd', 'e', 'b', 'c', 'a', 'h', 'g']],
+    ['effective reversal counterexample',
+      '<<: {a: [], <<: [{a: [], b: []}, {e: []}], b: []}, z: []', ['b', 'e', 'a', 'z']],
+    ['raw replay counterexample',
+      '<<: {a: [], <<: {a: [], c: []}, b: []}, z: []', ['b', 'c', 'a', 'z']],
+    ['destination positions', 'before: [], <<: {a: [], <<: {b: [], c: []}, d: []}, after: []',
+      ['before', 'd', 'b', 'c', 'a', 'after']],
+    ['aliases', '<<: &base {a: [], <<: {b: [], c: []}, d: []}, <<: [null, *base, {}, ~]',
+      ['d', 'b', 'c', 'a']],
+    ['empty members', '<<: {a: [], <<: [null, {}, ~], b: []}', ['b', 'a']],
+    ['empty sequence', '<<: {<<: []}', []],
+    ['numeric final order', '<<: {a: [], <<: {10: [], 2: [], "01": [], 4294967295: []}, b: []}',
+      ['2', '10', 'b', '01', '4294967295', 'a']],
+  ] as const) {
+    const request: Request = { mode: 'config', source: `jobs: {${body}}` };
+    const baseline = oracle(request);
+    assert(baseline.accepted, label);
+    assert.deepEqual(baseline.group_order, order, label);
+    cases.push({ label: `nested group ${label}`, request, gap: 'refused' });
+  }
+  for (const [label, body, winner] of [
+    ['explicit winner', '<<: {a: invalid, <<: {a: []}}, a: [{name: outer, command: [never]}]', 'outer'],
+    ['first effective source',
+      '<<: {<<: [{a: [{name: first, command: [never]}]}, {a: invalid}]}', 'first'],
+  ] as const) {
+    const request: Request = { mode: 'config', source: `jobs: {${body}}` };
+    const baseline = oracle(request);
+    assert(baseline.accepted, label);
+    assert.equal(baseline.groups.a?.[0]?.name, winner, label);
+    cases.push({ label: `nested group ${label}`, request, gap: 'refused' });
+  }
+  for (const [label, body, accepted, gap] of [
+    ['direct control', '<<: {a: [], b: []}', true, undefined],
+    ['empty control', '<<: [null, {}, ~]', true, undefined],
+    ['duplicate guard', '<<: {<<: {a: [], a: []}}', true, 'refused'],
+    ['normalized collision guard', '<<: {<<: {1: [], "1": []}}', true, 'refused'],
+    ['null guard', '<<: {<<: null}', false, undefined],
+    ['missing alias guard', '<<: {<<: *missing}', false, undefined],
+    ['recursive alias guard', '<<: &base {<<: *base}', false, undefined],
+    ['invalid argv guard', '<<: {<<: {a: [{name: x, command: []}]}}', false, undefined],
+    ['unsafe number guard', '<<: {<<: {9007199254740993: []}}', true, 'refused'],
+  ] as const) {
+    const request: Request = { mode: 'config', source: `jobs: {${body}}` };
+    assert.equal(oracle(request).accepted, accepted, label);
+    cases.push({ label: `nested group ${label}`, request, gap });
+  }
+  return cases;
+}
+
 function mergeCases(): Case[] {
   const cases: Case[] = [];
   const add = (label: string, source: string, accepted: boolean, gap?: Case['gap']) => {
@@ -491,13 +545,18 @@ assert.equal((await Bun.file(cronerManifest).json()).version, '11.0.1');
 if (process.argv[2] === '--oracle') {
   const requests = JSON.parse(await Bun.stdin.text()) as Request[];
   process.stdout.write(JSON.stringify(requests.map(oracle)));
-} else if (process.argv[3] === '--merges') {
-  const cases = mergeCases();
+} else if (process.argv[2] === '--nested-groups-oracle') {
+  const cases = nestedGroupCases();
+  console.log(JSON.stringify(cases.map(item => ({ ...item, result: oracle(item.request) }))));
+  console.log(`nested group oracle: ${cases.length} cases characterized; no Blood comparison`);
+} else if (process.argv[3] === '--merges' || process.argv[3] === '--nested-groups') {
+  const cases = process.argv[3] === '--merges' ? mergeCases() : nestedGroupCases();
   const requests = cases.map(item => item.request);
   compare(cases, await probe([process.execPath, import.meta.path, '--oracle'], requests, 'UTC'),
     await probe([resolve(process.argv[2]!)], requests, 'UTC'), 'UTC');
   const refused = cases.filter(item => item.gap).length;
-  console.log(`job configuration merges: ${cases.length} cases; ${refused} explicit refusals`);
+  const scope = process.argv[3]!.slice(2);
+  console.log(`job configuration ${scope}: ${cases.length} cases; ${refused} explicit refusals`);
 } else {
   assert(process.argv[2], 'usage: bun job-configuration.ts BLOOD_JOB_CONFIGURATION_FIXTURE');
   const executable = resolve(process.argv[2]);
