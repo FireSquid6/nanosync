@@ -7,8 +7,8 @@ export PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
 BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/libexec/blood/blood
 BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
-BASE=67ee46bf5a60c6bee7e832d292ee68451ac7fccb
-ARTIFACT=${1:-"$ROOT/.cache/server-owned-stage-67ee46b"}
+BASE=a4062d666b74f536651033f566b0fb8e6f5d9d5e
+ARTIFACT=${1:-"$ROOT/.cache/server-owned-mixed-a4062d6"}
 mkdir -p -- "$ARTIFACT"
 ARTIFACT=$(realpath "$ARTIFACT")
 OUT=$(mktemp -d /tmp/ns-owned-stage.XXXXXX)
@@ -21,15 +21,13 @@ test -x "$BLOOD" && test -x "$BUN" && test -x /usr/bin/bwrap
 test -d /home/firesquid/.cache/blood/v1/pkgs
 git merge-base --is-ancestor "$BASE" HEAD
 git diff --exit-code "$BASE" -- blood-client/server-storage blood-client/server-preview \
-    blood-client/sync blood-client/protocol blood-client/sqlite blood-client/{flake.nix,flake.lock,package.lock} \
-    ':!blood-client/server-storage/transport.c'
+    blood-client/sync blood-client/protocol blood-client/sqlite blood-client/{flake.nix,flake.lock,package.lock}
 mkdir "$OUT/src"
 git archive "$BASE" blood-client | tar -x -C "$OUT/src"
 cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-owned-stage.c "$OUT/src/blood-client/server-storage/owned-stage.c"
 cp blood-client/interop/server-owned-stage.blood.in "$OUT/src/blood-client/server-storage/owned_stage.blood"
 # Archived .blood.in sources remain outside normal workspace discovery.
-cp blood-client/server-storage/transport.c "$OUT/src/blood-client/server-storage/transport.c"
 mkdir -m700 "$OUT/home" "$OUT/tmp"
 readlink /proc/self/ns/net > "$OUT/host-net"
 readlink /proc/self/ns/pid > "$OUT/host-pid"
@@ -63,7 +61,7 @@ expected = {
     "stage": ("i32", "ptr ptr i64"), "step": ("ptr", "ptr ptr i64"),
     "reply": ("i32", "ptr ptr i64"), "evidence": ("i32", "ptr ptr i64"),
     "length": ("i64", "ptr"), "publish": ("i32", "ptr ptr ptr i64"),
-    "release": ("void", "ptr"), "close": ("void", "ptr"),
+    "release": ("void", "ptr"), "close": ("void", "ptr"), "defer": ("void", "ptr"),
 }
 actual = {}
 for result, name, args in re.findall(r"^define (\w+) @ns_preview_(\w+)\(([^)]*)\)", text, re.M):
@@ -73,6 +71,11 @@ assert actual == expected, actual
 assert "target triple = \"x86_64-unknown-linux-gnu\"" in text
 PY
     echo OPAQUE_OWNER_ABI_PASS
+    "$BLOOD_CC" -O2 -Wall -Wextra -Werror -Wno-unused-command-line-argument -Wno-trigraphs \
+        -ffunction-sections -fdata-sections -Iserver-storage -x c \
+        "$ROOT/blood-client/interop/server-owned-stage-reply-check.c.in" server-storage/assets.c \
+        -Wl,--gc-sections -lllhttp -lcrypto -o "$OUT/reply-check"
+    "$OUT/reply-check"
     (cd "$ROOT"; "$BUN" node_modules/typescript/bin/tsc --noEmit --target ESNext --module ESNext \
         --moduleResolution Bundler --allowImportingTsExtensions --skipLibCheck --strict \
         --types bun --lib ESNext,DOM,DOM.Iterable,DOM.AsyncIterable blood-client/interop/server-owned-stage.ts)
@@ -102,7 +105,7 @@ cp "$OUT/binary-abi.txt" "$ARTIFACT/binary-abi.txt"
 for source in server-storage/server.blood server-storage/package.blood server-preview/main.blood; do
     diff -u "$ROOT/blood-client/$source" "$OUT/src/blood-client/$source" >> "$ARTIFACT/overlay.diff" || test "$?" = 1
 done
-sha256sum blood-client/interop/server-owned-stage{.c,.blood.in,.ts,-overlay.py,-replay.sh} \
+sha256sum blood-client/interop/server-owned-stage{.c,.blood.in,.ts,-overlay.py,-replay.sh,-reply-check.c.in} \
     blood-client/server-storage/{server.blood,disk.c,transport.c,objects.blood,package.blood} \
     blood-client/server-preview/{main.blood,package.blood} \
     blood-client/{flake.nix,flake.lock,package.lock} > "$ARTIFACT/source.sha256"

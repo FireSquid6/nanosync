@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { Database } from 'bun:sqlite';
 import { EventEmitter, once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -22,6 +22,7 @@ const events = new EventEmitter();
 const releases: string[] = [];
 let begins = 0;
 let prefixes = 0;
+let heldTails = 0;
 let stderr = '';
 let output: Promise<string> | undefined;
 let errors: Promise<void> | undefined;
@@ -90,6 +91,11 @@ async function main() {
     plaintext[0] = 0x5b;
     const retryObject = await encryptChunk(plaintext, master, saved.vaultId);
     assert.notEqual(retryObject.reference.objectId, object.reference.objectId);
+    plaintext[0] = 0x5c;
+    const mixedObject = await encryptChunk(plaintext, master, saved.vaultId);
+    assert.notEqual(mixedObject.reference.objectId, object.reference.objectId);
+    assert.notEqual(mixedObject.reference.objectId, retryObject.reference.objectId);
+    assert.equal(mixedObject.frame.length, 4_194_400);
     master.fill(0);
     assert.equal(object.frame.length, 4_194_400);
     await legacy.stop(); legacy = undefined;
@@ -121,6 +127,7 @@ async function main() {
           pending = pending.slice(boundary + 1);
           if (line === 'PREVIEW_STAGE_BEGIN') begins++;
           if (line === 'PREVIEW_STAGE_PREFIX') prefixes++;
+          if (line === 'PREVIEW_STAGE_TAIL_HELD') heldTails++;
           if (line.startsWith('PREVIEW_RELEASE ')) releases.push(line);
           events.emit('progress');
         }
@@ -150,8 +157,9 @@ async function main() {
     emptyStage();
 
     phase = 'real staged 201';
-    const upload = exchange(url, header('owned-stage-store'), object.frame.subarray(0, 512));
-    await waitFor(() => prefixes === 1);
+    const upload = exchange(url, header('owned-stage-store'), object.frame.subarray(0, -512));
+    await waitFor(() => heldTails === 1);
+    assert.equal(prefixes, 1);
     assert.equal(begins, 1);
     assert.equal(readdirSync(join(directory, 'objects', '.nanosync-tmp')).length, 1);
     noTransaction(); // External writer lock succeeds while the actual listener waits for body.
@@ -172,8 +180,40 @@ async function main() {
     assert.equal(readdirSync(join(directory, 'objects', '.nanosync-tmp')).length, 1);
     noTransaction();
     console.log('OWNED_STAGE_REAL_PREFIX_HELD_HEALTH_CAPABILITIES_EXACT_EOF_BEFORE_TAIL_PASS');
+    phase = 'mixed ordinary buffered 4 MiB PUT before staged tail';
+    const stageDirectory = join(directory, 'objects', '.nanosync-tmp');
+    const [stageName] = readdirSync(stageDirectory);
+    assert(stageName);
+    assert.equal(statSync(join(stageDirectory, stageName)).size, object.frame.length - 512);
+    const destination = (target: typeof object) => join(directory, 'objects', 'objects', 'v1', 'chunk',
+      target.reference.objectId.slice(0, 2), target.reference.objectId);
+    assert(!existsSync(destination(object)));
+    assert.deepEqual(await exchange(url, header('owned-mixed-buffered', saved.token, mixedObject), mixedObject.frame).done,
+      exactJson(201, '{"protocolVersion":1,"status":"stored"}'));
+    assert.equal(upload.received(), 0);
+    assert.equal(upload.socket.destroyed, false);
+    assert.equal(begins, 1);
+    assert.equal(releases.length, 1);
+    assert.equal(statSync(join(stageDirectory, stageName)).size, object.frame.length - 512);
+    assert.deepEqual(readdirSync(stageDirectory), [stageName]);
+    assert(!existsSync(destination(object)));
+    assert.deepEqual(readFileSync(destination(mixedObject)), Buffer.from(mixedObject.frame));
+    assert.deepEqual(database.query('SELECT vault_id,object_type,ciphertext_checksum,ciphertext_length,' +
+      'object_format_version FROM object_catalog WHERE object_id=?').all(mixedObject.reference.objectId), [{
+      vault_id: saved.vaultId, object_type: 'chunk', ciphertext_checksum: mixedObject.reference.ciphertextChecksum,
+      ciphertext_length: mixedObject.frame.length, object_format_version: 1,
+    }]);
+    assert.deepEqual(database.query('SELECT outcome,result_json FROM idempotency_records WHERE idempotency_key=?')
+      .all('owned-mixed-buffered'), [{ outcome: 'success', result_json: '{"protocolVersion":1,"status":"stored"}' }]);
+    assert.deepEqual(JSON.parse(snapshot()).slice(2), JSON.parse(before).slice(2));
+    assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM object_catalog WHERE object_id=?')
+      .get(reference.objectId)?.count, 0);
+    assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM idempotency_records WHERE idempotency_key=?')
+      .get('owned-stage-store')?.count, 0);
+    noTransaction();
+    console.log('OWNED_MIXED_BUFFERED_4MIB_201_EOF_COMMITTED_BEFORE_GENUINE_512_BYTE_TAIL_PASS');
     phase = 'release body for staged 201';
-    upload.socket.end(object.frame.subarray(512));
+    upload.socket.end(object.frame.subarray(-512));
     assert.deepEqual(await upload.done, exactJson(201, '{"protocolVersion":1,"status":"stored"}'));
     await waitFor(() => releases.length === 2);
     emptyStage();
@@ -198,7 +238,9 @@ async function main() {
         reference.objectId.slice(0, 2), reference.objectId)), Buffer.from(target.frame));
     }
     await exactReadback(object);
+    await exactReadback(mixedObject);
     console.log('OWNED_SERVE_EXACT_ENCRYPTED_4MIB_GET_EOF_PASS');
+    console.log('OWNED_MIXED_BOTH_EXACT_AUTHENTICATED_READBACKS_PASS');
 
     phase = 'complete changed-body replay';
     const changed = object.frame.slice();
@@ -270,7 +312,7 @@ async function main() {
       'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1',
     ]);
     assert(stderr.split('\n').filter(Boolean).every(line => line === 'PREVIEW_STAGE_BEGIN' ||
-      line === 'PREVIEW_STAGE_PREFIX' || line === 'PREVIEW_STAGE_COMPLETE' ||
+      line === 'PREVIEW_STAGE_PREFIX' || line === 'PREVIEW_STAGE_TAIL_HELD' || line === 'PREVIEW_STAGE_COMPLETE' ||
       line === 'PREVIEW_STAGE_EOF_REPLY' || releases.includes(line)), 'unexpected preview diagnostic');
     assert.equal(stderr.split('\n').filter(line => line === 'PREVIEW_STAGE_EOF_REPLY').length, 1);
     assert.equal(prefixes, 6);

@@ -300,3 +300,84 @@ Not run: broad suites, strict private native test suite, reset/deadline/storage
 fault-injection matrix or production qualification. Those error origins remain
 separate by code inspection, not new runtime claims. No crypto changes, agents,
 commits/push, goals, mobile or host work.
+
+## Mixed buffered upload proof — clean `a4062d6`
+
+Started clean at `a4062d666b74f536651033f566b0fb8e6f5d9d5e`. Runner now archives
+that exact revision; all protected server/storage/transport/protocol/SQLite/sync
+sources and dependency locks must still match it. Changes are disposable overlay,
+focused fixture/runner/self-check and this evidence only. Shipping behavior,
+standard handling, two receive slots, caps and parity gates are unchanged.
+
+The one real `serve_owned` scenario now holds A's **4,194,400-byte** encrypted
+chunk with exactly its final **512 bytes** withheld. A native append marker after
+receipt/write of **4,193,888 bytes**, plus exact stage-file size, is the barrier;
+client write completion or a sleep is not evidence of receipt. A remains
+unpublished with no catalog/result row and no response. Existing exact plain
+health/capability GETs still complete with EOF during this hold.
+
+B is a distinct genuine encrypted 4 MiB chunk with its own valid idempotency key.
+On the other receive slot it completes through actual `decode_request` and the
+existing buffered `handle`/`upload` path, not another stage. Before releasing A,
+the fixture checks B's exact **201/EOF**, exact stored bytes, committed catalog
+fields and successful terminal idempotency result through a separate SQLite
+connection. Head/password/upload-session snapshots stay unchanged. A's same
+stage remains exactly 512 bytes short, its destination/catalog/result absent,
+its socket open with zero response bytes, and its sole stage unreleased. External
+`BEGIN IMMEDIATE`/`ROLLBACK` succeeds before/after B. Only then is A's tail sent:
+A returns exact **201/EOF**, followed by exact authenticated GET/EOF and stored
+bytes for both A and B. Original changed-body replay, fresh malformed upload,
+early-FIN 400 with same-key fresh-201 retry, and quiet held-stage SIGTERM remain.
+
+Native selection only offers complete object-PUT candidates or the original
+strict plain reads. Blood uses actual target/length/auth/frame/checksum policy
+before dispatch; decoding/policy refusal explicitly defers that same intact
+slot to standard handling. No admin/general router concurrency, fd transfer,
+parser/scratch alias, SQLite transaction across network receipt/output, new
+stage, general Reply/file writer, or cached authorization was added.
+
+The existing **4096-byte owned response buffer** is retained across primary
+completion, early EOF, error and stop. Release closes/disposes A **before**
+draining B with the same bounded nonblocking send step and original absolute
+secondary deadline. Thus slow B cannot delay A's reply/EOF; stop does not silently
+cancel an already committed B reply. Deadline/poll/send failure is explicitly
+diagnosed and closes the socket without a fabricated success or appended reply.
+Teardown may wait for the remaining original secondary deadline (at most the
+existing ten-second slot budget), not a new timeout. A focused native socketpair
+self-check exercises untouched and partially sent queued replies across primary
+completion, early EOF and stop: queued ownership survives the terminal step,
+primary EOF precedes drain, and B's exact bytes/EOF survive release. This is a
+private lifecycle self-check, not an additional real-server concurrency claim;
+backpressure/deadline/reset/storage fault matrices were not run.
+
+Command (fresh isolated archive/build/runtime):
+
+```sh
+bash blood-client/interop/server-owned-stage-replay.sh
+# t41: integrate, then independently replay once into separate evidence:
+bash blood-client/interop/server-owned-stage-replay.sh "$PWD/.cache/server-owned-mixed-a4062d6-t41"
+```
+
+Final local run passed private network/PID/tmp isolation, optimized C
+warnings-as-errors, exact **fourteen-symbol** overlay LLVM ABI, focused native
+lifecycle self-check, strict focused TypeScript, Blood preview check, **0 lint
+findings**, pinned offline build, real owner scenario and all cleanup assertions.
+Blood 0.0.23 #304e45c1/store #ce5d0f30, Clang 21.1.8, Bun 1.4.2 and locked inputs
+unchanged. Binary SHA-256:
+`516f2278353355518511fdfb606cef501e9d69c3a2b969789d5adcf200319e6b`.
+ELF/loader inspection retained. Only known ABI-dump diagnostic remains the
+unoptimized `_FORTIFY_SOURCE` warning; the optimized self-check suppresses
+trigraph warnings solely for the existing embedded `assets.c` payload.
+
+Artifacts: `.cache/server-owned-mixed-a4062d6/{focused.log,bridge-abi.txt,binary-abi.txt,overlay.diff,source.sha256,cleanup.log,hygiene.json}`.
+Build/store/cache/native-check scratch `/tmp/ns-owned-stage.lJJc3Q` removed;
+fixture data removed, child reaped, stage/lease absent, listener refused and
+private tmp emptiness asserted. No binary/runtime state retained. `bash -n` and
+`git diff --check` pass. Offline hygiene reviewed touched ranges; retained literal
+wire/SQL assertions and existing short ABI names instead of style-only churn.
+Existing Nix NumPy was reused; no dependency was installed. Hygiene 0.8.0 was
+advertised (installed 0.5.0), not installed.
+
+The coordinator independently rebuilt and replayed once in fresh scratch: fourteen bridge definitions, bounded full/partial reply ownership self-check, exact B-before-A-tail commit/EOF, both readbacks, existing regression checks and teardown passed. Coordinator scratch removed.
+No broad suites, dependencies/crypto changes, host/mobile work, goals, agents,
+commits or push. No production qualification or new error-injection claims.

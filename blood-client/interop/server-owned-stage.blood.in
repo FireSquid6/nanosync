@@ -10,6 +10,7 @@ pub extern service PreviewStage {
     fn stage(owner: std.ffi.Ptr<u8>, disk: std.ffi.Ptr<u8>, length: u64) -> i32 = "ns_preview_stage"
     fn step(owner: std.ffi.Ptr<u8>, mut out: [i64]) -> Option<std.ffi.Ptr<u8>> = "ns_preview_step"
     fn reply(owner: std.ffi.Ptr<u8>, bytes: [u8]) -> i32 = "ns_preview_reply"
+    fn defer_request(owner: std.ffi.Ptr<u8>) = "ns_preview_defer"
     fn evidence(owner: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "ns_preview_evidence"
     fn length(owner: std.ffi.Ptr<u8>) -> u64 = "ns_preview_length"
     fn publish(owner: std.ffi.Ptr<u8>, key: std.ffi.CStr, digest: [u8]) -> i32 = "ns_preview_publish"
@@ -54,12 +55,30 @@ priv fn preview_publish(owner: std.ffi.Ptr<u8>, key: str, request_digest: str) -
     }
 }
 
+priv fn preview_ordinary_upload(database: nanosync_sqlite.Database, pepper: [u8], request: Request) -> bool
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if request.method != "PUT" { return false }
+    let (kind, id) = object_target(request.path.split("?")[0])?
+    let length = upload_length(request, kind)?
+    let identity = authorize(database, request, pepper)?
+    validate_upload_frame(request.body[0..std.num.min(80, request.body.len())], request.body.len(), identity, kind, id, length)?
+    digest(request.body)? == request.checksum
+}
+
 priv fn preview_read(owner: std.ffi.Ptr<u8>, connection: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database,
     disk: Disk, pepper: [u8], mut state: AuthState)
     needs { Native, PreviewStage, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
-    let request = decode_request(connection)?
-    if request.method != "GET" || !request.body.is_empty() ||
-        (request.path != "/v1/health" && request.path != "/v1/capabilities") { fail Error.Storage }
+    let request = decode_request(connection) catch { Error.Api { .. } | Error.Storage | Error.Unsafe | Error.Limited { .. } => {
+        PreviewStage.defer_request(owner)
+        return ()
+    } }
+    defer { let bytes = request.body.items.slice_mut(0, request.body.len()); std.mem.volatile_zero(mut bytes) }
+    let plain_read = request.method == "GET" && request.body.is_empty() && request.authorization.is_empty() &&
+        request.vault.is_empty() && (request.path == "/v1/health" || request.path == "/v1/capabilities")
+    if !plain_read && !(preview_ordinary_upload(database, pepper, request) ?? false) {
+        PreviewStage.defer_request(owner)
+        return ()
+    }
     let reply = handle(database, disk, pepper, mut state, request)
     defer reply.close()
     if reply.file >= 0 { fail Error.Storage }

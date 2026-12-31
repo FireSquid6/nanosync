@@ -13,7 +13,7 @@ replace("server-storage/package.blood",
         'c_sources: ["disk.c", "transport.c", "password.c", "assets.c"]',
         'c_sources: ["owned-stage.c", "password.c", "assets.c"]')
 symbols = ["open", "ingress", "next", "field", "fd", "stage", "step", "reply", "evidence",
-           "length", "publish", "release", "close"]
+           "length", "publish", "release", "close", "defer"]
 replace("server-storage/package.blood", "symbols: [",
         "symbols: [" + "".join(f'"ns_preview_{name}", ' for name in symbols))
 replace("server-storage/server.blood", "    pub host: str = \"127.0.0.1\"",

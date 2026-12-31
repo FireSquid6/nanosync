@@ -9,7 +9,7 @@ struct preview_stage {
     struct ingress_handoff ingress;
     struct stream_validation stage;
     int live, stages, inspections, publications, disposals, prefix;
-    int read_slot;
+    int read_slot, deferred;
     size_t reply_size, reply_offset;
     unsigned char reply[4096];
 };
@@ -21,6 +21,8 @@ static int preview_append(void *context, const unsigned char *bytes, size_t leng
         owner->prefix = 1;
         fprintf(stderr, "PREVIEW_STAGE_PREFIX\n");
     }
+    if (!result && owner->stage.write.received == owner->stage.write.expected - 512)
+        fprintf(stderr, "PREVIEW_STAGE_TAIL_HELD\n");
     return result;
 }
 
@@ -92,8 +94,27 @@ static void preview_read_close(struct preview_stage *owner) {
     OPENSSL_cleanse(owner->reply, sizeof(owner->reply));
 }
 
-// Borrows only the other complete slot. No fd, parser, primary scratch or sink moves.
-// shortcut: only exact plain health/capability GETs bypass; all others wait in their slot.
+static void preview_reply_send(struct preview_stage *owner) {
+    struct receive_slot *slot = &owner->ingress.owner->slots[owner->read_slot];
+    ssize_t size = send(slot->conn->fd, owner->reply + owner->reply_offset,
+        owner->reply_size - owner->reply_offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (size > 0) owner->reply_offset += (size_t)size;
+    if (owner->reply_offset == owner->reply_size) preview_read_close(owner);
+    else if (!size || (size < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        fprintf(stderr, "PREVIEW_REPLY_FAILED send\n");
+        preview_read_close(owner);
+    }
+}
+
+// Blood decodes and applies policy before dispatch; rejected candidates stay in their slot.
+void ns_preview_defer(void *handle) {
+    struct preview_stage *owner = handle;
+    assert(owner->read_slot >= 0 && !owner->reply_size);
+    owner->read_slot = -1;
+    owner->deferred = 1;
+}
+
+// Borrow only the other complete slot; never move its fd/parser or the primary sink.
 void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     struct preview_stage *owner = handle;
     if (length != 1) return NULL;
@@ -101,7 +122,6 @@ void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     if (!owner->live || (owner->read_slot >= 0 && !owner->reply_size)) return NULL;
     enum ingress_stream_result state = ingress_stream_step_with_eof_reply(&owner->ingress, 1);
     if (state == INGRESS_STREAM_EOF_REPLY) {
-        preview_read_close(owner);
         assert(owner->live && owner->ingress.slot >= 0 && !owner->disposals);
         fprintf(stderr, "PREVIEW_STAGE_EOF_REPLY\n");
         *out = 2; // Owned socket retained until Blood writes 400, then release aborts once.
@@ -109,8 +129,7 @@ void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     }
     if (state == INGRESS_STREAM_FAILED) { *out = owner->ingress.sink.error; return NULL; }
     if (state == INGRESS_STREAM_COMPLETE) {
-        // A slow preview read must not hold a completely received upload open.
-        preview_read_close(owner);
+        // Release drains the bounded reply AFTER Blood replies to the primary.
         fprintf(stderr, "PREVIEW_STAGE_COMPLETE\n");
         *out = 0;
         return NULL;
@@ -123,12 +142,19 @@ void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     if (now < 0) return NULL;
     int64_t wake = ingress->slots[primary].deadline;
     if (slot->conn && now >= slot->deadline) {
-        if (owner->read_slot >= 0) preview_read_close(owner);
+        if (owner->read_slot >= 0) {
+            fprintf(stderr, "PREVIEW_REPLY_FAILED deadline\n");
+            preview_read_close(owner);
+        }
         else slot->terminal = REQUEST_REFUSED;
     }
-    if (slot->conn && slot->terminal == REQUEST_COMPLETE && owner->read_slot < 0 &&
-        ingress_plain_read(slot) && (!strcmp(slot->conn->fields[PATH], "/v1/health") ||
-        !strcmp(slot->conn->fields[PATH], "/v1/capabilities"))) {
+    int candidate = slot->conn &&
+        ((ingress_plain_read(slot) && (!strcmp(slot->conn->fields[PATH], "/v1/health") ||
+          !strcmp(slot->conn->fields[PATH], "/v1/capabilities"))) ||
+         (!strcmp(slot->conn->fields[METHOD], "PUT") &&
+          !strncmp(slot->conn->fields[PATH], "/v1/objects/", 12)));
+    if (slot->terminal == REQUEST_COMPLETE && owner->read_slot < 0 &&
+        !owner->deferred && candidate) {
         owner->read_slot = other;
         *out = 1;
         return slot->conn;
@@ -146,14 +172,8 @@ void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     *out = -EAGAIN;
     if (ready <= 0 || stopping) return NULL;
     if (polls[1].revents) {
-        if (owner->read_slot >= 0) {
-            ssize_t size = send(slot->conn->fd, owner->reply + owner->reply_offset,
-                owner->reply_size - owner->reply_offset, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (size > 0) owner->reply_offset += (size_t)size;
-            if (owner->reply_offset == owner->reply_size || !size ||
-                (size < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
-                preview_read_close(owner);
-        } else {
+        if (owner->read_slot >= 0) preview_reply_send(owner);
+        else {
             char input[RECEIVE_SCRATCH];
             ssize_t size = recv(slot->conn->fd, input, sizeof(input), MSG_DONTWAIT);
             if (size > 0) slot->terminal = request_parse_feed(&slot->parse, input, (size_t)size);
@@ -215,17 +235,39 @@ int32_t ns_preview_publish(void *handle, const char *key,
     return result ? result : stream_validation_publish(&owner->stage);
 }
 
+// Preserve accepted replies on primary completion/error/stop, using the same absolute deadline.
+// This private bounded buffer has no general Reply/file writer or stop-cancelled wait_socket.
+static void preview_reply_drain(struct preview_stage *owner) {
+    assert(owner->ingress.slot < 0 && !owner->live);
+    while (owner->reply_size && owner->reply_offset < owner->reply_size) {
+        struct receive_slot *slot = &owner->ingress.owner->slots[owner->read_slot];
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= slot->deadline) {
+            fprintf(stderr, "PREVIEW_REPLY_FAILED deadline\n");
+            break;
+        }
+        struct pollfd output = { .fd = slot->conn->fd, .events = POLLOUT };
+        int ready = poll(&output, 1, (int)(slot->deadline - now));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) { fprintf(stderr, "PREVIEW_REPLY_FAILED poll\n"); break; }
+        if (!ready) continue;
+        preview_reply_send(owner);
+    }
+    preview_read_close(owner);
+}
+
 void ns_preview_release(void *handle) {
     struct preview_stage *owner = handle;
-    preview_read_close(owner);
     if (owner->ingress.slot >= 0) ingress_handoff_abort(&owner->ingress);
     if (owner->live) preview_dispose(owner); // Begin failed before sink ownership transferred.
+    preview_reply_drain(owner);
     assert(owner->disposals == owner->stages && owner->stages <= 1);
     fprintf(stderr, "PREVIEW_RELEASE stages=%d inspections=%d publications=%d disposals=%d\n",
         owner->stages, owner->inspections, owner->publications, owner->disposals);
     memset(&owner->ingress.sink, 0, sizeof(owner->ingress.sink));
     OPENSSL_cleanse(&owner->stage, sizeof(owner->stage));
     owner->stages = owner->inspections = owner->publications = owner->disposals = owner->prefix = 0;
+    owner->deferred = 0;
 }
 
 void ns_preview_close(void *handle) {
