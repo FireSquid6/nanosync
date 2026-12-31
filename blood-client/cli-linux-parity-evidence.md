@@ -4875,3 +4875,152 @@ No runtime fix, default change, dependency/crypto work, agent, commit, push, goa
 host/mobile runtime or broad suite. Physical cleanup, unchanged survivor,
 durable audit/tombstone and opposite-server normal shutdown remain open evidence
 gates; prior populated logical deletion/pending-state evidence is unchanged.
+
+## Cross-implementation physical deletion at clean `40405d3` — completed
+
+Resumed from clean `40405d3`. Reused the archived candidate from
+`.cache/cli-cross-cleanup-4499d1c/cli-vault-delete.candidate.ts` without changing
+that archive or its historical metadata. Only the opt-in fixture
+`interop/cli-vault-delete.ts` and this evidence change; no server/runtime,
+Blood source, dependency, crypto, host/mobile, agent, goal, commit or push work.
+
+### Removal barrier, normal join, stopped-store proof
+
+Removed the live SQLite callback entirely. Before starting the opposite normal
+CLI server, the fixture validates the selected scoped catalogued files and
+prearms filesystem watches beside their containing directories and beside the
+selected-vault subtree. It watches all three known selected objects' parents,
+not database/WAL activity or a single assumed notification filename. Every event
+rechecks all expected paths. Existing path components must be real directories,
+and existing leaves single-link regular files; symlinks and unsafe types fail.
+Only **ENOENT inside the expected selected-vault scope** counts as absence.
+Permission, ENOTDIR and other errors do not count. Missing ancestors outside
+that scope fail. The isolated disposable store has no external writer.
+
+Ordinary exact listening stderr and HTTP health 200 with exact
+`{protocolVersion:1,status:"ok"}` are independent positive readiness barriers.
+An immediate path check after health handles removals completed before the
+notification was consumed. Notifications plus synchronous checks, not sleeps
+or repeated SQLite queries, release the removal barrier. In-runtime self-checks
+cover present leaf, already-removed leaf, missing subtree, unsafe dangling
+symlink and out-of-scope refusal. The 60-second internal and 300-second outer
+guards are failure containment, not performance tests.
+
+File absence is **not** cleanup completion. Following removal, independent
+ordinary authorized `/v1/head` reads require deleted 410 with exact public
+`VAULT_DELETED` body and survivor 200 with its exact original revision/sequence
+and `status:"head"`. The implementations' existing public error messages differ
+(`Request failed` versus `Vault is permanently deleted`); each exact body is
+asserted, without printing credentials or responses. Then send **SIGTERM**,
+await exit **0**, drain and compare exact stopped JSON stdout and listening-only
+stderr, require listener ECONNREFUSED and absent `.sync-owner`. Legacy
+`packages/cli/src/server.ts` stop awaits its server-owned `cleanupFlight`;
+Blood `server-storage/server.blood` owns cleanup synchronously before its next
+ingress/stop boundary. No forced-kill path can produce a successful fixture.
+This does not claim SIGTERM was delivered at a particular in-flight statement.
+
+Only **after that stopped boundary**, open read-only SQLite and inspect:
+
+- complete selected tombstone; original deletion timestamp and entire local
+  deletion audit unchanged;
+- selected name/head/sequence cleared but server-state vault identity retained;
+- selected catalog, revisions, parent/reference rows and recovery wraps removed;
+  upload/creation rows and both scoped idempotency operation families absent;
+- all three known selected object paths safely ENOENT, including the genuinely
+  committed ordinary seq-2 chunk and its two manifest objects;
+- unrelated survivor ciphertext SHA-256/length and per-copy device, inode, owner,
+  mode, link count, size, mtime and birthtime unchanged;
+- survivor full metadata rows unchanged, including catalog integrity **status**.
+  The ordinary periodic scanner is permitted to refresh
+  `integrity_checked_at_ms`; only that operational timestamp is excluded from
+  the catalog digest. No other catalog column is excluded.
+
+Both copied legacy-format, current-v6, vault-scoped stores pass: **Blood local
+delete → ordinary Bun/legacy server**, then **Bun/legacy local delete → ordinary
+Blood server**. Each starts from its own stopped populated template copy. The
+original genuine seq-2 publish/readback, exact `--yes`/wrong-confirmation refusal,
+unsupported `--force`, exact matching-UUID success/warning streams, survivor-only
+JSON/human views, pending tombstone/audit and unchanged pre-cleanup files/metadata
+proofs remain intact. No synthetic complete state or direct maintenance call.
+
+### Pinned preparation, bounded correction and verification
+
+Fresh private 0700 OUT: `/tmp/ns-cli-cross-cleanup-40405d3.Y1Fnkm` (removed after
+verification). Reused archived `build.sh`, `run.sh`, runtime roots and closure
+verbatim into this new OUT, with a fresh copied cached package directory,
+private compiler store and HOME/XDG. Exact commands/pins are in the preceding
+sections and retained scripts. Blood **0.0.23 #304e45c1**, Bun **1.4.2**,
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic`; no downloads or installation.
+
+Executed fresh normal `build nanosync_cli.main`, `check cli`, `lint cli`, strict
+TypeScript on `cli-vault-delete.ts` and `real-server.ts`, file/readelf/ldd ABI
+inspection and offline verification of all **22** runtime closure paths. All
+passed; lint retains the preexisting unused-`std.Malformed` advice. ABI remains
+the preceding Nix-glibc x86-64 dynamic PIE, with no unresolved libraries. Offline
+codehygiene 0.5.0 executed successfully but reports dense SQL/assertion lines and
+nested fixture structure; not a clean structural-lint claim. Its 0.8.0 update
+notice was not acted upon.
+
+`run.sh focused` exited **0** with both complete summaries, but the inherited
+library enrollment helper emitted six verification-instruction lines (443 bytes)
+to captured stderr. No raw streams were displayed or retained. Used the **one
+allowed harness-fix retry** solely to capture those diagnostics in memory using
+the existing `CliOutput`/`withOutput` context (assert six messages, then discard),
+plus fixture indentation. No product behavior or proof expectation was relaxed.
+Strict TypeScript/hygiene and fixture digests were refreshed. `run.sh fixed`
+exited **0**, exact paired public summary plus scratch-removal sentinel and
+**zero stderr bytes**. No further runtime attempt or independent replay.
+Failures in the fixture are emitted only as fixed allowlisted
+`{pass,phase,code}` classifications; arbitrary errors/assertion details and raw
+child streams are not printed. The first run's safe disposition is
+`focused / diagnostic-output / RETRY_REDACTION_REQUIRED`, not a product failure.
+
+Both passes used archived `bwrap --unshare-all` net/PID isolation, private
+proc/dev/tmp, read-only repository/closure/ELF, empty environment, CLI-only PATH
+and absent fallback, with no personal HOME or application state. Socket-only
+strace excludes payload/argv/environment. The retained-evidence verifier labeled
+**t41** ran **once** on `fixed`: exact paired summary, opposite-server identities,
+all fixed proof fields, empty stderr, digest-gate record, scratch sentinel,
+**127.0.0.1 only**, **166** traced host process/thread IDs all absent, and no host
+fixture scratch. The first run's 166 trace IDs were separately checked absent
+before its raw captures were removed. t41 here is the local retained-evidence
+verification label, not an agent or an independently rerun runtime.
+
+Final executed digests:
+
+```text
+ordinary CLI ELF     d3708bf76eb648b7a1db3e22a42692bdba133c314e77e7a7d46d10afd2e7e612
+cli-vault-delete.ts  877f4b34b40d7292be2bcc7396a8fec47fe6281ae6a86c2b2473cf947d37e718
+real-server.ts       6164141d980ef3b896b7ecd5de20799af429f83a47ebe4bbc7c3e055a8ac22ef
+```
+
+After that single t41 verification, source review found the hang timer was
+created before the synchronous prearm safety assertions. Moved its creation
+immediately after those assertions, still before watcher/server startup and
+inside the same cleanup lifetime, so a preflight refusal cannot leave a later
+unhandled timer rejection. This is a final guard-ordering-only correction;
+strict TypeScript and offline hygiene were rerun, **not** a third runtime or a
+second t41 verification. The executed snapshot/digest above is preserved as
+`cli-vault-delete.executed.ts`; final tracked-source SHA-256 is
+`2f7f2293b692f691b0f840f419744d91cf8bf8bda835b86be1dd743654033423`
+(`final-source.sha256`). The paired runtime proof covers the executed snapshot;
+the final timer-ordering delta was then covered by the independent coordinator replay. From a fresh private OUT, the coordinator copied `build.sh`, `run.sh`, `verify.py`, `runtime-closure` and `runtime-roots` from the recorded archive, rebuilt the normal CLI with copied package cache, regenerated both digest manifests and ran `bash "$OUT/run.sh" coordinator` once. The pinned verifier confirmed both exact stream pairs, three selected files removed, the one survivor file retained, offline complete state after SIGTERM, loopback-only traffic, 166 absent traced tasks, and scratch cleanup. The coordinator removed its fresh OUT; only `coordinator.verification.json` was retained with the safe archive.
+
+New inert preparation/ABI/check/typecheck/hygiene logs, scripts, closure/digests,
+final fixed-label public summary and safe verification summaries are retained in
+`.cache/cli-cross-cleanup-40405d3/`. Historical archives are unchanged. Removed
+the exact owned OUT, including executable, compiler store/cache/HOME/XDG, raw
+initial enrollment diagnostics and socket captures; no runtime keys, recovery
+files, ciphertext, application database or owned child remains. Rebuilding for
+replay requires a new private OUT and regenerated artifact/fixture manifests,
+not blind use of the historical absolute-path digest manifest. Final whitespace,
+unstaged scope and unchanged runtime/dependency checks passed.
+
+Scope: actual opposite-server physical deletion of this authorized populated
+vault on current compatible v6 metadata and vault-scoped objects. Empty
+upload/creation/idempotency leftovers are absence checks, not populated-session
+cleanup coverage. Not secure erasure, general unreferenced-object GC/retention,
+legacy singleton layout/schema migration, historical release compatibility,
+minimum CPU/ABI portability, installer/release qualification, broad suites,
+PTY/host/mobile or other-platform qualification. No default/release gate is
+changed by this opt-in proof.
