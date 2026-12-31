@@ -7,8 +7,8 @@ export PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
 BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/libexec/blood/blood
 BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
-BASE=3bcafbcff1d9d2d37eafe93c72cea5c92a894c15
-ARTIFACT=${1:-"$ROOT/.cache/server-owned-stage-3bcafbc"}
+BASE=67ee46bf5a60c6bee7e832d292ee68451ac7fccb
+ARTIFACT=${1:-"$ROOT/.cache/server-owned-stage-67ee46b"}
 mkdir -p -- "$ARTIFACT"
 ARTIFACT=$(realpath "$ARTIFACT")
 OUT=$(mktemp -d /tmp/ns-owned-stage.XXXXXX)
@@ -19,17 +19,17 @@ cleanup() { rm -rf -- "$OUT"; test ! -e "$OUT"; }
 trap cleanup EXIT
 test -x "$BLOOD" && test -x "$BUN" && test -x /usr/bin/bwrap
 test -d /home/firesquid/.cache/blood/v1/pkgs
-test "$(git rev-parse HEAD)" = "$BASE"
+git merge-base --is-ancestor "$BASE" HEAD
 git diff --exit-code "$BASE" -- blood-client/server-storage blood-client/server-preview \
-    blood-client/sync blood-client/protocol blood-client/sqlite blood-client/{flake.nix,flake.lock,package.lock}
+    blood-client/sync blood-client/protocol blood-client/sqlite blood-client/{flake.nix,flake.lock,package.lock} \
+    ':!blood-client/server-storage/transport.c'
 mkdir "$OUT/src"
 git archive "$BASE" blood-client | tar -x -C "$OUT/src"
 cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-owned-stage.c "$OUT/src/blood-client/server-storage/owned-stage.c"
 cp blood-client/interop/server-owned-stage.blood.in "$OUT/src/blood-client/server-storage/owned_stage.blood"
-# The prior actual-wire test is an overlay source, not a second definition to load here.
-rm "$OUT/src/blood-client/interop/server-private-upload-tests.blood" \
-    "$OUT/src/blood-client/interop/server-owned-stage.blood"
+# Archived .blood.in sources remain outside normal workspace discovery.
+cp blood-client/server-storage/transport.c "$OUT/src/blood-client/server-storage/transport.c"
 mkdir -m700 "$OUT/home" "$OUT/tmp"
 readlink /proc/self/ns/net > "$OUT/host-net"
 readlink /proc/self/ns/pid > "$OUT/host-pid"
@@ -102,7 +102,7 @@ cp "$OUT/binary-abi.txt" "$ARTIFACT/binary-abi.txt"
 for source in server-storage/server.blood server-storage/package.blood server-preview/main.blood; do
     diff -u "$ROOT/blood-client/$source" "$OUT/src/blood-client/$source" >> "$ARTIFACT/overlay.diff" || test "$?" = 1
 done
-sha256sum blood-client/interop/server-owned-stage{.c,.blood,.ts,-overlay.py,-replay.sh} \
+sha256sum blood-client/interop/server-owned-stage{.c,.blood.in,.ts,-overlay.py,-replay.sh} \
     blood-client/server-storage/{server.blood,disk.c,transport.c,objects.blood,package.blood} \
     blood-client/server-preview/{main.blood,package.blood} \
     blood-client/{flake.nix,flake.lock,package.lock} > "$ARTIFACT/source.sha256"

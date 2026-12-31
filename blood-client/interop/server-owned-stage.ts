@@ -87,6 +87,9 @@ async function main() {
     const master = Buffer.from(saved.masterKey, 'hex');
     const plaintext = new Uint8Array(4 * 1024 * 1024).fill(0x5a);
     const object = await encryptChunk(plaintext, master, saved.vaultId);
+    plaintext[0] = 0x5b;
+    const retryObject = await encryptChunk(plaintext, master, saved.vaultId);
+    assert.notEqual(retryObject.reference.objectId, object.reference.objectId);
     master.fill(0);
     assert.equal(object.frame.length, 4_194_400);
     await legacy.stop(); legacy = undefined;
@@ -132,11 +135,11 @@ async function main() {
     assert.equal(caps.status, 200);
     assert.equal((await caps.json()).limits.maximumObjectCiphertextBytes, 8_388_608);
     const reference = object.reference;
-    const path = `/v1/objects/chunk/${reference.objectId}`;
-    const header = (key: string, token = saved.token) => `PUT ${path} HTTP/1.1\r\nHost: localhost\r\n` +
+    const header = (key: string, token = saved.token, target = object) =>
+      `PUT /v1/objects/chunk/${target.reference.objectId} HTTP/1.1\r\nHost: localhost\r\n` +
       `Authorization: Bearer ${token}\r\nX-Nanosync-Vault-Id: ${saved.vaultId}\r\n` +
-      `Content-Length: ${object.frame.length}\r\nX-Nanosync-Protocol-Version: 1\r\n` +
-      `X-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Ciphertext-Sha256: ${reference.ciphertextChecksum}\r\n` +
+      `Content-Length: ${target.frame.length}\r\nX-Nanosync-Protocol-Version: 1\r\n` +
+      `X-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Ciphertext-Sha256: ${target.reference.ciphertextChecksum}\r\n` +
       `Idempotency-Key: ${key}\r\n\r\n`;
     const rejected = exactJson(401, '{"protocolVersion":1,"code":"UNAUTHORIZED","message":"Request failed"}');
     const before = snapshot();
@@ -176,21 +179,25 @@ async function main() {
     emptyStage();
     assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM object_catalog WHERE object_id=?')
       .get(reference.objectId)?.count, 1);
-    const committed = snapshot();
+    let committed = snapshot();
     assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM idempotency_records WHERE idempotency_key=?')
       .get('owned-stage-store')?.count, 1);
     console.log('OWNED_SERVE_STAGE_201_COMMITTED_NO_NETWORK_TRANSACTION_PASS');
 
     phase = 'exact file-backed GET';
-    const read = await exchange(url, `GET ${path} HTTP/1.1\r\nHost: localhost\r\n` +
-      `Authorization: Bearer ${saved.token}\r\nX-Nanosync-Vault-Id: ${saved.vaultId}\r\n\r\n`).done;
-    const getHeader = `HTTP/1.1 200 Response\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n` +
-      `X-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Object-Type: chunk\r\n` +
-      `X-Nanosync-Ciphertext-Sha256: ${reference.ciphertextChecksum}\r\nContent-Length: ${object.frame.length}\r\n` +
-      'Connection: close\r\nCache-Control: no-store\r\n\r\n';
-    assert.deepEqual(read, Buffer.concat([Buffer.from(getHeader), object.frame]));
-    assert.deepEqual(readFileSync(join(directory, 'objects', 'objects', 'v1', 'chunk',
-      reference.objectId.slice(0, 2), reference.objectId)), Buffer.from(object.frame));
+    async function exactReadback(target: typeof object) {
+      const reference = target.reference;
+      const read = await exchange(url, `GET /v1/objects/chunk/${reference.objectId} HTTP/1.1\r\nHost: localhost\r\n` +
+        `Authorization: Bearer ${saved.token}\r\nX-Nanosync-Vault-Id: ${saved.vaultId}\r\n\r\n`).done;
+      const getHeader = `HTTP/1.1 200 Response\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n` +
+        `X-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Object-Type: chunk\r\n` +
+        `X-Nanosync-Ciphertext-Sha256: ${reference.ciphertextChecksum}\r\nContent-Length: ${target.frame.length}\r\n` +
+        'Connection: close\r\nCache-Control: no-store\r\n\r\n';
+      assert.deepEqual(read, Buffer.concat([Buffer.from(getHeader), target.frame]));
+      assert.deepEqual(readFileSync(join(directory, 'objects', 'objects', 'v1', 'chunk',
+        reference.objectId.slice(0, 2), reference.objectId)), Buffer.from(target.frame));
+    }
+    await exactReadback(object);
     console.log('OWNED_SERVE_EXACT_ENCRYPTED_4MIB_GET_EOF_PASS');
 
     phase = 'complete changed-body replay';
@@ -210,11 +217,12 @@ async function main() {
     emptyStage();
 
     phase = 'short transport EOF';
-    const short = exchange(url, header('owned-stage-short'), object.frame.subarray(0, 512));
+    const short = exchange(url, header('owned-stage-short', saved.token, retryObject), retryObject.frame.subarray(0, 512));
     await waitFor(() => prefixes === 4);
     assert.equal(begins, 4);
     short.socket.end();
-    assert.equal((await short.done).length, 0);
+    assert.deepEqual(await short.done,
+      exactJson(400, '{"protocolVersion":1,"code":"MALFORMED_REQUEST","message":"Request failed"}'));
     await waitFor(() => releases.length === 5);
     assert.equal(snapshot(), committed);
     emptyStage();
@@ -222,10 +230,28 @@ async function main() {
     assert.equal(health.status, 200);
     assert.equal(await health.text(), '{"protocolVersion":1,"status":"ok"}');
 
+    assert.equal(releases[4], 'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1');
+    assert(!existsSync(join(directory, 'objects', 'objects', 'v1', 'chunk',
+      retryObject.reference.objectId.slice(0, 2), retryObject.reference.objectId)));
+    console.log('OWNED_EARLY_FIN_EXACT_400_EOF_NO_AUTHORITY_CONSUMPTION_PASS');
+
+    phase = 'same-key full retry fresh 201';
+    const retry = exchange(url, header('owned-stage-short', saved.token, retryObject), retryObject.frame);
+    assert.deepEqual(await retry.done, exactJson(201, '{"protocolVersion":1,"status":"stored"}'));
+    await waitFor(() => releases.length === 6);
+    assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM object_catalog WHERE object_id=?')
+      .get(retryObject.reference.objectId)?.count, 1);
+    assert.equal(database.query<{ count: number }, [string]>('SELECT count(*) AS count FROM idempotency_records WHERE idempotency_key=?')
+      .get('owned-stage-short')?.count, 1);
+    await exactReadback(retryObject);
+    emptyStage();
+    committed = snapshot();
+    console.log('OWNED_SAME_KEY_RETRY_FRESH_201_EXACT_READBACK_PASS');
+
     phase = 'stop with owned stage';
     const stopped = exchange(url, header('owned-stage-stop'), object.frame.subarray(0, 512));
-    await waitFor(() => prefixes === 5);
-    assert.equal(begins, 5);
+    await waitFor(() => prefixes === 6);
+    assert.equal(begins, 6);
     noTransaction();
     child.kill('SIGTERM');
     assert.equal(await child.exited, 0);
@@ -240,11 +266,14 @@ async function main() {
       'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1',
       'PREVIEW_RELEASE stages=1 inspections=1 publications=0 disposals=1',
       'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1',
+      'PREVIEW_RELEASE stages=1 inspections=1 publications=1 disposals=1',
       'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1',
     ]);
     assert(stderr.split('\n').filter(Boolean).every(line => line === 'PREVIEW_STAGE_BEGIN' ||
-      line === 'PREVIEW_STAGE_PREFIX' || line === 'PREVIEW_STAGE_COMPLETE' || releases.includes(line)), 'unexpected preview diagnostic');
-    assert.equal(prefixes, 5);
+      line === 'PREVIEW_STAGE_PREFIX' || line === 'PREVIEW_STAGE_COMPLETE' ||
+      line === 'PREVIEW_STAGE_EOF_REPLY' || releases.includes(line)), 'unexpected preview diagnostic');
+    assert.equal(stderr.split('\n').filter(line => line === 'PREVIEW_STAGE_EOF_REPLY').length, 1);
+    assert.equal(prefixes, 6);
     assert(!existsSync(join(directory, '.sync-owner')));
     await new Promise<void>((accept, reject) => {
       const probe = connect({ host: '127.0.0.1', port: Number(new URL(url).port) });

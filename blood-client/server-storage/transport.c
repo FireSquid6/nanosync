@@ -564,7 +564,8 @@ _Static_assert(RECEIVE_HEAP_LIMIT <= 17 * 1024 * 1024, "receive aggregate cap");
 // Private sink ownership transfers only on successful stream_begin. Its stable context and
 // borrowed disk must outlive close/abort; dispose must abort, never publish, exactly once.
 enum ingress_stream_result {
-    INGRESS_STREAM_INPUT, INGRESS_STREAM_COMPLETE, INGRESS_STREAM_FAILED
+    INGRESS_STREAM_INPUT, INGRESS_STREAM_COMPLETE, INGRESS_STREAM_FAILED,
+    INGRESS_STREAM_EOF_REPLY
 };
 struct ingress_sink {
     void *context;
@@ -769,8 +770,8 @@ static enum ingress_stream_result ingress_stream_fail(struct ingress_handoff *ha
 }
 
 // One bounded nonblocking receive per step; while selected, no other slot uses this scratch.
-static __attribute__((unused)) enum ingress_stream_result ingress_stream_step(
-    struct ingress_handoff *handoff) {
+static enum ingress_stream_result ingress_stream_step_with_eof_reply(
+    struct ingress_handoff *handoff, int retain_clean_eof) {
     struct ingress_sink *sink = &handoff->sink;
     if (!sink->append || handoff->slot < 0) return INGRESS_STREAM_FAILED;
     struct receive_slot *slot = &handoff->owner->slots[handoff->slot];
@@ -778,13 +779,20 @@ static __attribute__((unused)) enum ingress_stream_result ingress_stream_step(
     if (stopping) return ingress_stream_fail(handoff, -ECANCELED);
     if (now < 0) return ingress_stream_fail(handoff, -EIO);
     if (now >= slot->deadline) return ingress_stream_fail(handoff, -ETIMEDOUT);
-    if (sink->terminal == INGRESS_STREAM_COMPLETE) return sink->terminal;
+    if (sink->terminal == INGRESS_STREAM_COMPLETE ||
+        sink->terminal == INGRESS_STREAM_EOF_REPLY) return sink->terminal;
     int paused = handoff->state.phase == ADMISSION_PAUSED;
     ssize_t size = 0;
     if (!paused) {
         size = recv(slot->conn->fd, handoff->input, RECEIVE_SCRATCH, MSG_DONTWAIT);
         if (size < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
             return INGRESS_STREAM_INPUT;
+        // Only recv EOF retains the owned slot for a reply; parser/sink errors still abort.
+        if (!size && retain_clean_eof && sink->received < sink->expected) {
+            sink->error = -EBADMSG;
+            sink->terminal = INGRESS_STREAM_EOF_REPLY;
+            return sink->terminal;
+        }
         if (size <= 0) return ingress_stream_fail(handoff, size ? -errno : -EBADMSG);
     }
     void *saved_data = slot->parse.parser.data;
@@ -804,6 +812,12 @@ static __attribute__((unused)) enum ingress_stream_result ingress_stream_step(
         sink->terminal = INGRESS_STREAM_COMPLETE;
     }
     return sink->terminal;
+}
+
+// Existing private callers keep strict close-on-EOF disposal.
+static __attribute__((unused)) enum ingress_stream_result ingress_stream_step(
+    struct ingress_handoff *handoff) {
+    return ingress_stream_step_with_eof_reply(handoff, 0);
 }
 
 extern int64_t nanosync_server_asset(const char *path, unsigned char *out, uint64_t capacity);

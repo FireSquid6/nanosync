@@ -99,7 +99,14 @@ void *ns_preview_step(void *handle, int64_t *out, uint64_t length) {
     if (length != 1) return NULL;
     *out = -EIO;
     if (!owner->live || (owner->read_slot >= 0 && !owner->reply_size)) return NULL;
-    enum ingress_stream_result state = ingress_stream_step(&owner->ingress);
+    enum ingress_stream_result state = ingress_stream_step_with_eof_reply(&owner->ingress, 1);
+    if (state == INGRESS_STREAM_EOF_REPLY) {
+        preview_read_close(owner);
+        assert(owner->live && owner->ingress.slot >= 0 && !owner->disposals);
+        fprintf(stderr, "PREVIEW_STAGE_EOF_REPLY\n");
+        *out = 2; // Owned socket retained until Blood writes 400, then release aborts once.
+        return NULL;
+    }
     if (state == INGRESS_STREAM_FAILED) { *out = owner->ingress.sink.error; return NULL; }
     if (state == INGRESS_STREAM_COMPLETE) {
         // A slow preview read must not hold a completely received upload open.

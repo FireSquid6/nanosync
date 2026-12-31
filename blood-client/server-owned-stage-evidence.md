@@ -231,3 +231,72 @@ Not checked: backpressured secondary drain/fault injection, runtime negative-rou
 matrix, multiple staged uploads, load/latency, production/CLI qualification or
 broad suites. This is only bounded two-route progress during one staged receipt,
 not a general concurrency or release gate closure. The independent replay rebuilt with the completion guard, confirmed the thirteen-symbol ABI and held-prefix health/capabilities EOF, exact upload/readback, transaction and teardown gates, and removed its scratch.
+
+## Follow-up: actual staged early-body FIN response — clean `67ee46b`
+
+**One implementing run and one independent pinned offline coordinator replay passed.**
+Started clean at `67ee46bf5a60c6bee7e832d292ee68451ac7fccb`.
+This supersedes the historical short-EOF/no-response expectation above for the
+opt-in owner-loop overlay only. Ordinary buffered input's exact error response is
+now also emitted after an authorized staged upload receives clean transport FIN
+before Content-Length:
+
+```text
+HTTP/1.1 400 Response
+Content-Type: application/json; charset=utf-8
+Content-Length: 75
+Connection: close
+Cache-Control: no-store
+
+{"protocolVersion":1,"code":"MALFORMED_REQUEST","message":"Request failed"}
+```
+
+The fixture asserts actual CRLF framing, exact body/length and socket EOF.
+`server-storage/transport.c` adds a private opt-in step helper and explicit
+`INGRESS_STREAM_EOF_REPLY` disposition. Only actual `recv == 0` before the
+expected length retains the original owned slot/socket; no fd is duplicated or
+transferred. The overlay returns NULL/2 to Blood, which raises the ordinary
+400 API error before finalization, writes through the still-borrowed fd, then
+releases/aborts the stage and closes the socket once. Native assertions and exact
+release tuples confirm zero inspections/publications and one disposal.
+Reset, deadline, parser, append/storage and cancellation failures retain their
+abort/close path; no generic `-EBADMSG` classification is used. Existing private
+`ingress_stream_step` callers still select strict close-on-EOF behavior; their
+test expectations are unchanged. No public ABI, default, cap or route changes.
+
+The same real `serve_owned` scenario now uses a second genuine encrypted object
+with a distinct object ID for the short upload. After observing the staged
+512-byte prefix it sends FIN, checks exact 400/EOF, unchanged catalog/idempotency/
+head/session snapshots, no destination file and empty staging. A complete retry
+with the **same idempotency key** returns fresh **201**, commits one catalog and
+one result row, and matches every HTTP/readback byte and stored file byte.
+Existing unauthorized refusal, held-stage exact health/capabilities progress,
+external writer-lock checks, first 201/readback, changed-body replay 200 and fresh
+malformed 400 all pass. SIGTERM during the final held stage remains zero response
+bytes, exit 0/reaped, unchanged metadata and no residual stage/lease/listener.
+
+Runner now pins `67ee46b`, copies only the modified private transport helper into
+the disposable archive, and consumes `server-owned-stage.blood.in` explicitly.
+Both archived `.blood.in` overlays remain outside ordinary workspace discovery;
+no obsolete `.blood` removals or restored discoverable overlay sources. The coordinator replay permits descendant commits while using the same pinned archive and unchanged protected-source checks. The fresh replay confirmed exact FIN/400 and same-key 201/readback, the held-prefix bypass, quiet SIGTERM, and teardown; fresh coordinator scratch was removed.
+
+Command: `bash blood-client/interop/server-owned-stage-replay.sh` (one invocation).
+Private network/PID/tmp isolation, optimized C warnings-as-errors, exact thirteen-
+symbol LLVM ABI, strict focused TypeScript, Blood preview-entry check, lint
+(**0 findings**), fresh pinned offline build and all runtime/cleanup gates passed.
+Blood 0.0.23 #304e45c1/store #ce5d0f30, Clang 21.1.8, Bun 1.4.2 and locked project
+inputs unchanged. ELF inspected: Linux x86-64 ELF64 dynamic PIE, pinned Nix loader.
+Build SHA-256: `65a67533418ca20629504b2845f74cd8bc069b16aee591725d4e4033e87e369c`.
+Only known diagnostic: `_FORTIFY_SOURCE` warning in the unoptimized LLVM ABI dump;
+optimized C check passed. Artifacts:
+`.cache/server-owned-stage-67ee46b/{focused.log,bridge-abi.txt,binary-abi.txt,overlay.diff,source.sha256,cleanup.log,hygiene.json}`.
+Owned `/tmp/ns-owned-stage.FWYZ51` source/store/build/cache scratch removed;
+fixture removal and private tmp emptiness asserted. No binary/runtime state retained.
+Offline hygiene 0.5.0 reviewed touched ranges: retained literal wire/SQL assertions
+and the explicit boolean helper call rather than style-only churn; 0.8.0 advertised,
+not installed. `bash -n` and `git diff --check` pass.
+
+Not run: broad suites, strict private native test suite, reset/deadline/storage
+fault-injection matrix or production qualification. Those error origins remain
+separate by code inspection, not new runtime claims. No crypto changes, agents,
+commits/push, goals, mobile or host work.
