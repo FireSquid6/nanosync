@@ -154,3 +154,69 @@ Final retained/executed source SHA-256 values (byte identity verified after the 
 Both invocations passed private scratch/remaining-process checks and host build-root/exact-owned-argv cleanup. A separate post-run read-only check passed absence of scheduler scratch and owned fixture/build argv; historical archive digests and retained source identity passed. Relay/server stop and scratch removal completed before each per-engine pass label. Product/lock/pin source checks and `git diff --check` passed.
 
 Offline codehygiene was run only on the two new files; no clean-hygiene claim. Dense/layout findings, explicit fixed classifier branches and the intentionally observed rejection handler were left rather than refactoring a verified fixture. Installed 0.5.0 advertised 0.8.0; nothing updated. No broad suites, dependencies, agents, cryptographic work, host/service/mobile changes, goals, commits or pushes. The independent replay covers this same bounded scenario, not the remaining head-only/coalescing/retry matrix.
+
+## Recovered equal-head idle and real remote change from clean a444036
+
+Started clean at `a444036540689300d8078c55a85a9878f86d295c`. **One focused paired invocation passed; no development rerun. One independent coordinator replay also passed.** Only the existing fixture, its runner and this evidence changed. The base retry assertions remain intact, including exactly one injected full-pass failure, retained success/state, queued automatic publication, recovered applied journal and graceful stop. No product/default/pin change or matrix closure.
+
+### Positive coordination and observed scope
+
+For each normal copied Blood CLI and pinned ordinary legacy CLI, using the same existing authenticated relay and genuine disposable `runServer`:
+
+1. After the recovered paused full pass, ordinary `points.resume` starts another full pass. Its genuine head request is held so a schedule-file watcher can be installed **after** resume's own persistence. Release, a subsequent schedule event and public status establish completed full work: not running, unpaused, null error, safe numeric success and exact persisted schedule. No equality is inferred from readiness or timestamp granularity.
+2. Only then arm the fixed `idle` phase. Every relay request in this interval must be `GET` head; anything else rejects the live barrier. The first genuine upstream head response must be HTTP 200 and have exactly the known recovered revision/sequence. It is forwarded normally. Hold the **next** genuine poll before forwarding: this request cannot begin until the prior equal-head action has completed. Require exactly two head requests and one returned head response, byte-identical schedule, the **same** public numeric `lastSuccess`, null error, unchanged heads/proposals/all operation rows, unchanged file and upstream head, and no additional publication. This is one completed head-only poll plus its next-poll barrier, not an elapsed-time assertion or a private scheduler observation.
+3. While that next poll is held, a separate direct `HttpRemote` publisher (same disposable enrolled credentials, not a separately enrolled device) reads the genuine known manifest, changes its real file entry/chunk, and publishes through the existing public API to the owned upstream, bypassing the daemon relay. Require accepted publication, new revision and exactly one increased sequence. No catalog is fabricated; existing encryption/publish helpers are reused without crypto changes.
+4. Release the held automatic poll; its actual upstream response must contain the newly published head. Hold the ensuing real revision GET response, proving a full pass has begun, then pause via ordinary RPC to exclude later filesystem-observer follow-ups. Release that revision response and observe completion persistence. Require exact downloaded file bytes, the independent revision/sequence in the applied journal, no proposals or unfinished apply/publish operations, numeric public/persisted success, null error and no daemon publication. No manual sync RPC occurs after recovery. Both normal SIGTERM stops drain with exit 0, exact stopped output, removed socket and absent owners.
+
+The real default intervals are pinned and source-verified by the runner before execution: both poll intervals **5000 ms**, full-scan freshness **60000 ms**, legacy host tick **1000 ms**, Blood foreground native poll wait **1000 ms**. Source snapshots must remain unchanged against the base. The fixture does not advance clocks, sleep, alter these intervals or assert wall-clock completion deadlines. Existing 600-second subprocess and 300-second runtime TERM/10-second KILL limits remain hang guards only.
+
+### Exact checks, ABI and safe labels
+
+One fresh offline source/package-cache copy and fresh Blood DB passed Blood **0.0.23**, Clang **21.1.8**, `check`, `lint` and `build nanosync_cli.main`; strict TypeScript passed for fixture/imports. The normal CLI binary SHA-256 was `4ec91804bd59ccd2468cb1e3fd1669c852f580bca1100645a2a083db83ec74f2` (not a bit-reproducibility claim). ABI: ELF64 x86-64 DYN PIE, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`, resolved glibc **2.44-25**, OpenSSL **3.5.8**, SQLite **3.53.3**, llhttp **9.4.3**, no missing libraries. Pinned Bun **1.4.2** ran both fixture and unmodified ordinary legacy entry.
+
+Exact retained outer stdout, exit 0:
+
+```text
+PINNED_DEFAULT_INTERVALS_PASS
+STRICT_TYPESCRIPT_PASS
+OFFLINE_VERSIONS_PASS
+OFFLINE_CHECK_PASS
+OFFLINE_LINT_PASS
+OFFLINE_BUILD_PASS
+ABI_PASS
+RELAY_SELF_CHECK_PASS
+PUBLIC_AUTH_PREFLIGHT_PASS blood
+EQUAL_HEAD_IDLE_PASS blood
+CHANGED_HEAD_AUTO_APPLY_PASS blood
+BLOOD_REAL_SCHEDULER_PASS
+PUBLIC_AUTH_PREFLIGHT_PASS legacy
+EQUAL_HEAD_IDLE_PASS legacy
+CHANGED_HEAD_AUTO_APPLY_PASS legacy
+LEGACY_REAL_SCHEDULER_PASS
+NAMESPACE_CLEANUP_PASS
+PAIRED_REAL_SCHEDULER_PASS
+HOST_BUILD_PROCESS_CLEANUP_PASS
+PROTECTED_SOURCE_UNCHANGED_PASS
+```
+
+The runner also requires the existing exact final scenario summary and empty scenario/runtime stderr; it emits only allowlisted fixed labels, never raw child streams. New engine/phase labels are explicitly allowlisted and invalid/extra-field label rejection is self-checked. Existing relay authentication, owned-origin/redirect/framing checks and safe bounded source coordinates are unchanged.
+
+### Reproduction, cleanup and single t41 handoff
+
+Use a fresh disposable checkout at `a444036` with only `blood-client/interop/{daemon-real-scheduler-run.py,daemon-real-scheduler.ts}` copied from the commit containing this follow-up. The implementing run and independent coordinator replay used this same focused command:
+
+```sh
+/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3 blood-client/interop/daemon-real-scheduler-run.py
+```
+
+The author ran it once with `umask 077`, retaining safe stdout in ignored mode-0700 `.cache/daemon-real-scheduler-a444036/run-001.log`. `attempt-001/` contains immutable executed source snapshots, fixed ABI labels and source/binary digests only. Independent replay labels are in `t41-002.log`; `attempt-002/` preserves its executed sources and ABI/digest metadata. Both daemons passed equal-head idle, changed-head apply, prior retry checks and cleanup. Executed source identity was rechecked after the run:
+
+| Source | SHA-256 |
+| --- | --- |
+| `interop/daemon-real-scheduler-run.py` | `a9d908274f6a361f5641c99989d4995f2c59eeb26a9b1996070fd4b8e66ecd2c` |
+| `interop/daemon-real-scheduler.ts` | `dd4da9dc9c5a88b4d503cd1798c89c2538a42833ef4676df1f78a7734ac0cbbf` |
+| unchanged `interop/real-server.ts` | `6164141d980ef3b896b7ecd5de20799af429f83a47ebe4bbc7c3e055a8ac22ef` |
+
+Build and runtime retain private net/PID/tmp isolation, hidden home, empty sys and private proc/dev; runtime source/build are read-only and environment cleared. Distinct namespaces, loopback-only interfaces and real bidirectional loopback are asserted. Each daemon/relay/server stopped and owned runtime scratch was removed before its engine pass label. The runner removed its fresh build/source/store/cache/binary root and checked owned argv absence. A separate final read-only check passed `EXECUTED_SOURCE_IDENTITY_PASS`, `NO_OWNED_SCRATCH_OR_PROCESS_PASS`, and `PRIVATE_ARCHIVE_PASS`; no `/tmp/nanosync-real-scheduler-*` remained. No credentials, DB, payload, binary, raw stack or child stream retained. Historical archives were not rewritten.
+
+Offline codehygiene inspected only the two changed code files; dense/layout and existing intentional classifier/error-observer findings remain, not a clean-hygiene claim. Installed 0.5.0 advertised 0.8.0; no update performed. `git diff --check` passed. No broader tests, dependencies, cryptographic changes/research, agents, commits, push, goals, mobile, service or host changes. This establishes only this paired recovered idle/change path; other polling/full-scan, coalescing and retry combinations remain open. **One independent replay passed; no broader matrix verification.**

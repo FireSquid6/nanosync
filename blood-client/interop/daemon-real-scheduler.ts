@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { runServer } from '../../packages/cli/src/server.ts';
 import { daemonRequest } from '../../packages/cli/src/daemon-rpc.ts';
 import { bootstrapWorkflow, credentials } from '../../packages/cli/tests/support/legacy-fixture.ts';
-import { HttpRemote } from '../../packages/sync-core/src/index.ts';
+import { HttpRemote, encryptChunk } from '../../packages/sync-core/src/index.ts';
 import { parseProtocolErrorEnvelope } from '../../packages/protocol/src/index.ts';
 
 const syncError = 'Synchronization failed; check the connection and retry.';
@@ -117,8 +117,17 @@ async function scenario(engine: 'blood' | 'legacy', binary: string, port: number
   const retryRelease = Promise.withResolvers<void>();
   const published = Promise.withResolvers<void>();
   const publishRelease = Promise.withResolvers<void>();
+  const resumedHead = Promise.withResolvers<void>();
+  const resumeRelease = Promise.withResolvers<void>();
+  const nextPoll = Promise.withResolvers<void>();
+  const changedRelease = Promise.withResolvers<void>();
+  const applying = Promise.withResolvers<void>();
+  const applyRelease = Promise.withResolvers<void>();
   const violation = Promise.withResolvers<never>();
-  let phase: 'initial' | 'fail' | 'retry' | 'publish' | 'done' = 'initial';
+  let phase: 'initial' | 'fail' | 'retry' | 'publish' | 'done' | 'resume' | 'idle' | 'changed' | 'apply' = 'initial';
+  let idleHeads = 0;
+  let idleReplies = 0;
+  let expectedHead: { revisionId: string | null; sequence: number } | undefined;
   let closing = false;
   let stage = 'setup';
   // Barriers observe this rejection; also handle violations before the first barrier is installed.
@@ -167,6 +176,24 @@ async function scenario(engine: 'blood' | 'legacy', binary: string, port: number
           return new Response(null, { status: 401 });
         }
         operation = 'hold';
+        if (phase === 'resume' && kind === 'head') {
+          resumedHead.resolve();
+          await resumeRelease.promise;
+          assert(!closing);
+          phase = 'done';
+        }
+        if (phase === 'idle') {
+          assert.equal(incoming.method, 'GET');
+          assert.equal(kind, 'head', 'idle interval must contain only head traffic');
+          assert(++idleHeads <= 2);
+          if (idleHeads === 2) {
+            assert.equal(idleReplies, 1);
+            nextPoll.resolve();
+            await changedRelease.promise;
+            assert(!closing);
+            assert.equal(phase, 'changed');
+          }
+        }
         if (url.pathname === '/v1/head' && phase === 'fail') {
           assert.equal(incoming.method, 'GET');
           phase = 'retry';
@@ -198,6 +225,19 @@ async function scenario(engine: 'blood' | 'legacy', binary: string, port: number
         operation = 'response-body';
         const bytes = await response.arrayBuffer();
         operation = 'publication-hold';
+        if (requestPhase === 'idle') {
+          assert.equal(response.status, 200);
+          const head = JSON.parse(Buffer.from(bytes).toString());
+          assert.deepEqual({ revisionId: head.revisionId, sequence: head.sequence }, expectedHead);
+          if (phase === 'idle') assert.equal(++idleReplies, 1);
+        }
+        if (phase === 'changed' && kind === 'revision' && incoming.method === 'GET') {
+          assert.equal(response.status, 200);
+          phase = 'apply';
+          applying.resolve();
+          await applyRelease.promise;
+          assert(!closing);
+        }
         if (url.pathname === '/v1/head/advance' && phase !== 'initial') {
           assert.equal(phase, 'publish');
           assert.equal(response.status, 200);
@@ -373,6 +413,93 @@ async function scenario(engine: 'blood' | 'legacy', binary: string, port: number
     assert.equal(failures, 1);
     assert.equal(advances, 1);
     for (const [path, bytes] of protectedFiles) assert.deepEqual(readFileSync(join(client, path)), bytes);
+    watcher.close();
+    watcher = undefined;
+    stage = 'resume-full-pass';
+    phase = 'resume';
+    await live(daemonRequest(client, 'points.resume', { connectionId: id }));
+    await live(resumedHead.promise);
+    const resumed = Promise.withResolvers<void>();
+    watcher = watch(client, (_event, filename) => {
+      if (filename === 'sync-schedule.json') resumed.resolve();
+    });
+    resumeRelease.resolve();
+    await live(resumed.promise);
+    const settled = await status();
+    assert.equal(settled.running, false);
+    assert.equal(settled.paused, false);
+    assert.equal(settled.error, null);
+    assert.equal(typeof settled.lastSuccess, 'number');
+    assert(Number.isSafeInteger(settled.lastSuccess));
+    const idleSchedule = readFileSync(schedulePath);
+    assert.deepEqual(JSON.parse(idleSchedule.toString()), { [id]: { paused: false, lastSuccess: settled.lastSuccess } });
+    const idleJournal = ['SELECT * FROM heads ORDER BY kind', 'SELECT * FROM proposals',
+      'SELECT * FROM operations ORDER BY id'].map(sql => [sql, rows(sql)] as const);
+    expectedHead = newHead;
+    stage = 'equal-head-next-poll';
+    phase = 'idle';
+    await live(nextPoll.promise);
+    // The next genuine poll cannot start until the preceding equal-head action completes.
+    assert.equal(idleHeads, 2);
+    assert.equal(idleReplies, 1);
+    const idleStatus = await status();
+    assert.equal(idleStatus.lastSuccess, settled.lastSuccess);
+    assert.equal(idleStatus.error, null);
+    assert.equal(idleStatus.paused, false);
+    assert.deepEqual(readFileSync(schedulePath), idleSchedule);
+    for (const [sql, snapshot] of idleJournal) assert.deepEqual(rows(sql), snapshot);
+    assert.equal(readFileSync(note, 'utf8'), dirty);
+    assert.deepEqual(await remote.head(), newHead);
+    assert.equal(advances, 1);
+    console.log(`EQUAL_HEAD_IDLE_PASS ${engine}`);
+
+    stage = 'independent-upstream-publish';
+    const remoteText = 'independent upstream change after recovered idle poll\n';
+    const chunk = await encryptChunk(Buffer.from(remoteText), master, saved.vaultId);
+    const manifest = structuredClone(newManifest.manifest);
+    manifest.revisionId = randomUUID();
+    manifest.parents = [newHead.revisionId];
+    const entry = manifest.entries.find(item => item.name === 'note.txt');
+    assert(entry?.kind === 'file');
+    Object.assign(entry, { size: Buffer.byteLength(remoteText), sha256: digest(remoteText),
+      chunks: [{ objectId: chunk.reference.objectId, length: Buffer.byteLength(remoteText) }] });
+    const independent = await remote.publish(manifest, [], [chunk], master, newHead.revisionId,
+      '2026-01-02T00:00:00.000Z');
+    assert.equal(independent.status, 'accepted');
+    const changedHead = await remote.head();
+    assert.equal(changedHead.revisionId, manifest.revisionId);
+    assert.equal(changedHead.sequence, newHead.sequence + 1);
+    expectedHead = changedHead;
+    // This held automatic poll now sees a real changed head, not a fabricated catalog.
+    phase = 'changed';
+    stage = 'changed-head-auto-apply';
+    changedRelease.resolve();
+    await live(applying.promise);
+    await live(daemonRequest(client, 'points.pause', { connectionId: id }));
+    watcher.close();
+    const applied = Promise.withResolvers<void>();
+    watcher = watch(client, (_event, filename) => {
+      if (filename === 'sync-schedule.json') applied.resolve();
+    });
+    applyRelease.resolve();
+    await live(applied.promise);
+    const final = await status();
+    assert.equal(final.running, false);
+    assert.equal(final.error, null);
+    assert.equal(final.paused, true);
+    assert.equal(typeof final.lastSuccess, 'number');
+    assert(Number.isSafeInteger(final.lastSuccess));
+    assert.deepEqual(JSON.parse(readFileSync(schedulePath, 'utf8')), { [id]: { paused: true, lastSuccess: final.lastSuccess } });
+    assert.equal(readFileSync(note, 'utf8'), remoteText);
+    assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+      { revision: changedHead.revisionId, sequence: changedHead.sequence },
+    ]);
+    assert.deepEqual(rows('SELECT * FROM proposals'), []);
+    assert.deepEqual(rows("SELECT id FROM operations WHERE kind IN ('apply','publish') AND state<>'done'"), []);
+    assert.deepEqual(await remote.head(), changedHead);
+    assert.equal(advances, 1);
+    for (const [path, bytes] of protectedFiles) assert.deepEqual(readFileSync(join(client, path)), bytes);
+    console.log(`CHANGED_HEAD_AUTO_APPLY_PASS ${engine}`);
     stage = 'graceful-stop';
     child.kill('SIGTERM');
     assert.equal(await child.exited, 0);
@@ -390,6 +517,7 @@ async function scenario(engine: 'blood' | 'legacy', binary: string, port: number
     closing = true;
     watcher?.close();
     failRelease.resolve(); retryRelease.resolve(); publishRelease.resolve();
+    resumeRelease.resolve(); changedRelease.resolve(); applyRelease.resolve();
     if (daemon?.exitCode === null) daemon.kill('SIGKILL');
     if (daemon) await daemon.exited;
     await relay?.stop(true);

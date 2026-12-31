@@ -9,24 +9,29 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-ARCHIVE = ROOT / '.cache/daemon-real-scheduler-0d061b9'
-BASE = b'0d061b959e04b7067c3614cd52d8504569905f3a'
+ARCHIVE = ROOT / '.cache/daemon-real-scheduler-a444036'
+BASE = b'a444036540689300d8078c55a85a9878f86d295c'
 BUN = '/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun'
 NIX = '/nix/var/nix/profiles/default/bin/nix'
 PYTHON = '/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3'
 BLOOD = '/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin'
 FIXTURE = ROOT / 'blood-client/interop/real-server.ts'
 SCENARIO = ROOT / 'blood-client/interop/daemon-real-scheduler.ts'
-EXPECTED = (b'RELAY_SELF_CHECK_PASS\nPUBLIC_AUTH_PREFLIGHT_PASS blood\nBLOOD_REAL_SCHEDULER_PASS\n'
-            b'PUBLIC_AUTH_PREFLIGHT_PASS legacy\nLEGACY_REAL_SCHEDULER_PASS\n'
+EXPECTED = (b'RELAY_SELF_CHECK_PASS\nPUBLIC_AUTH_PREFLIGHT_PASS blood\n'
+            b'EQUAL_HEAD_IDLE_PASS blood\nCHANGED_HEAD_AUTO_APPLY_PASS blood\nBLOOD_REAL_SCHEDULER_PASS\n'
+            b'PUBLIC_AUTH_PREFLIGHT_PASS legacy\nEQUAL_HEAD_IDLE_PASS legacy\n'
+            b'CHANGED_HEAD_AUTO_APPLY_PASS legacy\nLEGACY_REAL_SCHEDULER_PASS\n'
             b'daemon-real-scheduler: paired ordinary Blood/legacy nonempty success, one failed full pass, retained success/state, automatic queued retry publication and journal cleanup passed\n')
 STAGES = {'setup', 'public-auth-preflight', 'startup', 'initial-sync', 'failure-hold', 'failure-status',
-          'failure-error', 'retry-publication', 'recovered-status', 'graceful-stop'}
+          'failure-error', 'retry-publication', 'recovered-status', 'resume-full-pass',
+          'equal-head-next-poll', 'independent-upstream-publish', 'changed-head-auto-apply', 'graceful-stop'}
 
 
 def safe_line(line):
     if line in {b'RELAY_SELF_CHECK_PASS', b'BLOOD_REAL_SCHEDULER_PASS', b'LEGACY_REAL_SCHEDULER_PASS',
-                b'PUBLIC_AUTH_PREFLIGHT_PASS blood', b'PUBLIC_AUTH_PREFLIGHT_PASS legacy'}:
+                b'PUBLIC_AUTH_PREFLIGHT_PASS blood', b'PUBLIC_AUTH_PREFLIGHT_PASS legacy',
+                b'EQUAL_HEAD_IDLE_PASS blood', b'EQUAL_HEAD_IDLE_PASS legacy',
+                b'CHANGED_HEAD_AUTO_APPLY_PASS blood', b'CHANGED_HEAD_AUTO_APPLY_PASS legacy'}:
         return True
     fields = line.split(b' ')
     if len(fields) == 3 and fields[0] == b'SCENARIO_BLOCKED':
@@ -34,7 +39,7 @@ def safe_line(line):
     if len(fields) != 7 or fields[0] != b'RELAY_BLOCKED':
         return False
     return (fields[1] in {b'blood', b'legacy'} and
-            fields[2] in {b'initial', b'fail', b'retry', b'publish', b'done'} and
+            fields[2] in {b'initial', b'fail', b'retry', b'publish', b'done', b'resume', b'idle', b'changed', b'apply'} and
             fields[3] in {b'GET', b'HEAD', b'POST', b'PUT', b'DELETE', b'PATCH', b'OPTIONS', b'OTHER'} and
             fields[4] in {b'health', b'capabilities', b'head', b'advance', b'presence', b'object', b'revision', b'job', b'other'} and
             fields[5] in {b'classify', b'authorize', b'hold', b'request-body', b'upstream', b'response-body',
@@ -120,6 +125,18 @@ def main():
     require(safe_line(b'RELAY_BLOCKED blood initial GET capabilities authorize owned-loopback'))
     require(not safe_line(b'RELAY_BLOCKED blood initial GET capabilities authorize unsafe'))
     require(not safe_line(b'SCENARIO_BLOCKED blood unsafe'))
+    require(safe_line(b'EQUAL_HEAD_IDLE_PASS blood'))
+    require(safe_line(b'CHANGED_HEAD_AUTO_APPLY_PASS legacy'))
+    require(not safe_line(b'EQUAL_HEAD_IDLE_PASS blood extra'))
+    for path, snippets in {
+        'packages/cli/src/sync-scheduler.ts': ['const FULL_SCAN_MS = 60_000;', 'options.pollMs ?? 5_000'],
+        'packages/cli/src/daemon.ts': ['setInterval(() => schedule.tick(), 1000)'],
+        'blood-client/daemon/scheduler.blood': ['pub const FULL_SCAN_MS: u64 = 60_000'],
+        'blood-client/daemon/foreground.blood': ['load_bound_scheduler(client, 5000, foreground_now(state))'],
+        'blood-client/daemon/foreground.c': ['poll(events, 2, 1000)'],
+    }.items():
+        require(all(snippet in (ROOT / path).read_text() for snippet in snippets))
+    print('PINNED_DEFAULT_INTERVALS_PASS', flush=True)
     require(not safe_line(b'RELAY_BLOCKED blood initial GET /v1/head authorize owned-loopback'))
     ARCHIVE.mkdir(mode=0o700, exist_ok=True)
     for number in range(1, 4):
