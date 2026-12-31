@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { daemonRequest, daemonSocketPath } from '../../packages/cli/src/daemon-rpc.ts';
@@ -24,6 +24,7 @@ let server: Awaited<ReturnType<typeof runServer>> | undefined;
 let proxy: ReturnType<typeof Bun.serve> | undefined;
 let child: ReturnType<typeof launch> | undefined;
 let failHeads = 0;
+let failedHeads = 0;
 let advanced: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let lastAdvance = '';
@@ -119,6 +120,7 @@ try {
     const path = new URL(incoming.url).pathname;
     if (path === '/v1/head' && failHeads > 0) {
       failHeads--;
+      failedHeads++;
       return Response.json({ secret: 'never publish this diagnostic' }, { status: 503 });
     }
     const payload = incoming.method === 'GET' ? undefined : await incoming.arrayBuffer();
@@ -316,7 +318,55 @@ try {
   ], 'shutdown must drain the verified apply commit');
   assert.deepEqual(rows("SELECT id FROM operations WHERE kind='apply' AND state<>'done'"), []);
   assert(!existsSync(join(state, '.sync-owner')));
+  // Pause plus a completed manual pass excludes automatic heads before arming the failure.
+  child = launch(false);
+  await child.ready;
+  assert.deepEqual(await daemonRequest(client, 'points.pause', { connectionId: id }), { paused: true });
+  await daemonRequest(client, 'sync', { path: root });
+  const beforeFailure = await status();
+  assert.equal(beforeFailure.paused, true);
+  assert.equal(beforeFailure.running, false);
+  assert.equal(beforeFailure.queued, false);
+  assert.equal(beforeFailure.error, null);
+  assert.notEqual(beforeFailure.lastSuccess, null);
+  const schedulePath = join(client, 'sync-schedule.json');
+  const pausedSchedule = readFileSync(schedulePath);
+  assert.deepEqual(JSON.parse(pausedSchedule.toString())[id], {
+    paused: true, lastSuccess: beforeFailure.lastSuccess,
+  });
+  assert.equal(failHeads, 0);
+  const failuresBefore = failedHeads;
+  const admission: string[] = [];
+  failHeads = 1;
+  await assert.rejects(daemonRequest(client, 'sync', { path: root }, undefined, event => {
+    if (event.event === 'progress') admission.push(event.message);
+  }), {
+    code: 'OPERATION_FAILED',
+    message: 'Synchronization failed; check the connection and retry.',
+    exitCode: 2,
+  });
+  assert.deepEqual(admission, ['Sync admitted.']);
+  assert.equal(failHeads, 0);
+  assert.equal(failedHeads - failuresBefore, 1);
+  const afterFailure = await status();
+  assert.equal(afterFailure.paused, true);
+  assert.equal(afterFailure.running, false);
+  assert.equal(afterFailure.queued, false);
+  assert.equal(afterFailure.error, 'Synchronization failed; check the connection and retry.');
+  assert.equal(afterFailure.lastSuccess, beforeFailure.lastSuccess);
+  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
+  assert(!existsSync(join(state, '.sync-owner')));
+  assert(!existsSync(join(client, 'registry-lock', '.sync-owner')));
+  await child.stop();
+  await assert.rejects(new Promise<void>((resolve, reject) => {
+    const socket = createConnection(daemonSocketPath(client));
+    socket.once('error', reject);
+    socket.once('connect', () => { socket.destroy(); resolve(); });
+  }), { code: 'ENOENT' });
+  assert.equal(failedHeads - failuresBefore, 1);
+  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
   child = undefined;
+  console.log('daemon-scheduler: normal paused full-sync failure retained success and schedule');
   console.log('daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed;'
     + ' idle/local/remote/retry/recovery/pause/manual/restart, real preview observer,'
     + ' accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified');

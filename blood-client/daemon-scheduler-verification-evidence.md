@@ -1,4 +1,6 @@
-# Bounded DAEMON scheduler verification at clean 395d7d4
+# Bounded DAEMON scheduler verification
+
+Latest slice: [normal full-sync failure at clean `8fa4508`](#normal-full-sync-failure-at-clean-8fa4508). The earlier clean `395d7d4` verification below remains separate historical evidence.
 
 ## Result and scope
 
@@ -119,3 +121,58 @@ The fixture's `launch.stop()` explicitly awaits exit 0, empty child stderr, exac
 Bwrap returned 0; private namespace resources ended. Outer `finally` removed the owned build/store root and asserted absence. A post-return host check matched complete argv entries for the owned wrapper/fixture without printing command lines/PIDs and found none; the owned build prefix was absent. The scratch wrapper was then unlinked and absence checked. `git diff --check` passed; only this evidence and its checklist link changed, unstaged.
 
 **All Client daemon, CLI, Server and release gates remain open; no task closure.** This is a Nix-backed Linux foreground/scheduler fixture slice, not installed service/login/reboot, disjoint-removal responsiveness, supported distribution/release, full failed-sync timestamp matrix, full parity, mobile or cutover approval.
+
+## Normal full-sync failure at clean 8fa4508
+
+Started with empty `git status --short` at `8fa4508bca5b562af601e89ec425244255174130`, equal to the locally recorded `origin/blood-rewrite`; no fetch or remote-freshness claim. Only `interop/daemon-scheduler.ts`, this evidence and the Client daemon checklist changed. No runtime, dependency, pin, default or host-setting changes. No agents, staging, commit, push or goals. **t41's independent verification is separate and is not claimed by this implementing run.**
+
+### Added live assertions
+
+The fixture retains every previous assertion and the entire previous stdout line. After the existing mutation-drain host has stopped, it launches the **ordinary daemon preview**, without any scheduler test RPC in this new section:
+
+1. Await readiness and the persisted `points.pause` acknowledgment. Pause alone does not drain; await a successful ordinary explicit `sync` afterward. Check paused, not running, not queued, null error and non-null `status.lastSuccess`. This is a real success in the current normal-preview instance, not merely loaded stepped history.
+2. Capture the entire schedule as bytes and assert its selected entry is exactly `{paused: true, lastSuccess: <that successful status value>}`. Require the existing `failHeads` seam to be unarmed before selection.
+3. Arm exactly one existing proxy `/v1/head` 503. Issue exactly one ordinary explicit full `sync`. Require exactly `Sync admitted.` (not queued), then await the actual rejected final RPC: fixed generic message, `OPERATION_FAILED`, exit 2. The existing diagnostic-only 503 body is not a valid protocol error envelope, so the existing HTTP decoder produces `UnexpectedResponse`, not a validated remote-code exit 5. No error body or private output is reported.
+4. Require the failure budget to be exhausted and the consumed-failure counter delta to equal one. Require paused, not running, not queued, the fixed safe status error, **the identical prior non-null `status.lastSuccess`**, and **byte-identical entire persisted schedule**, including pause.
+5. Require absent replica and registry ownership. Await ordinary preview SIGTERM/exit 0, exact readiness output and empty stderr through the existing `stop()`, which asserts absent daemon ownership and socket. A real Unix-socket connection must then fail with `ENOENT`. Recheck exactly one consumed failure and unchanged schedule after shutdown. Existing `finally` stops proxy/server and removes fixture scratch.
+
+At the arming point, pause excludes automatic hints/polls, the completed successful manual RPC plus drained status excludes an older operation, and the admitted manual request is the sole remaining work. Static contract inspection (`daemon/coordinator.blood`, `rpc_status.blood`, `scheduler.blood`, `bound_run.blood`, `http/http.blood`, and TypeScript `daemonRequest`) confirms manual sync forces a full pass even while paused and final replies follow worker completion. This is not a failed unrelated head poll relabeled as full-sync failure. The counter records actual proxy 503 consumption, not a scheduling intent. There are no sleeps, fake time, elapsed-time comparisons, local edits or remote publications in this added section. Old stepped cases remain stepped evidence. Optional reopen was not added.
+
+### Execution and exact commands
+
+Fresh pinned offline builds passed, with the **same two binary SHA-256 values and ABI/library checks recorded above**. This slice did not rerun the eleven separately selected Blood unit tests; it ran the extended real fixture, including all old assertions. Wrapper source SHA-256: `031a3ca65c9fb8125fc5b370794565face634ad441463c6248d1977eb88c5ed1`. `$WRAPPER=/tmp/nanosync-daemon-real-failure.py`; `$OUT` was a fresh mode-0700 `mkdtemp(prefix='ns-daemon-real-failure-')`, never printed. Root, Python, Bun, Nix, build PATH, offline environment, flake revisions, target and ABI checks are exactly those above.
+
+```sh
+git status --short
+git log -1 --oneline
+git rev-parse origin/blood-rewrite
+# From the repository root; streams captured in memory, never forwarded:
+"$PYTHON" "$WRAPPER" 2>/dev/null
+# Wrapper build argv, cwd blood-client, BLOOD_OFFLINE=1 BLOOD_DAEMON=0:
+"$NIX" develop --offline --no-write-lock-file path:. --command bash -ec \
+  'blood --version | grep -q "0.0.23"; clang --version | grep -q "21.1.8"; blood --db "$1/store" build nanosync_interop.main -o "$1/interop"; blood --db "$1/store" build nanosync_daemon_preview.main -o "$1/daemon-preview"' \
+  bash "$OUT"
+# For each binary: captured readelf -h, readelf -l, ldd and SHA-256 checks as above.
+/usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+  --tmpfs /tmp --ro-bind "$OUT" "$OUT" --ro-bind "$WRAPPER" "$WRAPPER" \
+  --tmpfs /sys --proc /proc --dev /dev --clearenv \
+  --setenv HOME /tmp/home --setenv TMPDIR /tmp --setenv PATH /usr/bin:/bin \
+  --chdir "$PWD" /usr/bin/timeout --signal=TERM --kill-after=10s 300s \
+  "$PYTHON" "$WRAPPER" --runtime "$OUT" "$HOST_NET_NS" "$HOST_PID_NS"
+# Inside runtime, only after the kernel preflight:
+"$BUN" blood-client/interop/daemon-scheduler.ts "$OUT/interop" "$OUT/daemon-preview"
+```
+
+The wrapper first self-tested captured subprocess exit 7 with a private sentinel and required a fixed `unknown` report. It checked distinct kernel net/PID namespaces, only `lo` via `socket.if_nameindex()`, empty `/sys`, actual loopback bind/listen/connect/accept and bidirectional bytes, without interface configuration. Fixture stdout was compared byte-for-byte including final LF against these two fixed lines; stderr had to be empty:
+
+```text
+daemon-scheduler: normal paused full-sync failure retained success and schedule
+daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed; idle/local/remote/retry/recovery/pause/manual/restart, real preview observer, accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified
+```
+
+There were **three wrapper invocations**, not a first-attempt clean pass. The first returned fixed `sandbox unknown` because nested safe diagnostics were not propagated. With fixed-label propagation added, the second explicitly reached `namespace-teardown` after exact fixture stdout and empty stderr passed, then failed an incorrect scratch-wrapper assumption that only PID 1 and the Python wrapper remained. The corrected wrapper permits only its actual `/proc` parent chain (bwrap/timeout ancestors and itself), still rejecting every extra process. No fixture expectation was weakened. The final invocation, including the added post-stop socket refusal probe, returned only `DAEMON_REAL_FAILURE_PASS`: complete fixture exit 0, exact stdout, empty stderr, no scheduler scratch, no extra namespace processes, namespace wrapper exit 0, owned build/store removal and no host process with the exact owned binary/fixture argv entries. The timeout was only a hang guard and did not fire. No child output, credential, database dump or private path was retained or published.
+
+Offline codehygiene ran on the touched TypeScript file: exit 0; six `cramped_layout` findings on the adjacent post-failure assertions were retained as one readable invariant group, not a clean-hygiene claim. Its update notice advertised 0.8.0; no update performed. `git diff --check` passed. The scratch wrapper was removed after recording its hash.
+
+**Remaining limits:** this closes only one bounded live failed-full-sync timestamp comparison in a paused, single-point normal preview. No reopen/retry matrix, installed-service/login/reboot, release/platform certification, mobile, public networking or full-parity claim. All checklist gates remain open; t41 independently rebuilt identical interop/preview binaries and reran the entire extended fixture: both exact labels, exit 0, empty stderr, and no leftover scheduler scratch or children.
