@@ -134,6 +134,81 @@ remained. No Linux runtime, full CLI build, RPC, or Darwin job support is claime
 The host SDK exposes `NOTE_MACH_CONTINUOUS_TIME` for `EVFILT_TIMER`; a cancellable
 continuous-clock timer is a candidate, not verified against the pinned SDK or at runtime.
 
+## Continuous-clock watchdog probe at clean `2763847`
+
+**Timer probe passed; production integration stopped at group cleanup.** No
+change to `cli/jobs.c` on either platform, and no relative/realtime fallback or
+Darwin timeout refusal was integrated.
+
+- **Clock and range:** Apple SDK 14.4 `sys/event.h` declares `kevent64` with
+  signed 64-bit `data`. `NOTE_ABSOLUTE | NOTE_MACHTIME | NOTE_MACH_CONTINUOUS_TIME`
+  takes an absolute `mach_continuous_time()` deadline in Mach ticks, not
+  milliseconds, nanoseconds, or the wall-clock epoch (continuous + absolute
+  **without** `NOTE_MACHTIME` still uses the wall-clock epoch). The SDK
+  `mach_time.h` documents that the clock advances during sleep;
+  [XNU timer validation and arming](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L1399-L1658)
+  use that same clock and arm a continuous one-shot. The overlay rounds up
+  `ms * 1,000,000 * denom / numer`, adds the current tick count in 128-bit
+  arithmetic and rejects values above `INT64_MAX` before narrowing. The
+  public max (`INT32_MAX` ms) fit; `UINT64_MAX` ms was rejected by the helper.
+- **Inheritance:** [XNU creates the kqueue fd](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L3052-L3080)
+  with `FP_CLOEXEC | FP_CLOFORK` and `FG_CONFINED` before publishing it;
+  [fd table copying](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_descrip.c#L949-L978)
+  excludes it. The native probe observed `FD_CLOEXEC` in the parent and
+  `EBADF` in an actual fork child and a `posix_spawn` exec child.
+- **Timer and finish:** The harness saw a real `EVFILT_TIMER` delivery after
+  rearming to a past Mach tick and observed `SIGKILL` on the owned leader
+  (`WNOWAIT`) plus pipe EOF from the two-member group. The other case saw
+  `EVFILT_USER` delivery on finish, joined, verified the queue was closed and
+  the leader still alive, then released it through its gate pipe. Both cases
+  join before `waitpid`; the candidate leaves the existing public reap order
+  (observe without reaping, join, group cleanup, reap) intact.
+- **Untimed diagnostic, separately:** A synchronized, owned single-leader
+  group reproduced the previous group fixture's `job_reap=-1` at the
+  zombie-only boundary. The first explicit group kill succeeded. In the
+  subsequent public reap, `waitid(P_PID, ..., WEXITED | WNOWAIT)` succeeded
+  and returned the expected `si_pid`; the **second** `kill(-pid, SIGKILL)`
+  returned `EPERM` (1), so `job_reap` returned `-1` **before** `waitpid`.
+  The harness reaped the retained leader directly after recording this.
+  [XNU group kill](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_sig.c#L1675-L1720)
+  skips zombies and can return `EPERM` when nobody was signaled. That errno
+  alone does not establish a safe empty group; do not blanket-ignore it or
+  release the leader PID before group cleanup. The prior fixture itself was
+  not rerun; the timer result does not clear the job reap gate.
+- **First full CLI blocker:** Still `cli/native.c:122`, atomic nonblocking,
+  close-on-exec Unix RPC socket creation. Not retried; no full CLI build,
+  runtime, or parity claim.
+
+Reproduce locally for t41 from `blood-client` with the retained, ignored
+`.cache/darwin-job-watchdog-2763847/{jobs.c,jobs-probe.patch,probe.c}` at the
+repo root. `jobs-probe.patch` applies to `2763847` but was **not** applied to
+tracked sources. One locked offline shell on macOS 27.2.1 arm64 (26B131), Clang
+21.1.8, SDK 14.4, target `arm64-apple-macosx15.0`:
+
+```sh
+nix develop path:. --offline --no-write-lock-file --command sh -e <<'SH'
+umask 077; ulimit -c 0
+OUT=$(mktemp -d /private/tmp/nanosync-darwin-jobs.XXXXXXXX)
+trap 'rm -rf -- "$OUT"' EXIT
+PROBE=../.cache/darwin-job-watchdog-2763847
+cc() { "$BLOOD_CC" --target=arm64-apple-macosx15.0 -Wall -Wextra -Werror -Wno-overriding-option -O2 -pthread "$@"; }
+cc -c "$PROBE/jobs.c" -o "$OUT/jobs.o"
+file "$OUT/jobs.o"
+nm -gU "$OUT/jobs.o" | grep nanosync_cli_job_
+cc "$PROBE/probe.c" -o "$OUT/probe"
+"$OUT/probe"
+SH
+```
+
+Exit 0, arm64 Mach-O object with all three job ABI exports. Diagnostic line:
+`untimed: waitid_errno=0 si_pid_matches=1 cleanup_kill_errno=1 reap_result=-1`.
+The harness expects this diagnostic, not a passing public reap. No sleeps,
+latency assertions, suspend test, or Linux rerun. Temporary binaries were
+removed; only the local probe sources/patch and this evidence were retained.
+The coordinator independently built and ran only `probe.c` once with the same
+flags and locked shell. Mach-O arm64 PIE, all four fixed probe results, the
+same reap diagnostic and scratch cleanup matched.
+
 ## Exact failure and reproduction
 
 From the repository root, with the existing Blood 0.0.23 on `PATH` and cached Nix
