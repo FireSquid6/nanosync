@@ -1,6 +1,6 @@
 # Bounded DAEMON scheduler verification
 
-Latest follow-up: [preflight-stopped ordering/diagnostic candidate at clean `20ad667`](#orderingdiagnostic-follow-up-at-clean-20ad667--preflight-stop); tracked fixture unchanged, no new runtime result. Earlier attempt: [blocked single unattached registration removal at clean `950c2b7`](#blocked-single-unattached-registration-removal-at-clean-950c2b7); no new runtime result is established. Latest passing slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
+Latest attempt: [attached two-root removal preflight stop at clean `260334f`](#attached-two-root-removal-preflight-stop-at-clean-260334f); no build or runtime result, unverified candidate removed. Earlier follow-up: [preflight-stopped ordering/diagnostic candidate at clean `20ad667`](#orderingdiagnostic-follow-up-at-clean-20ad667--preflight-stop); tracked fixture unchanged, no new runtime result. Earlier attempt: [blocked single unattached registration removal at clean `950c2b7`](#blocked-single-unattached-registration-removal-at-clean-950c2b7); no new runtime result is established. Latest passing slice: [paired ordinary legacy/Blood held listings at clean `78940e3`](#paired-ordinary-legacyblood-held-listings-at-clean-78940e3). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
 
 ## Result and scope
 
@@ -682,3 +682,61 @@ Both commands were run with stdout/stderr captured, allowing only the fixed stat
 Each actual run rebuilt both pinned offline Blood targets, checked the two exact binary digests and x86-64 ELF64 Nix glibc ABI above, and validated the fixed-label extractor self-checks. Both passed the kernel loopback/PID/tmp namespace preflight and complete six-line fixture oracle: the three banners documented in the initial draft wrapper and the existing paused failure, paused reopen and exact count banners. Each returned only `DAEMON_DISJOINT_FOLLOWUP_PASS`, exit 0 and empty wrapper stderr; fixture stderr was empty. Wrapper assertions verified exact expected output, no scheduler scratch or extra namespace processes, removal of the fresh build/store root and no surviving exact owned binary/fixture argv on the host. The temporary tracked-source wrapper directory was removed and its absence checked. No raw child output or usable fixture state retained. `git diff --check` passed.
 
 This confirms a responsiveness difference for **one unrelated unattached registration** in the tested foreground workflow. No behavior change or user approval of the difference; attached/disjoint batches, removal failure/rollback during active sync, installed service/reboot and release support remain open.
+
+## Attached two-root removal preflight stop at clean 260334f
+
+**BLOCKED before build/runtime.** Started at clean `260334f` in `parity-cli`.
+No fetch, merge, agents, goals, staging, commits, push, installation, mobile or
+host/service changes. Read the complete scheduler fixture, existing unattached
+removal result and registry/replica lease-split blocker, Blood
+`connection_remove.blood` and public serializer, and legacy removal, scheduler,
+RPC and binding code. The existing lease authority blocker was not changed or
+worked around.
+
+Static existing behavior agrees for this proposed paused/drained case:
+nonforce removal of an attached registration returns `CONNECTION_IN_USE`,
+`Vaults remain attached; disconnect them or explicitly use --force`, exit 2.
+Forced removal takes registry and all attached replica ownership before cleanup;
+it preserves plaintext and saved keys, removes markers/bindings and the known
+journal/cache files, and retains replica directories. The success result is
+`{serverId, removed: true, remotelyRevoked: false}`. These are source observations,
+**not newly observed RPC results**. Blood status additionally exposes `queued`
+and `openConflicts`; the legacy status serializer does not.
+
+Prepared a test-only `--attached-removal` branch in the existing topology, leaving
+the no-option fixture intact. Intended to run ordinary legacy then ordinary
+Blood against two disjoint roots on the same selected real enrolled server,
+with acknowledged pause followed by completed explicit full sync for each.
+The registered/keyed control explicitly copied the fixture's enrolled credentials
+under another local registration ID; it was not claimed to be another remote
+device enrollment. Planned assertions covered whole public refusal/success/list/
+status envelopes, unchanged records after refusal, empty proposals and released
+owners, baseline forced cleanup, identical plaintext bytes/modes, retained keys
+and control registration, and a successful control vault listing after removal.
+No held lease, active removal or additional restart case was included.
+
+The first captured strict comparison did not return its expected fixed success
+oracle. One diagnostic-only invocation of the same checker confirmed comparison
+failure (exit 1); no candidate fix or runtime retry followed. The checker used
+installed TypeScript, repository strict options plus ESNext/DOM/Bun libraries,
+and compared sorted `(filename, code, message)` diagnostic multisets for
+`git show HEAD:blood-client/interop/daemon-scheduler.ts` versus the candidate.
+Captured diagnostics were discarded, not forwarded or retained. No safe source
+coordinate or individual diagnostic was recovered; the exact type error is
+unlocated. This is **not** a clean strict-TypeScript claim or a claim that the
+candidate ran.
+
+Discarded candidate SHA-256:
+`86a84cc6fd48d1bbe72b16dffa70dab9ffc48585475fa89cd5260485c72cbe8a`.
+Discarded checker SHA-256:
+`02bf3ba5e13cb031ab58336e380d3cd1265945a7da8938a6b9ef83f9aa0a91fd`.
+Restored the tracked fixture exactly to HEAD and removed the owned ignored
+checker directory. Only this evidence and the checklist note remain changed.
+
+**Not reached:** pinned offline build, fresh ELF/library ABI checks, real bwrap
+network/PID/private-tmp preflight, focused runtime, readability gate and t41
+replay. No runner/binary, build/store, daemon, server, proxy, lease, socket or
+runtime scratch was created, so there is no runtime-cleanup pass to claim or
+replay artifact to retain. No broad suites were run. The previously verified
+unattached-removal result remains separate. All parity/release gates stay open;
+attached idle/paused multi-point removal is still unverified.
