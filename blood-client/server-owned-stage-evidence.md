@@ -1,0 +1,113 @@
+# Disposable staged upload in the real owner loop — clean `a8ac6f7`
+
+**Verified test-only source overlay, not a shipping selector or preview/CLI parity claim.** Started clean at `a8ac6f7124a8d81925f5bfc73973f32d36e63d10`. No tracked production source, manifest, cap, route, dependency, crypto or schema changes. No agents, commits/push, goals, mobile, host or deployment work. The coordinator independently rebuilt and ran the focused scenario once in fresh scratch: ABI, committed upload with no transaction across body receipt, exact readback, replay/error/EOF/stop, and teardown gates passed. Coordinator scratch was removed.
+
+## Integration boundary
+
+Read the prior `server-private-upload.{c,-tests.blood,-replay.sh}`, [single-inspection evidence](server-single-inspection-evidence.md), private `ingress_handoff`/`ingress_stream` and `stream_validation`/inspector ownership, and Blood `finalize_staged_upload`/`upload_transaction`.
+
+New files are exclusively `interop/server-owned-stage{.c,.blood,.ts,-overlay.py,-replay.sh}` plus this evidence. The runner archives the exact base into owned scratch and injects the C/Blood bridge. The exact-match Python patch changes only that archive's `server-storage/{server.blood,package.blood}` and `server-preview/main.blood`. `overlay.diff` records the applied patch. **Do not apply that patch to the shipping packages or install its binary.**
+
+The built disposable preview accepts an additional, explicit final `--staged-upload-test` argument to its existing `--disposable-existing ROOT --port PORT` invocation. It cannot be combined with `--web-ui`. Without it, even the overlay binary uses normal `Native.ingress_open/next/close`; the shipping CLI/preview sources, ordinary invocations and default **two receive slots** remain unchanged. No environment selector or general configuration was introduced. The special option is deliberately absent from shipping usage/help.
+
+This is the real chain:
+
+```text
+preview.main -> serve -> with_daemon_owner -> serve_owned
+  -> private-file/metadata checks, pepper, staging reclamation, Disk.open, real listen_at
+  -> same maintenance loop -> native handoff_next -> header-ready (-115)
+  -> Blood copies actual request fields -> fresh pre-stage authorize/target/method/length
+  -> native exclusive stage + same llhttp parser/scratch/framing -> complete receipt
+  -> unchanged finalize_staged_upload -> fresh authorize -> current vault/replay
+  -> lazy single inspection/take -> Blood frame/length/request-checksum validation
+  -> explicit native request-digest match/bind/publish -> catalog/result COMMIT
+  -> existing write_reply -> native release closes retained socket/connection/stage
+```
+
+No fixture listener, in-memory metadata, private replacement serving loop or direct policy call stands in for `serve_owned`. The normal queued file-backed GET uses the explicitly borrowed underlying ingress; the opaque preview owner is never cast to a different owner layout. Normal completed requests retain their existing connection/fd transfers and handler path. No copied stage owner, fabricated connection, cached identity or substituted evidence digest.
+
+**Serial active-stage limitation:** this disposable mode synchronously drives one exclusive stage to completion/failure. Other receive slots, queued egress and periodic work do not progress while it waits. It retains existing absolute receive deadlines, bounded scratch and disk inspector; it is not concurrent serving, streaming parity, a capacity increase or a production candidate. Do not enable it by default.
+
+## Ownership and transaction checks
+
+- Native heap owner has a fixed address and exclusively contains the handoff, stream verifier and disposal counters. It borrows the live Disk and listener, which outlive it. No stage fd or mutable evidence pointer crosses the ABI.
+- No stage exists before actual-request authorization and header checks. The pre-stage identity is discarded; finalizer authorization is fresh. Replay remains after complete framing but before inspection/publication. Native evidence is inspection, never authority.
+- Successful `ingress_stream_begin` alone transfers the disposal callback. Failed begin leaves disposal with the preview owner. Each header-ready branch immediately registers a Blood `defer release`, including decode/auth/length errors. Stream EOF/stop/failure aborts and invokes the callback internally; later release sees it consumed. Release clears the spent sink before the next request.
+- Publication already performs terminal native stage cleanup; the eventual callback consumes the logical owner without closing/unlinking it twice. Runtime assertions require exactly one disposal per created stage, at most one active stage. Open/close and fd borrows are explicit; owner close precedes Disk close.
+- Blood has `BEGIN IMMEDIATE`/`ROLLBACK` self-checks immediately before and after native receipt, outside the finalizer transaction. More importantly, the fixture independently obtains and releases a SQLite writer lock **while the actual listener is waiting for the body**, after observing a real stage. Native receipt has no DB reference. The final transaction includes storage verification/publication but no network IO. `write_reply` runs only after finalizer return/COMMIT (or error rollback).
+- Existing same-fd verification, explicit match-before-bind, stable stat/name identity, no-replace linking, collision behavior and error ordering are reused unchanged. No new crypto, checksum implementation or weakened verifier.
+
+## Isolated live proof
+
+Pinned baseline Bun `runServer` and existing `bootstrapWorkflow` seed an owned on-disk ordinary server fixture with a genuine vault, approved device/token and genesis. Baseline stops and releases its lease before the Blood preview starts on port 0. Existing `encryptChunk` produces a genuine **4 MiB plaintext / 4,194,400-byte encrypted frame**. The fixture never inserts upload catalog/results or fabricates ciphertext. Bun opens the same live `metadata.sqlite` only for snapshots/lock checks; no schema overrides.
+
+One focused scenario, all through the actual listener:
+
+1. Actual invalid bearer, headers only: exact **401** HTTP bytes, no stage/inspection/publication, authoritative metadata unchanged.
+2. Actual approved PUT: queue header + 512 real frame bytes; wait for native `PREVIEW_STAGE_BEGIN`; exactly one private stage exists. External SQLite `BEGIN IMMEDIATE` succeeds while body is withheld. Send remaining bytes; exact **201** header/body through EOF. Catalog row and idempotency result are committed when success is observed; stage directory empty.
+3. Actual authorized GET: exact entire HTTP response, headers, SHA and **4,194,400 bytes through EOF**, matching both the generated frame and final disk file. Uses existing queued file-backed read path.
+4. Same key/metadata, complete changed-body frame (invalid magic and different actual checksum): exact stored **200** replay; zero evidence/publication calls, one stage disposal, unchanged catalog/result/head/session snapshots.
+5. New key with that invalid complete frame: exact **400 MALFORMED_REQUEST**, one evidence call, zero publications, unchanged authoritative metadata and empty staging. This retains frame-error priority over the also-wrong checksum.
+6. Fresh authenticated header + 512 bytes, then transport write EOF: **no response bytes**, zero inspection/publication, one disposal. Health remains exact 200 afterward; metadata unchanged.
+7. Fresh authenticated header + 512 bytes, observe stage, external writer lock succeeds, then SIGTERM: **no response bytes**, one disposal, **exit 0/reaped**, unchanged metadata, empty staging, ownership lease absent, listener refused.
+
+Snapshots include immutable object metadata, terminal idempotency rows, server head, password sessions and upload sessions. Periodic integrity timestamps are intentionally excluded so the test does not depend on maintenance timing. Synchronization is native phase output and socket/stream EOF, not sleeps or wall-clock performance assertions. Outer timeout is failure containment only.
+
+Final native release tuples `(stages, evidence calls, publication calls, disposals)`:
+
+```text
+unauthorized   (0,0,0,0)
+stored         (1,1,1,1)
+matched replay (1,0,0,1)
+malformed      (1,1,0,1)
+short EOF      (1,0,0,1)
+stop           (1,0,0,1)
+```
+
+The call counters are bridge-operation counters, not another digest-init measurement. This milestone reuses the prior single-inspection implementation unchanged. No new live post-receipt revocation race or complete checksum/error matrix was run; fresh final auth remains visibly in the unchanged finalizer, and prior fixture evidence covers the revocation boundary.
+
+## Scoped internal ABI
+
+Only the archive's allowlist exports these eleven symbols. Linux x86-64, `x86_64-unknown-linux-gnu`; LLVM return/parameter signatures and exact symbol set are asserted. Byte/result slices flatten to pointer + `uint64_t`; CStr is borrowed NUL-terminated text. All handles are opaque `void *`.
+
+```c
+void *ns_preview_open(int32_t listener);
+void *ns_preview_ingress(void *owner);
+void *ns_preview_next(void *owner, int64_t *result, uint64_t result_count);
+int32_t ns_preview_field(void *owner, uint32_t index, char *out, uint64_t capacity);
+int32_t ns_preview_fd(void *owner);
+int32_t ns_preview_stage(void *owner, void *disk, uint64_t expected_length);
+int32_t ns_preview_evidence(void *owner, unsigned char *out, uint64_t capacity);
+uint64_t ns_preview_length(void *owner);
+int32_t ns_preview_publish(void *owner, const char *key,
+    const unsigned char *request_digest, uint64_t digest_size);
+void ns_preview_release(void *owner);
+void ns_preview_close(void *owner);
+```
+
+`next` requires result_count 2: NULL/-115 means header-ready, with socket and connection retained; ordinary terminal requests preserve the original transfers. -11 is a maintenance tick, -125 stop. `field` and `fd` borrow only the currently retained request; `fd` is -1 after stream failure and never transfers the descriptor. `ingress` explicitly borrows the underlying owner for unchanged queued GET use. `stage` returns 0 only for complete framed receipt. `evidence` requires exactly 112 output bytes (80 prefix + 32 digest), once after complete receipt; length comes from the same stage. `publish` requires the actual request digest, exactly 32 bytes, and keeps native outcomes 0 stored / 1 identical / 2 conflict / negative failure. `release` consumes the current request/stage resources, but keeps the reusable ingress alive; `close` consumes that owner. None may outlive the borrowed Disk.
+
+## Commands, checks and cleanup
+
+```sh
+bash -n blood-client/interop/server-owned-stage-replay.sh
+bash blood-client/interop/server-owned-stage-replay.sh
+# t41: execute once with independent artifacts, before changing HEAD:
+bash blood-client/interop/server-owned-stage-replay.sh \
+  "$PWD/.cache/server-owned-stage-a8ac6f7/t41"
+git diff --check
+```
+
+Runner pins exact base, Blood **0.0.23 #304e45c1 / store #ce5d0f30**, Clang **21.1.8**, Bun **1.4.2**, existing locked project Nix inputs and copied Blood package cache. `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`, `nix develop --offline --no-write-lock-file path:.`; no install/fetch. It refuses changed protected shipping sources/pins. Build, diagnostics and runtime share private **network/PID/tmp** namespaces, only loopback, hidden host home and read-only checkout. Owned OUT alone is writable; proc/dev are private mounts.
+
+Focused gates: optimized C `-Wall -Wextra -Werror` syntax check; eleven-symbol LLVM ABI assertion; strict TS check for only this fixture and imports; Blood preview-entry check; lint of injected bridge/changed owner/entry (**0 findings**); pinned preview build; the live scenario above. No broad/native Blood test suites or other runtime matrices. LLVM diagnostic `-O0` retains only the known `_FORTIFY_SOURCE` warning.
+
+All final gates pass. Artifacts: `.cache/server-owned-stage-a8ac6f7/{focused.log,bridge-abi.txt,binary-abi.txt,overlay.diff,source.sha256,cleanup.log,hygiene.log}`. Final build SHA-256: `10e927b711f41e191770fef861067d45bcef1429241e17a32d5074a2773a7dad`; scratch paths embedded in builds mean a fresh verifier build need not have that same binary digest. ABI/dependency details are in `binary-abi.txt`.
+
+Teardown: fixture kills/reaps its own child on error, stops baseline if still owned, closes its DB and removes its entire fixture root. Final success checks empty staging, lease/listener release, reaped preview and removed fixture directory. Runner removes only its known compiler/Bun cache directories (`blood-publish-UID`, `node-compile-cache`) under private OUT/tmp, asserts no other tmp entries, then deletes source/store/build/cache scratch via exit trap. Namespace teardown contains failures too. No `ns-owned-stage.*` scratch remains on host.
+
+Accounting: eight runner invocations. First three stopped before runtime (TS resolution from archive cwd, typed-array default inference, Blood `.None` type annotation). Two seed-only attempts found and diagnosed Bun SQLite's need for explicit `readwrite: true` with `create: false`. The next two completed the live scenario but rejected tool-cache leftovers at the final cleanup assertion; the latter identified their exact names. The final run passed every gate after scoped owned-cache removal. Failed attempts retained only credential-free logs and always exit-trap-cleaned scratch; `attempt-1.log` through `attempt-7.log` record them. No serving package change was retained from any attempt.
+
+Offline hygiene 0.5.0: C is clean after wrapping a long disposal line. Remaining TS/overlay findings concern long exact wire/SQL/source replacement strings and direct scenario layout; kept those literal assertions rather than add abstractions or alter bytes. Version 0.8.0 was advertised, not installed.
+
+Not qualified: concurrent/dual staged uploads, storage fault injection, cancellation at every instruction, slow-reader/latency behavior, multi-vault/legacy parity, broad adversarial framing, larger uploads or production/release use. This opt-in intentionally stalls other work during the exclusive stage. Defaults remain untouched.
