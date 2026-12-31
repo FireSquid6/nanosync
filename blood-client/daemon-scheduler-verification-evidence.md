@@ -659,4 +659,26 @@ Retained local SHA-256 review manifest:
 
 Tracked `interop/daemon-scheduler.ts` and `git show HEAD:blood-client/interop/daemon-scheduler.ts` both hash to `4bc7948189b8c6adb86a0e7cdda406e259b766a6051241c2b80f0c94eef01564`. Original archive digest is unchanged. No runtime/build roots, daemon/server/proxy/listeners/leases, runtime scratch, VM or child streams were created or retained; no `ns-daemon-disjoint-followup-*` build root exists. Only inactive candidate/reconstruction/typecheck scripts remain in the mode-0700 ignored directory for t41. After review it can be removed with `rm -rf -- .cache/daemon-disjoint-followup-20ad667`, leaving the original archive untouched. Final source/lock/pin scope and `git diff --check` are checked separately; no fixture or preflight retry.
 
-Only this evidence and the checklist are integrated as working-tree documentation edits. All actual CLI/Client daemon/Server/release gates remain open. No broader attached/disjoint batch-removal semantics decision, responsiveness, service/login/reboot, release/mobile/host installation or parity certification is made.
+Only this evidence and the checklist were integrated from the preflight attempt. No runtime result applies to that attempt.
+
+## Verified single unattached removal at clean 72ff837
+
+Both ordinary daemons used the same disposable active binding, with a separate synthetic registration that had no attached replica, key, or pending work. Blood returned the exact control-waiting `DAEMON_BUSY` error on a nonbinding-path sync probe after the removal request was submitted. The same probe before/after drain returned the exact no-binding failure. While the real upstream-accepted publication reply stayed held, registry/key/binding/pending files, schedule, proposal, owner records and remote head remained unchanged. After release, Blood returned the accepted sync revision/sequence and removed only the unrelated registration. Legacy removed its equivalent registration and returned the updated listing **before** reply release, while the original binding was still running and the proposal and replica owner remained unchanged. After release, legacy also returned the accepted sync revision/sequence. Both applied heads and empty proposal journals matched; the active binding and other protected files survived, pause remained set, and shutdown/ownership/socket cleanup passed. The removal response says local only; no remote revocation or attached-batch behavior was exercised.
+
+### Preparation, exact invocation and cleanup
+
+From the same Linux checkout and pinned tools described above, copied the three archived sources from `.cache/daemon-disjoint-followup-20ad667/` to fresh mode-0700 `.cache/daemon-disjoint-run-72ff837/`, checking the archived digests. Added only `as const` to the disposable `serverId` literal (no emitted runtime change) and changed the old archive directory reference to the new one in `wrapper.py` and `typecheck.ts`. No expectation, guard or production behavior changed relative to the ordering draft. Strict diagnostics returned exactly `STRICT_TYPESCRIPT_IDENTICAL_BASELINE 11`; this is not a clean TypeScript or codehygiene claim. Prior readability findings remain recorded; codehygiene was not rerun.
+
+```sh
+DRAFT=.cache/daemon-disjoint-run-72ff837
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+"$BUN" "$DRAFT/typecheck.ts"
+"$PYTHON" "$DRAFT/wrapper.py"
+```
+
+Both commands were run with stdout/stderr captured, allowing only the fixed status lines. Fixture SHA-256 `1bcf2b4122fd99e9e4093d8bb663f5ed8cb484b5086ca073fc0865c18b4d08f2`; draft wrapper `15bf6031fe35222878594b625a67428b8eab2cfe07e346517799d7754ca07dfa`; typecheck `7cd340933803e127f96b2e25c190143bafcc063a8b813b88b180c8063ae2d081`. After the overlay run passed, copied the candidate byte-for-byte to `interop/daemon-scheduler.ts` and reran with the same wrapper minus the candidate overlay bind, saved in a fresh owned directory (wrapper digest `990add380d28154ad48283845b152ce13b6714042bf052c724aaedd453f0ade3`). A first attempt to launch the integration command hit a Python quoting syntax error before any operation; the corrected command ran the one integrated fixture invocation.
+
+Each actual run rebuilt both pinned offline Blood targets, checked the two exact binary digests and x86-64 ELF64 Nix glibc ABI above, and validated the fixed-label extractor self-checks. Both passed the kernel loopback/PID/tmp namespace preflight and complete six-line fixture oracle: the three banners documented in the initial draft wrapper and the existing paused failure, paused reopen and exact count banners. Each returned only `DAEMON_DISJOINT_FOLLOWUP_PASS`, exit 0 and empty wrapper stderr; fixture stderr was empty. Wrapper assertions verified exact expected output, no scheduler scratch or extra namespace processes, removal of the fresh build/store root and no surviving exact owned binary/fixture argv on the host. The temporary tracked-source wrapper directory was removed and its absence checked. No raw child output or usable fixture state retained. `git diff --check` passed.
+
+This confirms a responsiveness difference for **one unrelated unattached registration** in the tested foreground workflow. No behavior change or user approval of the difference; attached/disjoint batches, removal failure/rollback during active sync, installed service/reboot and release support remain open.

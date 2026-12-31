@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -30,6 +30,8 @@ let advanced: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 let lastAdvance = '';
 let replayedAdvance = '';
+let diagnosticPhase = 'initial';
+let diagnosticMethod = 'state';
 
 async function port() {
   const listener = createServer();
@@ -276,9 +278,21 @@ try {
     'connections.list': { connections: [{ serverId, alias: 'scheduler', url: proxy.url.origin,
       deviceId: saved.deviceId, status: 'approved' }], pending: [] },
   };
-  async function listings() {
+  async function listings(phase: string, legacy = false) {
+    diagnosticPhase = phase;
     const replies = [];
     for (const method of ['points.list', 'connections.list'] as const) {
+      diagnosticMethod = method;
+      let expected = expectedListings[method];
+      if (method === 'connections.list') {
+        const summaries = expectedListings[method].connections;
+        const names = readdirSync(join(client, 'servers'));
+        assert.deepEqual([...names].sort(), summaries.map(item => `${item.serverId}.json`).sort());
+        // Blood sorts filenames; legacy maps readdirSync order, not aliases or insertion order.
+        const order = legacy ? names : [...names].sort();
+        expected = { connections: order.map(name => summaries.find(item => `${item.serverId}.json` === name)!),
+          pending: [] };
+      }
       const body = JSON.stringify({ version: 1, method, params: {} });
       const text = await new Promise<string>((resolve, reject) => {
         const outgoing = request({
@@ -311,13 +325,14 @@ try {
       } catch {
         throw new Error("invalid listing JSON; response discarded");
       }
-      assert(isDeepStrictEqual(reply, { ok: true, result: expectedListings[method] }),
+      assert(isDeepStrictEqual(reply, { ok: true, result: expected }),
         "listing envelope differs; response discarded");
       replies.push(reply);
     }
+    diagnosticMethod = 'state';
     return replies;
   }
-  const drainedListings = await listings();
+  const drainedListings = await listings('blood-drained');
   const beforeAccepted = await remote.head();
 
   // Cancel after the real server accepted a publication but before its reply reached the daemon.
@@ -345,7 +360,7 @@ try {
     assert.equal(busy.running, true, phase);
     assert.equal((busy as typeof busy & { openConflicts: number | null }).openConflicts, null);
     if (phase === 'before') {
-      bloodHeldListings = await listings();
+      bloodHeldListings = await listings('blood-cancellation-held');
       assert.deepEqual(bloodHeldListings, drainedListings);
     }
     assert(!bloodSettled && !bloodReleased, 'Blood sync and publication reply remain held');
@@ -414,7 +429,7 @@ try {
   await child.ready;
   assert.deepEqual(await daemonRequest(client, 'points.pause', { connectionId: id }), { paused: true });
   await daemonRequest(client, 'sync', { path: root });
-  assert.deepEqual(await listings(), drainedListings);
+  assert.deepEqual(await listings('blood-before-failure'), drainedListings);
   const beforeFailure = await status();
   assert.equal(beforeFailure.paused, true);
   assert.equal(beforeFailure.running, false);
@@ -491,14 +506,168 @@ try {
   assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
   child = undefined;
 
+  const disposable = {
+    version: 1, serverId: 'ffffffff-ffff-4fff-afff-ffffffffffff' as const,
+    deviceId: '123e4567-e89b-42d3-a456-426614174014', name: 'z-disposable-unattached',
+    baseUrl: 'http://127.0.0.1:1', token: 'A'.repeat(43),
+  };
+  const disposablePath = join(client, 'servers', `${disposable.serverId}.json`);
+  const disposableSummary = { serverId: disposable.serverId, alias: disposable.name,
+    url: disposable.baseUrl, deviceId: disposable.deviceId, status: 'approved' };
+  const nonbinding = join(scratch, 'nonbinding');
+  mkdirSync(nonbinding);
+  const noBinding = { code: 'OPERATION_FAILED', message: 'No matching .nanosync connection found' };
+  function seedDisposable() {
+    assert(!child, 'seed only while both daemons are stopped');
+    assert.notEqual(disposable.serverId, serverId);
+    assert.notEqual(disposable.deviceId, saved.deviceId);
+    assert(!existsSync(disposablePath));
+    writeFileSync(disposablePath, JSON.stringify(disposable), { mode: 0o600, flag: 'wx' });
+    expectedListings['connections.list'].connections.push(disposableSummary);
+  }
+  function protectedFiles() {
+    const files: Record<string, string> = {};
+    for (const directory of ['servers', 'keys', 'connections', 'pending']) {
+      const path = join(client, directory);
+      if (!existsSync(path)) continue;
+      for (const name of readdirSync(path).sort()) {
+        files[`${directory}/${name}`] = readFileSync(join(path, name)).toString('base64');
+      }
+    }
+    files.marker = readFileSync(join(root, '.nanosync')).toString('base64');
+    files.note = readFileSync(note).toString('base64');
+    return files;
+  }
+  function submittedRemoval() {
+    const written = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    const body = JSON.stringify({ version: 1, method: 'connections.remove',
+      params: { server: disposable.serverId } });
+    const result = new Promise<unknown>((resolve, reject) => {
+      const outgoing = request({ socketPath: daemonSocketPath(client), method: 'POST', path: '/rpc',
+        agent: false, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      }, response => {
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => { text += chunk; });
+        response.on('error', reject);
+        response.on('end', () => {
+          try {
+            assert.equal(response.statusCode, 200);
+            assert.equal(text.split('\n').length, 2);
+            assert(text.endsWith('\n'));
+            const reply: unknown = JSON.parse(text);
+            assert(isDeepStrictEqual(reply, { ok: true, result: {
+              serverId: disposable.serverId, removed: true, remotelyRevoked: false,
+            } }), 'removal envelope differs; discarded');
+            resolve(reply);
+          } catch { reject(new Error('invalid removal response; discarded')); }
+        });
+      });
+      outgoing.on('socket', socket => socket.once('connect', () => connected.resolve()));
+      outgoing.on('error', error => { connected.reject(error); written.reject(error); reject(error); });
+      // The connected Unix peer and complete write precede creation of the probe peer (FIFO backlog).
+      outgoing.end(body, () => written.resolve());
+    });
+    return { written: Promise.all([connected.promise, written.promise]), result };
+  }
+  async function assertUnattached() {
+    const points = await daemonRequest(client, 'points.list', {});
+    assert.equal(points.bindings.length, 1);
+    assert.equal(points.bindings[0]?.connectionId, id);
+    assert(points.bindings.every(point => point.serverId !== disposable.serverId));
+    assert.equal(readdirSync(join(client, 'servers')).length, 2);
+    assert(!existsSync(join(nonbinding, '.nanosync')));
+    assert(!existsSync(join(scratch, '.nanosync')));
+    assert(!existsSync('/tmp/.nanosync') && !existsSync('/.nanosync'));
+  }
+  function removedExpectation() {
+    assert.equal(expectedListings['connections.list'].connections.pop(), disposableSummary);
+  }
+
+  diagnosticPhase = 'blood-removal-start';
+  seedDisposable();
+  child = launch(false);
+  await child.ready;
+  await assert.rejects(daemonRequest(client, 'sync', { path: nonbinding }), noBinding);
+  await assertUnattached();
+  await listings('blood-removal-idle');
+  diagnosticPhase = 'blood-removal-publication';
+  diagnosticMethod = 'sync';
+  const bloodBeforeRemove = await remote.head();
+  advanced = Promise.withResolvers<void>();
+  held = Promise.withResolvers<void>();
+  writeFileSync(note, 'blood held removal\n');
+  const removingSync = daemonRequest(client, 'sync', { path: root });
+  await Promise.race([advanced.promise, removingSync.then(() => {
+    throw new Error('Blood completed before held publication');
+  })]);
+  const bloodRemoveAccepted = await remote.head();
+  assert(bloodRemoveAccepted.sequence > bloodBeforeRemove.sequence);
+  const bloodFiles = protectedFiles();
+  const bloodSchedule = readFileSync(schedulePath);
+  const bloodProposal = rows('SELECT request_json FROM proposals');
+  assert.deepEqual(bloodProposal, [{ request_json: lastAdvance }]);
+  const bloodOwners = ownerPaths.map(path => readFileSync(path, 'utf8'));
+  diagnosticPhase = 'blood-removal-submitted';
+  diagnosticMethod = 'connections.remove';
+  const bloodRemoval = submittedRemoval();
+  await bloodRemoval.written;
+  diagnosticPhase = 'blood-removal-busy-probe';
+  diagnosticMethod = 'sync';
+  await assert.rejects(daemonRequest(client, 'sync', { path: nonbinding }), {
+    code: 'DAEMON_BUSY', message: 'A control operation is waiting for synchronization to drain',
+  });
+  assert.equal((await status()).running, true);
+  assert.equal((await status()).paused, true);
+  await listings('blood-removal-held');
+  assert.deepEqual(protectedFiles(), bloodFiles);
+  assert.deepEqual(readFileSync(schedulePath), bloodSchedule);
+  assert.deepEqual(rows('SELECT request_json FROM proposals'), bloodProposal);
+  assert.deepEqual(ownerPaths.map(path => readFileSync(path, 'utf8')), bloodOwners);
+  assert.deepEqual(await remote.head(), bloodRemoveAccepted);
+  diagnosticPhase = 'blood-removal-release';
+  diagnosticMethod = 'sync';
+  held.resolve();
+  held = undefined;
+  const bloodRemoveResult = await removingSync;
+  assert.equal(bloodRemoveResult.revisionId, bloodRemoveAccepted.revisionId);
+  assert.equal(bloodRemoveResult.sequence, bloodRemoveAccepted.sequence);
+  await bloodRemoval.result;
+  removedExpectation();
+  delete bloodFiles[`servers/${disposable.serverId}.json`];
+  assert.deepEqual(protectedFiles(), bloodFiles);
+  assert.deepEqual(await listings('blood-removal-drained'), drainedListings);
+  assert.deepEqual(await remote.head(), bloodRemoveAccepted);
+  assert.deepEqual(rows('SELECT request_json FROM proposals'), []);
+  assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+    { revision: bloodRemoveAccepted.revisionId, sequence: bloodRemoveAccepted.sequence },
+  ]);
+  await assert.rejects(daemonRequest(client, 'sync', { path: nonbinding }), noBinding);
+  assert.equal((await status()).running, false);
+  for (const path of ownerPaths) assert(!existsSync(path));
+  const bloodRemovalSchedule = readFileSync(schedulePath);
+  const bloodRemovalStatus = await status();
+  assert.deepEqual(JSON.parse(bloodRemovalSchedule.toString())[id], {
+    paused: true, lastSuccess: bloodRemovalStatus.lastSuccess,
+  });
+  await child.stop();
+  child = undefined;
+
   // Handoff only after ordinary Blood exit, with the same compatible replica and saved pause.
+  diagnosticPhase = 'legacy-removal-start';
+  seedDisposable();
   child = launch('legacy');
   await child.ready;
   const legacyPaused = await status();
   assert.equal(legacyPaused.paused, true);
   assert.equal(legacyPaused.running, false);
-  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
-  assert(isDeepStrictEqual(await listings(), bloodHeldListings), 'legacy drained listings differ; discarded');
+  assert.equal(legacyPaused.lastSuccess, bloodRemovalStatus.lastSuccess);
+  assert.deepEqual(readFileSync(schedulePath), bloodRemovalSchedule);
+  await assertUnattached();
+  await listings('legacy-removal-idle', true);
+  diagnosticPhase = 'legacy-removal-publication';
+  diagnosticMethod = 'sync';
   const legacyBefore = await remote.head();
   advanced = Promise.withResolvers<void>();
   held = Promise.withResolvers<void>();
@@ -530,16 +699,47 @@ try {
     assert.equal(busy.paused, true, phase);
     assert.equal(busy.running, true, phase);
     if (phase === 'before') {
-      assert(isDeepStrictEqual(await listings(), bloodHeldListings), 'paired held listings differ; discarded');
+      const withDisposable = await listings('legacy-removal-held', true);
+      const withoutDisposable = structuredClone(withDisposable) as typeof drainedListings;
+      const connections = withoutDisposable[1] as { result: { connections: { serverId: string }[] } };
+      connections.result.connections = connections.result.connections.filter(item => item.serverId !== disposable.serverId);
+      assert(isDeepStrictEqual(withoutDisposable, bloodHeldListings), 'paired held listings differ; discarded');
     }
     assert(!legacySettled && !legacyReleased, 'legacy sync and publication reply remain held');
   }
+  const legacyFiles = protectedFiles();
+  const legacyProposal = rows('SELECT request_json FROM proposals');
+  assert.deepEqual(legacyProposal, [{ request_json: lastAdvance }]);
+  const legacyOwner = readFileSync(join(state, '.sync-owner'), 'utf8');
+  diagnosticPhase = 'legacy-removal-submitted';
+  diagnosticMethod = 'connections.remove';
+  const legacyRemoval = submittedRemoval();
+  await legacyRemoval.written;
+  await legacyRemoval.result;
+  assert(!legacySettled && !legacyReleased, 'legacy removed while publication remains held');
+  assert.equal((await status()).running, true);
+  removedExpectation();
+  delete legacyFiles[`servers/${disposable.serverId}.json`];
+  assert.deepEqual(protectedFiles(), legacyFiles);
+  assert.deepEqual(await listings('legacy-removal-removed-held', true), drainedListings);
+  assert.deepEqual(rows('SELECT request_json FROM proposals'), legacyProposal);
+  assert.equal(readFileSync(join(state, '.sync-owner'), 'utf8'), legacyOwner);
+  assert.deepEqual(await remote.head(), legacyAccepted);
+  assert(!legacySettled && !legacyReleased, 'legacy changed listings before publication release');
+  diagnosticPhase = 'legacy-removal-release';
+  diagnosticMethod = 'sync';
   held.resolve();
   held = undefined;
   const legacyResult = await legacySync;
   assert.equal(legacyResult.revisionId, legacyAccepted.revisionId);
   assert.equal(legacyResult.sequence, legacyAccepted.sequence);
   assert.equal(legacyProgress.at(-1), 'Sync complete.');
+  assert.deepEqual(protectedFiles(), legacyFiles);
+  assert.deepEqual(await listings('legacy-removal-drained', true), drainedListings);
+  assert.deepEqual(await remote.head(), legacyAccepted);
+  assert.deepEqual(rows("SELECT revision,sequence FROM heads WHERE kind='applied'"), [
+    { revision: legacyAccepted.revisionId, sequence: legacyAccepted.sequence },
+  ]);
   assert.equal((await status()).running, false);
   assert.equal(readFileSync(note, 'utf8'), 'legacy held publication\n');
   assert.deepEqual(rows('SELECT count(*) AS count FROM proposals'), [{ count: 0 }]);
@@ -553,6 +753,7 @@ try {
   }), { code: 'ENOENT' });
   assert.equal(JSON.parse(readFileSync(schedulePath, 'utf8'))[id].paused, true);
   child = undefined;
+  console.log('daemon-scheduler: one unattached registration removal deferred by Blood busy barrier, completed by legacy while held; both released syncs succeeded');
   console.log('daemon-scheduler: paired ordinary legacy/Blood held accepted-publication listings exact and credential-free; legacy released sync succeeded');
   console.log('daemon-scheduler: normal held accepted-publication listings exact and credential-free; drained replies unchanged');
   console.log('daemon-scheduler: normal paused full-sync failure retained success and schedule');
@@ -560,6 +761,9 @@ try {
   console.log('daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed;'
     + ' idle/local/remote/retry/recovery/pause/manual/restart, real preview observer,'
     + ' accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified');
+} catch {
+  console.error(`DAEMON_DISJOINT_PHASE ${diagnosticPhase}:${diagnosticMethod}`);
+  process.exitCode = 1;
 } finally {
   held?.resolve();
   if (child && child.process.exitCode === null) {
