@@ -1,6 +1,6 @@
 namespace nanosync_cli
 
-priv enum JobPatternCode { Literal(str), Class(str), Bytecode(Vec<u8>) }
+priv enum JobPatternCode { Literal(str), Class(str), Range(u8, u8), Bytecode(Vec<u8>) }
 pub struct JobPattern { priv code: JobPatternCode }
 
 priv fn job_pattern_alphanumeric(byte: u8) -> bool {
@@ -20,6 +20,12 @@ pub fn compile_job_pattern(source: str) -> JobPattern needs { Native } fails { F
         if literal { return JobPattern { code: .Literal(source.clone()) } }
     }
     if source.len() >= 3 && source.len() <= 18 && source.byte(0) == '[' && source.byte(source.len() - 1) == ']' {
+        if source.len() == 5 && source.byte(2) == '-' {
+            let lower = source.byte(1)
+            let upper = source.byte(3)
+            let same_band = (lower >= '0' && upper <= '9') || (lower >= 'A' && upper <= 'Z') || (lower >= 'a' && upper <= 'z')
+            if lower <= upper && same_band { return JobPattern { code: .Range(lower, upper) } }
+        }
         let members = for i in 1..source.len() - 1 {
             if !job_pattern_alphanumeric(source.byte(i)) { break false }
         } else { true }
@@ -55,6 +61,13 @@ priv fn match_job_pattern_with_budget(pattern: JobPattern, path: str, polls: u32
                 for member in 1..source.len() - 1 {
                     if byte == source.byte(member) { return true }
                 }
+            }
+            return false
+        },
+        .Range(lower, upper) => {
+            for i in 0..path.len() {
+                let byte = path.byte(i)
+                if byte >= lower && byte <= upper { return true }
             }
             return false
         },

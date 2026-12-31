@@ -400,7 +400,29 @@ if (process.argv[2] === '--oracle') {
     '[z]a', '^[z]', '[z]+', '[z][A]', '[zzzzzzzzzzzzzzzzz]', ' [z]', '[z] ']) {
     regex(expression, ['', 'z', 'Z', 'a', 'zz', 'za', 'é😀z', '\n']);
   }
-  for (const expression of ['[z-z]', '[zzzzzzzzzzzzzzzzz]']) {
+  for (const band of ['0123456789', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz']) {
+    for (let start = 0; start < band.length; start++) {
+      for (let end = start; end < band.length; end++) {
+        const lower = band[start]!;
+        const upper = band[end]!;
+        const expression = `[${lower}-${upper}]`;
+        regex(expression, ['', lower, upper, String.fromCharCode(lower.charCodeAt(0) - 1),
+          String.fromCharCode(upper.charCodeAt(0) + 1), 'é😀\0\nλ١７𝟟', `é😀\0${lower}λ`,
+          ...[0, 15, 16, 31, 32, 255, 256, 12_000].map(offset => '_'.repeat(offset) + upper),
+          '_'.repeat(12_000), lower + '_'.repeat(12_000)]);
+      }
+    }
+  }
+  for (const expression of ['[a-z]', '[A-Z]', '[0-9]', '[b-d]', '[B-D]', '[2-7]', '[z-z]']) {
+    regex(expression, ['_'.repeat(12_000), 'a'.repeat(12_000), 'Z'.repeat(12_000)]);
+  }
+  for (const expression of ['[z-a]', '[Z-A]', '[9-0]', '[A-z]', '[0-z]', '[9-A]',
+    '[a-zA-Z]', '[a-z0]', '[a-z_]', '[a-z]+', '^[a-z]', '[a-z]x', '[^a-z]',
+    '[\\x61-z]', '[é-ê]', '[a-z][0-9]']) {
+    regex(expression, ['', '/', ':', '@', '[', '\\', ']', '^', '_', '`', '{',
+      'a', 'z', 'A', 'Z', '0', '9', 'ax', 'a7', 'é😀\0\n']);
+  }
+  for (const expression of ['[z-z_]', '[zzzzzzzzzzzzzzzzz]']) {
     regex(expression, ['z' + 'a'.repeat(12_000)]);
     cases.push({ label: `RegExp excluded class engine work ${expression}`, gap: 'refused',
       request: { mode: 'regex', expression, paths: ['a'.repeat(12_000)] } });
@@ -408,7 +430,7 @@ if (process.argv[2] === '--oracle') {
 
   // The probe's 65536-byte JSON transport cannot carry a full-size path; paired native tests cover its cap.
   for (const length of [65_536, 65_537]) {
-    for (const expression of ['[z]', '[A7z]', '[zzzzzzzzzzzzzzzz]']) {
+    for (const expression of ['[z]', '[A7z]', '[zzzzzzzzzzzzzzzz]', '[z-z]', '[b-z]']) {
       const boundary = oracle({ mode: 'regex', expression,
         paths: ['a'.repeat(length), 'a'.repeat(length - 1) + 'z', 'z' + 'a'.repeat(length - 1)] });
       assert(boundary.accepted);

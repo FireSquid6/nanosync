@@ -166,23 +166,58 @@ test "job bare ASCII classes use bounded membership without broadening the engin
         let members = "${path[0..width - 1]}z"
         assert(compile_job_pattern("[${members}]")?.code is .Class(_))
         for position in 0..width {
-            for excluded in ["_", "-", "^", "é", "\\z"] {
+            for excluded in ["_", "--", "^", "é", "\\z"] {
                 let source = "[${members[0..position]}${excluded}${members[position + 1..width]}]"
                 if (try compile_job_pattern(source)) is .Ok(pattern) { assert(pattern.code is .Bytecode(_)) }
             }
         }
     }
-    for source in ["[]", "[^z]", "[a-z]", "[z-z]", "[\\z]", "[é]", "[😀]", "[z]a", "^[z]", "[z]+", "[z][A]", "[zzzzzzzzzzzzzzzzz]", " [z]", "[z] "] {
+    for source in ["[]", "[^z]", "[-]", "[a-]", "[-z]", "[A-z]", "[0-z]", "[9-A]", "[a-zA-Z]", "[a-z0]", "[\\z]", "[é]", "[😀]", "[z]a", "^[z]", "[z]+", "[z][A]", "[zzzzzzzzzzzzzzzzz]", " [z]", "[z] "] {
         assert(compile_job_pattern(source)?.code is .Bytecode(_))
     }
-    for source in ["[z-z]", "[zzzzzzzzzzzzzzzzz]"] {
+    for source in ["[z-z_]", "[zzzzzzzzzzzzzzzzz]"] {
         assert((try job_pattern_test(source, path[0..12_000])).is_err())
         assert(job_pattern_test(source, "z")?)
     }
 } }
 
+test "job single same-band ASCII ranges stay bounded and exact" { provide { Native } {
+    let path = ""
+    for _ in 0..65_536 { path.push("_") }
+    for band in ["0123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"] {
+        for start in 0..band.len() {
+            for end in start..band.len() {
+                let lower = band[start..start + 1]
+                let upper = band[end..end + 1]
+                let pattern = compile_job_pattern("[${lower}-${upper}]")?
+                assert(pattern.code is .Range(_, _))
+                for byte in 0u8..=127 {
+                    let text = std.text.from_utf8_slice([byte])?
+                    assert(match_job_pattern(pattern, text)? == (byte >= band.byte(start) && byte <= band.byte(end)))
+                }
+                assert(!match_job_pattern(pattern, "")?)
+                assert(!match_job_pattern(pattern, "é😀\0\nλ١７𝟟")?)
+                assert(match_job_pattern(pattern, "é😀\0\n${lower}λ")?)
+                assert(match_job_pattern(pattern, "${path[0..65_535]}${upper}")?)
+                assert(match_job_pattern(pattern, "${lower}${path[0..65_535]}")?)
+            }
+        }
+    }
+    for source in ["[a-z]", "[A-Z]", "[0-9]", "[b-d]", "[B-D]", "[2-7]", "[z-z]"] {
+        let pattern = compile_job_pattern(source)?
+        assert(!match_job_pattern(pattern, path)?)
+        assert(!match_job_pattern(pattern, path[0..12_000])?)
+        assert((try match_job_pattern(pattern, "a${path}")).is_err())
+        assert((try match_job_pattern(pattern, "${path}z")).is_err())
+    }
+    for source in ["[z-a]", "[Z-A]", "[9-0]"] { assert((try compile_job_pattern(source)).is_err()) }
+    for source in ["[a-z]+", "^[a-z]", "[a-z]x", "[^a-z]", r"[\x61-z]", "[é-ê]", "[a-z_]", "[a-z][0-9]"] {
+        assert(compile_job_pattern(source)?.code is .Bytecode(_))
+    }
+} }
+
 test "job regex execution budget exhaustion is an error with deterministic injection" { provide { Native } {
-    let pattern = compile_job_pattern("[z-z]")?
+    let pattern = compile_job_pattern("[z-z_]")?
     let path = ""
     for _ in 0..6000 { path.push("a") }
     assert((try match_job_pattern_with_budget(pattern, path, 0)).is_err())
