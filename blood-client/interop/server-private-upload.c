@@ -10,7 +10,7 @@ struct fixture_upload {
     struct stream_validation stage;
     struct server_connection *read_request;
     pid_t child;
-    int listener, gate, staged, phase, publications;
+    int listener, gate, staged, phase, publications, inspections;
 };
 
 static void fixture_write(int fd, const unsigned char *bytes, size_t length) {
@@ -113,16 +113,14 @@ int32_t ns_fixture_field(void *handle, uint32_t index, char *out, uint64_t capac
     return nanosync_server_field(request, index, out, capacity);
 }
 
-int32_t ns_fixture_stage(void *handle, void *disk, uint64_t expected,
-    const unsigned char *digest, uint64_t digest_size, unsigned char *out, uint64_t out_size) {
+int32_t ns_fixture_stage(void *handle, void *disk, uint64_t expected) {
     struct fixture_upload *owner = handle;
-    assert(owner->phase == 1 && !owner->read_request && digest_size == 32 && out_size == 112);
+    assert(owner->phase == 1 && !owner->read_request);
     int result = stream_validation_begin(&owner->stage, disk, expected);
     owner->staged = 1;
     if (result) return result;
     result = ingress_stream_begin(&owner->ingress, owner, fixture_append, fixture_dispose);
     if (result) return result;
-    owner->phase = 2;
     fixture_write(owner->gate, (const unsigned char *)"s", 1);
     close(owner->gate);
     owner->gate = -1;
@@ -130,7 +128,24 @@ int32_t ns_fixture_stage(void *handle, void *disk, uint64_t expected,
     enum ingress_stream_result state;
     do { state = ingress_stream_step(&owner->ingress); } while (state == INGRESS_STREAM_INPUT);
     if (state != INGRESS_STREAM_COMPLETE) return owner->ingress.sink.error;
-    result = stream_validation_start(&owner->stage, digest);
+    assert(owner->stage.write.received == expected);
+    owner->phase = 2;
+    return 0;
+}
+
+int32_t ns_fixture_evidence(void *handle, unsigned char *out, uint64_t out_size) {
+    struct fixture_upload *owner = handle;
+    assert(owner->phase == 2 && !owner->inspections && out_size == 112);
+    owner->inspections++;
+    // Measure the actual digest first: Blood's frame errors must beat advertised SHA mismatch.
+    // The unchanged verifier then supplies typed, one-shot evidence from this same fd.
+    unsigned char measured[112];
+    int file = owner->stage.write.file;
+    if (lseek(file, 0, SEEK_SET) < 0) return -errno;
+    int64_t count = inspect_file(file, owner->stage.write.expected, measured);
+    if (count < 0) return (int)count;
+    if ((uint64_t)count != owner->stage.write.expected) return -EIO;
+    int result = stream_validation_start(&owner->stage, measured + 80);
     if (result) return result;
     do { result = stream_validation_step(&owner->stage); } while (result == -EAGAIN);
     if (result) return result;
@@ -148,6 +163,7 @@ int32_t ns_fixture_publish(void *handle, const char *key) {
 }
 
 int32_t ns_fixture_calls(void *handle) { return ((struct fixture_upload *)handle)->publications; }
+int32_t ns_fixture_inspections(void *handle) { return ((struct fixture_upload *)handle)->inspections; }
 uint64_t ns_fixture_length(void *handle) {
     return ((struct fixture_upload *)handle)->stage.write.received;
 }
@@ -157,7 +173,7 @@ int32_t ns_fixture_reply(void *handle, const unsigned char *header, uint64_t hea
     const unsigned char *body, uint64_t body_size, int32_t file, uint64_t length,
     uint64_t start, uint64_t end) {
     struct fixture_upload *owner = handle;
-    assert((owner->phase == 1 && owner->read_request) || owner->phase == 3);
+    assert((owner->phase == 1 && owner->read_request) || owner->phase == 2 || owner->phase == 3);
     int fd = owner->read_request ? owner->read_request->fd :
         owner->ingress.owner->slots[owner->ingress.slot].conn->fd;
     int result = file >= 0 ? nanosync_server_file_reply(fd, file, length, start, end, header, header_size) :
@@ -188,8 +204,8 @@ int32_t ns_fixture_close(void *handle) {
         fprintf(stderr, "fixture cleanup: phase=%d child_status=%d publications=%d\n",
             owner->phase, status, owner->publications);
     } else {
-        fprintf(stderr, "WIRE_CLIENT_EXACT_PASS publications=%d staged=%d\n",
-            owner->publications, owner->staged);
+        fprintf(stderr, "WIRE_CLIENT_EXACT_PASS publications=%d staged=%d inspections=%d\n",
+            owner->publications, owner->staged, owner->inspections);
     }
     OPENSSL_cleanse(owner, sizeof(*owner));
     free(owner);

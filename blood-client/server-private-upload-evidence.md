@@ -1,5 +1,7 @@
 # Private native/Blood vertical upload fixture — base `1d884cc`
 
+Historical evidence below. Current receipt/lazy-evidence ordering, changed-body replay, ABI and runner accounting: [clean `a5da395` follow-up](server-staged-replay-evidence.md).
+
 **Implementing run and one independent coordinator replay passed. Not a serving option or production qualification.** Started clean at `1d884cc2a397141e03d67f89280dccf47995d44e`. Only three interop fixture files and this evidence document are added. No original Blood/C source, manifests, pins, receive/egress defaults, schema, or exported production API changes. No agents, goals, installs, host changes, public network, signing/mobile/deployment, commits or pushes.
 
 ## Deliberate private selector

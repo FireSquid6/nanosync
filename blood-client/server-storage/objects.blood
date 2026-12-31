@@ -43,18 +43,18 @@ priv fn upload_transaction(database: nanosync_sqlite.Database, identity: Identit
     json_reply(result, if stored { 201 } else { 200 })
 }
 
-// Private composition only: evidence must come from the same exclusively owned, verified stage.
-// Caller retains/defer-disposes that owner on EVERY exit; publish borrows it only for this call,
-// binds only the supplied key, and preserves Disk.put's no-replace/byte-equal collision contract.
-// No stage consumption, bind or publication is allowed before this callback is invoked.
+// Private composition only: lazily inspect the same exclusively owned stage after auth/replay.
+// Caller defer-disposes that owner on EVERY exit; evidence is verified, not authorization.
+// Publish borrows it only here, binds only the supplied key, and preserves Disk.put's contract.
 priv fn finalize_staged_upload(database: nanosync_sqlite.Database, pepper: [u8], request: Request,
-    prefix: [u8], actual_length: u64, actual_digest: str, publish: str -> bool fails E) -> Reply
+    evidence: () -> (Vec<u8>, u64, str) fails E, publish: str -> bool fails E) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error, E } {
     let identity = authorize(database, request, pepper)?
     let (kind, id) = object_target(request.path.split("?")[0])?
     method(request, "PUT")?
     let length = upload_length(request, kind)?
     upload_transaction(database, identity, request, kind, id, length, { =>
+        let (prefix, actual_length, actual_digest) = evidence()?
         validate_upload_frame(prefix, actual_length, identity, kind, id, length)?
         if actual_digest != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
         publish(object_key(identity.legacy, identity.vault, kind, id))?

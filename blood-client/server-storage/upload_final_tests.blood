@@ -28,7 +28,11 @@ priv fn FinalStage.close(move stage: FinalStage) {
 priv fn final_attempt(database: nanosync_sqlite.Database, disk: Disk, request: Request,
     mut stage: FinalStage, prefix: [u8], length: u64, checksum: str) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
-    finalize_staged_upload(database, TEST_PEPPER, request, prefix, length, checksum, { key =>
+    finalize_staged_upload(database, TEST_PEPPER, request, { =>
+        let bytes: Vec<u8> = []
+        for byte in prefix { bytes.push(byte) }
+        (move bytes, length, checksum.clone())
+    }, { key =>
         assert(key == object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))
         stage.calls += 1
         // This write must roll back on publication failure or later catalog conflict.
