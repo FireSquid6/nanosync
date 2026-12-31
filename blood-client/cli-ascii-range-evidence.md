@@ -150,5 +150,121 @@ Runtime namespace scratch disappeared on teardown. Inactive binaries, script, lo
 t41 reran `verify.sh` with a fresh owned OUT, skipping repeated codehygiene and the extra CLI command matrix in that invocation. All 57 native tests, the C fixture, strict TS, check/lint, matching three artifact digests and all 24,922 paired job cases passed. Then t41 ran the documented `cli-matrix.ts` sandbox command on the retained CLI (digest checked) in its own fresh namespace with a 410-second hang guard. It exited 0 with exact `complete CLI matrix: 2551 cases; exact baseline help/flags/errors; PATH contains only Blood CLI, legacy absent` and empty stderr. The first timeout is not a measured application delay. The two verification scratch directories and the original retained OUT were removed and checked absent.
 
 No optional ordinary live `[Z]` rerun; prior `f258fb1` evidence stays historical.
-No range-specific live variant was added or run. Full workspace, release/installed,
-other-platform, exhaustive ECMAScript and live range parity remain unverified. No checklist checkbox closes and no product approval is inferred.
+No range-specific live variant was added or run in that deterministic slice. Full workspace, release/installed,
+other-platform and exhaustive ECMAScript parity remain unverified. No checklist checkbox closes and no product approval is inferred.
+
+## Bounded normal live range at clean 8b26b8a
+
+Started clean at `8b26b8a`, equal to freshly fetched `origin/blood-rewrite`;
+`git merge --ff-only origin/blood-rewrite` reported already up to date. Test-only
+`interop/cli-server.ts --file-ascii-range` reuses the passing class fixture and
+ordinary CLI/server/enrollment/approval/group/native argv path. Production code,
+defaults, dependencies, pins and C helper remain unchanged. No agents, goals,
+staging, commits, push, host configuration, mobile or release work.
+
+The range source is exactly `[X-Z]`, flags empty. Update uses the real basename
+`a` × 180 + `X-source.txt` (192 bytes); create and delete use the different real
+basename `a` × 180 + `Z-created.txt` (193 bytes). The nested no-match path is
+unchanged: fifteen 230-byte `a` components plus a 234-byte `a…a.txt` basename,
+**3,699 relative bytes**. Ordinary mkdir/write APIs create it; assertions require
+absolute paths <4,096 bytes and components <255 bytes. A new explicit 3,699-byte
+assertion also checks the shared class fixture. Oracle-only `X/Y/Z` positives and
+`W/[` negatives add no files, jobs, events or launch behavior; **Y was not live-tested**.
+Class retains `[Z]` and its original Z/Z paths; default and all other modes retain
+their original paths/patterns and launch behavior.
+
+One range invocation and one class regression invocation both exited **0**. Each
+ran both actual normal Blood and legacy runners, group `dev`, with exact complete
+update/create/delete marker contents and successful-exit barriers. Existing ready
+(initial snapshot) assertions, marker absence before mutation, eight-line exact
+diagnostic multiplicity, other-group absence and clean stopped JSON remain intact.
+Each made one size-changing no-match mutation with zero starts; later create/delete
+scan gates saw the now-unchanged source with zero repeat starts. Source contents,
+no-match contents, created-file absence and all final marker contents were checked.
+No old-engine live exhaustion run or claim. These bounded observations do not
+certify all ranges, scan atomicity, performance, installed releases or general parity.
+
+### Build, runtime and independent rerun
+
+Private mode-0700 OUT: `/tmp/ns-cli-live-range.Se2qiE`. Inactive CLI/helper,
+`build.sh`, `runtime.sh`, `guard.py`, exact candidate `cli-server.ts`, `build.log`,
+`ts.log`, two fixed safe live summaries, `hygiene.json`, `abi.txt` and `digests.txt`
+remain there. The scripts and candidate also remain in ignored
+`.cache/cli-ascii-range-8b26b8a/`. The passing candidate was copied byte-for-byte
+to the tracked fixture **after both runs passed**, with `cmp` confirming identity.
+No additional tracked-source live run was made.
+
+Actual commands, repository root:
+
+```sh
+# OUT was created using umask 077; mktemp -d /tmp/ns-cli-live-range.XXXXXX
+bash .cache/cli-ascii-range-8b26b8a/build.sh /tmp/ns-cli-live-range.Se2qiE
+bash .cache/cli-ascii-range-8b26b8a/runtime.sh /tmp/ns-cli-live-range.Se2qiE ts
+bash .cache/cli-ascii-range-8b26b8a/runtime.sh /tmp/ns-cli-live-range.Se2qiE --file-ascii-range
+bash .cache/cli-ascii-range-8b26b8a/runtime.sh /tmp/ns-cli-live-range.Se2qiE --file-ascii-class
+# For an independent fresh build, use a new owned OUT with these same scripts.
+```
+
+`build.sh` uses the **known passing pinned offline host Nix shell**, not Nix in
+bwrap: `nix develop --offline --no-write-lock-file path:./blood-client`, Blood
+0.0.23 at `/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin`,
+`BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic`, copied owned package cache,
+fresh `--db OUT/store`, fresh `build nanosync_cli.main`, and unchanged
+`clang -Wall -Wextra -Werror -O2 interop/job-fixture.c`. Clang 21.1.8 was checked.
+No read-only Nix-cache failure was repeated. Build was offline-configured but not
+kernel-network-isolated. No new native check/lint/test suite was needed or run
+for this test-only change.
+
+Strict TS passed with `--strict --noUncheckedIndexedAccess`, ESNext, Bundler,
+`--allowImportingTsExtensions --esModuleInterop --skipLibCheck --types bun`, on
+the candidate overlaid at the real import path. Pinned Bun 1.4.2:
+`/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun`.
+Offline codehygiene was inspected on touched lines; dense-line warnings in the
+existing option lists, inline path/pattern selection and evidence object were
+retained rather than refactoring the shared fixture. Other warnings are outside
+touched code; this is not a clean whole-file hygiene claim.
+
+`runtime.sh` records the exact bwrap prefix: private kernel network/PID namespaces,
+read-only host/repository/build/candidate, hidden home, private `/tmp` and `/sys`,
+private proc/dev, cleared environment, `PATH=/usr/bin:/bin`, die-with-parent and
+new session. In each live namespace `guard.py` verified network/PID identities
+differ from the host, sole interface `lo` with IFF_UP, and actual loopback TCP
+bind/connect/accept/byte exchange, then launched the fixture in that namespace.
+Each live run had a 200-second TERM / 10-second KILL hang guard, not a timing
+acceptance assertion. No sleeps or timing tests were added.
+
+Child streams stayed in memory and were discarded. Only fixed safe fields were
+retained; no credential-bearing state, stderr, raw stdout or server URLs were
+logged. Outer fixture stderr was nonempty: **2,151 bytes per mode**, discarded
+without attribution. Each summary was emitted only after full fixture success,
+expected paired results, final success line, absence of `/tmp/ns-cli-server-*`
+and an empty direct-child list. Fixture cleanup killed/waited owned children and
+removed its state; namespace teardown discarded private tmpfs/socket state.
+Host `/proc` inspection found no owned CLI/helper/guard process afterward.
+Owned store/package cache and raw build/TS logs were removed with absence checks.
+Other pre-existing scratch was not touched.
+
+### ABI, digests and scope checks
+
+`file` and `readelf -h -l -n` checked both artifacts: Linux ELF64 x86-64 PIE/SYSV,
+Linux ABI 3.10.0; CLI x86-64-baseline ISA note. Interpreter:
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+This is a generic-CPU Nix-backed standalone CLI experiment, not a portable build,
+CPU-floor certificate or supported installation. No ABI/source change.
+
+SHA-256:
+
+| Artifact | Digest |
+| --- | --- |
+| CLI | `4b7b39b5693d8bc34917386103ad8256cebe3f75e0ad49b291e3b509e8bf4215` |
+| Native argv helper | `3469c43e8c0fa72cfe18d4b965a2f491e6370d18b49f10db86e234896193cee4` |
+| Candidate / integrated fixture | `6064f03b755fe94e95f1ed559d8911304288c0befeabf89c93cd67e9ecef548f` |
+| blood-client/flake.nix | `223d2a5011466a1202659141adc830ce990538517e5497c8da9274f12b5b4419` |
+| blood-client/flake.lock | `386cf1884c8eb0defd07d9fa1698bd33acdaaece10740641ba1b50763f6af4a4` |
+| blood-client/package.lock | `5b3f4b91b012c6b5e2f0d8c20c2a75e0602fc8663eadcea2f2c3bd0a341ea1e8` |
+| bun.lock | `c4220cb2f0d22538ab45d865d93889a102e518432e9241353f32a24e398c2f8e` |
+
+`git diff --check`, empty staged diff, and unchanged `packages`, `bun.lock`,
+`blood-client/cli`, flake/locks and `interop/job-fixture.c` against `8b26b8a` passed.
+Only fixture/evidence/checklist changed. t41 verified CLI/helper and candidate digests, and reran strict TS, `[X-Z]` and `[Z]` against the tracked fixture with no overlay. A first coordinator setup used symlinks to binaries under the hidden host `/tmp` and did not pass. Copying the binaries into fresh owned scratch corrected that setup; both full paired runs then passed, with identical safe summaries and 2,151 captured/discarded fixture stderr bytes per run. Both scratch directories and the original artifact OUT were removed; reproduction scripts remain in ignored `.cache/cli-ascii-range-8b26b8a/`. No checklist checkbox closes. No default
+mode invocation, broader workspace, release, host/mobile or other-platform testing.
