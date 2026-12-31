@@ -82,6 +82,11 @@ Removal holds the registry lock and all attached replica locks in UUID order bef
 
 See [active-pass Queue Sync evidence](../desktop-queue-evidence.md) for the real-server event-barrier regression, native-service thread-safety audit, compatibility details and inspected ADM run. `sync` streams an actual admitted/queued progress event, then exactly one durable final result to each retained subscriber; disconnect only unsubscribes.
 
+## Opt-in paused attached-removal fixture
+
+`interop/daemon-attached-removal.ts --reconstructed-local-seed COPIED_NORMAL_CLI CHECKOUT`
+(via pinned Bun) checks ordinary legacy/Blood CLI daemons against disposable locally reconstructed records, paused before startup. No server/auth or enrollment/hydration; not active removal. Run only with private net/PID/tmp isolation as documented in [the focused evidence and retained replay runner](../daemon-attached-removal-evidence.md). It checks exact refusal/result/list/status, selected two-root cleanup and preservation of plaintext, keys and an unrelated attached point. No default suite or scheduler fixture changes.
+
 ## Foreground preview
 
 ```sh
