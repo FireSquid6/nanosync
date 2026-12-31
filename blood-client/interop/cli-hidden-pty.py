@@ -375,7 +375,7 @@ def recovery_answer(transcript):
     return matches[0] + b'\n'
 
 
-def vault_public_state(commands, environment, work, server):
+def vault_public_state(commands, environment, work, server, *, count=1):
     reports = []
     for arguments in [['vaults', 'view'], ['admin', 'storage']]:
         paired = []
@@ -393,13 +393,14 @@ def vault_public_state(commands, environment, work, server):
         require(paired[0] == paired[1], 'paired public state prerequisite differs')
         reports.append(paired[0])
     vaults, storage = reports
-    require(set(vaults) == {'vaults'} and len(vaults['vaults']) == 1,
+    require(set(vaults) == {'vaults'} and len(vaults['vaults']) == count,
+            'unexpected public vault count')
+    require(all(set(vault) == {'vaultId', 'name', 'sequence'} and vault['sequence'] == 1
+                for vault in vaults['vaults']), 'genesis vault public fields differ')
+    require(sum(vault['name'] == 'existing-genesis' for vault in vaults['vaults']) == 1,
             'expected one existing genesis vault')
-    require(set(vaults['vaults'][0]) == {'vaultId', 'name', 'sequence'} and
-            vaults['vaults'][0]['name'] == 'existing-genesis' and
-            vaults['vaults'][0]['sequence'] == 1, 'existing vault public fields differ')
     require(set(storage) == {'total', 'unchecked', 'verified', 'missing', 'corrupt',
-                             'ciphertextBytes'} and storage['total'] == 1 and
+                             'ciphertextBytes'} and storage['total'] == count and
             storage['ciphertextBytes'] > 0, 'expected one catalogued genesis manifest')
     metadata_uri = (server / 'metadata.sqlite').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(metadata_uri, uri=True)) as database:
@@ -410,17 +411,72 @@ def vault_public_state(commands, environment, work, server):
         heads = database.execute(
             'SELECT vault_id,current_head_revision_id,current_sequence '
             'FROM server_state ORDER BY vault_id').fetchall()
-    require(len(catalog) == len(heads) == 1 and catalog[0][2] == 'manifest' and
-            heads[0][2] == 1, 'genesis public catalog/head projection differs')
+    require(len(catalog) == len(heads) == count and
+            all(row[2] == 'manifest' for row in catalog) and
+            all(row[2] == 1 for row in heads), 'genesis public catalog/head projection differs')
     objects = server / 'objects'
     files = [item for item in objects.rglob('*') if item.is_file()]
-    require(len(files) == 1, 'unexpected extra object or owned storage stage')
+    require(len(files) == count, 'unexpected extra object or owned storage stage')
     require(not list((objects / '.nanosync-tmp').iterdir()), 'owned storage stage survives')
     require(not list(server.glob('.sync-owner*')), 'server ownership survives command exit')
     inventory = [(str(item.relative_to(objects)), item.stat().st_ino,
                   item.stat().st_size, item.stat().st_mtime_ns) for item in files]
     return {'vaults': vaults, 'storage': storage, 'catalog': catalog, 'heads': heads,
             'objectMetadata': inventory}
+
+
+def verify_vault_retry(commands, environment, work, server, before, prepared_by):
+    global phase
+    retry_by, command = next(entry for entry in commands if entry[0] != prepared_by)
+    phase = f'vault-retry/{prepared_by}-to-{retry_by}/different-name'
+    arguments = ['server', '--server-dir', str(server), 'vaults', 'create', '--json', '--name']
+    status, stdout, stderr, transcript, restored = terminal(
+        command, arguments + ['different-addition'], environment, work, [])
+    message = ('Another vault creation uses this recovery delivery; '
+               'retry its name or select a new output file')
+    refusal = {'ok': False, 'code': 'OPERATION_FAILED', 'message': message, 'exitCode': 2}
+    require(status == 2 and restored and stdout == stderr == b'' and
+            transcript == json.dumps(refusal, separators=(',', ':')).encode() + b'\r\n',
+            'different-name refusal prerequisite differs; captured streams discarded')
+    require(vault_public_state(commands, environment, work, server) == before,
+            'different-name refusal changed public state or existing object metadata')
+
+    phase = f'vault-retry/{prepared_by}-to-{retry_by}/same-name'
+    status, stdout, stderr, transcript, restored = terminal(
+        command, arguments + ['cancelled-addition'], environment, work,
+        [(b'Retype vault recovery key to confirm you saved it', recovery_answer)])
+    require(status == 0 and stderr == b'' and restored,
+            'same-name hidden acknowledgement retry failed; captured streams discarded')
+    result = json.loads(stdout)
+    require(set(result) == {'ok', 'code', 'data'} and result['ok'] is True and
+            result['code'] == 'OK' and set(result['data']) == {'vaultId', 'name'} and
+            result['data']['name'] == 'cancelled-addition', 'same-name result differs')
+    vault_id = result['data']['vaultId']
+    require(re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',
+                         vault_id) is not None, 'retry vault UUID differs')
+    after = vault_public_state(commands, environment, work, server, count=2)
+    added = {'vaultId': vault_id, 'name': 'cancelled-addition', 'sequence': 1}
+    require(sorted(after['vaults']['vaults'], key=lambda vault: vault['vaultId']) ==
+            sorted(before['vaults']['vaults'] + [added], key=lambda vault: vault['vaultId']),
+            'retry did not add exactly the requested genesis vault')
+    for field in ['catalog', 'heads', 'objectMetadata']:
+        require(all(row in after[field] for row in before[field]),
+                'retry changed existing public catalog/head or manifest inventory')
+    new_catalog = [row for row in after['catalog'] if row[0] == vault_id]
+    new_heads = [row for row in after['heads'] if row[0] == vault_id]
+    require(len(new_catalog) == len(new_heads) == 1 and new_catalog[0][4] == 'unchecked' and
+            new_heads[0][2] == 1, 'added genesis catalog/head identity differs')
+    expected_storage = dict(before['storage'])
+    expected_storage['total'] += 1
+    expected_storage['unchecked'] += 1
+    expected_storage['ciphertextBytes'] += new_catalog[0][3]
+    require(after['storage'] == expected_storage, 'added genesis storage differs')
+    print(json.dumps({'preparedBy': prepared_by, 'retriedBy': retry_by, 'json': True,
+                      'differentNameRefused': True, 'refusalPublicStateUnchanged': True,
+                      'sameNameHiddenAcknowledgement': True, 'terminalRestored': restored,
+                      'addedVault': added, 'existingVaultCatalogHeadManifestPreserved': True,
+                      'publicViewsAgree': True, 'storage': after['storage'],
+                      'noOwnedStages': True, 'recoveryContinuityTested': False}), flush=True)
 
 
 def verify_vault_cancel(commands, environment, work, root):
@@ -454,6 +510,7 @@ def verify_vault_cancel(commands, environment, work, root):
     require(baseline['vaults']['vaults'][0]['vaultId'] == result['data']['vaultId'],
             'genesis identity differs')
     checked = 0
+    retries = []
     for implementation, command in commands:
         for machine in [False, True]:
             phase = f'vault-cancel/{implementation}/{machine}'
@@ -495,7 +552,14 @@ def verify_vault_cancel(commands, environment, work, root):
                               'publicProjectionSHA256': digest, 'vaults': before['vaults'],
                               'storage': before['storage'], 'noOwnedStages': True}), flush=True)
             checked += 1
+            if machine:
+                retries.append((server, before, implementation))
     print(json.dumps({'vaultCancellationChecks': checked}), flush=True)
+    for server, before, prepared_by in retries:
+        verify_vault_retry(commands, environment, work, server, before, prepared_by)
+    require(not list((root / 'home').rglob('*')) and not list(work.iterdir()),
+            'retry HOME/XDG/CWD mutation')
+    print(json.dumps({'vaultReciprocalRetryChecks': len(retries)}), flush=True)
 
 
 def main():

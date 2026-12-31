@@ -4318,3 +4318,219 @@ preserved. Not rerun: other key/signal/EOF modes, full CLI/workspace suites, Blo
 check/lint/tests (no Blood source changes), release/installer, other platforms or
 mobile. No active-prompt EOF or installed-release proof, general cancellation,
 receipt recovery/retry or wider parity gate closure is claimed.
+
+## Reciprocal interactive prepared-creation retry at clean `d45074f`
+
+**Four original cancellation checks, two reciprocal retries and 12 default
+owner-init checks passed. t41 independently reran both modes and verified cleanup.** Started clean
+at `d45074f1f0dcb0eda4223d3c9f1a839513ffd260`; `git fetch origin blood-rewrite`
+and `git merge --ff-only origin/blood-rewrite` reported already up to date, with
+HEAD matching the fetched tracking ref. Read the preceding cancellation evidence,
+fixture and both normal interactive callers (`packages/cli/src/main.ts`,
+`local-provision.ts`, `blood-client/cli/server.blood` and `provision.blood`).
+Legacy source and locks remain unchanged against `fe20891`.
+
+Only `interop/cli-hidden-pty.py`, this evidence and the checklist change. No
+production/crypto implementation, dependencies, pins, defaults, tools, host,
+release, mobile or real-data changes; no agents, goals, staging, commit or push.
+
+### Bounded extension and prerequisites
+
+`--vault-cancel` retains **all four** legacy/Blood × human/JSON actual Ctrl-C
+checks, including exact error suffix, CLD_EXITED/status 130, hidden readiness,
+full termios restoration, paired public views and full staged public-state /
+object-metadata equality. It finishes those assertions first. It then reuses
+only the two **JSON** cancelled copies, without copying/editing/deleting their
+prepared receipt or manufacturing another interrupted state:
+
+1. Legacy interactive prepare + actual PTY byte 03 → new Blood CLI process.
+2. Blood interactive prepare + actual PTY byte 03 → new legacy CLI process.
+
+Both callers save `prepared` before recovery delivery and refuse a different
+name while not complete. The collector does **not** read/decode/hash the receipt
+or query its phase: prepared-state attribution is from those source paths plus
+the observed hidden confirmation cancellation, not receipt-content inspection.
+The already reaped preparer is never resumed. Retry is ordinary CLI restart on
+the same synthetic server root, not a daemon/service/host reboot.
+
+For each reciprocal direction, the **first** new command is:
+
+```text
+<retry CLI> server --server-dir <same-cancelled-copy> vaults create --json --name different-addition
+```
+
+No `--non-interactive`, `--yes`, recovery-output option, credential file or
+secret environment/argv is used. Real controlling PTYs satisfy the ordinary
+interactive prerequisite even though the refusal needs no input. Both return
+2 with restored terminal, empty piped stdout/stderr and exact terminal JSON:
+
+```json
+{"ok":false,"code":"OPERATION_FAILED","message":"Another vault creation uses this recovery delivery; retry its name or select a new output file","exitCode":2}
+```
+
+The PTY suffix includes CRLF. No recovery prompt/delivery precedes this exact
+refusal. Both CLIs' `vaults view` and `admin storage` data still agree; the entire
+public vault/storage/catalog/head projection and path/inode/size/mtime inventory
+must equal the original pre-cancellation snapshot. Only then run:
+
+```text
+<retry CLI> server --server-dir <same-cancelled-copy> vaults create --json --name cancelled-addition
+```
+
+The same existing `terminal()` runner observes the normal acknowledgement label
+and ECHO/ECHONL off, extracts that **retry invocation's** synthetic recovery
+delivery in memory and writes it back over the hidden PTY. No alternate delivery
+path or product behavior change. Exit 0, restored terminal, empty piped stderr
+and exact success-envelope field sets are required. All captures stay in memory
+and are discarded, including on failure; diagnostics remain fixed safe labels.
+No password/recovery value, recovery digest, receipt contents or raw PTY trace is
+logged, hashed into evidence, placed in argv/env or retained as an artifact.
+The fixture creates no credential input/output file. Normal disposable synthetic
+server metadata/receipt state is removed with its private tmpfs.
+
+**Recovery continuity is not tested or inferred.** Both inspected source paths
+can generate fresh material for an interactive prepared retry. The fixture only
+acknowledges the value actually delivered by the successful new invocation;
+it does not retain/compare the cancelled and retry values, even via digests.
+The existing cancellation digest still covers only the public projection, not
+any receipt/recovery/database bytes. No cancelled UUID is recovered from a
+receipt or claimed to survive.
+
+A refusal/public-view/readiness prerequisite failure stops at its fixed safe
+phase label; there is no recovery repair, fallback, repeated retry or weakened
+expectation. No such prerequisite failed in this run.
+
+### Observed final state
+
+Original synthetic vault in this run:
+`aeb52bcd-2b43-4b61-a57d-5324395c8f7c`, `existing-genesis`, sequence **1**.
+
+| Actual preparer → normal retry | Added public vault UUID | Name / sequence |
+| --- | --- | --- |
+| Legacy → Blood | `2cfd23e0-4a72-4ef1-a7b7-28ca9489c0ce` | `cancelled-addition` / **1** |
+| Blood → legacy | `473d517b-6233-447c-9313-48a0781ca7f8` | `cancelled-addition` / **1** |
+
+Each separate final root has exactly the original plus **one** added genesis
+vault: returned UUID has canonical v4 shape and equals the public-view added
+UUID; no `different-addition` exists. Both real CLIs' public data agree. Exactly
+two manifest catalog rows, two sequence-1 heads and two object files exist; the
+new catalog/head belong to the returned UUID and its catalog status is unchecked.
+All original vault fields, catalog/head rows and manifest path/inode/size/mtime
+remain present unchanged. The new catalog ciphertext length accounts exactly
+for the public storage increment. Both roots finish with:
+
+```json
+{"total":2,"unchecked":2,"verified":0,"missing":0,"corrupt":0,"ciphertextBytes":792}
+```
+
+`.nanosync-tmp` stays empty and `.sync-owner*` absent at every public-state gate;
+HOME/XDG/CWD and copied prefix retain their previous emptiness/inventory checks.
+The generalized public-state helper defaults to one genesis, preserving the
+original staged no-mutation assertions; only final retry inspection asks for two.
+Human cancellation copies remain unchanged; retry success is **JSON-only**.
+This is not a receipt-byte, ciphertext-byte, decryptability, secure-erasure,
+recovery-continuity, delivered/complete-receipt retry or broader retry-matrix
+claim. No parity gate closes.
+
+### Exact build, tools, ABI and isolated commands
+
+Private **0700** retained OUT: **`/tmp/ns-cli-vault-retry.8mtWlZ`**. Fresh optimized
+generic `nanosync_cli.main`, pinned Blood **0.0.23 #304e45c1**, existing package
+cache/store vintage **ce5d0f30**, Bun **1.4.2**, Python **3.14.7**. Exact build
+from checkout root (separate compiler DB/cache, no tool installation):
+
+```sh
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-vault-retry.XXXXXX)
+printf '%s\n' "$OUT" > /tmp/ns-cli-vault-retry-current
+mkdir -m700 "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+ /usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --setenv HOME "$OUT/home" --setenv XDG_CONFIG_HOME "$OUT/config" --setenv XDG_CACHE_HOME "$OUT/cache" \
+ --setenv XDG_DATA_HOME "$OUT/data" --setenv XDG_STATE_HOME "$OUT/state" --setenv XDG_RUNTIME_DIR "$OUT/runtime" \
+ -- nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") > "$OUT/build.log" 2>&1
+```
+
+Fresh ELF SHA-256:
+`a95b53f02a47249860a0f03a8aeedc0fff7ee3208e3358fd52f3ca3711661f5e`;
+fixture SHA-256:
+`e0870679e1c23ecb1c689f3f54af9c28897a1b6308c3d380c3da5e9285e0081d`.
+`abi.log` collects `file`, `readelf -h -l -d -n -V`, `ldd`, hashes and exact tool
+versions, all successfully. Linux x86-64 stripped dynamic PIE; GNU/Linux 3.10.0
+annotation, x86-64-baseline ISA note, direct GLIBC symbols through **2.42**.
+Interpreter is
+`/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Direct dependencies remain libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4,
+unistring 5 and libc, all resolved. Checkout output-lib RUNPATH is unavailable
+inside runtime; captured Nix libraries resolve instead. This is a copied-prefix
+**Nix-host Linux preview**, not portable/release/minimum-CPU or ABI qualification.
+
+Closure preparation exactly as executed:
+
+```sh
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+NIX=/nix/var/nix/profiles/default/bin/nix
+{ ldd "$OUT/nanosync"; ldd "$BUN"; printf '%s\n' "$BUN" "$PYTHON" /nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib; } |
+ grep -oE '/nix/store/[^/ ]+' | sort -u > "$OUT/runtime-roots"
+"$NIX" path-info --offline -r $(<"$OUT/runtime-roots") | sort -u > "$OUT/runtime-closure"
+"$NIX" store verify --offline --no-trust $(<"$OUT/runtime-closure") > "$OUT/store-verify.log" 2>&1
+```
+
+All **49** closure paths verified. Retained `run.sh` derives OUT from its own
+path, uses `set -euo pipefail`, the exact Bun/Python paths above, checkout
+`/home/firesquid/worktrees/nanosync/parity-cli`, and the preceding section's
+identical bwrap recipe: each closure path read-only, private proc/dev/tmp,
+read-only `/repo/packages`, node_modules/package.json/fixture and `/input/nanosync`,
+`--unshare-all --die-with-parent --new-session --clearenv`, HOME `/tmp`, PATH
+`/absent`, LC_ALL `C.UTF-8`, identical explicit glibc/gcc `LD_LIBRARY_PATH`, cwd
+`/tmp`. Fixture again copies the ELF to `installed prefix with spaces/bin`, runs
+outside the checkout, sanitizes children and disables legacy fallback. No host
+HOME/tmp/etc, writable checkout, Nix socket, server/daemon or service is exposed.
+
+The same socket-**metadata only** strace selector is used, never read/write,
+exec/environment or PTY payload tracing. Runner adds the outer hang guard
+`/usr/bin/timeout --signal=TERM --kill-after=10s 300s` before strace; per-prompt
+60-second guards remain safety limits, not latency assertions. Exact invocations:
+
+```sh
+bash "$OUT/run.sh" vault-retry
+bash "$OUT/run.sh" owner-init-regression owner-init
+"$PYTHON" "$OUT/verify.py" "$OUT" > "$OUT/verification.json"
+"$PYTHON" -c 'import ast,pathlib; ast.parse(pathlib.Path("blood-client/interop/cli-hidden-pty.py").read_text())'
+"$PYTHON" /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-hidden-pty.py --json > "$OUT/hygiene.json"
+```
+
+Both runtime calls exited 0 with empty outer stderr. `verify.py` checks four
+cancellations, reciprocal direction/count/final summaries, 12 owner-init cases,
+ELF hash, absent scratch/traced owned PIDs and exactly three namespace setup
+socket calls per invocation (AF_UNIX datagram, AF_NETLINK route, its bind).
+No application socket/connect/listen/accept call occurred. The two retries are
+assert-based real-command regression checks, not timing tests. AST/whitespace
+pass; codehygiene 0.5.0 finds no touched-function squiggles, only pre-existing
+matrix findings. Its advertised 0.8.0 update was not installed. No fixture or
+product failures required corrections or expectation changes in this run.
+
+### Cleanup and t41 handoff
+
+All children reaped, private synthetic template/copies/receipts/server credentials,
+HOME/XDG/CWD and copied prefix removed by `TemporaryDirectory`; namespace exit
+destroys tmpfs. Executed checker confirms scratch and every traced owned PID
+absent. Compiler/cache/HOME/XDG and temporary pointer removed with:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- /tmp/ns-cli-vault-retry-current
+git diff --quiet fe20891 -- packages bun.lock package.json
+git diff --exit-code HEAD -- blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock flake.nix flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Only inactive ELF, runner/checker, ABI/closure/build/hygiene metadata and safe
+validated summaries/socket metadata remained in OUT for t41; no usable fixture state, raw PTY trace, receipt or credential file. t41 verified the binary and fixture hashes, reran `bash "$OUT/run.sh" t41-vault-retry` and `bash "$OUT/run.sh" t41-owner-init owner-init`, then ran `"$PYTHON" "$OUT/verify.py" "$OUT" t41-vault-retry t41-owner-init`. All 18 observations passed with empty stderr, only namespace setup socket calls, and no surviving fixture scratch or traced process. The coordinator removed only this OUT and checked its absence. Not rerun: other EOF/key/signal
+modes, whole suites, Blood check/lint/tests (no Blood changes), installed release,
+other platforms or mobile. No broader recovery/retry or parity-gate closure.
