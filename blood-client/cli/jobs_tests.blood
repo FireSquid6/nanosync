@@ -381,7 +381,7 @@ test "job YAML merges preserve schema validation and refuse expanded merge shape
     ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
     assert((try parse_jobs("jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}" )).is_err())
     assert((try parse_jobs("jobs: {dev: [&sample {<<: *sample, name: x, command: [echo]}]}" )).is_err())
-    assert((try parse_jobs("jobs: {<<: {dev: []}}" )).is_err())
+    assert(parse_jobs("jobs: {<<: {dev: []}}")?.keys_view() == ["dev"])
 } }
 
 test "job YAML root merges retain explicit jobs and first effective source" { provide { Native } {
@@ -401,12 +401,96 @@ test "job YAML root merges retain explicit jobs and first effective source" { pr
         "<<: [{jobs: invalid}, {jobs: {}}]",
         "<<: {jobs: {dev: [{name: x, command: []}]}}",
         "<<: {jobs: {9007199254740993: []}}",
-        "<<: {jobs: {<<: {dev: []}}}",
+        "<<: {jobs: {<<: {dev: invalid}}}",
     ] { assert((try parse_jobs("{$body}")).is_err()) }
     for merge in ["null", "private-sentinel", "[private-sentinel]", "[[]]"] {
         let result = try { parse_jobs("{jobs: {}, <<: $merge}")?; "" }
             catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
         assert(result == "Expected a YAML mapping")
+    }
+} }
+
+test "job YAML group merges preserve encounter positions and numeric order" { provide { Native } {
+    assert(parse_jobs("jobs: {<<: {a: [], b: [], c: [], d: [], e: [], f: []}}")?.keys_view() == ["f", "e", "d", "c", "b", "a"])
+    assert(parse_jobs("jobs: {a: [], <<: {a: invalid, b: [], c: []}, d: [], b: []}")?.keys_view() == ["a", "c", "b", "d"])
+    assert(parse_jobs("jobs: {<<: [{a: [], b: []}, {c: [], d: []}], <<: {e: [], f: []}}")?.keys_view() == ["b", "a", "d", "c", "f", "e"])
+    assert(parse_jobs("jobs: {<<: {a: [], 10: [], b: [], 2: [], c: [], '01': [], 4294967295: []}}")?.keys_view() == ["2", "10", "4294967295", "01", "c", "b", "a"])
+    assert(parse_jobs("<<: {jobs: {<<: {!!str a: [], !!int 10: [], !!bool true: [], !!null null: [], !!str 01: []}}}")?.keys_view() == ["10", "01", "null", "true", "a"])
+    for body in [
+        "<<: {a: invalid, b: []}, a: [{name: final, command: [never]}]",
+        "a: [{name: final, command: [never]}], <<: {a: invalid, b: []}",
+        "<<: [{a: [{name: final, command: [never]}], b: []}, {a: invalid}]",
+    ] {
+        let groups = parse_jobs("jobs: {$body}")?
+        let .Some(jobs) = groups.lookup("a") else { assert(false); return }
+        assert(jobs[0].name == "final" && jobs[0].argv == ["never"])
+    }
+    assert(parse_jobs("jobs: {<<: &base {a: [], b: []}, <<: [null, *base, {}, ~], c: []}")?.keys_view() == ["b", "a", "c"])
+} }
+
+test "job YAML group sources refuse unproven order with fixed diagnostics" { provide { Native } {
+    for duplicate in [false, true] {
+        let expected = if duplicate { "Duplicate YAML group merge source keys are unsupported" }
+            else { "Nested YAML group merge sources are unsupported" }
+        let bodies = if duplicate { ["a: [], b: [], a: [], c: []", "1: [], 01: []", "!!str true: [], !!bool true: []"] }
+            else { ["a: [], <<: {b: [], c: []}, d: []", "<<: [{a: []}, {b: []}]", "<<: *base"] }
+        for body in bodies {
+            let result = try { parse_jobs("jobs: {<<: &base {$body}}")?; "" }
+                catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+            assert(result == expected)
+        }
+    }
+    for body in ["<<: null", "<<: private-sentinel", "<<: [private-sentinel]", "<<: [[]]"] {
+        let result = try { parse_jobs("jobs: {$body}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "Expected a YAML group merge mapping")
+    }
+    for body in [
+        "<<: {'bad/group': []}", "<<: {a: []}, a: invalid", "<<: {a: [{name: x, command: []}]}",
+        "<<: {9007199254740993: []}", "<<: {!!int 01: []}", "<<: {!!float 1.0: []}",
+        "<<: {a: [{name: x, command: [false]}]}", "<<: {a: [{name: x, command: [echo, \"\\0\"]}]}",
+    ] { assert((try parse_jobs("jobs: {$body}")).is_err()) }
+} }
+
+test "job YAML group sources enforce cardinality and shared root job file work" { provide { Native } {
+    let base = ""
+    for index in 0..100 { base.push("g$index: [],") }
+    assert(parse_jobs("jobs: {<<: {$base}}")?.len() == 100)
+    assert((try parse_jobs("jobs: {<<: {$base extra: []}}")).is_err())
+    assert((try parse_jobs("jobs: {<<: {$base}, extra: []}")).is_err())
+    for level in ["group", "root", "job", "file"] {
+        let source = "jobs: {<<: &base {$base}"
+        let within: u64 = if level == "group" { 322 } else { 321 }
+        for _ in 1..within { source.push(",<<: *base") }
+        if level == "root" {
+            let prefix = "<<: {"
+            for _ in 0..100 { prefix.push("jobs: invalid,") }
+            prefix.push("}\n$source")
+            source = prefix
+        } else if level == "job" || level == "file" {
+            let work = "<<: {"
+            let field = if level == "job" { "command: [echo]," } else { "pattern: literal," }
+            for _ in 0..100 { work.push(field) }
+            work.push("}")
+            let job = if level == "job" { "name: x, command: [echo], $work" }
+                else { "name: x, command: [echo], file: {pattern: literal, events: [create], $work}" }
+            source.push(",g0: [{$job}]")
+        }
+        assert(parse_jobs("$source}")?.len() == 100)
+        let result = try { parse_jobs("$source,<<: *base}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "YAML merge work budget exceeded")
+    }
+    for shape in ["null", "{}"] {
+        let source = "jobs: {<<: &many ["
+        for _ in 0..1000 { source.push("$shape,") }
+        source.push("]")
+        let within: u64 = if shape == "null" { 65 } else { 32 }
+        for _ in 1..within { source.push(",<<: *many") }
+        assert(parse_jobs("$source}")?.is_empty())
+        let result = try { parse_jobs("$source,<<: *many}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "YAML merge work budget exceeded")
     }
 } }
 

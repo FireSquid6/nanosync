@@ -114,6 +114,65 @@ priv fn yaml_group_order(nodes: Map<str, yaml.NodeId>) -> Vec<str> {
     result
 }
 
+priv fn yaml_group_insert(mut nodes: Map<str, yaml.NodeId>, group: str, value: yaml.NodeId) fails { Failure } {
+    if !job_name(group) { fail invalid_jobs("Invalid group: $group") }
+    nodes.insert(group.clone(), value)
+    if nodes.len() > 100 { fail invalid_jobs("Expected at most 100 job groups") }
+}
+
+priv fn yaml_group_source(doc: yaml.Doc, source: yaml.NodeId, mut nodes: Map<str, yaml.NodeId>, mut merge_budget: u64) fails { Failure } {
+    let .Some(base) = doc.resolve(source) else { fail invalid_jobs("Invalid YAML alias") }
+    yaml_merge_charge(doc, base, mut merge_budget)?
+    if doc.kind(base) != .Map { fail invalid_jobs("Expected a YAML group merge mapping") }
+    let inherited: Map<str, yaml.NodeId> = Map.new()
+    let child = doc.first_child(base)
+    while child is .Some(key) {
+        let .Some(resolved) = doc.resolve(key) else { fail invalid_jobs("Invalid YAML alias key") }
+        if doc.as_str(resolved) == .Some("<<") { fail invalid_jobs("Nested YAML group merge sources are unsupported") }
+        let group = yaml_group_key(doc, key)?
+        if inherited.contains(group) { fail invalid_jobs("Duplicate YAML group merge source keys are unsupported") }
+        let .Some(value) = doc.next_child(base, key) else { fail invalid_jobs("Invalid group mapping") }
+        yaml_group_insert(mut inherited, group, value)?
+        child = doc.next_child(base, value)
+    }
+    // shortcut: only unique nonrecursive sources have proven reverse-pair order; characterize others before widening.
+    for offset in 0..inherited.len() {
+        let group = inherited.keys_view()[inherited.len() - 1 - offset]
+        if !nodes.contains(group) {
+            let .Some(value) = inherited.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
+            yaml_group_insert(mut nodes, group, value)?
+        }
+    }
+}
+
+priv fn yaml_group_nodes(doc: yaml.Doc, groups: yaml.NodeId, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+    let nodes: Map<str, yaml.NodeId> = Map.new()
+    let charged = false
+    let child = doc.first_child(groups)
+    while child is .Some(key) {
+        let .Some(value) = doc.next_child(groups, key) else { fail invalid_jobs("Invalid group mapping") }
+        let .Some(resolved) = doc.resolve(key) else { fail invalid_jobs("Invalid YAML alias key") }
+        if doc.as_str(resolved) == .Some("<<") {
+            if !charged { yaml_merge_charge(doc, groups, mut merge_budget)?; charged = true }
+            let .Some(base) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
+            if doc.kind(base) == .Seq {
+                yaml_merge_charge(doc, base, mut merge_budget)?
+                let member = doc.first_child(base)
+                while member is .Some(item) {
+                    let .Some(source) = doc.resolve(item) else { fail invalid_jobs("Invalid YAML alias") }
+                    if !doc.is_null(source) { yaml_group_source(doc, source, mut nodes, mut merge_budget)? }
+                    member = doc.next_child(base, item)
+                }
+            } else { yaml_group_source(doc, base, mut nodes, mut merge_budget)? }
+        } else {
+            // Explicit last values override inherited values without changing insertion position.
+            yaml_group_insert(mut nodes, yaml_group_key(doc, key)?, value)?
+        }
+        child = doc.next_child(groups, value)
+    }
+    nodes
+}
+
 priv fn yaml_merge_charge(doc: yaml.Doc, node: yaml.NodeId, mut merge_budget: u64) fails { Failure } {
     // Count containers too: empty sources and repeated sequence/key scans must not be free.
     let work = 1 + doc.child_count(node)
@@ -230,17 +289,7 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Fa
     let fields = yaml_job_fields(doc, root, ["jobs"], 0, mut merge_budget)?
     let groups = yaml_job_node(doc, fields, "jobs")?
     if doc.kind(groups) != .Map { fail invalid_jobs("Expected jobs mapping with at most 100 job groups") }
-    let group_nodes: Map<str, yaml.NodeId> = Map.new()
-    let child = doc.first_child(groups)
-    while child is .Some(key) {
-        let group = yaml_group_key(doc, key)?
-        if !job_name(group) { fail invalid_jobs("Invalid group: $group") }
-        let .Some(value) = doc.next_child(groups, key) else { fail invalid_jobs("Invalid group mapping") }
-        // Keep a duplicate group's first insertion position, but only validate its final value.
-        group_nodes.insert(group, value)
-        if group_nodes.len() > 100 { fail invalid_jobs("Expected at most 100 job groups") }
-        child = doc.next_child(groups, value)
-    }
+    let group_nodes = yaml_group_nodes(doc, groups, mut merge_budget)?
     let result: Map<str, Vec<Job>> = Map.new()
     for group in yaml_group_order(group_nodes) {
         let .Some(value) = group_nodes.lookup(group) else { fail invalid_jobs("Invalid group mapping") }

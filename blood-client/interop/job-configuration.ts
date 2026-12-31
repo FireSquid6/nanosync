@@ -355,10 +355,90 @@ function mergeCases(): Case[] {
     ['jobs: {<<: {9007199254740993: []}}', ['9007199254740992']],
   ] as const) {
     assert.deepEqual(oracle({ mode: 'config', source }).group_order, order);
-    add('group order residual', source, true, 'refused');
+    add('group source order', source, true, source.includes('9007199254740993') ? 'refused' : undefined);
   }
   for (const source of ['jobs: {<<: {"bad/group": []}}', 'jobs: {<<: {dev: []}, dev: invalid}']) {
     add('group invalid effective value', source, false);
+  }
+  for (const keys of [
+    [['a', 'a'], ['b', 'b'], ['c', 'c'], ['d', 'd'], ['e', 'e'], ['f', 'f']],
+    [['a', 'a'], ['10', '10'], ['b', 'b'], ['2', '2'], ['"01"', '01'], ['4294967295', '4294967295']],
+    [['!!str a', 'a'], ['!!int 10', '10'], ['!!bool true', 'true'], ['!!null null', 'null'], ['!!str 01', '01']],
+  ]) {
+    for (let offset = 0; offset < keys.length; offset++) {
+      const pairs = [...keys.slice(offset), ...keys.slice(0, offset)];
+      const inheritedOrder = pairs.map(([, normalized]) => normalized!).reverse();
+      const fields = pairs.map(([spelling]) => `${spelling}: []`).join(', ');
+      const sorted = (order: string[]) => Object.keys(Object.fromEntries(order.map(key => [key, []])));
+      for (const [body, order] of [
+        [`<<: {${fields}}`, sorted(inheritedOrder)],
+        [`before: [], <<: {${fields}}, after: []`, sorted(['before', ...inheritedOrder, 'after'])],
+        [`<<: [{${fields}}, {later: []}], <<: {last: []}`, sorted([...inheritedOrder, 'later', 'last'])],
+        [`<<: &base {${fields}}, <<: [null, *base, {}, ~]`, sorted(inheritedOrder)],
+      ] as const) {
+        const source = `jobs: {${body}}`;
+        assert.deepEqual(oracle({ mode: 'config', source }).group_order, order, source);
+        add('unique group source rotation', source, true);
+      }
+    }
+  }
+  for (const key of ['<<', '"<<"', "'<<'", '"\\x3c<"', '!!str <<', '!!merge <<', '!custom <<']) {
+    const source = `jobs: {${key}: {a: [], b: []}, c: []}`;
+    assert.deepEqual(oracle({ mode: 'config', source }).group_order, ['b', 'a', 'c']);
+    add('group merge key spelling', source, true);
+  }
+  for (const [body, order, gap] of [
+    ['a: [], <<: {a: invalid, b: [], c: []}, d: [], b: []', ['a', 'c', 'b', 'd'], undefined],
+    ['<<: {a: [], b: [], c: []}, b: [], <<: {d: [], b: invalid, e: []}', ['c', 'b', 'a', 'e', 'd'], undefined],
+    ['<<: {a: [], b: [], a: [], c: []}', ['c', 'a', 'b'], 'refused'],
+    ['<<: {1: [], 01: [], "1": [], a: []}', ['1', 'a'], 'refused'],
+    ['<<: {!!str true: [], !!bool true: []}', ['true'], 'refused'],
+    ['<<: {a: [], <<: {b: [], c: []}, d: []}', ['d', 'b', 'c', 'a'], 'refused'],
+    ['<<: [{a: [], <<: [{b: [], c: []}, {d: [], e: []}], f: []}, {g: [], h: []}]',
+      ['f', 'd', 'e', 'b', 'c', 'a', 'h', 'g'], 'refused'],
+  ] as const) {
+    const source = `jobs: {${body}}`;
+    assert.deepEqual(oracle({ mode: 'config', source }).group_order, order);
+    add('group explicit or unproven order', source, true, gap);
+  }
+  for (const body of [
+    '<<: {a: invalid, b: []}, a: [{name: final, command: [never]}]',
+    'a: [{name: final, command: [never]}], <<: {a: invalid, b: []}',
+    '<<: [{a: [{name: final, command: [never]}], b: []}, {a: invalid}]',
+    '<<: {a: [{name: final, command: [never]}], b: []}, <<: {a: invalid, c: []}',
+  ]) {
+    const source = `jobs: {${body}}`;
+    assert.equal(oracle({ mode: 'config', source }).groups.a?.[0]?.name, 'final');
+    add('group winning value', source, true);
+  }
+  for (const body of [
+    '<<: null', '<<: private-sentinel', '<<: *missing', '<<: {a: invalid}',
+    '<<: {a: [{name: x, command: []}]}', '<<: {a: [{name: x, command: [false]}]}',
+    '<<: {a: [{name: x, command: [echo, "\\0"]}]}',
+  ]) add('group invalid shape or scalar', `jobs: {${body}}`, false);
+  for (const body of ['<<: [private-sentinel]', '<<: [[]]', '<<: [false]', '<<: [1]',
+    '<<: {!!int 01: []}', '<<: {!!float 1.0: []}', '<<: {<<: []}']) {
+    add('group reserved source', `jobs: {${body}}`, true, 'refused');
+  }
+  const hundredGroups = Array.from({ length: 100 }, (_, index) => `g${index}: []`).join(',');
+  add('group source cap within', `jobs: {<<: {${hundredGroups}}}`, true);
+  add('group source cap over', `jobs: {<<: {${hundredGroups}, extra: []}}`, false);
+  add('group aggregate cap over', `jobs: {<<: {${hundredGroups}}, extra: []}`, false);
+  for (const level of ['group', 'root', 'job', 'file']) {
+    const within = level === 'group' ? 322 : 321;
+    let source = `jobs: {<<: &base {${hundredGroups}}${',<<: *base'.repeat(within - 1)}`;
+    if (level === 'root') source = `<<: {${'jobs: invalid,'.repeat(100)}}\n${source}`;
+    if (level === 'job') source += `,g0: [{name: x, command: [echo], <<: {${'command: [echo],'.repeat(100)}}}]`;
+    if (level === 'file') source += ',g0: [{name: x, command: [echo], file: {pattern: literal, events: [create], '
+      + `<<: {${'pattern: literal,'.repeat(100)}}}}]`;
+    add(`group shared ${level} budget within`, `${source}}`, true);
+    add(`group shared ${level} budget over`, `${source},<<: *base}`, true, 'refused');
+  }
+  for (const shape of ['null', '{}']) {
+    const within = shape === 'null' ? 65 : 32;
+    const source = `jobs: {<<: &many [${`${shape},`.repeat(1000)}]${',<<: *many'.repeat(within - 1)}`;
+    add(`group repeated ${shape} within`, `${source}}`, true);
+    add(`group repeated ${shape} over`, `${source},<<: *many}`, true, 'refused');
   }
   add('root unsafe numeric group stays refused', '<<: {jobs: {9007199254740993: []}}', true, 'refused');
   for (const branching of [false, true]) {
