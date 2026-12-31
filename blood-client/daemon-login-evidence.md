@@ -1,5 +1,9 @@
 # Bounded daemon installed LOGIN attempt at `d546156` — blocked before login
 
+Historical blocked attempt below. The separate [bounded two-login follow-up at
+clean `49ffa02`](daemon-login-followup-evidence.md) passed in one disposable
+guest; t41 verification is pending and all broad gates remain open.
+
 **Not a login/autostart pass.** Started clean at
 `d546156` on minibox-one in `/home/firesquid/worktrees/nanosync/parity-cli`.
 One initial attempt and exactly one corrected attempt, then stopped at the
