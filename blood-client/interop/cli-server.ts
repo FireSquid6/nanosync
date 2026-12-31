@@ -16,10 +16,10 @@ import { ServerMetadataDatabase } from '../../packages/server-metadata/src/index
 assert.equal(Bun.version, '1.4.2');
 assert(process.argv[2], 'usage: bun cli-server.ts BLOOD_CLI [NATIVE_JOB_FIXTURE '
   + '[--held-heartbeat-probe|--held-admission-probe|--held-poll-probe|--timeout-probe|--overlap-probe'
-  + '|--file-rename|--file-symlink|--file-ascii-class|--file-ascii-range|--spawn-contract|--missing-executable|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
+  + '|--file-rename|--file-symlink|--file-ascii-class|--file-ascii-range|--spawn-contract|--merged-spawn-contract|--missing-executable|--state-handoff|--lease-replacement [--direction=blood-to-bun|--direction=bun-to-blood]]]');
 assert(process.argv[4] === undefined || ['--held-heartbeat-probe', '--held-admission-probe', '--held-poll-probe',
-  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--file-ascii-range', '--spawn-contract', '--missing-executable', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
-assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--file-ascii-range', '--spawn-contract', '--missing-executable'].includes(process.argv[4]!) || process.argv[3],
+  '--timeout-probe', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--file-ascii-range', '--spawn-contract', '--merged-spawn-contract', '--missing-executable', '--state-handoff', '--lease-replacement'].includes(process.argv[4]));
+assert(!['--state-handoff', '--lease-replacement', '--overlap-probe', '--file-rename', '--file-symlink', '--file-ascii-class', '--file-ascii-range', '--spawn-contract', '--merged-spawn-contract', '--missing-executable'].includes(process.argv[4]!) || process.argv[3],
   'handoff/replacement requires native helper');
 assert(process.argv.length <= 6);
 assert(process.argv[5] === undefined || (process.argv[4] === '--lease-replacement' &&
@@ -412,6 +412,139 @@ async function leaseReplacement() {
     }
     for (const proxy of proxies) await proxy.stop(true);
   }
+}
+async function spawnContract(job: string, fileRoot: string, fileClient: string, baseline: boolean,
+  approval?: string) {
+  const merged = approval !== undefined;
+  const command = [job, '--spawn-contract', fileRoot, 'literal space', '', ';|&<>$(){}[]*?!'];
+  const config = merged ? `jobs:
+  anchors:
+    - &literal
+      name: base
+      command: ${JSON.stringify(command)}
+    - &nested
+      <<: *literal
+      name: nested-base
+    - &fallback
+      name: fallback
+      command: ${JSON.stringify([job, 'benign-fallback'])}
+  dev:
+    - <<: [*nested, *fallback]
+      name: contract
+` : JSON.stringify({ jobs: { dev: [{ name: 'contract', command }] } });
+  writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), config);
+  const fileArgs = (args: string[]) => ['job', ...args, '--client-dir', fileClient, '--path', fileRoot];
+  const executable = baseline
+    ? [process.execPath, join(repository, 'packages/cli/src/main.ts')] : [cli];
+  assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
+    approved: { ...(merged ? { anchors: ['base', 'nested-base', 'fallback'] } : {}), dev: ['contract'] },
+  });
+  for (const json of [false, true]) {
+    if (merged && !json) {
+      const approve = await collect(Bun.spawn([...executable, ...fileArgs(['approve', '--yes']),
+        '--non-interactive'], { cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' }));
+      assert.equal(approve.exit, 0);
+      assert.equal(approve.err, '');
+      assert.equal(approve.out, 'Warning: Approving these commands grants code execution as your local user, '
+        + 'including manual triggers from other authenticated clients.\n' + config + '\n'
+        + 'Job approve\nApproved:\n  Anchors:\n    Record 1:\n      base\n'
+        + '    Record 2:\n      nested-base\n    Record 3:\n      fallback\n'
+        + '  Dev:\n    Record 1:\n      contract\n');
+    }
+    if (approval) assert.deepEqual(readFileSync(approval), Buffer.from(config));
+    if (merged && !json) {
+      const trigger = await collect(Bun.spawn([...executable,
+        ...fileArgs(['trigger', 'contract', '--group', 'dev']), '--non-interactive'],
+      { cwd: scratch, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' }));
+      assert.deepEqual(trigger, { exit: 0, out: `Job trigger${baseline ? '' : ' contract'}\n`
+        + 'Group: dev\nTriggered: contract\n', err: '' });
+    } else {
+      assert.deepEqual(await success(fileArgs(['trigger', 'contract', '--group', 'dev']), baseline),
+        { group: 'dev', triggered: 'contract' });
+    }
+    if (approval) assert.deepEqual(readFileSync(approval), Buffer.from(config));
+    const checking = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
+      ...(json ? ['--json'] : []), '--non-interactive'], {
+      cwd: scratch, env: { ...env, NANOSYNC_JOB: 'fixture-sentinel',
+        NANOSYNC_EVENT: 'fixture-sentinel', NANOSYNC_PATH: 'fixture-sentinel',
+        NANOSYNC_FIXTURE_INHERITED: 'owned-inherited' },
+      stdin: new Blob(['owned parent stdin must not reach job\n']),
+      stdout: 'pipe', stderr: 'pipe',
+    });
+    children.push(checking);
+    const completed = Promise.withResolvers<void>();
+    const drain = async (stream: ReadableStream<Uint8Array>, diagnostics: boolean) => {
+      let text = '';
+      for await (const bytes of stream) {
+        text += new TextDecoder().decode(bytes);
+        if (diagnostics && text.includes('Job contract exited with code 0\n')) completed.resolve();
+      }
+      return text;
+    };
+    const errors = drain(checking.stderr, json);
+    const output = drain(checking.stdout, !json);
+    try {
+      await Promise.race([completed.promise, checking.exited.then(async code => {
+        throw new Error(`contract runner exited ${code}: ${await errors}`);
+      })]);
+    } finally {
+      if (checking.exitCode === null) checking.kill('SIGTERM');
+      await checking.exited;
+    }
+    const out = await output;
+    const err = await errors;
+    assert.equal(checking.exitCode, 0, err);
+    assert.equal(checking.signalCode, null);
+    const diagnostics = ['Started job contract (manual)', 'Job contract exited with code 0'];
+    if (json) {
+      assert.deepEqual(err.trimEnd().split('\n').sort(),
+        [...diagnostics, 'contract-stdout', 'contract-stderr'].sort());
+      assert.equal(out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+    } else {
+      assert.equal(err, 'contract-stderr\n');
+      assert(out.endsWith('Job run\nStopped: true\n'));
+      assert.deepEqual(out.trimEnd().split('\n').sort(),
+        [...diagnostics, 'contract-stdout', 'Job run', 'Stopped: true'].sort());
+    }
+    if (approval) {
+      assert.deepEqual(readFileSync(approval), Buffer.from(config));
+      assert(!existsSync(join(fileRoot, 'benign-fallback')));
+    }
+    console.log(JSON.stringify({ t41: 'paired spawn contract', implementation: baseline ? 'bun' : 'blood',
+      ...(merged ? { merged: true } : {}), json,
+      runner: checking.pid, root: fileRoot, exit: checking.exitCode, out, err,
+      argv: ['literal space', '', ';|&<>$(){}[]*?!'], stdinEOF: true,
+      overridden: { job: 'contract', event: 'manual', path: '' },
+      inherited: 'owned-inherited', streamsEOF: true }));
+  }
+}
+async function mergedSpawnContract() {
+  await success(local(['init', '--password-file', passwordFile]));
+  const vault = await success(local(['vaults', 'create', '--name', 'merged-contract',
+    '--recovery-output', join(scratch, 'unread-recovery')]));
+  const running = await startServer();
+  const job = join(bin, 'fixture-job');
+  copyFileSync(resolve(process.argv[3]!), job);
+  chmodSync(job, 0o700);
+  for (const baseline of [false, true]) {
+    const implementation = baseline ? 'bun' : 'blood';
+    const fileClient = join(scratch, `${implementation}-client`);
+    const fileRoot = join(scratch, `${implementation}-root with space`);
+    mkdirSync(fileClient, { mode: 0o700 });
+    mkdirSync(fileRoot, { mode: 0o700 });
+    const pending = await enrollServer(fileClient, running.url, password, implementation, 0, { alias: 'home' });
+    assert.equal(pending.status, 'pending');
+    assert(typeof pending.deviceId === 'string');
+    await success(local(['devices', 'approve', '--device-id', pending.deviceId]));
+    assert.equal((await enrollServer(fileClient, running.url, undefined, implementation, 0,
+      { alias: 'home' })).status, 'approved');
+    const registration = server(fileClient, 'home');
+    const binding = createConnection(fileClient, fileRoot, registration.serverId, vault.vaultId,
+      registration.deviceId, false);
+    await spawnContract(job, fileRoot, fileClient, baseline,
+      join(fileClient, 'job-approvals', `${binding.connectionId}.yaml`));
+  }
+  await running.stop();
 }
 async function ordinaryFixture() {
   await failure(['server', 'devices', 'view'], 'INPUT_REQUIRED');
@@ -864,63 +997,7 @@ async function ordinaryFixture() {
       }
 
       if (process.argv[4] === '--spawn-contract') {
-        writeFileSync(join(fileRoot, 'nanosync-jobs.yaml'), JSON.stringify({ jobs: {
-          dev: [{ name: 'contract', command: [job, '--spawn-contract', fileRoot,
-            'literal space', '', ';|&<>$(){}[]*?!'] }],
-        } }));
-        assert.deepEqual(await success(fileArgs(['approve', '--yes']), baseline), {
-          approved: { dev: ['contract'] },
-        });
-        for (const json of [false, true]) {
-          await success(fileArgs(['trigger', 'contract', '--group', 'dev']), baseline);
-          const checking = Bun.spawn([...executable, ...fileArgs(['run', '--group', 'dev']),
-            ...(json ? ['--json'] : []), '--non-interactive'], {
-            cwd: scratch, env: { ...env, NANOSYNC_JOB: 'fixture-sentinel',
-              NANOSYNC_EVENT: 'fixture-sentinel', NANOSYNC_PATH: 'fixture-sentinel',
-              NANOSYNC_FIXTURE_INHERITED: 'owned-inherited' },
-            stdin: new Blob(['owned parent stdin must not reach job\n']),
-            stdout: 'pipe', stderr: 'pipe',
-          });
-          children.push(checking);
-          const completed = Promise.withResolvers<void>();
-          const drain = async (stream: ReadableStream<Uint8Array>, diagnostics: boolean) => {
-            let text = '';
-            for await (const bytes of stream) {
-              text += new TextDecoder().decode(bytes);
-              if (diagnostics && text.includes('Job contract exited with code 0\n')) completed.resolve();
-            }
-            return text;
-          };
-          const errors = drain(checking.stderr, json);
-          const output = drain(checking.stdout, !json);
-          try {
-            await Promise.race([completed.promise, checking.exited.then(async code => {
-              throw new Error(`contract runner exited ${code}: ${await errors}`);
-            })]);
-          } finally {
-            if (checking.exitCode === null) checking.kill('SIGTERM');
-            await checking.exited;
-          }
-          const out = await output;
-          const err = await errors;
-          assert.equal(checking.exitCode, 0, err);
-          const diagnostics = ['Started job contract (manual)', 'Job contract exited with code 0'];
-          if (json) {
-            assert.deepEqual(err.trimEnd().split('\n').sort(),
-              [...diagnostics, 'contract-stdout', 'contract-stderr'].sort());
-            assert.equal(out, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
-          } else {
-            assert.equal(err, 'contract-stderr\n');
-            assert(out.endsWith('Job run\nStopped: true\n'));
-            assert.deepEqual(out.trimEnd().split('\n').sort(),
-              [...diagnostics, 'contract-stdout', 'Job run', 'Stopped: true'].sort());
-          }
-          console.log(JSON.stringify({ t41: 'paired spawn contract', implementation, json,
-            runner: checking.pid, root: fileRoot, exit: checking.exitCode, out, err,
-            argv: ['literal space', '', ';|&<>$(){}[]*?!'], stdinEOF: true,
-            overridden: { job: 'contract', event: 'manual', path: '' },
-            inherited: 'owned-inherited', streamsEOF: true }));
-        }
+        await spawnContract(job, fileRoot, fileClient, baseline);
       }
 
       // Opt-in: requires Linux /proc and an external child-subreaper for orphan reaping.
@@ -1438,6 +1515,7 @@ async function ordinaryFixture() {
 try {
   if (process.argv[4] === '--state-handoff') await stateHandoff();
   else if (process.argv[4] === '--lease-replacement') await leaseReplacement();
+  else if (process.argv[4] === '--merged-spawn-contract') await mergedSpawnContract();
   else await ordinaryFixture();
 } finally {
   for (const child of children) {
