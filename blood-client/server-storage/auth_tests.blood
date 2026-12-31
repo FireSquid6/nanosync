@@ -31,6 +31,35 @@ test "OpenSSL Argon2id produces baseline records and verifies without custom cry
     }
 }
 
+test "audit retention prunes strictly before 365 days through transactional login cleanup" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        let time: i64 = 1_790_640_000_000
+        let cutoff = time - 31_536_000_000
+        audit_auth(database, "vault.created", cutoff + 1, "", TEST_DEVICE)?
+        audit_auth(database, "vault.deleted", cutoff - 1, "", TEST_DEVICE)?
+        audit_auth(database, "vault.renamed", cutoff, "", TEST_DEVICE)?
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 3)
+        assert(login_failed(database, time)? == 0)
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 3)
+        let rows = query(database, "SELECT sequence,event_type,occurred_at_ms,origin,actor_id,target_id FROM audit_events ORDER BY sequence DESC")?
+        defer rows.finish() ?? ()
+        let sequences: Vec<i64> = [4, 3, 1]
+        for sequence in sequences {
+            assert(step(mut rows)?)
+            assert(integer(rows, 0)? == sequence)
+            assert(text(rows, 1)? == (if sequence == 4 { "login.failure" } else if sequence == 3 { "vault.renamed" } else { "vault.created" }))
+            assert(integer(rows, 2)? == (if sequence == 4 { time } else if sequence == 3 { cutoff } else { cutoff + 1 }))
+            assert(text(rows, 3)? == "server-local")
+            assert(nullable(rows, 4)?.is_none())
+            assert(nullable(rows, 5)? == (if sequence == 4 { .None } else { .Some(TEST_DEVICE.clone()) }))
+        }
+        assert(!step(mut rows)?)
+        assert(scalar(database, "SELECT seq FROM sqlite_sequence WHERE name='audit_events'")? == 4)
+    }
+}
+
 test "fresh baseline migrations preserve schema and persistent login failures transactionally" {
     provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
         let database = nanosync_sqlite.Database.open_existing(":memory:")?
