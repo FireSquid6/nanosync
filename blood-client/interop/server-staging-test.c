@@ -2,6 +2,9 @@
 #include "../server-storage/disk.c"
 #include <assert.h>
 
+// Disk-only maintenance fixture has no serving lifecycle.
+int nanosync_server_stop_requested(void) { return 0; }
+
 int main(void) {
     struct abandoned_stage first = { .identity = {
         .st_dev = 1, .st_ino = 10, .st_mode = S_IFREG | 0600,

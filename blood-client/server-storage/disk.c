@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "stop.h"
 
 struct server_disk { int root; int objects; int temporary; };
 
@@ -583,7 +584,16 @@ int64_t nanosync_server_read_open(void *handle, const char *key, uint64_t expect
     if (capacity != 112) return -EINVAL;
     struct file_verify owner;
     file_verify_begin(&owner, handle, key, expected);
-    while (!owner.inspect.done) file_verify_step(&owner);
+    for (;;) {
+        // Also check after finalization, before publishing output or transferring the fd.
+        if (nanosync_server_stop_requested()) {
+            owner.inspect.result = -ECANCELED;
+            file_verify_close(&owner);
+            break;
+        }
+        if (owner.inspect.done) break;
+        file_verify_step(&owner);
+    }
     int file = file_verify_take(&owner, out);
     file_verify_close(&owner);
     // The caller owns this exact verified descriptor, including on digest mismatch.

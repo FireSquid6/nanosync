@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include "../server-storage/stop.h"
+
+// Disk-only publication fixture has no serving lifecycle.
+int nanosync_server_stop_requested(void) { return 0; }
 
 void *nanosync_server_disk_open(const char *path);
 void nanosync_server_disk_close(void *handle);

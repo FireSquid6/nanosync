@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { publicHead, queuedHealth } from './server-queued-health.ts';
+import { readShutdown } from './server-read-shutdown.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
@@ -23,7 +24,9 @@ assert(process.argv.length === 3 ||
   (process.argv.length === 4 && process.argv[3] === '--cli-server-run'));
 const cliServerRun = process.argv[3] === '--cli-server-run';
 const observer = process.env.NS_TEST_EGRESS_OBSERVER;
-assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD));
+const readHold = process.env.NS_TEST_READ_HOLD;
+assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD && !readHold));
+assert(!readHold || !process.env.NS_TEST_EGRESS_GUARD);
 const binary = resolve(process.argv[2]!);
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-large-read-'));
 const directory = join(scratch, 'server');
@@ -370,7 +373,7 @@ try {
   const master = Buffer.from(saved.masterKey, 'hex');
   const large = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
   const boundaries: EncryptedObject[] = [];
-  for (const length of observer ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
+  for (const length of observer || readHold ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
     boundaries.push(await opaque(length, master, saved.vaultId));
   }
   const control = await encryptChunk(new Uint8Array([1, 2, 3]), master, saved.vaultId);
@@ -407,6 +410,16 @@ try {
   const bloodCapabilities = {
     ...caps, limits: { ...caps.limits, maximumObjectCiphertextBytes: 8_388_608 },
   };
+  if (readHold) {
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'held normal preverification shutdown';
+    await readShutdown(cliServerRun ? cliBinary : binary, directory, saved.token, saved.vaultId,
+      large, readHold, cliServerRun ? cliEnvironment : undefined);
+    assert(!existsSync(join(directory, '.sync-owner')));
+    console.log('held read ownership lease released');
+    return;
+  }
   if (observer) {
     await legacy.stop(); legacy = undefined;
     assert(!existsSync(join(directory, '.sync-owner')));

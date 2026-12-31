@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "stop.h"
 
 #define BODY_LIMIT 8388608
 _Static_assert(BODY_LIMIT <= UINT32_MAX, "body capacity fits");
@@ -47,6 +48,7 @@ struct request_parse {
 enum request_parse_result { REQUEST_NEEDS_INPUT, REQUEST_COMPLETE, REQUEST_REFUSED };
 static volatile sig_atomic_t stopping;
 static void stop_server(int signal) { (void)signal; stopping = 1; }
+int nanosync_server_stop_requested(void) { return stopping != 0; }
 
 int64_t nanosync_server_now(void) {
     struct timespec now;

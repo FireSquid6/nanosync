@@ -36,6 +36,7 @@ static ssize_t checked_pread(int fd, void *data, size_t size, off_t offset);
 static int inspect_inject, inspect_calls;
 static size_t inspect_limit;
 static int hash_failure, hashes_live;
+static int stop_after_read, stop_on_final, cancel_signal, inspected_fd;
 
 static EVP_MD_CTX *checked_hash_new(void) {
     if (hash_failure == 1) { hash_failure = 0; return NULL; }
@@ -62,6 +63,7 @@ static int checked_hash_update(EVP_MD_CTX *hash, const void *data, size_t size) 
 static int checked_hash_final(EVP_MD_CTX *hash, unsigned char *out, unsigned int *size) {
     if (hash_failure == 4) { hash_failure = 0; return 0; }
     int result = EVP_DigestFinal_ex(hash, out, size);
+    if (stop_on_final) { stop_on_final = 0; assert(raise(cancel_signal) == 0); }
     if (hash_failure == 5) { hash_failure = 0; *size = 31; }
     return result;
 }
@@ -69,7 +71,9 @@ static int checked_hash_final(EVP_MD_CTX *hash, unsigned char *out, unsigned int
 static ssize_t checked_inspect_read(int fd, void *data, size_t size) {
     assert(size <= 65536);
     inspect_calls++;
+    inspected_fd = fd;
     if (inspect_inject) {
+        if (stop_after_read == inspect_calls) assert(raise(cancel_signal) == 0);
         int behavior = inspect_inject;
         inspect_inject = 0;
         if (behavior == 1) return 0;
@@ -77,7 +81,9 @@ static ssize_t checked_inspect_read(int fd, void *data, size_t size) {
         return -1;
     }
     if (inspect_limit && size > inspect_limit) size = inspect_limit;
-    return read(fd, data, size);
+    ssize_t result = read(fd, data, size);
+    if (stop_after_read == inspect_calls) assert(raise(cancel_signal) == 0);
+    return result;
 }
 
 static int inject, send_calls, read_calls, read_failure;
@@ -358,6 +364,57 @@ static void verify_checks(int writer, struct server_disk *disk, int baseline) {
     assert(ftruncate(writer, 0) == 0 && hashes_live == 0);
 }
 
+static void cancellation_checks(int writer, struct server_disk *disk, int baseline) {
+    const uint64_t length = 8388609;
+    unsigned char expected[112], actual[112], untouched[112];
+    memset(untouched, 0xa5, sizeof(untouched));
+    assert(ftruncate(writer, (off_t)length) == 0);
+    assert(nanosync_server_inspect(disk, "object", length, expected, sizeof(expected)) == length);
+    struct sigaction action = { .sa_handler = stop_server }, old_term, old_int;
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGTERM, &action, &old_term) == 0);
+    assert(sigaction(SIGINT, &action, &old_int) == 0);
+
+    // Negative cases cancel in digest finalization (-1) or an interrupted first read (-2).
+    const int boundaries[] = { 0, 1, 3, 129, 130, -1, -2 };
+    for (int signal_index = 0; signal_index < 2; signal_index++) {
+        cancel_signal = signal_index ? SIGINT : SIGTERM;
+        for (size_t index = 0; index < sizeof(boundaries) / sizeof(*boundaries); index++) {
+            int boundary = boundaries[index];
+            stopping = inspect_calls = 0;
+            inspected_fd = -1;
+            stop_after_read = boundary > 0 ? boundary : 0;
+            inspect_inject = boundary == -2 ? EINTR : 0;
+            if (inspect_inject) stop_after_read = 1;
+            stop_on_final = boundary == -1;
+            if (!boundary) assert(raise(cancel_signal) == 0);
+
+            memcpy(actual, untouched, sizeof(actual));
+            assert(nanosync_server_read_open(disk, "object", length, actual, sizeof(actual)) == -ECANCELED);
+            assert(nanosync_server_stop_requested());
+            int expected_calls = boundary;
+            if (boundary < 0) expected_calls = boundary == -2 ? 1 : 130;
+            assert(inspect_calls == expected_calls);
+            assert(memcmp(actual, untouched, sizeof(actual)) == 0);
+            assert(hashes_live == 0 && descriptor_count() == baseline);
+            if (inspected_fd >= 0) assert(fcntl(inspected_fd, F_GETFD) == -1 && errno == EBADF);
+            stop_after_read = stop_on_final = 0;
+        }
+    }
+
+    // Offline inspection ignores the serving flag and still returns every output byte.
+    assert(nanosync_server_inspect(disk, "object", length, actual, sizeof(actual)) == length);
+    assert(memcmp(actual, expected, sizeof(actual)) == 0);
+    stopping = 0;
+    int file = (int)nanosync_server_read_open(disk, "object", length, actual, sizeof(actual));
+    assert(file >= 0 && memcmp(actual, expected, sizeof(actual)) == 0);
+    assert(lseek(file, 0, SEEK_CUR) == (off_t)length && close(file) == 0);
+    assert(hashes_live == 0 && descriptor_count() == baseline);
+    assert(sigaction(SIGTERM, &old_term, NULL) == 0);
+    assert(sigaction(SIGINT, &old_int, NULL) == 0);
+    assert(ftruncate(writer, 0) == 0);
+}
+
 static void cursor_checks(int writer, struct server_disk *disk, int baseline) {
     const uint64_t length = 67108864, start = 65530;
     unsigned char expected[70006];
@@ -489,6 +546,7 @@ int main(void) {
     assert(descriptor_count() == baseline);
     inspect_checks(writer, &disk, baseline);
     verify_checks(writer, &disk, baseline);
+    cancellation_checks(writer, &disk, baseline);
     const uint64_t lengths[] = { 8388609, 9437292, 67108864 };
     const char *digests[] = {
         "4459f957d031a8b782dfee09d2c7070a4b5e6c33130a8f20ac35393fd97fc57a",
@@ -543,7 +601,8 @@ int main(void) {
     assert(unlinkat(parent, "object", 0) == 0);
     assert(close(parent) == 0);
     assert(rmdir(directory) == 0);
-    puts("owning verification abort/failure/take-once, inspection step equality/known bytes/cleanup, "
+    puts("owning verification signal cancellation/abort/failure/take-once, "
+        "inspection step equality/known bytes/cleanup, "
         "read ceiling, exact SHA/length, "
         "positioned full/range, partial cursor/retry, "
         "deadline/cancel/failure passed; "
