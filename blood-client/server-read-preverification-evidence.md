@@ -1,3 +1,93 @@
+# Owning existing-object verification from 2759cc3 — independently verified
+
+Started clean at `2759cc3`, fetched origin, then `git merge --ff-only origin/blood-rewrite` reported already up to date; HEAD equalled the freshly fetched remote tip. No agents, goals, staging, commit/push, dependencies, pins/defaults, mobile or host configuration changes. **t41 independently verified the native/ASan fixtures, Blood tests/check/lint, symbol parity, fresh binary digests, both large-read modes and cleanup.**
+
+## Scope and contract
+
+Read/grepped every native inspector/read-open caller, storage declarations/allowlist, Blood download/catalog comparison, maintenance inspector, Reply ownership, owner loop and current transport/egress/large-read evidence and preview limits. Only `server-storage/disk.c`, existing `interop/server-read-test.c`, this evidence and the checklist annotation change. Blood/transport/queue code and public ABI are untouched.
+
+Private fixed-address `file_verify` embeds the existing borrowed `file_inspect` and its own writable 112-byte output. Begin opens through the existing `object_open` helper; it owns that exact fd, EVP context, output and inline 65,536-byte buffer. No additional heap allocation, descriptor duplication/reopen/seek, second digest implementation or exported unused API. The internal output pointer requires the owner to remain at its initial address; begin accepts fresh or previously closed storage only. A future handoff must supply that lifetime, not move a live stack owner.
+
+Each step delegates to the unchanged borrowed cursor: at most one <=65,536-byte read, including interrupted calls and the final EOF probe. Existing OpenSSL SHA-256 init/update/final, exact prefix/digest collection, private-file checks and stable dev/inode/length/mtime/ctime checks remain unchanged. Init and terminal verification failures release EVP/fd immediately. Close releases remaining ownership idempotently; partial abandonment latches -ECANCELED and makes later steps inert. A successfully finalized but untaken fd remains owned until take or close.
+
+Take returns -EAGAIN while unfinished, the preserved negative failure (or -EBADMSG for nonnegative length mismatch), and transfers the exact fd only once after successful final verification. Further successful takes return -EBADF. It copies the complete 80-byte prefix + 32-byte digest only on that first success; unfinished/failed/abandoned/repeated takes leave caller output untouched. Internal partial output has owner lifetime only; no new cleansing guarantee is claimed for inline storage.
+
+`nanosync_server_read_open` is the real synchronous caller: validate output capacity, begin, drive steps, take, close. Existing capacity/read-bound/path/open/length error returns are preserved, including -EINVAL outside >8 MiB through 64 MiB and -EBADMSG for nonnegative observed-length mismatch. Failure output is now deliberately unpublished instead of exposing any inspector partial output. `inspect_file`/`nanosync_server_inspect` retain their original synchronous borrowed semantics, including returning actual lengths and closing their own descriptor. Blood still compares the complete digest to the authorized catalog **before** range selection/success headers and still closes on digest mismatch or transfers that same fd to Reply/egress. Prefix and digest checks are not weakened or moved. No partial response/header is constructed by this seam.
+
+This is an ownership seam, **not an event-loop handoff**: all verification still completes synchronously. No async I/O, cancellation/deadline scheduling, admission, cap, new header, authority policy or queue change. Existing upload/advertised 8 MiB cap, 64 MiB existing-read ceiling and private immutable/cooperative-writer assumption remain. Regular-file read/stat can block; no arbitrary same-UID mutation protection, latency/load/concurrency or parity claim.
+
+## Executed checks
+
+- Existing native sparse-file known SHA/full/range/EOF-position/transport checks through 64 MiB and borrowed cursor short-read/EINTR/EOF/error tests retained.
+- Owning tests compare all 112 bytes against the ordinary inspector with a nonzero known prefix. Assert exact original fd transfer/EOF position, take before progress and after partial progress (-EAGAIN), partial abandonment (-ECANCELED), completed-but-untaken abandonment, success take once (-EBADF thereafter), terminal no-I/O and repeated close without closing a reused descriptor.
+- Test-only wrappers inject EVP allocation/init/update/final and wrong digest-length failures, read EIO/EAGAIN, EOF before any progress and after 65,536 bytes. Exact error/output assertions cover the owner and ordinary public wrapper; live EVP counter and fd counts return to baseline on every disposition. Missing/unsafe path, private-mode refusal, exact-length mismatch, both read bounds and wrong output capacity are covered. No sleeps, races or elapsed-time correctness assertions. First test run exposed a fixture-only collision between EVP failure code 5 and EIO; read injections were separated and all final native/ASan checks pass.
+- C11 warnings-as-errors and ASan pass without diagnostics. Before/after disk object global symbol type/name lists are identical.
+- Fresh pinned offline store: **23/23 native Blood tests**, zero failures/skips/refusals; preview/CLI entry checks, scoped lint (zero findings), fresh preview and ordinary CLI builds pass. No Blood source changes.
+- Both unchanged `server-large-read.ts` modes pass in real isolated kernel loopback: exact full/range bytes at 99, 8,388,608, 8,388,609, 9,437,292 and 67,108,864; 67,108,865 remains 503/exact UNAVAILABLE. Existing missing/corrupt/416/checksum/Content-Length/capability/health checks pass. CLI exact human/JSON streams, completed capabilities barriers, SIGTERM 0, listener/lease release, child reaping and scratch removal pass. Opaque large objects establish framing/checksum, **not AEAD/decryption**.
+- Offline codehygiene: no diagnostics in new production functions. Added phase spacing to lifecycle tests. Remaining fixture duplicate-block/prefix-index flags are explicit independent lifecycle assertions; no abstraction added just to silence this early-preview tool. Untouched disk diagnostics remain out of scope. Installed 0.5.0 advertises 0.8.0; no update/install.
+
+## Commands, ABI and cleanup
+
+Repository root; actual owned OUT `/tmp/ns-own-verify.47eMIQ`. Fresh builds use cached pinned tools/locked flake, no CPU/target override. Reproduction below groups the successful final commands; fixture was rerun after test-only additions/spacing, with production source unchanged since Blood/build/runtime passes.
+
+```sh
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-own-verify.XXXXXX)
+chmod 700 "$OUT"; mkdir -m700 "$OUT/home"
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+git show 2759cc3:blood-client/server-storage/disk.c > "$OUT/disk-before.c"
+(cd blood-client && nix develop --offline path:. --command bash -c '
+  set -eu
+  blood --version; clang --version; python3 --version
+  for variant in native asan; do
+    flags=""; if [ "$variant" = asan ]; then flags="-fsanitize=address -fno-omit-frame-pointer"; fi
+    clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument $flags interop/server-read-test.c -lcrypto -lllhttp -o "$1/read-$variant"
+  done
+  for version in before after; do
+    source="$1/disk-before.c"; if [ "$version" = after ]; then source=server-storage/disk.c; fi
+    clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -c "$source" -o "$1/disk-$version.o"
+    nm -g --defined-only "$1/disk-$version.o" | awk "{print \$2, \$3}" > "$1/symbols-$version"
+  done
+  diff -u "$1/symbols-before" "$1/symbols-after"
+  blood --db "$1/store" test --engine native server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood server-storage/admin_tests.blood server-storage/enrollment_tests.blood
+  blood --db "$1/store" check nanosync_server_preview.main nanosync_cli.main
+  blood --db "$1/store" lint server-storage/storage.blood server-storage/objects.blood server-storage/maintenance.blood
+  blood --db "$1/store" build nanosync_server_preview.main -o "$1/server-preview"
+  blood --db "$1/store" build nanosync_cli.main -o "$1/nanosync"
+  python3 /home/firesquid/.pi/agent/skills/codehygiene server-storage/disk.c interop/server-read-test.c --json
+' bash "$OUT")
+sandbox() {
+  /usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+    --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+    --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+    --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+    --chdir "$PWD" /usr/bin/timeout --signal=TERM --kill-after=10s 180s "$@"
+}
+sandbox "$OUT/read-native"
+sandbox "$OUT/read-asan"
+sandbox "$BUN" blood-client/interop/server-large-read.ts "$OUT/server-preview"
+sandbox "$BUN" blood-client/interop/server-large-read.ts "$OUT/nanosync" --cli-server-run
+uname -sm; "$BUN" --version
+file "$OUT/server-preview" "$OUT/nanosync"
+readelf -l "$OUT/server-preview" | grep interpreter
+ldd "$OUT/server-preview"
+sha256sum "$OUT/server-preview" "$OUT/nanosync"
+git diff --cached --exit-code
+git diff --check
+rm -rf -- "$OUT"
+test ! -e "$OUT"
+rm -f -- /tmp/ns-own-verify-current
+```
+
+Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Clang **21.1.8**, Python **3.14.7**, Bun **1.4.2**. Both builds remain stripped dynamic ELF64 PIE, GNU/Linux 3.10.0 ABI note, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Preview links glibc **2.44-25**, OpenSSL **3.5.8**, llhttp **9.4.3**, SQLite **3.53.3**, libunistring **1.4.2**, zlib **1.3.2**. No ABI/export/allowlist or support-floor claim. Binary SHA-256: preview `e65d864512f3404208bfa9128ea680a4f01ed995dd260ce1854ab13f696efabd`; CLI `47f3b531f34340fd26d607f4c6d56ed92d86994539100049f1db69590b5fa5e4`.
+
+Runtime isolation: private network/PID/tmp namespaces, namespace loopback, cleared environment, home hidden, host/checkout read-only, only owned OUT writable on host. Timeout is an outer safety guard, not correctness evidence. Logs contain fixed fixture labels/counts only, not raw child streams or disposable credentials. All fixture children stopped/reaped; scratch/listener/lease checks passed. Owned OUT/build store/binaries/logs/HOME and pointer removed after inspection; changes remain unstaged/uncommitted.
+
+The coordinator used a fresh owned build/store for each execution, captured the documented commands, and omitted the child-specific pointer removal and repeated hygiene check. The first run completed the command sequence with empty stderr but the outer summary check expected the wrong fixture banner prefix. A fresh run with the actual `healthy legacy/Blood handoff; ordinary legacy uploads;` and `owned scratch removed; fixture runtimes stopped/reaped` prefixes confirmed both modes, both exact binary digests, native/ASan success and no owned scratch. No code or fixture expectation changed between the runs.\n\nSkipped unchanged queued/parser/ingress/browser suites, benchmarks, general concurrency/load, mobile/install/release/TLS/proxy/deployment checks. No parity checkbox closes. Before a future actual handoff, review fixed-address ownership, authority/catalog freshness, cancellation/deadline and admission/resource policy separately; this change implements none of them.
+
+---
+
 # Private read-preverification cursor from c894b0a — t41 independently verifies
 
 Started clean at `c894b0a4f538fa946c1f8ceaaef6b33a7f0e5ccf`, matching locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. **t41 independently rebuilt and reran the ASan native inspection fixture and preview large-read regression.** No agents, goals, staging, commit/push, new tools/dependencies, pins/defaults, host settings, mobile or public-network work.

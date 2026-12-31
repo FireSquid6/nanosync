@@ -530,16 +530,62 @@ int64_t nanosync_server_inspect(void *handle, const char *key, uint64_t expected
     return result;
 }
 
+// Fixed-address owner: the borrowed cursor points into this output until take/close.
+struct file_verify {
+    struct file_inspect inspect;
+    unsigned char out[112];
+};
+
+static void file_verify_close(struct file_verify *owner) {
+    struct file_inspect *cursor = &owner->inspect;
+    file_inspect_close(cursor);
+    if (cursor->file >= 0) close(cursor->file);
+    cursor->file = -1;
+    if (!cursor->done) { cursor->done = 1; cursor->result = -ECANCELED; }
+}
+
+// Begin only on fresh/closed storage; opens through the existing safe path helper.
+static void file_verify_begin(struct file_verify *owner, void *handle, const char *key,
+    uint64_t expected) {
+    int file = -EINVAL;
+    if (expected > 8388608 && expected <= 67108864) file = object_open(handle, key);
+    if (file < 0) {
+        owner->inspect = (struct file_inspect){ .file = -1, .done = 1,
+            .expected = expected, .result = file };
+        return;
+    }
+    file_inspect_init(&owner->inspect, file, expected, owner->out);
+    if (owner->inspect.done) file_verify_close(owner);
+}
+
+static void file_verify_step(struct file_verify *owner) {
+    struct file_inspect *cursor = &owner->inspect;
+    file_inspect_step(cursor);
+    if (cursor->done && cursor->result != (int64_t)cursor->expected)
+        file_verify_close(owner);
+}
+
+// Publishes only complete output; catalog digest comparison still belongs to Blood.
+static int file_verify_take(struct file_verify *owner, unsigned char *out) {
+    struct file_inspect *cursor = &owner->inspect;
+    if (!cursor->done) return -EAGAIN;
+    if (cursor->result < 0) return (int)cursor->result;
+    if (cursor->result != (int64_t)cursor->expected) return -EBADMSG;
+    if (cursor->file < 0) return -EBADF;
+    int file = cursor->file;
+    cursor->file = -1;
+    memcpy(out, owner->out, sizeof(owner->out));
+    return file;
+}
+
 int64_t nanosync_server_read_open(void *handle, const char *key, uint64_t expected,
     unsigned char *out, uint64_t capacity) {
-    if (capacity != 112 || expected <= 8388608 || expected > 67108864) return -EINVAL;
-    int file = object_open(handle, key);
-    if (file < 0) return file;
-    int64_t result = inspect_file(file, expected, out);
-    if (result != (int64_t)expected) {
-        close(file);
-        return result < 0 ? result : -EBADMSG;
-    }
+    if (capacity != 112) return -EINVAL;
+    struct file_verify owner;
+    file_verify_begin(&owner, handle, key, expected);
+    while (!owner.inspect.done) file_verify_step(&owner);
+    int file = file_verify_take(&owner, out);
+    file_verify_close(&owner);
     // The caller owns this exact verified descriptor, including on digest mismatch.
     return file;
 }
