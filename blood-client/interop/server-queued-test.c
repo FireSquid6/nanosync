@@ -127,7 +127,77 @@ static void yield(struct ingress *owner) {
     int64_t out[2];
     assert(!nanosync_server_ingress_next(owner, out, 2) && out[0] == -EAGAIN);
 }
+static void classification(const char *path, const char *headers, int admitted) {
+    char request[8192];
+    int length = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: local\r\n%s\r\n",
+        path, headers);
+    assert(length > 0 && (size_t)length < sizeof(request));
+    struct receive_slot slot = {0};
+    seed(&slot, -1, request);
+    assert(ingress_plain_read(&slot) == admitted);
+    nanosync_server_connection_close(slot.conn);
+}
+
+static void navigation_headers(void) {
+    const char *names[] = { "Accept", "Accept-Encoding", "Accept-Language", "Connection",
+        "Sec-CH-UA", "Sec-CH-UA-Mobile", "Sec-CH-UA-Platform", "Sec-Fetch-Dest",
+        "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User", "Upgrade-Insecure-Requests",
+        "User-Agent" };
+    const char *invalid[] = { "", "   ", "a\tb", "a\x7f", "a\xc3\xbc", "a\x01" };
+    const char *elsewhere[] = { "/admin?", "/admin/", "/admin/login",
+        "/admin/assets/admin-ghadpp2h.js", "/admin/api/devices", "/arbitrary" };
+    char header[4096];
+    char combined[4096] = "";
+    for (size_t index = 0; index < sizeof(names) / sizeof(*names); index++) {
+        const char *value = index == 3 ? "keep-alive" : "inert hint, not a fixed browser value";
+        snprintf(header, sizeof(header), "%s: %s\r\n", names[index], value);
+        classification("/admin", header, 1);
+        strcat(combined, header);
+        for (size_t path = 0; path < sizeof(elsewhere) / sizeof(*elsewhere); path++)
+            classification(elsewhere[path], header, 0);
+        // Old plain-read paths already ignore unselected headers; bookkeeping must stay unchanged.
+        const char *old_paths[] = { "/v1/health", "/v1/capabilities", "/v1/head",
+            "/admin/api/session", "/admin/api/activity" };
+        for (size_t path = 0; path < sizeof(old_paths) / sizeof(*old_paths); path++) {
+            char request[8192];
+            snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: local\r\n%s\r\n",
+                old_paths[path], header);
+            struct receive_slot slot = {0};
+            seed(&slot, -1, request);
+            assert(slot.terminal == REQUEST_COMPLETE && slot.conn->unselected_header == 1);
+            assert(slot.conn->index_hints == 0);
+            assert(ingress_plain_read(&slot) == (path < 2));
+            nanosync_server_connection_close(slot.conn);
+        }
+        snprintf(header, sizeof(header), "%s: %s\r\n%s: %s\r\n",
+            names[index], value, names[index], value);
+        classification("/admin", header, 0);
+        for (size_t variant = 0; variant < sizeof(invalid) / sizeof(*invalid); variant++) {
+            snprintf(header, sizeof(header), "%s: %s\r\n", names[index], invalid[variant]);
+            classification("/admin", header, 0);
+        }
+    }
+    classification("/admin", combined, 1);
+    classification("/admin", "cOnNeCtIoN: ClOsE\r\n", 1);
+    classification("/admin", "Connection: upgrade\r\n", 0);
+    classification("/admin", "Connection: keep-alive, upgrade\r\nUpgrade: websocket\r\n", 0);
+    classification("/admin", "Connection: x-extra\r\n", 0);
+    classification("/admin", "Connection: keep-alive, close\r\n", 0);
+    classification("/admin", "Accept: text/html\r\nCache-Control: no-cache\r\n", 0);
+    classification("/admin", "Accept: text/html\r\nIf-None-Match: fixture\r\n", 0);
+    classification("/admin", "Accept: text/html\r\nX-Forwarded-Host: local\r\n", 0);
+    memset(header, 'x', 1023);
+    header[1023] = 0;
+    char bounded[2048];
+    snprintf(bounded, sizeof(bounded), "User-Agent: %s\r\n", header);
+    classification("/admin", bounded, 1);
+    header[1023] = 'x'; header[1024] = 0;
+    snprintf(bounded, sizeof(bounded), "User-Agent: %s\r\n", header);
+    classification("/admin", bounded, 0);
+}
+
 int main(void) {
+    navigation_headers();
     char directory[] = "/tmp/nanosync-queued-native-XXXXXX";
     assert(mkdtemp(directory));
     char name[256];
@@ -198,19 +268,20 @@ int main(void) {
         "X-Nanosync-Vault-Id: 00000000-0000-4000-8000-000000000001\r\nContent-Length: 0\r\n",
         "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n",
         "Origin: http://local\r\nX-Nanosync-CSRF: fixture\r\nContent-Length: 0\r\n",
-        "Origin: http://local\r\nCookie: nanosync_admin=fixture\r\nContent-Length: 0\r\n"
+        ("Origin: http://local\r\nCookie: nanosync_admin=fixture\r\nContent-Length: 0\r\n"
+        "Accept: text/html\r\nConnection: keep-alive\r\nUser-Agent: inert hint\r\n")
     };
     for (size_t path = 0; path < sizeof(read_paths) / sizeof(*read_paths); path++) {
-        for (unsigned variant = 0; variant < 2; variant++) {
+        for (unsigned variant = 0; variant < 4; variant++) {
             char request[512];
             int length = snprintf(request, sizeof(request),
                 "GET %s HTTP/1.1\r\nHost: local\r\n%s%s\r\n",
-                read_paths[path], authority_headers[path], variant ? optional_headers[path] : "");
+                read_paths[path], authority_headers[path], (variant & 1) ? optional_headers[path] : "");
             assert(length > 0 && (size_t)length < sizeof(request));
             pair(health);
             // Cover both terminal-handoff sites: pre-parsed and completion by recv.
-            seed(&owner->slots[1], health[0], variant ? "" : request);
-            if (variant) assert(send(health[1], request, length, 0) == length);
+            seed(&owner->slots[1], health[0], (variant & 2) ? "" : request);
+            if (variant & 2) assert(send(health[1], request, length, 0) == length);
             done = nanosync_server_ingress_next(owner, out, 2);
             assert(done && out[0] == health[0] && owner->writing && owner->slots[0].conn);
             assert(!strcmp(done->fields[PATH], read_paths[path]));
@@ -364,10 +435,10 @@ int main(void) {
     asset_size_override = -2;
     const char *index_headers[] = {
         "", "Origin: http://local\r\n", "Cookie: nanosync_admin=fixture\r\n",
-        "Content-Length: 0\r\n",
+        "Content-Length: 0\r\n", "Accept: text/html\r\n", "Connection: close\r\n",
         "Content-Length: 00\r\n", "X-Nanosync-CSRF: fixture\r\n",
         "Authorization: Bearer fixture\r\n", "Content-Type: text/html\r\n",
-        "Accept: text/html\r\n", "Connection: close\r\n", "X-Extra: fixture\r\n",
+        "X-Extra: fixture\r\n",
         "Cookie: fixture\r\nCookie: fixture\r\n", "Host: local\r\n",
         "Origin: http://local\r\nOrigin: http://local\r\n",
         "Cookie:\r\n", "Origin: http://loc\xc3\xa4l\r\n", "Range: bytes=0-1\r\n"
@@ -379,7 +450,7 @@ int main(void) {
         assert(length > 0 && (size_t)length < sizeof(request));
         pair(health);
         seed(&owner->slots[0], health[0], request);
-        assert(ingress_plain_read(&owner->slots[0]) == (index < 4));
+        assert(ingress_plain_read(&owner->slots[0]) == (index < 6));
         ingress_clear(owner);
         close(health[1]);
     }

@@ -47,7 +47,13 @@ export async function queuedHealth(
     child.once('close', resolve);
   });
   const ready = Promise.withResolvers<string>();
+  const browserIndex = !!process.env.NS_TEST_INDEX_CHROMIUM && !!sessionPassword;
+  let phase = 'PREVIEW_READY';
+  const mark = (next: string) => { phase = next; if (browserIndex) console.log(`BEFORE_${phase}`); };
+  const done = () => { if (browserIndex) console.log(`AFTER_${phase}`); };
   let stdout = '', stderr = '';
+  let browser: import('@playwright/test').Browser | undefined;
+  let page: import('@playwright/test').Page | undefined;
   child.stdout!.on('data', bytes => {
     stdout += bytes.toString();
     if (stdout.endsWith('\n')) ready.resolve(stdout.trim());
@@ -77,6 +83,7 @@ export async function queuedHealth(
   try {
     const url = await Promise.race([ready.promise, earlyExit]);
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    done();
     if (observer) console.log('observer preview ready on isolated loopback');
     const address = new URL(url);
     let cookie = '', csrf = '';
@@ -163,6 +170,45 @@ export async function queuedHealth(
       assert.deepEqual(await publicHead(url, token), expectedHead);
       assert.deepEqual(await publicHead(url, token, vault), expectedHead);
     }
+    if (browserIndex) {
+      mark('CHROMIUM_LAUNCH');
+      const { chromium } = await import('@playwright/test');
+      browser = await chromium.launch({ headless: true,
+        executablePath: process.env.NS_TEST_INDEX_CHROMIUM });
+      done();
+      mark('IDLE_CONTEXT');
+      const idle = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      const idlePage = await idle.newPage();
+      done();
+      mark('IDLE_ADMIN_COMMIT');
+      const response = await idlePage.goto(new URL('/admin', url).href,
+        { waitUntil: 'commit', timeout: 5000 });
+      assert(response && response.status() === 200);
+      console.log('IDLE_ADMIN_STATUS_200');
+      assert(response.request().isNavigationRequest());
+      assert(response.request().resourceType() === 'document');
+      assert(response.request().frame() === idlePage.mainFrame());
+      assert(response.headers()['cache-control'] === 'no-store');
+      done();
+      mark('IDLE_ADMIN_BODY');
+      assert((await response.body()).equals(Buffer.from(adminAssets['/admin']!.body)));
+      assert(await response.finished() === null);
+      assert(response.headers()['connection'] === 'close');
+      assert(response.headers()['content-length'] === '468');
+      done();
+      mark('IDLE_CONTEXT_CLOSE');
+      await idle.close();
+      done();
+      mark('HELD_CONTEXT');
+      const held = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      page = await held.newPage();
+      page.on('request', request => {
+        if (request.isNavigationRequest() && request.frame() === page!.mainFrame())
+          console.log('HELD_MAIN_REQUEST_OBSERVED');
+      });
+      done();
+      mark('GUARD_PREARMED_FILE_START');
+    }
     const body = Promise.withResolvers<Buffer>();
     const parts: Buffer[] = [];
     let fileDone = false;
@@ -210,7 +256,9 @@ export async function queuedHealth(
     });
     input.once('end', () => { fileDone = true; body.resolve(Buffer.concat(parts)); });
 
+    if (browserIndex) { done(); mark('POSITIVE_GUARD'); }
     await Promise.race([barrier.promise, earlyExit]);
+    if (browserIndex) { assert(!fileDone); done(); mark('HELD_OLD_RAW_REGRESSIONS'); }
     if (observer) assert(paused && input.isPaused() && !fileDone,
       'real nonwritable observation must follow client pause after verified header/body prefix');
     if (observer) console.log('observer reported real file-socket nonwritable poll');
@@ -268,6 +316,33 @@ export async function queuedHealth(
         : 'browser disabled: exact 404 before and pending file');
     }
 
+    if (browserIndex) {
+      done();
+      mark('HELD_ADMIN_COMMIT');
+      assert(page && !fileDone);
+      const response = await page.goto(new URL('/admin', url).href,
+        { waitUntil: 'commit', timeout: 5000 });
+      assert(response && response.status() === 200);
+      console.log('HELD_ADMIN_STATUS_200');
+      assert(response.request().isNavigationRequest());
+      assert(response.request().resourceType() === 'document');
+      assert(response.request().frame() === page.mainFrame());
+      assert(response.headers()['cache-control'] === 'no-store');
+      assert(!fileDone);
+      done();
+      mark('HELD_ADMIN_BODY');
+      assert((await response.body()).equals(Buffer.from(adminAssets['/admin']!.body)));
+      assert(await response.finished() === null);
+      assert(response.headers()['connection'] === 'close');
+      assert(response.headers()['content-length'] === '468');
+      assert(!fileDone);
+      done();
+      mark('CHROMIUM_CLOSE');
+      await browser!.close(); browser = undefined;
+      assert(!fileDone);
+      done();
+      mark('FILE_RELEASE');
+    }
     if (observer) {
       await Promise.race([pendingCapabilities.promise, earlyExit]);
       assert(input.isPaused());
@@ -283,6 +358,7 @@ export async function queuedHealth(
       console.log('resumed reader reached EOF; owned Python reader reaped');
     }
 
+    if (browserIndex) { done(); mark('RELEASED_FILE_EXACT_EOF'); }
     const split = bytes.indexOf('\r\n\r\n');
     assert(split > 0);
     const header = bytes.subarray(0, split).toString();
@@ -290,6 +366,7 @@ export async function queuedHealth(
     assert(header.includes(`Content-Length: ${object.frame.length}\r\n`));
     assert.deepEqual(bytes.subarray(split + 4), Buffer.from(object.frame));
 
+    if (browserIndex) { done(); mark('NORMAL_SHUTDOWN'); }
     // Complete a normal barrier before SIGTERM; no signal/readiness race.
     const normal = await fetch(new URL('/v1/capabilities', url));
     assert.equal(normal.status, 200);
@@ -307,6 +384,7 @@ export async function queuedHealth(
         else reject(Error('unexpected listener probe failure'));
       });
     });
+    if (browserIndex) done();
     console.log(observer
       ? 'observer loopback: normal header/body prefix -> owned reader paused -> real poll nonwritable -> ' +
         'Blood health and exact capabilities 200 while paused/pending -> ' +
@@ -315,7 +393,14 @@ export async function queuedHealth(
       : 'guarded real loopback: file header sent -> ' +
         'Blood health and exact capabilities 200 while file pending -> ' +
         'readiness released -> exact normal 9 MiB file/EOF -> SIGTERM 0');
+  } catch {
+    if (browserIndex) console.log(`FAIL_${phase}`);
+    throw Error('queued response check failed; payload suppressed');
   } finally {
+    if (browser) {
+      try { await browser.close(); console.log('CLEANUP_CHROMIUM_CLOSED'); }
+      catch { console.log('CLEANUP_CHROMIUM_CLOSE_FAILED'); }
+    }
     peer?.destroy();
     if (reader && reader.exitCode === null && reader.signalCode === null) reader.kill('SIGKILL');
     await readerExited;

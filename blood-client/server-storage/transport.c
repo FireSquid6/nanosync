@@ -39,7 +39,8 @@ struct server_connection {
     uint32_t error;
     uint32_t body_capacity;
     uint32_t range_empty;
-    uint32_t unselected_header;
+    uint16_t unselected_header;
+    uint16_t index_hints;
 };
 struct request_parse {
     llhttp_settings_t settings;
@@ -159,8 +160,38 @@ static int download_path(llhttp_t *parser, const char *path) {
     return 0;
 }
 
+// Only measured initial navigation names; Blood ignores these inert hints.
+static int index_navigation_hint(struct server_connection *conn) {
+    static const char *names[] = { "accept", "accept-encoding", "accept-language", "connection",
+        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "sec-fetch-dest",
+        "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user", "upgrade-insecure-requests",
+        "user-agent" };
+    _Static_assert(sizeof(names) / sizeof(*names) <= 16, "navigation hints fit");
+    if (strcmp(conn->fields[PATH], "/admin")) return 0;
+    for (unsigned index = 0; index < sizeof(names) / sizeof(*names); index++) {
+        if (strlen(names[index]) != conn->field_length ||
+            strncasecmp(conn->field, names[index], conn->field_length)) continue;
+        uint16_t bit = UINT16_C(1) << index;
+        if (conn->index_hints & bit) return 0;
+        conn->index_hints |= bit;
+        for (size_t offset = 0; offset < conn->value_length; offset++) {
+            unsigned char byte = conn->value[offset];
+            if (byte < 32 || byte >= 127) return 0;
+        }
+        size_t length = conn->value_length;
+        while (length && conn->value[length - 1] == ' ') length--;
+        if (!length) return 0;
+        if (!strcmp(names[index], "connection"))
+            return (length == 5 && !strncasecmp(conn->value, "close", length)) ||
+                (length == 10 && !strncasecmp(conn->value, "keep-alive", length));
+        return 1;
+    }
+    return 0;
+}
+
 static int header_end(llhttp_t *parser) {
     struct server_connection *conn = parser->data;
+    int navigation_hint = index_navigation_hint(conn);
     while (conn->value_length && (conn->value[conn->value_length - 1] == ' ' ||
            conn->value[conn->value_length - 1] == '\t')) conn->value_length--;
     static const char *names[FIELD_COUNT] = { "", "", "authorization", "x-nanosync-vault-id",
@@ -181,7 +212,7 @@ static int header_end(llhttp_t *parser) {
         memcpy(conn->fields[index], conn->value, conn->value_length);
         conn->lengths[index] = conn->value_length;
     }
-    if (!selected) conn->unselected_header = 1;
+    if (!selected && !navigation_hint) conn->unselected_header = 1;
     conn->field_length = conn->value_length = 0;
     return 0;
 }

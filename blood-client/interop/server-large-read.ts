@@ -373,7 +373,7 @@ try {
   const master = Buffer.from(saved.masterKey, 'hex');
   const large = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
   const boundaries: EncryptedObject[] = [];
-  for (const length of observer || readHold ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
+  for (const length of observer || readHold || process.env.NS_TEST_INDEX_CHROMIUM ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
     boundaries.push(await opaque(length, master, saved.vaultId));
   }
   const control = await encryptChunk(new Uint8Array([1, 2, 3]), master, saved.vaultId);
@@ -428,6 +428,16 @@ try {
       observer, bloodCapabilities, true);
     assert(!existsSync(join(directory, '.sync-owner')));
     console.log('observer ownership lease released');
+    return;
+  }
+  if (!!process.env.NS_TEST_INDEX_CHROMIUM) {
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'guarded browser main document';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, large,
+      process.env.NS_TEST_EGRESS_GUARD!,
+      { ...bloodCapabilities, webAdministration: { enabled: true } }, false, head, ownerPassword);
+    assert(!existsSync(join(directory, '.sync-owner')));
     return;
   }
   stage = 'legacy explicit Range';
