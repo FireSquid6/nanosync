@@ -89,7 +89,9 @@ int64_t nanosync_server_listen_at(const char *host, uint16_t port) {
     for (struct addrinfo *address = addresses; address; address = address->ai_next) {
         fd = socket(address->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) { error = errno; continue; }
-        if (!bind(fd, address->ai_addr, address->ai_addrlen) && !listen(fd, 16)) break;
+        int reuse = 1;
+        if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) &&
+            !bind(fd, address->ai_addr, address->ai_addrlen) && !listen(fd, 16)) break;
         error = errno;
         close(fd);
         fd = -1;
