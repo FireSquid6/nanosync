@@ -7,8 +7,8 @@ export PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
 BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/libexec/blood/blood
 BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
-BASE=a8ac6f7124a8d81925f5bfc73973f32d36e63d10
-ARTIFACT=${1:-"$ROOT/.cache/server-owned-stage-a8ac6f7"}
+BASE=3bcafbcff1d9d2d37eafe93c72cea5c92a894c15
+ARTIFACT=${1:-"$ROOT/.cache/server-owned-stage-3bcafbc"}
 mkdir -p -- "$ARTIFACT"
 ARTIFACT=$(realpath "$ARTIFACT")
 OUT=$(mktemp -d /tmp/ns-owned-stage.XXXXXX)
@@ -28,7 +28,8 @@ cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-owned-stage.c "$OUT/src/blood-client/server-storage/owned-stage.c"
 cp blood-client/interop/server-owned-stage.blood "$OUT/src/blood-client/server-storage/owned_stage.blood"
 # The prior actual-wire test is an overlay source, not a second definition to load here.
-rm "$OUT/src/blood-client/interop/server-private-upload-tests.blood"
+rm "$OUT/src/blood-client/interop/server-private-upload-tests.blood" \
+    "$OUT/src/blood-client/interop/server-owned-stage.blood"
 mkdir -m700 "$OUT/home" "$OUT/tmp"
 readlink /proc/self/ns/net > "$OUT/host-net"
 readlink /proc/self/ns/pid > "$OUT/host-pid"
@@ -59,7 +60,8 @@ text = Path(os.environ["OUT"], "bridge.ll").read_text()
 expected = {
     "open": ("ptr", "i32"), "ingress": ("ptr", "ptr"), "next": ("ptr", "ptr ptr i64"),
     "field": ("i32", "ptr i32 ptr i64"), "fd": ("i32", "ptr"),
-    "stage": ("i32", "ptr ptr i64"), "evidence": ("i32", "ptr ptr i64"),
+    "stage": ("i32", "ptr ptr i64"), "step": ("ptr", "ptr ptr i64"),
+    "reply": ("i32", "ptr ptr i64"), "evidence": ("i32", "ptr ptr i64"),
     "length": ("i64", "ptr"), "publish": ("i32", "ptr ptr ptr i64"),
     "release": ("void", "ptr"), "close": ("void", "ptr"),
 }

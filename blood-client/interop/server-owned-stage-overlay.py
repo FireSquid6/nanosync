@@ -12,7 +12,7 @@ def replace(path, old, new, count=1):
 replace("server-storage/package.blood",
         'c_sources: ["disk.c", "transport.c", "password.c", "assets.c"]',
         'c_sources: ["owned-stage.c", "password.c", "assets.c"]')
-symbols = ["open", "ingress", "next", "field", "fd", "stage", "evidence",
+symbols = ["open", "ingress", "next", "field", "fd", "stage", "step", "reply", "evidence",
            "length", "publish", "release", "close"]
 replace("server-storage/package.blood", "symbols: [",
         "symbols: [" + "".join(f'"ns_preview_{name}", ' for name in symbols))
@@ -40,7 +40,7 @@ replace("server-storage/server.blood", "        let received = Native.ingress_ne
 replace("server-storage/server.blood", "        if fd < 0 { fail Error.Storage }", """        if fd == -115 {
             let .Some(owner) = preview else { fail Error.Storage }
             defer PreviewStage.release(owner)
-            let reply = preview_upload(owner, database, disk, pepper) catch {
+            let reply = preview_upload(owner, database, disk, pepper, mut state) catch {
                 Error.Api { status, code } => error_reply(status, code),
                 Error.Limited { milliseconds } => limited_reply(milliseconds),
                 Error.Storage | Error.Unsafe => error_reply(500, "INTERNAL"),

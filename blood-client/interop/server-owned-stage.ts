@@ -21,6 +21,7 @@ let phase = 'seed';
 const events = new EventEmitter();
 const releases: string[] = [];
 let begins = 0;
+let prefixes = 0;
 let stderr = '';
 let output: Promise<string> | undefined;
 let errors: Promise<void> | undefined;
@@ -49,7 +50,7 @@ function exchange(url: string, header: string, prefix: Uint8Array = new Uint8Arr
     socket.once('end', () => accept(Buffer.concat(chunks)));
   });
   socket.once('connect', () => socket.write(Buffer.concat([Buffer.from(header), prefix])));
-  return { socket, done };
+  return { socket, done, received: () => Buffer.concat(chunks).length };
 }
 
 function snapshot() {
@@ -116,6 +117,7 @@ async function main() {
           const line = pending.slice(0, boundary);
           pending = pending.slice(boundary + 1);
           if (line === 'PREVIEW_STAGE_BEGIN') begins++;
+          if (line === 'PREVIEW_STAGE_PREFIX') prefixes++;
           if (line.startsWith('PREVIEW_RELEASE ')) releases.push(line);
           events.emit('progress');
         }
@@ -146,9 +148,28 @@ async function main() {
 
     phase = 'real staged 201';
     const upload = exchange(url, header('owned-stage-store'), object.frame.subarray(0, 512));
-    await waitFor(() => begins === 1);
+    await waitFor(() => prefixes === 1);
+    assert.equal(begins, 1);
     assert.equal(readdirSync(join(directory, 'objects', '.nanosync-tmp')).length, 1);
     noTransaction(); // External writer lock succeeds while the actual listener waits for body.
+    phase = 'held-body exact health and capabilities bypass';
+    const healthRead = exchange(url, 'GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n');
+    assert.deepEqual(await healthRead.done, exactJson(200, '{"protocolVersion":1,"status":"ok"}'));
+    const capabilityBody = '{"webAdministration":{"enabled":false},"protocolVersions":[1],' +
+      '"revisionFormatVersions":[1],"objectFormatVersions":[1],"objectTypes":["chunk","manifest","revision-private"],' +
+      '"limits":{"maximumObjectCiphertextBytes":8388608,"maximumReferencesPerRevision":20000,"maximumParents":2,' +
+      '"maximumPresenceQuery":1000,"maximumPageSize":1000,"maximumJsonMetadataBytes":8388608,' +
+      '"maximumIdempotencyKeyLength":128,"chunkSizeBytes":4194304}}';
+    assert.deepEqual(await exchange(url, 'GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n').done,
+      exactJson(200, capabilityBody));
+    assert.equal(upload.received(), 0);
+    assert.equal(upload.socket.destroyed, false);
+    assert.equal(releases.length, 1);
+    assert.equal(snapshot(), before);
+    assert.equal(readdirSync(join(directory, 'objects', '.nanosync-tmp')).length, 1);
+    noTransaction();
+    console.log('OWNED_STAGE_REAL_PREFIX_HELD_HEALTH_CAPABILITIES_EXACT_EOF_BEFORE_TAIL_PASS');
+    phase = 'release body for staged 201';
     upload.socket.end(object.frame.subarray(512));
     assert.deepEqual(await upload.done, exactJson(201, '{"protocolVersion":1,"status":"stored"}'));
     await waitFor(() => releases.length === 2);
@@ -190,7 +211,8 @@ async function main() {
 
     phase = 'short transport EOF';
     const short = exchange(url, header('owned-stage-short'), object.frame.subarray(0, 512));
-    await waitFor(() => begins === 4);
+    await waitFor(() => prefixes === 4);
+    assert.equal(begins, 4);
     short.socket.end();
     assert.equal((await short.done).length, 0);
     await waitFor(() => releases.length === 5);
@@ -202,7 +224,8 @@ async function main() {
 
     phase = 'stop with owned stage';
     const stopped = exchange(url, header('owned-stage-stop'), object.frame.subarray(0, 512));
-    await waitFor(() => begins === 5);
+    await waitFor(() => prefixes === 5);
+    assert.equal(begins, 5);
     noTransaction();
     child.kill('SIGTERM');
     assert.equal(await child.exited, 0);
@@ -220,7 +243,8 @@ async function main() {
       'PREVIEW_RELEASE stages=1 inspections=0 publications=0 disposals=1',
     ]);
     assert(stderr.split('\n').filter(Boolean).every(line => line === 'PREVIEW_STAGE_BEGIN' ||
-      line === 'PREVIEW_STAGE_COMPLETE' || releases.includes(line)), 'unexpected preview diagnostic');
+      line === 'PREVIEW_STAGE_PREFIX' || line === 'PREVIEW_STAGE_COMPLETE' || releases.includes(line)), 'unexpected preview diagnostic');
+    assert.equal(prefixes, 5);
     assert(!existsSync(join(directory, '.sync-owner')));
     await new Promise<void>((accept, reject) => {
       const probe = connect({ host: '127.0.0.1', port: Number(new URL(url).port) });

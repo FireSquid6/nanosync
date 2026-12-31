@@ -8,6 +8,8 @@ pub extern service PreviewStage {
     fn field(owner: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "ns_preview_field"
     fn fd(owner: std.ffi.Ptr<u8>) -> i32 = "ns_preview_fd"
     fn stage(owner: std.ffi.Ptr<u8>, disk: std.ffi.Ptr<u8>, length: u64) -> i32 = "ns_preview_stage"
+    fn step(owner: std.ffi.Ptr<u8>, mut out: [i64]) -> Option<std.ffi.Ptr<u8>> = "ns_preview_step"
+    fn reply(owner: std.ffi.Ptr<u8>, bytes: [u8]) -> i32 = "ns_preview_reply"
     fn evidence(owner: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "ns_preview_evidence"
     fn length(owner: std.ffi.Ptr<u8>) -> u64 = "ns_preview_length"
     fn publish(owner: std.ffi.Ptr<u8>, key: std.ffi.CStr, digest: [u8]) -> i32 = "ns_preview_publish"
@@ -52,7 +54,24 @@ priv fn preview_publish(owner: std.ffi.Ptr<u8>, key: str, request_digest: str) -
     }
 }
 
-priv fn preview_upload(owner: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database, disk: Disk, pepper: [u8]) -> Reply
+priv fn preview_read(owner: std.ffi.Ptr<u8>, connection: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database,
+    disk: Disk, pepper: [u8], mut state: AuthState)
+    needs { Native, PreviewStage, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let request = decode_request(connection)?
+    if request.method != "GET" || !request.body.is_empty() ||
+        (request.path != "/v1/health" && request.path != "/v1/capabilities") { fail Error.Storage }
+    let reply = handle(database, disk, pepper, mut state, request)
+    defer reply.close()
+    if reply.file >= 0 { fail Error.Storage }
+    let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\n$cache\r\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(header)
+    bytes.push_bytes(reply.body)
+    if PreviewStage.reply(owner, bytes.view_of()) != 0 { fail Error.Storage }
+}
+
+priv fn preview_upload(owner: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState) -> Reply
     needs { Native, PreviewStage, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     let request = preview_request(owner)?
     // This identity is discarded: the finalizer freshly authorizes the same actual request.
@@ -64,6 +83,17 @@ priv fn preview_upload(owner: std.ffi.Ptr<u8>, database: nanosync_sqlite.Databas
     control(database, "BEGIN IMMEDIATE")?
     control(database, "ROLLBACK")?
     if PreviewStage.stage(owner, disk.handle, length) != 0 { fail Error.Storage }
+    loop {
+        let result: [i64; 1] = [-5]
+        let read = PreviewStage.step(owner, mut result)
+        if read is .Some(connection) {
+            if result[0] != 1 { fail Error.Storage }
+            preview_read(owner, connection, database, disk, pepper, mut state)?
+        } else {
+            if result[0] == 0 { break }
+            if result[0] != -11 { fail Error.Storage }
+        }
+    }
     control(database, "BEGIN IMMEDIATE")?
     control(database, "ROLLBACK")?
     finalize_staged_upload(database, pepper, request,
