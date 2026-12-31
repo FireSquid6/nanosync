@@ -1,5 +1,7 @@
 # Real-browser queued index follow-up — stopped, documentation only
 
+Subsequent [one-run fixed-phase diagnostic from clean `723ec87`](server-browser-phase-diagnostic.md): cached Chromium launch and actual idle Blood `/admin` commit/exact body passed; after positive guard and old raw checks, the held navigation was observed and parsed, with unchanged classifier deferral for unknown headers. Stopped at held commit; no allowance reconstructed or code integrated. t41 verification pending.
+
 Started clean at `45abc15649476d0af2a167d45e876b25d5afaa88`. `git merge --ff-only origin/blood-rewrite` returned already up to date; no fetch/freshness claim. Read [index evidence](server-egress-index-evidence.md), exact transport parser/classifier and both handoffs, guarded file fixture, browser route/asset implementation, and [cached Chromium administration evidence](server-admin-verification-evidence.md).
 
 ## First blocker / disposition
