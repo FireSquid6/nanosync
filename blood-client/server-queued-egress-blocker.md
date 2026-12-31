@@ -112,3 +112,20 @@ regressions were run: there is no implementation to validate. Previous evidence
 is not counted as a fresh pass. No teardown was needed because no runtime or
 fixture was launched. Only documentation whitespace/scope checks apply to this
 stopped slice.
+
+## Second ordinary download: source-only stop at `c9c0461`
+
+Two bounded file writers alone cannot safely admit a second authenticated chunk
+GET. `transport.c` can check the exact method/path/headers, but the stored
+size is only known after the authorized catalog query in `objects.blood`.
+The same route can select the buffered path or the larger existing-file path.
+`ingress_take` transfers the request to Blood permanently, so it cannot defer
+one of these cases back to ingress. Even an ordinary chunk can block the owner
+inside the synchronous `read_open` verification before it starts egress.
+
+A safe next design needs an explicit deferred-request handoff after catalog
+classification and a verification strategy that can yield to the pending write.
+Preserve re-authorization on deferred work, original exceptional responses,
+verification before success headers, and independent file ownership/deadlines.
+No extra writer, early success, rejection rule, test run or concurrency claim
+was added.
