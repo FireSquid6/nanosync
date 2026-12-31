@@ -137,6 +137,8 @@ The fixture creates an empty 0700 client root only after checking install-only b
 
 The separate [installed GUI Quick Setup proof](../desktop-quick-setup-evidence.md) combines guest ADM with a real private user manager: consent/Cancel, GUI-triggered enable/start, real installed CLI status RPC, rendered readiness, GUI exit without daemon stop, and explicit stop/disable/cleanup. It uses the normal extracted desktop entry, not this standalone daemon fixture.
 
+A separate opt-in [LOGIN attempt at `d546156`](../daemon-login-evidence.md) built a networkless guest offline and verified install-only generation before a user manager, but **stopped before login**: pinned systemd 261.3 rejected `systemctl --user --no-reload enable` without a runtime/bus. The single corrected guest powered off on preparation failure; no login/autostart pass or gate closure is claimed. The blocked fixture draft is retained only with the guest evidence, not as a passing repository test.
+
 This does not verify login persistence, lingering, production packaging, other systemd versions or other platforms. Active-local-mutation draining is covered separately by the scheduler fixture below. Offline `systemd-analyze --user verify` remains a syntax-only check, not the basis for the VM lifecycle evidence.
 
 ## Binding mutation and local status

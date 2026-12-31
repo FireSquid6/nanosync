@@ -123,7 +123,7 @@ Earlier bounded [scheduler verification at clean `395d7d4`](daemon-scheduler-ver
 
 - [ ] Match concurrent removal of disjoint batches and baseline responsiveness of registry operations during active sync, or explicitly document the narrower behavior. Verify controls, cancellation, draining, and rollback without dropping other points' work.
 - [ ] Re-run the real-daemon compatibility matrix for idle head polling, change-triggered passes, retries, queue coalescing, pause/resume, and explicit sync. Verify that a head-only poll does not advance `lastSuccess`, and that a failed sync preserves the previous successful timestamp.
-- [ ] Verify installed systemd lifecycle and login/reboot behavior on supported distributions. Existing VM evidence covers install-only behavior, explicit start/stop/restart, and stale-owner recovery; it does not establish login persistence or installed-release parity.
+- [ ] Verify installed systemd lifecycle and login/reboot behavior on supported distributions. Existing VM evidence covers install-only behavior, explicit start/stop/restart, and stale-owner recovery; it does not establish login persistence or installed-release parity. The bounded [LOGIN attempt at `d546156`](daemon-login-evidence.md) stopped before login: install-only generation without a user manager passed, but systemd 261.3 rejected the attempted pre-login enable without a runtime/bus. Guest fail-fast poweroff and host-owned teardown verified; no login/autostart, reboot, lingering or release gate closes.
 
 Sources: [daemon behavior and gaps](daemon/README.md#explicit-gaps--differences), [bidirectional/restart evidence](daemon-reverse-sync-evidence.md).
 
