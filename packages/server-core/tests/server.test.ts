@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, truncate } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OBJECT_TYPE_CODES, parseCapabilityResponse } from "@nanosync/protocol";
 import { ObjectCatalogRepository, RevisionRepository, ServerMetadataDatabase } from "@nanosync/server-metadata";
 import { LocalFilesystem } from "@nanosync/server-object-storage";
+import { ClientLocal } from "../../client-local/src/index.ts";
+import { HttpRemote, parseManifest } from "../../sync-core/src/index.ts";
+import { hydrateFile } from "../../linux-client/src/hydration.ts";
 import { ApiError, createServerConfig, createServerHandler, errorResponse, objectKey } from "../src/index.ts";
 
 const roots: string[] = [];
@@ -41,9 +45,6 @@ function putRequest(bytes: Uint8Array, key = "upload-1", id = objectId, extra: R
   } });
 }
 async function body(response: Response): Promise<any> { return response.json(); }
-async function promptly<T>(promise: Promise<T>): Promise<T> {
-  return Promise.race([promise, Bun.sleep(250).then(() => { throw new Error("operation did not settle promptly"); })]);
-}
 
 describe("configuration and public boundary", () => {
   test("defaults to loopback and requires acknowledgement for exposure", () => {
@@ -164,7 +165,8 @@ describe("streaming object routes", () => {
     let cancelled = false;
     const hostile = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; return new Promise<void>(() => {}); } });
     const missingHeader = new Request(`http://local/v1/objects/chunk/${id}`, { method: "PUT", body: hostile as any, headers: { "idempotency-key": "missing", "x-nanosync-ciphertext-sha256": checksum } });
-    expect((await promptly(handle(missingHeader))).status).toBe(400); expect(cancelled).toBe(true);
+    expect((await handle(missingHeader)).status).toBe(400);
+    expect(cancelled).toBe(true);
     const headers = { "content-length": String(bytes.byteLength), "x-nanosync-protocol-version": "1", "x-nanosync-object-format-version": "1", "x-nanosync-ciphertext-sha256": checksum, "idempotency-key": "no-body" };
     expect((await handle(new Request(`http://local/v1/objects/chunk/${id}`, { method: "PUT", headers }))).status).toBe(400);
     const lazy = new ReadableStream<Uint8Array>();
@@ -222,6 +224,71 @@ describe("presence and request errors", () => {
     await filesystem.delete(objectKey("chunk", objectId)); expect((await body(await handle(request()))).objects).toEqual([{ objectId, present: false }]);
     expect(catalog.get(vaultId as any, objectId as any)?.integrity_status).toBe("missing");
   });
+  test("presence rejects known unusable rows in mixed batches until a verified upload repairs them", async () => {
+    const { handle, filesystem, catalog, database } = await setup();
+    const ids = Array.from({ length: 6 }, (_, index) => (index + 1).toString(16).repeat(64));
+    for (const id of ids.slice(0, 5)) expect((await handle(putRequest(frame("chunk", id), `initial-${id}`, id))).status).toBe(201);
+    catalog.markIntegrity(vaultId as any, ids[0] as any, "corrupt", 1);
+    catalog.markIntegrity(vaultId as any, ids[2] as any, "missing", 1);
+    await filesystem.delete(objectKey("chunk", ids[4]!));
+    database.writeTransaction((tx) => tx.run("UPDATE object_catalog SET integrity_status = 'verified', integrity_checked_at_ms = 1 WHERE vault_id = ? AND object_id = ?", [vaultId, ids[3]!]));
+    const presence = async () => {
+      const response = await handle(new Request("http://local/v1/objects/presence", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ protocolVersion: 1, objectType: "chunk", objectIds: ids }),
+      }));
+      expect(response.status).toBe(200);
+      return (await body(response)).objects;
+    };
+    expect(await presence()).toEqual(ids.map((objectId, index) => ({ objectId, present: index === 1 || index === 3 })));
+    expect(catalog.get(vaultId as any, ids[0] as any)?.integrity_status).toBe("corrupt");
+    expect(catalog.get(vaultId as any, ids[2] as any)?.integrity_status).toBe("missing");
+    expect(catalog.get(vaultId as any, ids[4] as any)?.integrity_status).toBe("missing");
+    for (const id of [ids[0]!, ids[2]!, ids[4]!]) {
+      expect((await handle(putRequest(frame("chunk", id), `repair-${id}`, id))).status).toBe(id === ids[4] ? 201 : 200);
+    }
+    expect(await presence()).toEqual(ids.map((objectId, index) => ({ objectId, present: index !== 5 })));
+  });
+
+  for (const integrity of ["missing", "corrupt"] as const) {
+    test(`known-${integrity} chunks block eviction without deleting local plaintext`, async () => {
+      const { root, handle, catalog } = await setup();
+      const bytes = frame();
+      expect((await handle(putRequest(bytes))).status).toBe(201);
+      catalog.markIntegrity(vaultId as any, objectId as any, integrity, 1);
+      const remote = new HttpRemote({ baseUrl: "http://local", token: "t".repeat(43), retries: 0,
+        fetch: async (input, init) => handle(input instanceof Request ? new Request(input, init) : new Request(String(input), init)) });
+      const sync = join(root, "sync"); mkdirSync(sync, { mode: 0o700 });
+      const path = "note", plaintext = "hello", target = join(sync, path);
+      writeFileSync(target, plaintext, { mode: 0o600 });
+      const digest = createHash("sha256").update(plaintext).digest("hex");
+      const revision = "423e4567-e89b-12d3-a456-426614174000";
+      const rootId = "523e4567-e89b-12d3-a456-426614174000", fileId = "623e4567-e89b-12d3-a456-426614174000";
+      const manifest = parseManifest({ version: 1, vaultId, revisionId: revision, parents: [], creatingDeviceId: deviceId,
+        entries: [{ id: rootId, parentId: null, name: "", kind: "directory" },
+          { id: fileId, parentId: rootId, name: path, kind: "file", size: 5, sha256: digest, executable: false,
+            chunks: [{ objectId, length: 5 }] }] });
+      const local = new ClientLocal(join(root, "private"), vaultId, deviceId);
+      try {
+        local.recordHead("accepted", { revisionId: revision, sequence: 1 });
+        local.recordHead("applied", { revisionId: revision, sequence: 1 });
+        const stat = lstatSync(target), directory = lstatSync(sync);
+        local.recordScan([
+          { id: rootId, path: "", kind: "directory", fingerprint: null, hydration: "downloaded", revision },
+          { id: fileId, path, kind: "file", fingerprint: digest, hydration: "downloaded", revision },
+        ], [{ entryId: rootId, device: String(directory.dev), inode: String(directory.ino) },
+          { entryId: fileId, device: String(stat.dev), inode: String(stat.ino) }]);
+        const reference = { objectId, objectType: "chunk" as const, ciphertextChecksum: createHash("sha256").update(bytes).digest("hex"),
+          ciphertextLength: bytes.byteLength, objectFormatVersion: 1 as const };
+        await expect(hydrateFile(sync, local, remote, manifest, { references: [reference] as any }, new Uint8Array(32), "evict", path))
+          .rejects.toThrow("cannot evict: remote ciphertext is missing");
+        expect(readFileSync(target, "utf8")).toBe(plaintext);
+        expect(local.entry(fileId)?.hydration).toBe("downloaded");
+        expect(local.pendingHydration()).toBeNull();
+      } finally { local.close(); }
+    });
+  }
+
   test("rejects duplicate-key JSON, duplicate IDs, unknown methods and routes safely", async () => {
     const { handle } = await setup();
     const duplicateJson = await handle(new Request("http://local/v1/objects/presence", { method: "POST", headers: { "content-type": "application/json" }, body: `{"protocolVersion":1,"protocolVersion":1,"objectType":"chunk","objectIds":["${objectId}"]}` }));

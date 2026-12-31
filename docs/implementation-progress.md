@@ -1,5 +1,13 @@
 # Issue #5 implementation progress
 
+## Reading this record
+
+This is chronological implementation evidence, not a current release manifest. Test counts and red/green observations below are historical runs, not checks rerun for every documentation edit. Original watch-era CLI behavior, legacy-route transitions, stdout/stderr conventions and “next slice” handoffs describe their respective stages; later entries supersede them. Repeated changed-file inventories are condensed into the retained key boundaries and executable evidence.
+
+Current contract: the CLI and optional Linux desktop app control the bundled `client daemon` over private IPC. Newly confirmed bindings enable automatic sync; older bindings without saved scheduling preferences start paused. `client sync` requests a pass (also while paused), `client status` reports points, and `client vaults pause|resume` persists preferences. There is no CLI watch flag or supported legacy bootstrap/state migration. Optional `client daemon --make-systemd` installs a user unit without starting/enabling it. Android and iOS are native source builds, not published releases; their platform-specific acceptance limitations remain in the linked guides.
+
+Use [current requirements](requirements.md), [operations](clients-and-operations.md), and the [CLI reference](../packages/cli/README.md) for operational instructions. The [story matrix](#requirement-matrix-spec-user-story-numbers) retains Issue #5 traceability with daemon supersession noted. Current daemon evidence lives in `packages/cli/tests/daemon.test.ts`, `daemon-sync.test.ts`, `sync-scheduler.test.ts` and `daemon-service.test.ts`; scheduler tests use injected time and deferred work, while convergence tests await filesystem events. For mobile evidence see [Android acceptance](android-implementation.md) and [iOS acceptance](ios-implementation.md).
+
 ## Shared owner administration foundation (completed)
 
 Spec: `docs/server-ui-and-client-cli-spec.md`. No earlier progress file existed. This step supplies reusable operations/contracts, not the CLI/browser surfaces or physical deletion worker.
@@ -21,6 +29,8 @@ Spec: `docs/server-ui-and-client-cli-spec.md`. No earlier progress file existed.
 
 ### Required follow-up integration (not silently implemented)
 
+Historical handoff; completed by the subsequent CLI/browser/deletion entries.
+
 - Wire both the new server-local commands and authenticated browser endpoints to `OwnerOperations`. Existing legacy CLI/device vault mutation endpoints still exist pending that command/API redesign; this step did not introduce browser endpoints or sessions.
 - Implement browser session storage/lifetimes, password login/reauthentication, origin/CSRF policy, recovery delivery/acknowledgement checkpoints, and surface-specific stable result/error handling. No browser-session persistence is claimed by this step.
 - `markVaultDeleted` is **not physical cleanup**. Implement restart-safe object/history/wrap reclamation, in-flight object-write coordination, and multi-vault race tests next. Keep tombstones forever, and call `completeDeletion` only after actual reclamation. The present pre-write tombstone check and transactional commit gates alone do not coordinate a cleanup worker with an already-running storage write. Do not expose completed deletion as reclaimed storage yet.
@@ -39,30 +49,7 @@ Spec: `docs/server-ui-and-client-cli-spec.md`. No earlier progress file existed.
 
 Key types/functions: `OwnerActor`, `parseOwnerEnrollmentAction`, `parseEncryptedVaultCreateRequest`, `OwnerOperations`, `AuthenticationRepository.approve/deny/revoke/pendingRequests`, `VaultRepository.create/markDeleted/deletions/completeDeletion`, vault admission checks, migration 6.
 
-Changed paths:
-- `packages/protocol/src/owner.ts`
-- `packages/protocol/src/index.ts`
-- `packages/protocol/src/protocol-errors.ts`
-- `packages/protocol/tests/owner.test.ts`
-- `packages/server-core/src/owner-operations.ts`
-- `packages/server-core/src/index.ts`
-- `packages/server-core/src/object-service.ts`
-- `packages/server-core/src/revision-service.ts`
-- `packages/server-core/tests/owner.test.ts`
-- `packages/server-core/tests/auth.test.ts`
-- `packages/server-core/tests/maintenance.test.ts`
-- `packages/server-metadata/src/auth-repository.ts`
-- `packages/server-metadata/src/database.ts`
-- `packages/server-metadata/src/migrations.ts`
-- `packages/server-metadata/src/object-repository.ts`
-- `packages/server-metadata/src/revision-repository.ts`
-- `packages/server-metadata/src/schema.ts`
-- `packages/server-metadata/src/vault-repository.ts`
-- `packages/server-metadata/tests/database.test.ts`
-- `packages/server-metadata/tests/owner.test.ts`
-- `docs/architecture.md`
-- `docs/security.md`
-- `docs/implementation-progress.md`
+Boundaries: protocol owner contracts, server-core owner/admission services, metadata migration 6 and owner/auth repositories; regression coverage in their package tests.
 
 ## Permanent deletion worker and terminal client outcome (completed)
 
@@ -91,25 +78,7 @@ Changed paths:
 
 Key functions: `ServerMaintenance.cleanupDeleted`, `MaintenanceRepository.deletedVaults/finishDeletion`, `withVaultStorage`, `ObjectService.put/putLocked/get/presence`, `OwnerOperations.createVault`, `handleVaultRoute`, `AuthenticationRepository.recoveryWrap`, `mapAuthRepositoryError`, `runServer`, `SyncRunner.run/watch`, `HttpRemote` error handling.
 
-Changed paths:
-- `packages/server-core/src/vault-storage.ts`
-- `packages/server-core/src/maintenance.ts`
-- `packages/server-core/src/object-service.ts`
-- `packages/server-core/src/owner-operations.ts`
-- `packages/server-core/src/vault-routes.ts`
-- `packages/server-core/src/auth-service.ts`
-- `packages/server-core/tests/maintenance.test.ts`
-- `packages/server-core/tests/owner.test.ts`
-- `packages/server-core/tests/server.test.ts`
-- `packages/server-core/tests/revisions.test.ts`
-- `packages/server-metadata/src/maintenance.ts`
-- `packages/server-metadata/src/auth-repository.ts`
-- `packages/sync-core/src/remote.ts`
-- `packages/sync-core/tests/remote.test.ts`
-- `packages/cli/src/server.ts`
-- `packages/cli/src/sync-runner.ts`
-- `packages/cli/tests/sync.test.ts`
-- `docs/implementation-progress.md`
+Boundaries: server-core storage/maintenance/admission, metadata deletion state, sync-core remote errors and CLI runtime/runner; tests named in the evidence and matrix below.
 
 Surface confirmations, new CLI command routing and browser administration remain subsequent steps; this step does not expose a deletion HTTP endpoint or bypass their required confirmation/reauthentication workflows.
 
@@ -135,15 +104,7 @@ Surface confirmations, new CLI command routing and browser administration remain
 
 Key functions: `LocalFilesystem.initialize/reclaimAbandonedStaging/putIfAbsent`, `ObjectService.get`, `RevisionService.advance`.
 
-Changed paths:
-- `packages/server-object-storage/src/index.ts`
-- `packages/server-object-storage/tests/local-filesystem.test.ts`
-- `packages/server-core/src/object-service.ts`
-- `packages/server-core/src/revision-service.ts`
-- `packages/server-core/tests/maintenance.test.ts`
-- `packages/server-core/tests/server.test.ts`
-- `packages/server-core/tests/revisions.test.ts`
-- `docs/implementation-progress.md`
+Boundaries: server-object-storage initialization/publication and server-core object/revision admission, with storage, maintenance, server and revision regressions.
 
 ## Permanent deletion follow-up review fixes (completed)
 
@@ -166,11 +127,7 @@ Changed paths:
 
 Key functions: `ServerMaintenance.cleanupDeleted`, remote test `setup`.
 
-Changed paths:
-- `packages/server-core/src/maintenance.ts`
-- `packages/server-core/tests/maintenance.test.ts`
-- `packages/sync-core/tests/remote.test.ts`
-- `docs/implementation-progress.md`
+Boundaries: server-core maintenance and its regressions; sync-core remote test setup.
 
 ## Opt-in browser authentication and owner API (completed)
 
@@ -200,23 +157,7 @@ Changed paths:
 
 Key functions/types: `BrowserAdministration`, `AdminAssets`, `AuthenticationService.verifyOwnerPassword`, `createServerConfig`, `createServerHandler`, `startServer`, `parseCapabilityResponse`, `runServer`, `handleVaultRoute`.
 
-Changed paths:
-- `packages/server-core/src/browser-admin.ts`
-- `packages/server-core/src/auth-service.ts`
-- `packages/server-core/src/config.ts`
-- `packages/server-core/src/index.ts`
-- `packages/server-core/src/vault-routes.ts`
-- `packages/server-core/tests/browser.test.ts`
-- `packages/protocol/src/envelopes.ts`
-- `packages/protocol/tests/protocol.test.ts`
-- `packages/cli/src/server.ts`
-- `packages/cli/src/main.ts`
-- `packages/cli/tests/multi-vault.test.ts`
-- `docs/architecture.md`
-- `docs/security.md`
-- `docs/sync-protocol.md`
-- `docs/clients-and-operations.md`
-- `docs/implementation-progress.md`
+Boundaries: server-core browser/auth/config/routes, protocol capabilities, CLI runtime and multi-vault integration; browser/protocol tests enforce the authority boundaries.
 
 Frontend/Paper UI integration, browser recovery-delivery acknowledgement UI,
 and the full client/server CLI redesign remain subsequent steps. No default UI
@@ -244,6 +185,8 @@ Final verification for this step:
 
 ### Explicit next-slice details (step 5)
 
+Historical handoff; resolved by the binding/provisioning entries below.
+
 - Disconnect is deliberately conservative: any user files or existing replica database require `--force`; refine to exact dirty-files/journal detection in the binding/removal safety step. Current commands do not silently discard potentially unsynced work.
 - Refine transactional/crash-safe multi-binding removal and key-cache lifecycle. Current removal preflights all locks and preserves files, but record/marker removal is not an all-or-nothing transaction across directories.
 - Refine provisioning recovery-delivery crash windows: acknowledged encrypted checkpoints replay safely. A crash after protected recovery file delivery but before checkpoint persistence makes **no server mutation**; retry currently requires explicit inspection/new unused output path. No claim of full provisioning UX/crash-window completion is made here.
@@ -265,26 +208,7 @@ Final verification for this step:
 
 Key functions/types: `main`, `CliError`, prompt adapters (`text/hidden/choose/acknowledge`), `enrollServer`, `PendingEnrollment`, `pendingEnrollments`, `connectionSummary`, `withLocalOwner`, `provisionLocalVault`, `disconnectConnections`, `secureReplace`, `localAdminReport`.
 
-Changed paths:
-- `bun.lock`
-- `packages/cli/package.json`
-- `packages/cli/README.md`
-- `packages/cli/src/main.ts`
-- `packages/cli/src/prompts.ts`
-- `packages/cli/src/client.ts`
-- `packages/cli/src/vault-client.ts`
-- `packages/cli/src/local-provision.ts`
-- `packages/cli/src/server.ts`
-- `packages/cli/src/connections.ts`
-- `packages/cli/src/security.ts`
-- `packages/cli/tests/command-tree.test.ts`
-- `packages/cli/tests/terminal.test.ts`
-- `packages/cli/tests/cli.test.ts`
-- `packages/cli/tests/multi-vault.test.ts`
-- `packages/cli/tests/sync.test.ts`
-- `packages/cli/tests/support/legacy-fixture.ts`
-- `docs/clients-and-operations.md`
-- `docs/implementation-progress.md`
+Boundaries: CLI routing/prompts, enrollment, provisioning, binding/security and runtime adapters; command-tree, terminal, CLI, multi-vault and sync tests. The test-only legacy fixture preserves protocol regression coverage without a production bootstrap command.
 
 Final refinement: forced detachment discards known journal/cache files while replica ownership is held, and never recursively removes the lock directory after release (which could race a new lock owner). Empty private replica directories may remain for the next safety/cleanup slice. Server initialization provisions the pepper before durable owner initialization so a crash cannot leave an initialized account without its required pepper.
 
@@ -317,13 +241,7 @@ Final verification after expiry-bound retries, documentation, locked cleanup and
 
 Key functions: `api`, `login`, `enrollServer` (bounded exchange, retry, interruptible pause).
 
-Changed paths:
-- `packages/cli/src/client.ts`
-- `packages/cli/src/vault-client.ts`
-- `packages/cli/tests/enrollment-network.test.ts`
-- `packages/cli/tests/multi-vault.test.ts`
-- `packages/cli/README.md`
-- `docs/implementation-progress.md`
+Boundaries: CLI HTTP/enrollment adapters, enrollment-network and multi-vault regressions, and the CLI automation contract.
 
 ## Safe local binding/removal and recoverable owner provisioning (completed)
 
@@ -351,17 +269,7 @@ Changed paths:
 
 Key functions/types: `LinuxScanner.hasUnsyncedChanges`, `hasUnsyncedWork`, `withConnectionRegistry`, `connectRegisteredVault`, `removeServerConnection`, `disconnectConnections`/`disconnectLocked`, `provisionLocalVault`/encrypted `Receipt`, CLI binding/removal/sync adapters.
 
-Changed paths:
-- `packages/linux-client/src/index.ts`
-- `packages/cli/src/connections.ts`
-- `packages/cli/src/local-provision.ts`
-- `packages/cli/src/main.ts`
-- `packages/cli/tests/sync.test.ts`
-- `packages/cli/tests/local-safety.test.ts`
-- `packages/cli/tests/command-tree.test.ts`
-- `packages/cli/tests/terminal.test.ts`
-- `packages/cli/README.md`
-- `docs/implementation-progress.md`
+Boundaries: Linux dirty inventory, CLI binding/registry/provisioning and command adapters; sync, local-safety, command-tree and terminal regressions.
 
 Continue to require exclusive server-runtime ownership for offline provisioning/storage operations, as in prior steps. Browser frontend/Paper UI delivery remains outside this local-workflow slice.
 
@@ -384,11 +292,7 @@ Continue to require exclusive server-runtime ownership for offline provisioning/
 
 ### Review handoff
 
-Exact changed paths:
-- `packages/cli/src/security.ts` — `secureRead` durable descriptor/parent flush option.
-- `packages/cli/src/local-provision.ts` — `provisionLocalVault` prepared-receipt replay durability gate.
-- `packages/cli/tests/local-safety.test.ts` — public CLI file/parent fsync failure-and-retry regressions.
-- `docs/implementation-progress.md` — contracts and verification evidence.
+Boundaries: CLI `security.ts` durable descriptor/parent flush, `local-provision.ts` prepared-receipt replay gate, and public `local-safety.test.ts` fsync failure/retry regressions.
 
 ## Binding executable-metadata review fix (completed)
 
@@ -409,13 +313,7 @@ Exact changed paths:
 
 ### Review handoff
 
-Exact changed paths / key functions:
-- `packages/client-local/src/index.ts` — schema 7, `Entry`, `upsertEntry`, `entry`, `recordScan`, `finishApply`.
-- `packages/client-local/tests/local.test.ts` — journal schema/version and unknown executable expectations.
-- `packages/linux-client/src/index.ts` — `LinuxScanner.hasUnsyncedChanges`, `plan` scan commit metadata.
-- `packages/linux-client/src/apply.ts` — applied manifest entry metadata.
-- `packages/cli/tests/sync.test.ts` — executable-only dirty/clean disconnect CLI regressions.
-- `docs/implementation-progress.md` — contracts and evidence.
+Boundaries: client-local schema 7 (`Entry`, `upsertEntry`, `entry`, `recordScan`, `finishApply`) and local tests; Linux scanner `hasUnsyncedChanges`/`plan` and manifest apply; CLI sync regressions for dirty/clean executable-only changes.
 
 ## PTY process-exit race review fix (completed)
 
@@ -435,9 +333,7 @@ Exact changed paths / key functions:
 
 ### Review handoff
 
-Exact changed paths / key programs:
-- `packages/cli/tests/terminal.test.ts` — `initializationScript`, `confirmationScript`, delayed-exit subprocess regression.
-- `docs/implementation-progress.md` — contracts and verification evidence.
+Boundary: `packages/cli/tests/terminal.test.ts` (`initializationScript`, `confirmationScript`, delayed-exit subprocess regression). The original timed fixture is historical evidence, not a recommended synchronization pattern for new tests.
 
 ## Embedded React Paper UI owner frontend (completed)
 
@@ -467,36 +363,7 @@ Exact changed paths / key programs:
 
 Key functions/types: React `App`, browser `prepare/verify`, `Creation`, Bun frontend generation, `runServer` default asset injection, `browserSecurityHeaders`, `BrowserAdministration.handle/result`.
 
-Exact changed paths:
-- `.gitignore`
-- `package.json`
-- `bun.lock`
-- `tsconfig.tools.json`
-- `playwright.config.ts`
-- `browser-tests/admin.pw.ts`
-- `build/frontend.ts`
-- `build/binary.sh`
-- `build/aur/PKGBUILD`
-- `build/nix/README.md`
-- `build/nix/bun.nix`
-- `build/nix/package.nix`
-- `packages/admin-ui/package.json`
-- `packages/admin-ui/tsconfig.json`
-- `packages/admin-ui/README.md`
-- `packages/admin-ui/PAPER-UI-NOTICE.md`
-- `packages/admin-ui/generated/assets.ts`
-- `packages/admin-ui/src/main.tsx`
-- `packages/admin-ui/src/creation.ts`
-- `packages/admin-ui/src/styles.css`
-- `packages/admin-ui/src/paper/Button.tsx`
-- `packages/admin-ui/src/paper/TextField.tsx`
-- `packages/admin-ui/src/paper/Dialog.tsx`
-- `packages/admin-ui/src/paper/classNames.ts`
-- `packages/admin-ui/src/paper/styles.css`
-- `packages/cli/src/server.ts`
-- `packages/server-core/src/browser-admin.ts`
-- `packages/server-core/src/index.ts`
-- `docs/implementation-progress.md`
+Boundaries: admin-ui React/creation/Paper source, generated assets and notice; frontend/binary and Nix/AUR build integration; CLI injection and server-core headers; root browser/build tooling and dependency lock. `browser-tests/admin.pw.ts` exercises the frontend against real servers.
 
 ## Cross-surface acceptance and final documentation (completed)
 
@@ -541,8 +408,11 @@ statements are superseded by subsequent completed entries and this matrix.
 
 ### Requirement matrix (spec user-story numbers)
 
-All rows are implemented and exercised; focused tests complement, rather than
-replace, the real cross-surface journey.
+All rows had implementation and acceptance evidence at Issue #5 completion; the
+counts below are historical. Current daemon scheduling supersedes manual-start-only
+binding and foreground watch in stories 32/39. The focused daemon checks named in
+[Reading this record](#reading-this-record) supplement those original journeys; this
+matrix does not claim the old browser journey was rerun for the daemon redesign.
 
 | Stories | Observable requirements | Executable evidence |
 | --- | --- | --- |
@@ -550,8 +420,8 @@ replace, the real cross-surface journey.
 | 10–17 | Alias/device distinction, code/exact UUID approval, capability link, waiting modes | `packages/cli/tests/command-tree.test.ts`, `enrollment-network.test.ts`; `browser-tests/admin.pw.ts`, `journey.pw.ts` |
 | 18–23 | Lost responses, cancellation, retries/deadlines, terminal fresh, per-server pending, existing connection and next-step guidance | `packages/cli/tests/command-tree.test.ts`, `enrollment-network.test.ts`, `multi-vault.test.ts` |
 | 24–27 | Secret-free views, removal refusal/force, retained files and no remote revocation | `packages/cli/tests/command-tree.test.ts`, `sync.test.ts` |
-| 28–33 | Select server/vault, CWD destination, key-aware recovery, nonempty confirmation, no transfer, independent replicas | `packages/cli/tests/command-tree.test.ts`, `sync.test.ts`, `multi-vault.test.ts`; `browser-tests/journey.pw.ts` |
-| 34–39 | Bindings, dirty/forced disconnect, all-lock preflight, CWD discovery/path/watch | `packages/cli/tests/command-tree.test.ts`, `sync.test.ts`; `packages/cli/tests/connections.test.ts` |
+| 28–33 | Select server/vault, CWD destination, key-aware recovery, nonempty confirmation, independent replicas; story 32 now enables automatic daemon sync after binding setup | `packages/cli/tests/command-tree.test.ts`, `sync.test.ts`, `multi-vault.test.ts`; `browser-tests/journey.pw.ts` |
+| 34–39 | Bindings, dirty/forced disconnect, all-lock preflight, CWD discovery/path; story 39 now uses daemon sync/status/pause/resume, not foreground watch | `packages/cli/tests/command-tree.test.ts`, `sync.test.ts`, `connections.test.ts`; daemon supersession: `packages/cli/tests/daemon-sync.test.ts`, `sync-scheduler.test.ts` |
 | 40–43 | Opt-in routes/assets, shared listener, sessions/logout/expiry, transport/cookie/CSRF/authority separation | `packages/server-core/tests/browser.test.ts`; `browser-tests/admin.pw.ts`; `build/test-standalone.sh` |
 | 44–47 | Pending metadata/code, browser/local approve/deny/revoke and retained-data warnings | `packages/server-core/tests/owner.test.ts`, `browser.test.ts`; `packages/cli/tests/command-tree.test.ts`; `browser-tests/admin.pw.ts`, `journey.pw.ts` |
 | 48–53 | Owner-local/browser vault lifecycle, acknowledged/protected recovery delivery, browser-only encryption, refresh/lost-response/crash-safe receipts | `packages/cli/tests/command-tree.test.ts`, `local-safety.test.ts`, `terminal.test.ts`, `multi-vault.test.ts`; `browser-tests/admin.pw.ts`, `journey.pw.ts` |
@@ -581,19 +451,7 @@ replace, the real cross-surface journey.
 
 Key boundaries: new subprocess/browser journey; existing two-tab login readiness;
 standalone artifact smoke. No production function/type or cryptographic format changed.
-Exact changed paths:
-- `README.md`
-- `packages/cli/README.md`
-- `browser-tests/admin.pw.ts`
-- `browser-tests/journey.pw.ts`
-- `build/test-standalone.sh`
-- `docs/architecture.md`
-- `docs/security.md`
-- `docs/formats.md`
-- `docs/sync-protocol.md`
-- `docs/decisions.md`
-- `docs/clients-and-operations.md`
-- `docs/implementation-progress.md`
+Boundaries: browser admin/journey acceptance, standalone smoke and root/CLI/engineering documentation. The evidence and story matrix retain the executable entry points.
 
 Final rerun after staging the new acceptance files: offline Nix build passed with
 this checkout included; full Bun suite remained **283/0** and all typechecks passed.
@@ -653,18 +511,7 @@ this checkout included; full Bun suite remained **283/0** and all typechecks pas
 
 Key functions: `acquireServerStorage`, `initializeServerOwner`, `runServer` /
 `startOwnedServer`, `provisionLocalVault`; CLI init adapter and runtime/CLI ownership
-regressions. Exact changed paths:
-- `packages/cli/src/server-ownership.ts`
-- `packages/cli/src/server.ts`
-- `packages/cli/src/local-provision.ts`
-- `packages/cli/src/main.ts`
-- `packages/cli/tests/server-ownership.test.ts`
-- `packages/cli/tests/command-tree.test.ts`
-- `packages/cli/README.md`
-- `docs/architecture.md`
-- `docs/security.md`
-- `docs/clients-and-operations.md`
-- `docs/implementation-progress.md`
+regressions in `packages/cli/tests/server-ownership.test.ts` and `command-tree.test.ts`. Boundaries: CLI server ownership/runtime/provisioning/init adapters and their operational documentation.
 
 ## Final review P2: metadata administration during staged uploads (completed)
 
@@ -710,12 +557,4 @@ regressions. Exact changed paths:
 
 Key types/functions: `OwnerMetadataOperations`, `OwnerOperations`,
 `withLocalOwner`, `provisionLocalVault`, `localAdminReport`.
-Exact changed paths:
-- `packages/server-core/src/owner-operations.ts`
-- `packages/cli/src/server.ts`
-- `packages/cli/src/local-provision.ts`
-- `packages/cli/tests/server-ownership.test.ts`
-- `packages/cli/tests/cli.test.ts`
-- `packages/cli/README.md`
-- `docs/clients-and-operations.md`
-- `docs/implementation-progress.md`
+Boundaries: server-core owner operations, CLI runtime/provisioning/report adapters, and `packages/cli/tests/server-ownership.test.ts` / `cli.test.ts`. Current offline/live distinctions are consolidated in [operations](clients-and-operations.md#administration).

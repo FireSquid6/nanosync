@@ -136,6 +136,15 @@ Open a connected vault and tap **Pin to widget**. In your launcher, add Nanosync
   the rules again. A policy change before visible application safely replans on retry.
 - File/directory type transitions stage incoming content first. Untracked or ignored
   directory children block removal instead of being deleted recursively.
+- File replacement preflights destination-parent directory `fsync` support before
+  creating a shared temporary or replacing the target. Unsupported directory sync
+  fails closed; it is not downgraded to an unsynchronized replacement. After atomic
+  rename, or verified temporary cleanup, that same parent must sync before the
+  private recovery intent is removed. Recovery also syncs when the temporary is
+  already absent. A post-rename sync error can leave the new target visible: the
+  intent and private stage remain for retry/restart, not a rollback. Existing
+  version-1 intents, path/root/parent/inode validation and explicit stage deletion
+  remain unchanged.
 - Keep free private and shared storage for chunks and staging. The optional plaintext
   chunk cache is bounded (64 MiB plus an in-flight chunk); active apply stages are
   pinned until checkpoint completion. Capacity errors never mean successful sync.
@@ -187,6 +196,45 @@ access on the test installation before running folder tests; without it those
 permission-dependent cases explicitly skip. Platform checks cover access guards,
 FD ownership, staging/recovery, cancellation and scheduler ownership. Tests with
 injected runtime failures complement rather than replace real-device execution.
+
+### Replacement durability regression checks
+
+On an explicitly selected **disposable emulator** with All files access granted:
+
+```sh
+ANDROID_SERIAL=emulator-5558 nix develop .#android-build --command \
+  gradle -p apps/android :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.nanosync.mobile.FolderAccessTest
+```
+
+`FolderAccessTest` injects destination-directory sync failures without sleeps or
+process-kill timing. It checks rejection before mutation when sync is unsupported,
+nested destination-parent selection and sync-before-intent-removal ordering,
+post-rename failure retaining intent/stage, repeated recovery failure, and restart
+following an unlink whose directory sync failed. The existing version-1 recovery,
+foreign/unverified-inode refusal, missing-target guard and FD-ownership tests remain
+in the same class. Successful paths call Android's real `Os.open`/`fstat`/`fsync`;
+injected failures do not establish filesystem support on their own.
+
+Revalidation evidence for this change: the pre-fix regression instrumentation APK
+compiled. After the fix, this command passed (lint: 0 errors, 18 warnings):
+
+```sh
+nix develop .#android-build --command gradle -p apps/android \
+  :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+```
+
+Runtime red/green was **not executed**. Emulator provisioning from
+the project's pinned Nix Android tools failed repeatedly downloading the API 31
+image from `cache.nixos.org` (curl peer-transfer errors). The full API 31/36/37
+shell was also unsuitable for the remaining disk budget; a single-image attempt
+using the same project SDK pin hit the same download failures. KVM was accessible,
+but no emulator booted, no physical/user-owned device was accessed, and the newly
+created adm workspace was destroyed without launching an app. There are no guest
+screenshots or device directory-sync results from this run. Native APK build/lint
+results do not prove emulated-storage support, power-loss durability, reboot
+recovery, or behavior on API 31/36/37 devices. These remain release-validation gates;
+simulated on-disk restart boundaries are not actual process death or power loss.
 
 GitHub Actions builds validation APKs and runs host/protocol/type/lint checks in
 the lightweight Nix shell. Android platform/emulator acceptance commands above are

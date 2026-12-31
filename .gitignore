@@ -3,6 +3,7 @@ node_modules
 
 # output
 .next/
+/apps/site/next-env.d.ts
 out
 dist
 *.tgz

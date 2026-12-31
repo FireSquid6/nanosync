@@ -1,8 +1,12 @@
 # Opt-in server administration UI and explicit client/server CLI
 
+## Status and supersession
+
+This is the implemented Issue #5 design, not an unimplemented feature request or release announcement. The [requirements matrix and historical evidence](implementation-progress.md#requirement-matrix-spec-user-story-numbers) track its 60 stories. Subsequent daemon work supersedes the original foreground watch/no-IPC/no-service scope: current client commands use a running `client daemon`, new bindings enable automatic sync, and status, pause/resume and opt-in systemd unit installation are supported. The affected stories and decisions below reflect that behavior; the historical progress log retains the original watch-era evidence. No legacy bootstrap, aliases or old-state migration is supported. For current flags and automation use the [CLI reference](../packages/cli/README.md); for platform scope use [requirements](requirements.md).
+
 ## Problem Statement
 
-The vault owner currently has to understand a mixed command surface to operate a server, enroll an approved device, provision vaults, and connect local directories. Enrollment prompts for basic inputs but provides limited guidance for approval, waiting, interruption, and retry. Server operators must use a terminal to manage allowed clients, and the distinction between stored server credentials and local directory bindings is unclear.
+At the outset of Issue #5, the vault owner had to understand a mixed command surface to operate a server, enroll an approved device, provision vaults, and connect local directories. Enrollment prompts for basic inputs but provides limited guidance for approval, waiting, interruption, and retry. Server operators must use a terminal to manage allowed clients, and the distinction between stored server credentials and local directory bindings is unclear.
 
 The owner needs a small, explicitly enabled browser administration surface and a predictable CLI that makes execution location explicit. Both interactive users and scripts must be able to complete the same operations safely, especially where credentials, unsynced changes, and permanent deletion are concerned.
 
@@ -47,14 +51,14 @@ No compatibility with existing command names or stored state is required. This i
 29. As an approved-device user, I want the destination to default to CWD, so that connecting a directory is convenient.
 30. As a vault owner, I want recovery-secret entry only when the local key is missing, so that ordinary reconnection does not require unnecessary secret handling.
 31. As an approved-device user, I want nonempty-directory confirmation, so that I understand existing files will participate in synchronization.
-32. As an approved-device user, I want connecting a vault to avoid file transfer, so that I decide when synchronization begins.
+32. As an approved-device user, I want binding setup to avoid transferring files itself and explicitly enable automatic daemon sync, so that I understand synchronization may begin immediately after registration. (Supersedes the original manual-start-only story.)
 33. As an approved-device user, I want multiple nonoverlapping directories bound to the same vault with independent sync state, so that each replica remains safe.
 34. As an approved-device user, I want to view vault bindings with server, vault, and directory identities, so that I can inspect configuration.
 35. As an approved-device user, I want disconnect to preserve local files and remote data, so that removing a binding is not data deletion.
 36. As an approved-device user, I want abandonment of unsynced work to require explicit force, so that pending synchronization state is not discarded accidentally.
 37. As an approved-device user, I want destructive local operations to respect active sync locks even with force, so that they cannot corrupt a running sync.
 38. As an approved-device user, I want sync to discover the vault from CWD or an ancestor, so that I can synchronize from inside a bound directory.
-39. As an approved-device user, I want an explicit path selector and foreground watch mode, so that I can target another directory or synchronize continuously.
+39. As an approved-device user, I want an explicit path selector for a daemon sync pass, automatic continuous synchronization, status and pause/resume controls, so that I can target another directory or control background work. (Supersedes foreground watch mode.)
 40. As a server operator, I want browser administration disabled unless explicitly enabled, so that it does not silently expand my server's attack surface.
 41. As a server operator, I want the UI served by the existing server, so that I do not deploy a separate frontend service.
 42. As a vault owner, I want owner-password browser login with expiry and logout, so that I can administer without enrolling my browser as a sync device.
@@ -93,7 +97,7 @@ No compatibility with existing command names or stored state is required. This i
 ### CLI structure and prompting
 
 - Server commands comprise init, run, devices view/approve/deny/revoke, vaults view/create/rename/delete, and an admin group for existing reports/maintenance. All operate locally against a server directory supplied by flag or interactive prompt.
-- Client commands comprise connections add/remove/view, vaults connect/disconnect/view, and sync. Vault creation and renaming are not client operations.
+- Client commands comprise connections add/remove/view, vaults connect/disconnect/view/pause/resume, daemon, status, and sync. Connection and binding operations use the running daemon for the selected client state directory. Vault creation and renaming are not client operations.
 - Use a maintained prompting library, recommended `@inquirer/prompts`; do not build custom terminal prompt or password handling.
 - Support explicit non-secret flags for all selections. `--non-interactive` and non-terminal execution never prompt. Missing required information fails actionably rather than guessing or hanging.
 - Secrets use hidden prompts, environment variables, or protected files, never literal argument values. `--json` provides stable machine-readable output; progress belongs outside machine-readable result output. Define and document stable result/error codes and exit statuses, including pending approval.
@@ -113,10 +117,10 @@ No compatibility with existing command names or stored state is required. This i
 ### Vault binding and synchronization
 
 - Vaults connect selects a server, lists available remote vaults, selects a vault and destination (default CWD), and requests a recovery secret only if the vault key is absent locally.
-- Confirm that existing files in a nonempty destination will participate in synchronization. Binding itself transfers nothing.
+- Confirm that existing files in a nonempty destination will participate in synchronization. Binding itself transfers nothing, but a newly confirmed binding enables automatic daemon synchronization and may start a pass immediately after registration.
 - Permit multiple directory replicas of one remote vault with independent journals; forbid overlapping sync roots and preserve existing filesystem/path safety checks.
 - Vaults view lists local bindings with server alias, vault identity, and directory. Disconnect preserves files and remote data, requiring `--force` to abandon unsynced state. Neither force nor yes bypasses active sync locks.
-- Client sync defaults to the nearest valid binding at CWD or an ancestor. Support `--path` and foreground `--watch`. Keep background service installation out of scope.
+- Client sync defaults to the nearest valid binding at CWD or an ancestor; `--path` selects another directory. It requests and waits for a daemon pass, including while paused, without changing the saved preference. There is no CLI watch flag. The daemon combines filesystem events, remote long polling (older-server polling fallback) and periodic recovery scans. Existing bindings without saved scheduling state start paused; pause/resume persists across restart. `client status` reports per-binding progress/errors. `client daemon --make-systemd` installs an optional user unit without enabling or starting it; the CLI and optional desktop controller share private daemon IPC.
 
 ### Web administration and sessions
 
@@ -170,7 +174,7 @@ No compatibility with existing command names or stored state is required. This i
 - Backward-compatible command aliases, stored-state migration, or legacy bootstrap user workflows.
 - Multiple owners/accounts, sharing, role editing, or a general administrator-permission system.
 - File browsing, plaintext previews, recovery-secret retrieval, or key/history restoration controls in the web UI.
-- Separate frontend hosting, built-in TLS, automatic background services, local IPC, or client status/history/conflict/eviction commands.
+- Separate frontend hosting, built-in TLS, mandatory service installation, or client history/restore/conflict-resolution/eviction commands. Private daemon IPC, status and optional systemd user-unit installation are now supported, superseding the original exclusions.
 - Remote client CLI vault creation/renaming/deletion; use server-local commands or the browser.
 - Remote revocation as a side effect of local connection removal, or data erasure as a side effect of revocation/disconnection/deletion.
 - Client approval of vault deletion, guaranteed knowledge of unsynced remote work, or preserving deleted-vault history under normal retention rules.
@@ -180,5 +184,5 @@ No compatibility with existing command names or stored state is required. This i
 
 - The confirmed household/small-team, single-owner model remains unchanged. The vault owner and server operator will usually be the same person.
 - The guiding destructive-operation distinction is explicit: remove/disconnect changes local configuration, revoke changes future server authorization, and delete destroys server-side vault data. None silently erases client plaintext.
-- Detailed endpoint names, schema layout, verification-code presentation, retry intervals, and JSON error/exit vocabulary may be selected during implementation, provided the observable requirements and security boundaries above are preserved and documented.
-- This issue is ready for implementation planning without further product interviewing. Publishing it does not itself implement or deploy the feature.
+- The original design left endpoint names, schema layout, code presentation, retry intervals and JSON error/exit vocabulary to implementation. Current contracts are documented in the CLI reference and implementation evidence; do not treat that original flexibility as an unspecified runtime contract.
+- Implementation and acceptance evidence are recorded in the linked progress log. Historical test totals are not current-checkout verification, and implementation does not imply published releases or completed mobile hardware acceptance.

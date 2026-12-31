@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { Cron } from 'croner';
+import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { main } from '../src/main.ts';
 import { privateDirectory, secureCreate } from '../src/security.ts';
@@ -112,6 +113,162 @@ describe('vault jobs', () => {
     } finally { fetchMock.mockRestore(); await rm(root, { recursive: true, force: true }); }
   });
 
+  for (const cron of [undefined, '0 9 * * *']) test(
+    `does not scan files for ${cron ? 'cron' : 'manual'}-only jobs`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nanosync-jobs-no-scan-'));
+    const approved = JSON.stringify({ jobs: {
+      dev: [{ name: 'check', command: ['echo'], cron }],
+      other: [{ name: 'watch', command: ['echo'], file: { pattern: '.', events: ['create'] } }],
+    } });
+    const controller = new AbortController();
+    const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(
+      async (input: RequestInfo | URL) => {
+        const action = String(input).split('/').at(-1)!;
+        if (action === 'poll') controller.abort();
+        return Response.json(action === 'claim' ? { lease: 'lease' } : { triggers: [] });
+      }, { preconnect: fetch.preconnect }));
+    const scan = spyOn(fs, 'readdir');
+    try {
+      await writeFile(join(root, 'nanosync-jobs.yaml'), approved);
+      await runJobs({ root, approved, signal: controller.signal,
+        baseUrl: 'http://localhost:1', token: '', vaultId: 'vault', group: 'dev', report: () => {} });
+      expect(scan).not.toHaveBeenCalled();
+    } finally {
+      scan.mockRestore();
+      fetchMock.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('renews the lease while a file scan is explicitly stalled', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nanosync-jobs-slow-scan-'));
+    const controller = new AbortController();
+    const scanning = Promise.withResolvers<void>();
+    const unblock = Promise.withResolvers<void>();
+    const renewed = Promise.withResolvers<void>();
+    let fireHeartbeat: (() => void) | undefined;
+    const handle = {} as ReturnType<typeof setTimeout>;
+    const timers = {
+      setTimeout: (callback: () => void, ms: number) => {
+        expect(ms).toBe(1_000);
+        fireHeartbeat = callback;
+        return handle;
+      },
+      clearTimeout: () => {},
+    };
+    const readdir = fs.readdir;
+    let scans = 0;
+    const scan = spyOn(fs, 'readdir').mockImplementation((async (...args: Parameters<typeof readdir>) => {
+      if (++scans === 2) { scanning.resolve(); await unblock.promise; }
+      return readdir(...args);
+    }) as typeof readdir);
+    let heartbeats = 0;
+    const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(
+      async (input: RequestInfo | URL) => {
+        const action = String(input).split('/').at(-1)!;
+        if (action === 'heartbeat' && ++heartbeats === 2) renewed.resolve();
+        return Response.json(action === 'claim' ? { lease: 'lease' } : { triggers: [] });
+      }, { preconnect: fetch.preconnect }));
+    let running: Promise<void> | undefined;
+    try {
+      await writeFile(join(root, 'nanosync-jobs.yaml'), source);
+      running = runJobs({ root, approved: source, signal: controller.signal,
+        baseUrl: 'http://localhost:1', token: '', vaultId: 'vault', group: 'dev',
+        report: () => {} }, timers);
+      await scanning.promise;
+      expect(heartbeats).toBe(1);
+      expect(fireHeartbeat).toBeDefined();
+      fireHeartbeat!();
+      await renewed.promise;
+      expect(scans).toBe(2);
+      expect(heartbeats).toBe(2);
+    } finally {
+      controller.abort();
+      unblock.resolve();
+      await running;
+      scan.mockRestore();
+      fetchMock.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const reason of ['lease loss', 'approval change', 'cancellation']) test(
+    `${reason} stops an active child without waiting for a stalled scan`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nanosync-jobs-fail-closed-'));
+    const approved = JSON.stringify({ jobs: { dev: [{ name: 'wait',
+      command: [process.execPath, '-e', 'await new Promise(() => {})'],
+      file: { pattern: '\\.ts$', events: ['create'] } }] } });
+    const controller = new AbortController();
+    const scanning = Promise.withResolvers<void>();
+    const unblock = Promise.withResolvers<void>();
+    const scanFinished = Promise.withResolvers<void>();
+    let fireHeartbeat: (() => void) | undefined;
+    const handle = {} as ReturnType<typeof setTimeout>;
+    const timers = {
+      setTimeout: (callback: () => void) => { fireHeartbeat = callback; return handle; },
+      clearTimeout: () => {},
+    };
+    const readdir = fs.readdir;
+    let scans = 0;
+
+    const scan = spyOn(fs, 'readdir').mockImplementation((async (...args: Parameters<typeof readdir>) => {
+      if (++scans !== 2) return readdir(...args);
+      scanning.resolve();
+      await unblock.promise;
+      const entries = await readdir(...args);
+      scanFinished.resolve();
+      return entries;
+    }) as typeof readdir);
+    const actions: string[] = [];
+    let heartbeats = 0;
+    const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(
+      async (input: RequestInfo | URL) => {
+        const action = String(input).split('/').at(-1)!;
+        actions.push(action);
+        if (action === 'heartbeat' && ++heartbeats === 3 && reason === 'lease loss') {
+          return Response.json({ code: 'CONFLICT' }, { status: 409 });
+        }
+        return Response.json(action === 'claim' ? { lease: 'lease' } : {
+          triggers: [{ id: 'trigger', name: 'wait' }],
+        });
+      }, { preconnect: fetch.preconnect }));
+    const reports: string[] = [];
+    let running: Promise<unknown> | undefined;
+    try {
+      await writeFile(join(root, 'nanosync-jobs.yaml'), approved);
+      running = runJobs({ root, approved, signal: controller.signal,
+        baseUrl: 'http://localhost:1', token: '', vaultId: 'vault', group: 'dev',
+        report: message => reports.push(message) }, timers).then(() => undefined, error => error);
+      await scanning.promise;
+      expect(reports.filter(message => message.startsWith('Started'))).toHaveLength(1);
+      if (reason === 'cancellation') controller.abort();
+      else {
+        if (reason === 'approval change') {
+          await writeFile(join(root, 'nanosync-jobs.yaml'), 'jobs: {dev: []}');
+        }
+        expect(fireHeartbeat).toBeDefined();
+        fireHeartbeat!();
+      }
+      const result = await running;
+      if (reason === 'cancellation') expect(result).toBeUndefined();
+      else expect(String(result)).toContain(reason === 'lease loss' ? '409' : 'configuration changed');
+      expect(reports.some(message => message.startsWith('Job wait exited'))).toBe(true);
+      expect(actions.at(-1)).toBe('release');
+      expect(actions.filter(action => action === 'claim')).toHaveLength(1);
+      await writeFile(join(root, 'new.ts'), 'must not trigger after shutdown');
+      unblock.resolve();
+      await scanFinished.promise;
+      expect(reports.filter(message => message.startsWith('Started'))).toHaveLength(1);
+    } finally {
+      controller.abort();
+      unblock.resolve();
+      await running;
+      scan.mockRestore();
+      fetchMock.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('CLI manual trigger needs server enrollment but no local vault binding', async () => {
     const root = await mkdtemp(join(tmpdir(), 'nanosync-jobs-client-'));
     const serverId = randomUUID(), vaultId = randomUUID();
@@ -146,13 +303,16 @@ describe('vault jobs', () => {
     let fireTimeout: (() => void) | undefined;
     let cancelled = false;
     const handle = {} as ReturnType<typeof setTimeout>;
+    const heartbeatHandle = {} as ReturnType<typeof setTimeout>;
     const timers = {
       setTimeout: (callback: () => void, ms: number) => {
+        if (ms === 1_000) return heartbeatHandle;
         expect(ms).toBe(60_000);
         fireTimeout = callback;
         return handle;
       },
       clearTimeout: (timer: ReturnType<typeof setTimeout>) => {
+        if (timer === heartbeatHandle) return;
         expect(timer).toBe(handle);
         cancelled = true;
       },

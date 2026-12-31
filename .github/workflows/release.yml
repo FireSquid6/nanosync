@@ -116,9 +116,10 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: github.event_name == 'push'
     needs: checks
     uses: ./.github/workflows/android.yml
+    with:
+      host_checked: true
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

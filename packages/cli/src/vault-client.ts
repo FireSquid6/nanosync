@@ -74,7 +74,10 @@ export async function enrollServer(root: string, url: string, password: string |
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), Math.max(1, Math.min(10_000, deadline - Date.now())));
     try {
-      return await operation(options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
+      const result = await operation(signal);
+      if (options.signal?.aborted) throw interrupted();
+      return result;
     } catch (error) {
       if (options.signal?.aborted) throw interrupted();
       if (timeout.signal.aborted) throw new CliError("REQUEST_TIMEOUT", "Server request timed out; retry the same command to resume", 5);
@@ -85,6 +88,7 @@ export async function enrollServer(root: string, url: string, password: string |
     try { await sleep(ms, undefined, {signal:options.signal}); }
     catch (error) { if (options.signal?.aborted) throw interrupted(); throw error; }
   }
+  if (options.signal?.aborted) throw interrupted();
   privateDirectory(root);
   const canonical = baseUrl(url), pendingPath = pendingFile(root, canonical);
   const existing = servers(root).find(item => item.baseUrl === canonical);
@@ -167,6 +171,7 @@ export async function enrollServer(root: string, url: string, password: string |
     }
   }
   if (status === "pending" && Date.now() >= request.expiresAtMs) status = "expired";
+  if (options.signal?.aborted) throw interrupted();
   if (status === "approved") {
     const info: ServerRegistration = { version: 1, serverId: request.serverId, baseUrl: canonical, deviceId: request.deviceId, name: alias, token: request.token };
     const path = join(dir(root, "servers"), `${request.serverId}.json`);
@@ -174,7 +179,7 @@ export async function enrollServer(root: string, url: string, password: string |
       if (secureRead(path).toString("utf8") !== JSON.stringify(info)) throw new CliError("CONFLICT", "saved credential differs from pending enrollment");
     } else secureCreate(path, JSON.stringify(info));
     unlinkSync(pendingPath); syncPrivateDirectory(dir(root, "pending"));
-    output().info("Approved. Next: nanosync client vaults connect (no files transferred).");
+    output().info("Approved. Next: nanosync client vaults connect (starts automatic synchronization).");
     return connectionSummary(info);
   }
   if (options.signal?.aborted) throw new CliError("INTERRUPTED", "Enrollment interrupted; retry the same command to resume", 130);

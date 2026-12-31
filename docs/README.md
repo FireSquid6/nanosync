@@ -2,7 +2,7 @@
 
 For installation, first sync, server operation, administration, ignore rules, troubleshooting, and security guidance, start with the authoritative [user documentation](../apps/site/content/docs/introduction.md).
 
-This directory retains requirements, design rationale, protocol contracts, and implementation notes. Goals, suggested configuration, mobile plans, and library capabilities below are not a list of shipped CLI features. Linux is the only shipped sync client; no CLI history or restore command exists.
+This directory retains requirements, design rationale, protocol contracts, and implementation notes. Goals, suggested configuration and library capabilities below are not a release manifest. Linux includes a headless daemon and optional desktop controller; native Android and iOS clients build from source with acceptance limitations. No release is published, and no CLI history or restore command exists.
 
 ## Project overview
 
@@ -31,6 +31,8 @@ Nanosync is a self-hosted, client-encrypted file synchronization system with por
 ## Documents
 
 - [Requirements and scope](requirements.md)
+- [Server UI/client CLI spec and daemon supersession](server-ui-and-client-cli-spec.md)
+- [Implementation evidence and requirements matrix](implementation-progress.md#requirement-matrix-spec-user-story-numbers)
 - [System architecture](architecture.md)
 - [Sync benchmarks and energy checks](performance.md)
 - [Data model and sync protocol](sync-protocol.md)

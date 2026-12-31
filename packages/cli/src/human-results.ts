@@ -20,7 +20,7 @@ const headings: Record<string, string> = {
   'client connections add': 'Server enrollment result',
   'client connections remove': 'Local server connection removed.',
   'client vaults view': 'Local vault bindings',
-  'client vaults connect': 'Vault connected; no files transferred.',
+  'client vaults connect': 'Vault connected; automatic synchronization enabled.',
   'client vaults disconnect': 'Vault disconnected.',
   'client sync': 'Sync complete.',
 };
@@ -75,11 +75,6 @@ function fields(data: unknown, indent: string, empty: Record<string, string>): s
 
 /** Plain text only; callers own terminal styling and output routing. */
 export function formatHumanResult(commandPath: string, data: unknown): string {
-  let heading = headings[commandPath] ?? label(commandPath);
-  if (commandPath === 'client sync' && data && typeof data === 'object' && 'stopped' in data) {
-    heading = 'Sync watch stopped.';
-  }
-  const lines = [heading, ...fields(data, '', emptyStates[commandPath] ?? {})];
-  if (commandPath === 'client vaults connect') lines.push('', 'Next: nanosync client sync');
-  return lines.join('\n');
+  const heading = headings[commandPath] ?? label(commandPath);
+  return [heading, ...fields(data, '', emptyStates[commandPath] ?? {})].join('\n');
 }

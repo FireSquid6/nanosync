@@ -194,14 +194,46 @@ describe("revision head HTTP", () => {
     expect(unsafe.revisions.head(vaultId as any)).toEqual({ revisionId: genesisId as any, sequence: 1 });
   });
 
-  test("treats catalog integrity failures as missing and permits same-key repair", async () => {
-    const env = await setup(); await bootstrap(env); const next = await proposal(env, 11, [genesisId]);
-    const id = next.encryptedManifestObjectId;
-    env.database.writeTransaction((tx) => tx.run("UPDATE object_catalog SET integrity_status = 'corrupt', integrity_checked_at_ms = 2 WHERE vault_id = ? AND object_id = ?", [vaultId, id]));
-    expect(await body(await env.handle(request(next, genesisId, "integrity")))).toEqual({ status: "missingObjects", objectIds: [id] });
-    env.database.writeTransaction((tx) => tx.run("UPDATE object_catalog SET integrity_status = 'unchecked', integrity_checked_at_ms = NULL WHERE vault_id = ? AND object_id = ?", [vaultId, id]));
-    expect((await body(await env.handle(request(next, genesisId, "integrity")))).status).toBe("accepted");
-  });
+  for (const integrity of ["missing", "corrupt"] as const) {
+    test(`presence and publication reject known-${integrity} objects until a verified upload repairs them`, async () => {
+      const env = await setup(); await bootstrap(env);
+      const id = objectId(21), bytes = new Uint8Array(109), view = new DataView(bytes.buffer);
+      bytes.set(new TextEncoder().encode("NSOBJ001"));
+      view.setUint16(8, 1); view.setUint16(10, 1); view.setUint8(12, 2); view.setUint8(13, 12);
+      bytes.set(Buffer.from(vaultId.replaceAll("-", ""), "hex"), 16);
+      bytes.set(Buffer.from(id, "hex"), 32);
+      view.setBigUint64(64, 1n); view.setBigUint64(72, 1n);
+      const manifest = await addObject(env, id, "manifest", bytes);
+      const next: RevisionEnvelope = {
+        protocolVersion: 1, revisionFormatVersion: 1, vaultId: vaultId as any, revisionId: revisionId(11) as any,
+        parents: [genesisId] as any, creatingDeviceId: deviceId as any, createdAt: "2026-01-02T00:00:00.000Z",
+        encryptedManifestObjectId: id as any, references: [manifest] as any, referenceSetMac: "b".repeat(64) as any,
+      };
+      const presence = async () => {
+        const response = await env.handle(new Request("http://local/v1/objects/presence", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ protocolVersion: 1, objectType: "manifest", objectIds: [id] }),
+        }));
+        expect(response.status).toBe(200);
+        return (await body(response)).objects;
+      };
+      expect(await presence()).toEqual([{ objectId: id, present: true }]);
+      env.catalog.markIntegrity(vaultId as any, id as any, integrity, 2);
+      expect(await body(await env.handle(request(next, genesisId, "integrity")))).toEqual({ status: "missingObjects", objectIds: [id] });
+      expect(env.revisions.head(vaultId as any)).toEqual({ revisionId: genesisId as any, sequence: 1 });
+      expect(await presence()).toEqual([{ objectId: id, present: false }]);
+      const repair = await env.handle(new Request(`http://local/v1/objects/manifest/${id}`, {
+        method: "PUT", body: bytes, headers: {
+          "content-length": String(bytes.byteLength), "x-nanosync-protocol-version": "1", "x-nanosync-object-format-version": "1",
+          "x-nanosync-ciphertext-sha256": checksum(bytes), "idempotency-key": "repair",
+        },
+      }));
+      expect(repair.status).toBe(200);
+      expect(env.catalog.get(vaultId as any, id as any)?.integrity_status).toBe("unchecked");
+      expect(await presence()).toEqual([{ objectId: id, present: true }]);
+      expect((await body(await env.handle(request(next, genesisId, "integrity")))).status).toBe("accepted");
+    });
+  }
 
   test("rejects nonexistent parents, structural authorization mismatches, genesis, and revision collisions without moving head", async () => {
     const env = await setup(); await bootstrap(env); const next = await proposal(env, 6, [genesisId]);

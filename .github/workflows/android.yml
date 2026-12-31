@@ -2,7 +2,10 @@ name: Android build and protocol checks
 
 on:
   workflow_call:
-  pull_request:
+    inputs:
+      host_checked:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -24,8 +27,10 @@ jobs:
         run: |
           nix develop .#android-build --command bash -euc '
             bun install --frozen-lockfile
-            bun test
-            bun run typecheck
+            if [[ "${{ inputs.host_checked }}" != true ]]; then
+              bun test
+              bun run typecheck
+            fi
             bun run typecheck:android
             gradle --no-daemon -p apps/android :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
           '

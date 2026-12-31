@@ -45,10 +45,10 @@ function statOrNull(path: string): Stats | null {
     throw error;
   }
 }
-function safe(stat: Stats, kind: "file" | "directory") {
+function safe(stat: Stats, kind: "file" | "directory", links = 1) {
   if (
     stat.uid !== process.getuid!() || !!(stat.mode & 0o022) ||
-    (kind === "file" ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory())
+    (kind === "file" ? !stat.isFile() || stat.nlink !== links : !stat.isDirectory())
   )
     throw new Error("unsafe filesystem entry (symlink, hardlink, special file or foreign owner)");
 }
@@ -189,7 +189,7 @@ class Root {
 }
 
 function temp(plan: Plan, id: string, suffix: "old" | "new") { return `.nanosync-${plan.operationId}-${id}-${suffix}`; }
-function scan(root: Root, ignore: IgnoreRules): Map<string, Stats> {
+function scan(root: Root, ignore: IgnoreRules, linkedPairs?: ReadonlyMap<string, string>): Map<string, Stats> {
   const found = new Map<string, Stats>();
   const walk = (prefix: string, fd: number) => {
     const names = readdirSync(`/proc/self/fd/${fd}`).sort();
@@ -198,7 +198,10 @@ function scan(root: Root, ignore: IgnoreRules): Map<string, Stats> {
       if (!name.startsWith(".nanosync-") && ignore.ignores(path)) continue;
       const st = root.at(path); if (!st) throw new Error("directory changed during inventory");
       if (!name.startsWith(".nanosync-") && st.isDirectory() && ignore.ignores(path, true)) continue;
-       safe(st, st.isDirectory() ? "directory" : "file"); found.set(path, st);
+      const pairedPath = linkedPairs?.get(path);
+      const paired = st.isFile() && st.nlink === 2 && pairedPath ? root.at(pairedPath) : null;
+      const links = paired?.isFile() && paired.nlink === 2 && paired.dev === st.dev && paired.ino === st.ino ? 2 : 1;
+      safe(st, st.isDirectory() ? "directory" : "file", links); found.set(path, st);
       if (st.isDirectory()) {
         const child = root.parent(path);
         try { const next = openSync(`/proc/self/fd/${child.fd}/${child.leaf}`, dirFlags);
@@ -274,12 +277,12 @@ function planApply(root: Root, local: ClientLocal, manifest: ManifestV1, sequenc
   const rootEntry = paths.get("");
   if (oldEntries.some(e => e.path === "" && e.id !== rootEntry?.id)) throw new Error("root identity changed");
   const byId = new Map(oldEntries.map(e => [e.id, e]));
+  const oldByPath = new Map(old.map(item => [item.entry.path, item]));
   const desired: Entry[] = [], stages: Record<string, string> = {};
   const operationId = randomUUID();
   const plan: Plan = { version: 1, rootDevice: String(root.stat.dev), rootInode: String(root.stat.ino),
     manifest, old, desired, stages, created: {}, operationId, ignoreSignature: ignore.signature,
-    ignoredIdentities: local.identities().filter(i => oldEntries.some(e => e.id === i.entryId && e.path &&
-      ignore.ignores(e.path, e.kind === "directory"))) };
+    ignoredIdentities: local.identities().filter(i => ignoredIds.has(i.entryId)) };
   for (const [path, e] of paths) {
     if (ignoredIds.has(e.id)) continue;
     if (path && ignore.ignores(path, e.kind === "directory")) continue;
@@ -296,7 +299,7 @@ function planApply(root: Root, local: ClientLocal, manifest: ManifestV1, sequenc
   for (const entry of oldEntries) if (entry.path && ignore.ignores(entry.path, entry.kind === "directory")) desired.push(entry);
   const snapshot = scan(root, ignore);
   for (const [path, st] of snapshot) {
-    const prior = old.find(o => o.entry.path === path);
+    const prior = oldByPath.get(path);
     if (!prior || String(st.dev) !== prior.device || String(st.ino) !== prior.inode) throw new Error(`unexpected local entry: ${path}`);
     root.verify(path, prior);
   }
@@ -307,20 +310,38 @@ function planApply(root: Root, local: ClientLocal, manifest: ManifestV1, sequenc
   return plan;
 }
 
-function newDirectories(plan: Plan) {
+function indexPlan(plan: Plan) {
+  const paths = manifestPaths(plan.manifest);
+  return {
+    paths,
+    manifestById: new Map([...paths].map(([path, entry]) => [entry.id, { path, entry }])),
+    oldById: new Map(plan.old.map(item => [item.entry.id, item])),
+    oldByPath: new Map(plan.old.map(item => [item.entry.path, item])),
+    oldDirectoriesByPath: new Map(plan.old
+      .filter(item => item.entry.kind === "directory" && item.entry.path)
+      .map((item, order) => [item.entry.path, { item, order }])),
+    desiredById: new Map(plan.desired.map(entry => [entry.id, entry])),
+    desiredFilesByPath: new Map(plan.desired
+      .filter(entry => entry.kind === "file")
+      .map(entry => [entry.path, entry])),
+  };
+}
+type PlanIndex = ReturnType<typeof indexPlan>;
+
+function newDirectories(plan: Plan, index: PlanIndex) {
   return plan.manifest.entries.filter(e => e.kind === "directory" && e.parentId !== null &&
-    plan.desired.some(d => d.id === e.id && d.revision === plan.manifest.revisionId) && !plan.old.some(o => o.entry.id === e.id));
+    index.desiredById.get(e.id)?.revision === plan.manifest.revisionId && !index.oldById.has(e.id));
 }
 
-function verifyBeforeMutation(root: Root, plan: Plan, ignore: IgnoreRules) {
+function verifyBeforeMutation(root: Root, plan: Plan, ignore: IgnoreRules, index: PlanIndex) {
   const allowedStages = new Set([
     ...Object.values(plan.stages),
-    ...newDirectories(plan).map(e => temp(plan, e.id, "new")),
+    ...newDirectories(plan, index).map(e => temp(plan, e.id, "new")),
   ]);
   const inventory = scan(root, ignore);
   for (const [path, stat] of inventory) {
     if (allowedStages.has(path)) continue;
-    const prior = plan.old.find(item => item.entry.path === path);
+    const prior = index.oldByPath.get(path);
     if (!prior || String(stat.dev) !== prior.device || String(stat.ino) !== prior.inode)
       throw new Error(`local change during staging: ${path}`);
     root.verify(path, prior);
@@ -330,11 +351,16 @@ function verifyBeforeMutation(root: Root, plan: Plan, ignore: IgnoreRules) {
 }
 
 /** A crash can leave descendants beneath a moved ancestor rather than at their old paths. */
-function oldLocations(root: Root, plan: Plan, item: Old): string[] {
+function oldLocations(root: Root, plan: Plan, item: Old, index: PlanIndex): string[] {
   const locations = [item.entry.path, temp(plan, item.entry.id, "old")];
-  for (const ancestor of plan.old) {
-    if (ancestor.entry.kind !== "directory" || !ancestor.entry.path ||
-        !item.entry.path.startsWith(`${ancestor.entry.path}/`)) continue;
+  const ancestors: { item: Old; order: number }[] = [];
+  for (let separator = item.entry.path.lastIndexOf("/"); separator > 0;
+       separator = item.entry.path.lastIndexOf("/", separator - 1)) {
+    const ancestor = index.oldDirectoriesByPath.get(item.entry.path.slice(0, separator));
+    if (ancestor) ancestors.push(ancestor);
+  }
+  // Preserve the persisted plan's verification order without scanning unrelated entries.
+  for (const { item: ancestor } of ancestors.sort((a, b) => a.order - b.order)) {
     const staged = temp(plan, ancestor.entry.id, "old"), stat = root.at(staged);
     if (!stat) continue;
     root.verify(staged, ancestor, false);
@@ -343,8 +369,8 @@ function oldLocations(root: Root, plan: Plan, item: Old): string[] {
   return locations;
 }
 
-function oldAt(root: Root, plan: Plan, item: Old): string | null {
-  for (const location of oldLocations(root, plan, item)) {
+function oldAt(root: Root, plan: Plan, item: Old, index: PlanIndex): string | null {
+  for (const location of oldLocations(root, plan, item, index)) {
     const stat = root.at(location);
     if (stat && String(stat.dev) === item.device && String(stat.ino) === item.inode) {
       root.verify(location, item); return location;
@@ -354,11 +380,10 @@ function oldAt(root: Root, plan: Plan, item: Old): string | null {
 }
 
 // Only retain a path when its entire chain of parent identities stays in place.
-function stationaryEntries(plan: Plan) {
-  const desired = new Map(plan.desired.map(e => [e.id, e]));
+function stationaryEntries(plan: Plan, index: PlanIndex) {
   const paths = new Set(["."]);
   for (const { entry } of [...plan.old].sort((a, b) => a.entry.path.length - b.entry.path.length)) {
-    const next = desired.get(entry.id);
+    const next = index.desiredById.get(entry.id);
     if (next?.path === entry.path && next.kind === entry.kind &&
         next.hydration === "downloaded" && paths.has(dirname(entry.path)))
       paths.add(entry.path);
@@ -366,36 +391,49 @@ function stationaryEntries(plan: Plan) {
   return paths;
 }
 
-function verifyRecovery(root: Root, plan: Plan, ignore: IgnoreRules) {
-  const paths = manifestPaths(plan.manifest), desired = new Map([...paths].filter(([path]) => path));
+function verifyRecovery(root: Root, plan: Plan, ignore: IgnoreRules, index: PlanIndex) {
+  const desired = new Map([...index.paths].filter(([path]) => path));
   const oldByLocation = new Map<string, Old>();
-  for (const old of plan.old.filter(o => o.entry.path)) for (const location of oldLocations(root, plan, old)) {
-    const prior = oldByLocation.get(location);
-    if (prior && prior.entry.id !== old.entry.id) throw new Error("ambiguous staged descendant");
-    oldByLocation.set(location, old);
+  for (const old of plan.old) {
+    if (!old.entry.path) continue;
+    for (const location of oldLocations(root, plan, old, index)) {
+      const prior = oldByLocation.get(location);
+      if (prior && prior.entry.id !== old.entry.id) throw new Error("ambiguous staged descendant");
+      oldByLocation.set(location, old);
+    }
   }
   // Between exchange and archiving, the new-file stage holds the previous inode.
   for (const old of plan.old) {
     const stage = plan.stages[old.entry.id];
     if (stage && plan.phase === "ready") oldByLocation.set(stage, old);
   }
-  const staged = new Map(Object.entries(plan.stages).map(([id, path]) => [path, plan.manifest.entries.find(e => e.id === id)!]));
-  for (const [path, st] of scan(root, ignore)) {
+  const staged = new Map(Object.entries(plan.stages)
+    .map(([id, path]) => [path, index.manifestById.get(id)?.entry]));
+  const createdByStage = new Map(Object.keys(plan.created).map(id => [temp(plan, id, "new"), id]));
+  const linkedPairs = new Map<string, string>();
+  for (const [path, entry] of desired) {
+    const stage = plan.stages[entry.id];
+    const planned = index.desiredById.get(entry.id);
+    if (entry.kind === "file" && stage && plan.phase !== "staging" &&
+        planned?.path === path && planned.hydration === "downloaded") {
+      linkedPairs.set(path, stage); linkedPairs.set(stage, path);
+    }
+  }
+  for (const [path, st] of scan(root, ignore, linkedPairs)) {
     const prior = oldByLocation.get(path);
     if (prior && String(st.dev) === prior.device && String(st.ino) === prior.inode) {
       root.verify(path, prior); continue;
     }
     const entry = desired.get(path) ?? staged.get(path);
     if (entry?.kind === "directory") {
-      const previous = plan.old.find(o => o.entry.id === entry.id);
+      const previous = index.oldById.get(entry.id);
       if (previous && st.isDirectory() && String(st.dev) === previous.device && String(st.ino) === previous.inode) continue;
     }
     if (entry?.kind === "file" && st.isFile() && st.uid === process.getuid!() && st.nlink <= 2 && st.size === entry.size) {
       const fd = root.withParent(path, name => openSync(name, fileFlags));
       try { if (digest(fd, fstatSync(fd), true) === entry.sha256) continue; } finally { closeSync(fd); }
     }
-    const createdId = entry?.kind === "directory" ? entry.id :
-      [...Object.keys(plan.created)].find(id => temp(plan, id, "new") === path);
+    const createdId = entry?.kind === "directory" ? entry.id : createdByStage.get(path);
     const created = createdId && plan.created[createdId];
     if (created && st.isDirectory() && String(st.dev) === created.device && String(st.ino) === created.inode) continue;
     throw new Error(`unexpected entry during apply recovery: ${path}`);
@@ -427,17 +465,22 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     const authenticated = await remote.manifest(manifest.revisionId, master);
     if (!Buffer.from(encodeManifest(authenticated.manifest)).equals(Buffer.from(encodeManifest(manifest)))) throw new Error("manifest differs from authenticated revision");
     const refs = new Map<string, typeof authenticated.revision.references[number]>(authenticated.revision.references.map(r => [r.objectId, r]));
-    const evictions = plan ? plan.desired.filter(e => e.kind === "file" && e.hydration === "evicted" && plan.old.some(o => o.entry.id === e.id))
-      .map(e => e.id) : [...options.evictIds ?? []];
-    if (evictions.length) {
-      const ids = [...new Set(manifest.entries.filter(e => evictions.includes(e.id)).flatMap(e => (e.chunks ?? []).map(c => c.objectId)))];
+    const savedIndex = plan ? indexPlan(plan) : null;
+    const evictions = new Set(plan ? plan.desired
+      .filter(e => e.kind === "file" && e.hydration === "evicted" && savedIndex!.oldById.has(e.id))
+      .map(e => e.id) : options.evictIds);
+    if (evictions.size) {
+      const ids = [...new Set(manifest.entries
+        .filter(e => evictions.has(e.id))
+        .flatMap(e => (e.chunks ?? []).map(c => c.objectId)))];
       if (ids.length && (await remote.presence("chunk", ids)).size) throw new Error("eviction requires remotely durable chunks");
     }
     const work = plan ?? planApply(root, local, manifest, sequence, options.evictIds ?? new Set(), ignore);
+    const index = savedIndex ?? indexPlan(work);
     if (plan) {
-      if (plan.phase === "staging") verifyBeforeMutation(root, plan, ignore);
+      if (plan.phase === "staging") verifyBeforeMutation(root, plan, ignore, index);
       else {
-        verifyRecovery(root, plan, ignore);
+        verifyRecovery(root, plan, ignore, index);
         for (const old of plan.old) {
           const stage = plan.stages[old.entry.id];
           const st = stage && root.at(stage);
@@ -446,7 +489,8 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
         }
       }
     }
-    if (plan && options.evictIds && [...options.evictIds].some(id => work.desired.find(e => e.id === id)?.hydration !== "evicted"))
+    if (plan && options.evictIds && [...options.evictIds]
+      .some(id => index.desiredById.get(id)?.hydration !== "evicted"))
       throw new Error("eviction policy differs from persisted intent");
     if (!plan) {
       work.phase = "staging";
@@ -455,9 +499,9 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     // The durable staging intent is a scanner barrier, including on download failure.
     // All files are downloaded and fsynced before the first destructive mutation.
     await stage(root, work, remote, master, refs);
-    for (const entry of newDirectories(work)) {
-      const name = temp(work, entry.id, "new"), target = manifestPaths(manifest);
-      const path = [...target].find(([, e]) => e.id === entry.id)![0];
+    for (const entry of newDirectories(work, index)) {
+      const name = temp(work, entry.id, "new");
+      const path = index.manifestById.get(entry.id)!.path;
       let st = root.at(name) ?? (work.phase !== "staging" ? root.at(path) : null);
       if (!st && work.phase === "staging" && !work.created[entry.id]) {
         root.withParent(name, (location, check, fd) => {
@@ -482,7 +526,7 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
       }
     }
     if (work.phase === "staging") {
-      verifyBeforeMutation(root, work, ignore);
+      verifyBeforeMutation(root, work, ignore, index);
       if (new IgnoreRules(root.path).signature !== ignore.signature) throw new Error(".nanosyncignore changed during apply preparation");
       fsyncSync(root.fd);
       work.phase = "ready";
@@ -490,12 +534,12 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     }
     local.transition("operations", work.operationId, "running");
     const old = work.old.filter(o => o.entry.path);
-    const oldById = new Map(old.map(o => [o.entry.id, o]));
-    const stationary = stationaryEntries(work);
+    const { oldById } = index;
+    const stationary = stationaryEntries(work, index);
     // Only extract entries that must vacate a path or move with an ancestor.
     for (const item of old.filter(o => o.entry.kind === "file")) {
       const tmp = temp(work, item.entry.id, "old");
-      const source = oldAt(root, work, item);
+      const source = oldAt(root, work, item, index);
       if (source === tmp) continue;
       if (source === item.entry.path && stationary.has(source)) {
         const replacement = work.stages[item.entry.id];
@@ -508,7 +552,7 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
       if (source) { root.move(source, tmp, item); continue; }
       const current = root.at(item.entry.path);
       if (current) {
-        const desired = work.desired.find(e => e.path === item.entry.path && e.kind === "file");
+        const desired = index.desiredFilesByPath.get(item.entry.path);
         const replacement = desired && work.stages[desired.id];
         if (!replacement || !current.isFile() || current.uid !== process.getuid!() || current.nlink > 2)
           throw new Error("unexpected file during apply recovery");
@@ -519,12 +563,12 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     }
     for (const item of old.filter(o => o.entry.kind === "directory").sort((a, b) => b.entry.path.length - a.entry.path.length)) {
       const tmp = temp(work, item.entry.id, "old");
-      const source = oldAt(root, work, item);
+      const source = oldAt(root, work, item, index);
       if (source === item.entry.path && stationary.has(source)) continue;
       if (source && source !== tmp) root.move(source, tmp, item);
       else if (!source && root.at(item.entry.path)) throw new Error(`unexpected directory during apply recovery: ${item.entry.path}`);
     }
-    const paths = manifestPaths(manifest);
+    const { paths } = index;
     for (const [path, entry] of [...paths].filter(([p, e]) => p && e.kind === "directory" && !ignore.ignores(p, true)).sort((a, b) => a[0].length - b[0].length)) {
       const existing = root.at(path), prior = oldById.get(entry.id), created = work.created[entry.id];
       if (existing) {
@@ -541,7 +585,7 @@ export async function applyNewFiles(rootInput: string, local: ClientLocal, remot
     for (const [path, entry] of paths) {
       if (entry.kind !== "file") continue;
       if (ignore.ignores(path)) continue;
-      const desired = work.desired.find(e => e.id === entry.id)!;
+      const desired = index.desiredById.get(entry.id)!;
       if (desired.hydration === "evicted") continue;
       const replacement = work.stages[entry.id], prior = oldById.get(entry.id);
       const src = replacement ?? temp(work, entry.id, "old");

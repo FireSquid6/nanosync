@@ -41,8 +41,16 @@ function marker(path: string): Marker {
   if (value?.version !== 1 || Object.keys(value).length !== 2) throw new Error("invalid .nanosync marker; restore its original contents before disconnecting");
   return { version: 1, connectionId: id(value.connectionId) };
 }
+// Allow a full Linux path even when JSON escapes each byte as a control character.
+const MAX_RECORD_BYTES = 32 * 1024;
+function encodeRecord(connection: Connection): string {
+  const text = JSON.stringify(connection);
+  if (Buffer.byteLength(text) > MAX_RECORD_BYTES) throw new Error("connection record too large");
+  return text;
+}
 function record(global: string, connectionId: string): Connection {
-  const value = JSON.parse(secureRead(join(global, "connections", `${id(connectionId)}.json`), 2048).toString("utf8")) as Connection;
+  const path = join(global, "connections", `${id(connectionId)}.json`);
+  const value = JSON.parse(secureRead(path, MAX_RECORD_BYTES).toString("utf8")) as Connection;
   if (value?.version !== 1 || Object.keys(value).length !== 6 || value.connectionId !== connectionId ||
       typeof value.root !== "string" || resolve(value.root) !== value.root ||
       typeof value.serverId !== "string") throw new Error("invalid connection record; restore private connection state from backup");
@@ -127,7 +135,7 @@ function createLocked(globalDirectory: string, destination: string, serverId: st
   const directory = privateDirectory(join(global, "connections"));
   // The record is published first: a crash can leave an orphan, but cannot
   // leave a marker that points to a missing journal. Orphans require repair.
-  secureCreate(join(directory, `${connection.connectionId}.json`), JSON.stringify(connection));
+  secureCreate(join(directory, `${connection.connectionId}.json`), encodeRecord(connection));
   createFile(join(root, MARKER), JSON.stringify({ version: 1, connectionId: connection.connectionId }));
   return connection;
 }
@@ -148,14 +156,14 @@ function repairLocked(globalDirectory: string, destination: string, mode: "move"
     if (!confirmNonempty) throw new Error("copied files will participate in synchronization; confirmation required");
     const connection: Connection = { ...old, connectionId: randomUUID(), root };
     const path = join(global, "connections", `${connection.connectionId}.json`);
-    secureCreate(path, JSON.stringify(connection));
+    secureCreate(path, encodeRecord(connection));
     replaceFile(join(root, MARKER), JSON.stringify({ version: 1, connectionId: connection.connectionId }));
     return connection;
   }
   if (existsSync(old.root)) throw new Error("old root still exists; moving a connection requires its old root to be absent");
   const path = join(global, "connections", `${old.connectionId}.json`);
   const updated = { ...old, root };
-  replaceFile(path, JSON.stringify(updated));
+  replaceFile(path, encodeRecord(updated));
   return updated;
 }
 

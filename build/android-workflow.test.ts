@@ -18,7 +18,9 @@ const workflow = Bun.YAML.parse(await Bun.file(workflowPath).text()) as {
 
 test("Android validation runs on PRs and remains reusable with pinned checks", () => {
   expect(Object.hasOwn(workflow.on, "push")).toBe(false);
-  for (const event of ["workflow_call", "pull_request", "workflow_dispatch"]) {
+  expect(Object.hasOwn(workflow.on, 'pull_request')).toBe(false);
+  expect(workflow.on.workflow_call).toMatchObject({ inputs: { host_checked: { type: 'boolean', default: false } } });
+  for (const event of ["workflow_call", "workflow_dispatch"]) {
     expect(Object.hasOwn(workflow.on, event)).toBe(true);
   }
   expect(workflow.concurrency.group).toStartWith("android-validation-");
@@ -30,6 +32,7 @@ test("Android validation runs on PRs and remains reusable with pinned checks", (
     ":app:assembleDebugAndroidTest", ":app:testDebugUnitTest", ":app:lintDebug",
   ]) expect(build).toContain(command);
   expect(build).not.toContain("assembleRelease");
+  expect(build).toMatch(/if \[\[ .*host_checked.* \]\]; then\s+bun test\s+bun run typecheck\s+fi\s+bun run typecheck:android/);
 });
 
 test("debug distribution contains only the renamed APK and a standard verified checksum", async () => {

@@ -126,7 +126,7 @@ test("release publication queues tags and waits for native desktop, CLI and Andr
     jobs: {
       checks: { steps: { run?: string }[] };
       publish: { if: string; needs: string[]; concurrency: Record<string, unknown> };
-      android: { if: string; uses: string };
+      android: { if?: string; uses: string; needs: string; with: { host_checked: boolean } };
       build: { steps: { name?: string; if?: string; run?: string }[] };
       desktop: { "runs-on": string; steps: { run?: string }[] };
     };
@@ -136,7 +136,9 @@ test("release publication queues tags and waits for native desktop, CLI and Andr
   expect(workflow.jobs.publish.if).toBe(
     "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
   );
-  expect(workflow.jobs.android.if).toBe("github.event_name == 'push'");
+  expect(workflow.jobs.android.if).toBeUndefined();
+  expect(workflow.jobs.android.needs).toBe('checks');
+  expect(workflow.jobs.android.with.host_checked).toBe(true);
   const checks = workflow.jobs.checks.steps.find(step => step.run?.includes("nix develop"))!.run!;
   for (const command of [
     "nix develop .#checks", "bun test", "bun run typecheck", "bash build/test-install.sh",

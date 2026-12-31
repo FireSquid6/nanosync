@@ -203,6 +203,114 @@ public final class FolderAccessTest {
         }
     }
 
+    private FolderAccess withSync(Fixture f, FolderAccess.DirectorySync sync) throws Exception {
+        return new FolderAccess(context(), f.root, f.journal, sync);
+    }
+
+    private static File intentFile(Fixture f) { return new File(f.journal, "commit-intent.json"); }
+
+    @Test public void unsupportedDestinationSyncFailsBeforeReplacementOrIntent() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String id = UUID.randomUUID().toString();
+            f.access.stageWrite(id, 0, "YWJj");
+            File target = new File(f.root, "target");
+            Files.write(target.toPath(), new byte[]{9});
+            FolderAccess access = withSync(f, directory -> {
+                throw new IOException("unsupported directory sync");
+            });
+            IOException failure = assertThrows(IOException.class,
+                () -> access.stageCommit(id, "target", access.stat("target")));
+            assertEquals("unsupported directory sync", failure.getMessage());
+            assertArrayEquals(new byte[]{9}, Files.readAllBytes(target.toPath()));
+            assertFalse(intentFile(f).exists());
+            assertEquals(1, f.root.list().length);
+            assertEquals("YWJj", access.stageRead(id, 0, 3).getString("dataBase64"));
+        }
+    }
+
+    @Test public void replacementSyncPrecedesIntentRemovalAndUsesDestinationParent() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String id = UUID.randomUUID().toString();
+            f.access.stageWrite(id, 0, "YWJj");
+            File parent = new File(f.root, "nested"); assertTrue(parent.mkdir());
+            File target = new File(parent, "target");
+            Files.write(target.toPath(), new byte[]{9});
+            int[] calls = {0};
+            FolderAccess access = withSync(f, directory -> {
+                assertEquals(parent, directory);
+                if (calls[0]++ == 0) {
+                    assertFalse(intentFile(f).exists());
+                    assertArrayEquals(new byte[]{9}, Files.readAllBytes(target.toPath()));
+                } else {
+                    JSONObject intent = new JSONObject(new String(Files.readAllBytes(intentFile(f).toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8));
+                    assertTrue(intent.has("inode"));
+                    assertArrayEquals(new byte[]{97, 98, 99}, Files.readAllBytes(target.toPath()));
+                    assertEquals(1, parent.list().length);
+                }
+                FolderAccess.syncDirectory(directory);
+            });
+            access.stageCommit(id, "nested/target", access.stat("nested/target"));
+            assertEquals(2, calls[0]);
+            assertFalse(intentFile(f).exists());
+        }
+    }
+
+    @Test public void failedPostRenameSyncRetainsIntentAndStageUntilRestartSync() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String id = UUID.randomUUID().toString();
+            f.access.stageWrite(id, 0, "YWJj");
+            int[] calls = {0};
+            FolderAccess access = withSync(f, directory -> {
+                if (++calls[0] == 2) throw new IOException("post-rename sync failed");
+                FolderAccess.syncDirectory(directory);
+            });
+
+            assertThrows(IOException.class, () -> access.stageCommit(id, "target", access.stat("target")));
+            assertEquals(2, calls[0]);
+            assertTrue(intentFile(f).exists());
+            assertArrayEquals(new byte[]{97, 98, 99}, Files.readAllBytes(new File(f.root, "target").toPath()));
+            assertEquals("YWJj", access.stageRead(id, 0, 3).getString("dataBase64"));
+
+            assertThrows(IOException.class, () -> withSync(f, directory -> {
+                throw new IOException("still unavailable");
+            }));
+            assertTrue(intentFile(f).exists());
+
+            int[] recovered = {0};
+            FolderAccess reopened = withSync(f, directory -> {
+                if (recovered[0]++ == 0) assertTrue(intentFile(f).exists());
+                assertEquals(f.root, directory);
+                FolderAccess.syncDirectory(directory);
+            });
+            assertEquals(1, recovered[0]);
+            assertFalse(intentFile(f).exists());
+            reopened.stageCommit(id, "target", reopened.stat("target"));
+            assertEquals("YWJj", reopened.stageRead(id, 0, 3).getString("dataBase64"));
+        }
+    }
+
+    @Test public void failedCleanupSyncRetainsIntentAcrossMissingTempRestart() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String id = UUID.randomUUID().toString();
+            f.access.stageWrite(id, 0, "YWJj");
+            File target = new File(f.root, "target");
+            Files.write(target.toPath(), new byte[]{9});
+            File temp = staleCommit(f, id, "target", true);
+            assertThrows(IOException.class, () -> withSync(f, directory -> {
+                assertFalse(temp.exists());
+                assertTrue(intentFile(f).exists());
+                throw new IOException("cleanup sync failed");
+            }));
+            assertFalse(temp.exists());
+            assertTrue(intentFile(f).exists());
+            FolderAccess reopened = new FolderAccess(context(), f.root, f.journal);
+            assertFalse(intentFile(f).exists());
+            assertArrayEquals(new byte[]{9}, Files.readAllBytes(target.toPath()));
+            assertEquals("YWJj", reopened.stageRead(id, 0, 3).getString("dataBase64"));
+        }
+    }
+
     @Test public void cachedChunksAppendAndReplaceOnlyTheUncommittedSuffix() throws Exception {
         try (Fixture f = new Fixture()) {
             String source = UUID.randomUUID().toString(), target = UUID.randomUUID().toString();

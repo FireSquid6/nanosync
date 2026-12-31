@@ -1,6 +1,6 @@
 import { request } from 'node:http';
 import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { SyncResult } from '@nanosync/sync-core';
 import type { Connection } from './connections.ts';
 import { privateDirectory } from './security.ts';
@@ -101,10 +101,15 @@ export function daemonSocketPath(directory: string): string {
     throw new Error('client directory is too long for a Unix socket');
   return path;
 }
-const schemas: Record<
-  DaemonMethod,
-  Record<string, 'string' | 'string?' | 'boolean?' | 'number?'>
-> = {
+export type DaemonCall = {
+  [M in DaemonMethod]: { method: M; params: DaemonParams<M> }
+}[DaemonMethod];
+
+type Field<T> = T extends string ? 'string' : T extends boolean ? 'boolean' : T extends number ? 'number' : never;
+type Schema<T> = {
+  [K in keyof T]-?: undefined extends T[K] ? `${Field<T[K]>}?` : Field<T[K]>
+};
+const schemas: { [M in DaemonMethod]: Schema<DaemonParams<M>> } = {
   'connections.list': {},
   'connections.enroll': {
     url: 'string',
@@ -134,10 +139,7 @@ const schemas: Record<
   sync: { path: 'string' },
   status: {},
 };
-export function parseDaemonRequest(value: unknown): {
-  method: DaemonMethod;
-  params: DaemonParams<DaemonMethod>;
-} {
+export function parseDaemonRequest(value: unknown): DaemonCall {
   const invalid = () => new CliError('INVALID_INPUT', 'invalid daemon request');
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw invalid();
@@ -161,6 +163,7 @@ export function parseDaemonRequest(value: unknown): {
     const field = fields[name];
     if (field === undefined && kind.endsWith('?')) continue;
     if (typeof field !== kind.replace('?', '')) throw invalid();
+    if (name === 'path' && typeof field === 'string' && !isAbsolute(field)) throw invalid();
     if (
       typeof field === 'string' &&
       (!field.length || Buffer.byteLength(field) > 8192 || field.includes('\0'))
@@ -172,7 +175,7 @@ export function parseDaemonRequest(value: unknown): {
     )
       throw invalid();
   }
-  return { method, params: fields as DaemonParams<DaemonMethod> };
+  return { method, params: fields } as DaemonCall;
 }
 export type DaemonEvent = {
   event: 'info' | 'progress' | 'warning';

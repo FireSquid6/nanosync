@@ -252,6 +252,8 @@ test("periodic scanner bounds each tick, is single-flight, reports failures and 
 });
 
 test("periodic scanner stops an in-flight batch without launching another", async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ['setInterval'] });
   let calls = 0, cancelled = false;
   let entered!: () => void;
   const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -264,11 +266,11 @@ test("periodic scanner stops an in-flight batch without launching another", asyn
   } as unknown as ServerMaintenance, { intervalMs: 1, onError: () => { throw Error("cancel must not report as failure"); } });
   scanner.start();
   await started;
-  await Bun.sleep(5);
+  timers.tick(5);
   expect(calls).toBe(1);
   await scanner.stop();
   expect(cancelled).toBe(true);
-  await Bun.sleep(5);
+  timers.tick(5);
   expect(calls).toBe(1);
 });
 

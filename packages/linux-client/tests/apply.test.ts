@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -172,6 +172,47 @@ test("reopens and replays a durable intent after filesystem operations finish bu
   expect(reopened.head("applied").revisionId).toBe(rev);
   reopened.close();
 });
+
+for (const links of ["journal pair", "unrelated target", "unrelated stage", "third link"] as const) {
+  test(`reopens apply after installation link: ${links}`, async () => {
+    const { root, local, manifest, remote } = setup();
+    local.transition = () => { throw new Error("interrupt before install"); };
+    await expect(applyNewFiles(root, local, remote, manifest, 1, new Uint8Array(32))).rejects.toThrow(/before install/);
+    const intent = local.pendingApplies()[0]!;
+    const plan = JSON.parse(local.applyPlan(intent.id)!) as { phase: string; stages: Record<string, string> };
+    expect(plan.phase).toBe("ready");
+    const stage = join(root, plan.stages[fileId]!);
+    const target = join(root, "note"), outside = join(root, "..", "unrelated");
+    if (links === "unrelated target") {
+      writeFileSync(target, "", { mode: 0o600 });
+      linkSync(target, outside);
+    } else if (links === "unrelated stage") linkSync(stage, outside);
+    else {
+      linkSync(stage, target);
+      if (links === "third link") linkSync(stage, outside);
+    }
+    const stagedInode = statSync(stage).ino;
+    local.close();
+    const reopened = new ClientLocal(join(root, "..", "private"), vault, device);
+    try {
+      if (links === "journal pair") {
+        await applyNewFiles(root, reopened, remote, manifest, 1, new Uint8Array(32));
+        expect(statSync(target).ino).toBe(stagedInode);
+        expect(statSync(target).nlink).toBe(1);
+        expect(() => lstatSync(stage)).toThrow();
+        expect(reopened.pendingApplies()).toEqual([]);
+        expect(reopened.head("applied")).toEqual({ revisionId: rev, sequence: 1 });
+      } else {
+        await expect(applyNewFiles(root, reopened, remote, manifest, 1, new Uint8Array(32))).rejects.toThrow();
+        expect(statSync(stage).ino).toBe(stagedInode);
+        expect(readFileSync(outside).length).toBe(0);
+        expect(reopened.pendingApplies()).toHaveLength(1);
+        expect(reopened.head("applied").sequence).toBe(0);
+      }
+      expect(openVaultFds(root)).toEqual([]);
+    } finally { reopened.close(); }
+  });
+}
 
 test("creates nested directories and retains remote-only entries without hydration", async () => {
   const { root, local, manifest } = setup();

@@ -36,8 +36,9 @@ export class ObjectService {
     const objects = objectIds.map((objectId, index) => {
       const row = rows[index];
       if (!row) return { objectId, present: false };
-      const present = existence[position++] ?? false;
-      if (!present) missing.push(objectId);
+      const exists = existence[position++] ?? false;
+      if (!exists) missing.push(objectId);
+      const present = exists && row.integrity_status !== "missing" && row.integrity_status !== "corrupt";
       return { objectId, present };
     });
     if (missing.length) this.options.catalog.markMissing(context.vaultId, missing, this.clock());

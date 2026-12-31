@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { enrollmentVerificationCode, parseVaultId } from '@nanosync/protocol';
 import { HttpRemote, RemoteError } from '@nanosync/sync-core';
 import { ScanContentCache } from '@nanosync/linux-client';
-import { api, withClientSignal } from './client.ts';
+import { api, baseUrl, withClientSignal } from './client.ts';
 import {
   connectRegisteredVault,
   discoverConnection,
@@ -34,12 +34,11 @@ import { acquireSyncLock } from './sync-lock.ts';
 import { SyncRunner } from './sync-runner.ts';
 import { SyncScheduler, fileSyncScheduleStore } from './sync-scheduler.ts';
 import { CliError } from './prompts.ts';
-import { CliOutput, withOutput } from './output.ts';
+import { CliOutput, output, withOutput } from './output.ts';
 import {
   daemonSocketPath,
   parseDaemonRequest,
-  type DaemonMethod,
-  type DaemonParams,
+  type DaemonCall,
 } from './daemon-rpc.ts';
 
 export async function startDaemon({
@@ -165,6 +164,7 @@ export async function startDaemon({
     timer = setInterval(() => schedule.tick(), 1000);
     // Serialize control mutations, not sync requests: requests during a pass must reach coalescing.
     let mutation = Promise.resolve();
+    const enrollments = new Map<string, Promise<void>>();
     function mutate<T>(operation: () => Promise<T>): Promise<T> {
       const next = mutation.then(() => {
         if (stopped)
@@ -178,12 +178,9 @@ export async function startDaemon({
       return next;
     }
     async function dispatch(
-      method: DaemonMethod,
-      params: DaemonParams<DaemonMethod>,
+      { method, params: p }: DaemonCall,
       signal: AbortSignal,
     ): Promise<unknown> {
-      // parseDaemonRequest validates the discriminated envelope before dispatch.
-      const p = params as Record<string, any>;
       switch (method) {
         case 'connections.list':
           return {
@@ -203,14 +200,31 @@ export async function startDaemon({
               ),
             })),
           };
-        case 'connections.enroll':
-          return mutate(() =>
-            enrollServer(root, p.url, p.password, p.deviceName, p.waitMs ?? 0, {
+        case 'connections.enroll': {
+          // Reserve identity and alias across network waits, without blocking unrelated mutations.
+          const resources = [`url:${baseUrl(p.url)}`, `alias:${p.alias}`];
+          if (resources.some((resource) => enrollments.has(resource)))
+            output().progress('Waiting for an earlier enrollment…');
+          const previous = resources.map((resource) => enrollments.get(resource));
+          const next = Promise.all(previous).then(() => {
+            if (stopped)
+              throw new CliError('DAEMON_STOPPING', 'Client daemon is stopping');
+            if (signal.aborted)
+              throw new CliError('INTERRUPTED', 'Enrollment interrupted; retry to resume', 130);
+            return enrollServer(root, p.url, p.password, p.deviceName, p.waitMs ?? 0, {
               alias: p.alias,
               fresh: p.fresh,
               signal,
-            }),
-          );
+            });
+          });
+          const settled = next.then(() => {}, () => {}).finally(() => {
+            for (const resource of resources) {
+              if (enrollments.get(resource) === settled) enrollments.delete(resource);
+            }
+          });
+          for (const resource of resources) enrollments.set(resource, settled);
+          return next;
+        }
         case 'connections.remove':
           return mutate(async () => {
             const info = server(root, p.server),
@@ -348,7 +362,7 @@ export async function startDaemon({
         }
         if (size > 32_768)
           throw new CliError('INVALID_INPUT', 'daemon request too large');
-        const { method, params } = parseDaemonRequest(
+        const call = parseDaemonRequest(
           JSON.parse(Buffer.concat(chunks).toString('utf8')),
         );
         response.setHeader('content-type', 'application/x-ndjson');
@@ -369,8 +383,8 @@ export async function startDaemon({
         }
         const onProgress = (message: string) => event('progress', message);
         const syncId =
-          method === 'sync'
-            ? discoverConnection(root, (params as { path: string }).path)
+          call.method === 'sync'
+            ? discoverConnection(root, call.params.path)
                 .connectionId
             : undefined;
         if (syncId) {
@@ -380,7 +394,7 @@ export async function startDaemon({
         try {
           const result = await withOutput(new RpcOutput(true), () =>
             withClientSignal(controller.signal, () =>
-              dispatch(method, params, controller.signal),
+              dispatch(call, controller.signal),
             ),
           );
           if (!response.destroyed)
@@ -447,6 +461,7 @@ export async function startDaemon({
           try {
             const drained = schedule.stop();
             await mutation;
+            await Promise.all(enrollments.values());
             await drained;
             await closed;
           } finally {

@@ -3,6 +3,18 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
+const waitAfterTerminalClose = `
+  if os.environ.get('NANOSYNC_PTY_EXIT_FIXTURE') == sys.argv[2]:
+    import signal
+    os.kill(p.pid, signal.SIGUSR1)
+  try:
+    p.wait(timeout=max(0, deadline - time.monotonic()))
+  except subprocess.TimeoutExpired:
+    p.kill()
+    p.wait()
+    raise RuntimeError('terminal prompt timed out: ' + repr(transcript))
+`;
+
 const initializationScript = `
 import errno, os, pty, subprocess, select, time, json, sys
 master, slave = pty.openpty()
@@ -27,12 +39,7 @@ try:
       if step < len(steps) and steps[step][0] in transcript:
         os.write(master, steps[step][1].encode() + b'\\r')
         step += 1
-  try:
-    p.wait(timeout=max(0, deadline - time.monotonic()))
-  except subprocess.TimeoutExpired:
-    p.kill()
-    p.wait()
-    raise RuntimeError('terminal prompt timed out: ' + repr(transcript))
+${waitAfterTerminalClose}
   print(json.dumps({'code':p.returncode, 'stdout':p.stdout.read().decode(), 'terminal':transcript.decode(errors='replace'), 'steps':step}))
 finally:
   os.close(master)
@@ -58,13 +65,8 @@ try:
       if not sent and sys.argv[4].encode() in transcript:
         os.write(master,sys.argv[5].encode() + b'\\r')
         sent = True
-  try:
-    p.wait(timeout=max(0, deadline - time.monotonic()))
-  except subprocess.TimeoutExpired:
-    p.kill()
-    p.wait()
-    raise RuntimeError('terminal confirmation timed out: ' + repr(transcript))
-  print(json.dumps({'code':p.wait(),'stdout':p.stdout.read().decode(),'terminal':transcript.decode(errors='replace'),'sent':sent}))
+${waitAfterTerminalClose}
+  print(json.dumps({'code':p.returncode,'stdout':p.stdout.read().decode(),'terminal':transcript.decode(errors='replace'),'sent':sent}))
 finally:
   os.close(master)
 `;
@@ -73,7 +75,8 @@ test('PTY harnesses wait for child exit after terminal closure', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'nanosync-pty-exit-'));
   const fixture = join(directory, 'close-terminal.py');
   writeFileSync(fixture, `
-import os, sys, time
+import os, sys, signal
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
 if sys.argv[1:3] == ['server', 'init']:
   for prompt in ['--server-dir', 'Owner password', 'Confirm owner password']:
     os.write(2, prompt.encode())
@@ -83,7 +86,7 @@ else:
   sys.stdin.readline()
 os.close(0)
 os.close(2)
-time.sleep(.4)
+signal.sigwait({signal.SIGUSR1})
 print('{}')
 sys.exit(2 if sys.argv[1:2] == ['confirm'] else 0)
 `);
@@ -92,7 +95,9 @@ sys.exit(2 if sys.argv[1:2] == ['confirm'] else 0)
       [initializationScript, [directory], 0],
       [confirmationScript, [JSON.stringify(['confirm']), 'Confirm fixture', 'yes'], 2],
     ] as const) {
-      const proc = Bun.spawn(['python3', '-c', script, Bun.which('python3')!, fixture, ...args], { stdout: 'pipe', stderr: 'pipe' });
+      const proc = Bun.spawn(['python3', '-c', script, Bun.which('python3')!, fixture, ...args], {
+        stdout: 'pipe', stderr: 'pipe', env: { ...process.env, NANOSYNC_PTY_EXIT_FIXTURE: fixture },
+      });
       const stdout = await new Response(proc.stdout).text(), stderr = await new Response(proc.stderr).text();
       expect(await proc.exited, stderr).toBe(0);
       expect(JSON.parse(stdout).code).toBe(code);

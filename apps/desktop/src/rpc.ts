@@ -1,9 +1,8 @@
-import type { DaemonMethod, DaemonParams, DaemonResult } from '../../../packages/cli/src/daemon-rpc.ts';
+import type { DaemonCall, DaemonMethod, DaemonParams, DaemonResult } from '../../../packages/cli/src/daemon-rpc.ts';
 
-export type { DaemonMethod, DaemonParams, DaemonResult };
+export type { DaemonCall, DaemonMethod, DaemonParams, DaemonResult };
 export type QuickSetupResult = { ready: boolean; foregroundCommand?: string };
 export type BridgeResult<T> = { ok: true; result: T } | { ok: false; code: string; message: string };
-export type DaemonCall = { [M in DaemonMethod]: { method: M; params: DaemonParams<M> } }[DaemonMethod];
 export type DesktopRPC = {
   bun: {
     requests: {

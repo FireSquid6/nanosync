@@ -104,6 +104,43 @@ test("debounce and stable snapshot; deletion versus evicted retention and suppre
     expect(ignored.suppressed).toEqual(["a"]);
   } finally { local.close(); }
 });
+for (const commitMode of ["commit", "accepted baseline"] as const) {
+  test(`evicted revisions advance across publications and reopen via ${commitMode}`, async () => {
+    const { folder, state, local, prior, scanner } = setup();
+    let replica = local;
+    try {
+      writeFileSync(join(folder, "offline"), "remote bytes", { mode: 0o600 });
+      const first = await scanner.plan(prior, randomUUID(), device, key);
+      first.commit();
+      const offline = entry(first, "offline");
+      unlinkSync(join(folder, "offline"));
+      replica.upsertEntry({ ...replica.entry(offline.id)!, hydration: "evicted" });
+      let accepted = first.manifest;
+      for (const content of ["publication one", "publication two"]) {
+        writeFileSync(join(folder, "online"), content, { mode: 0o600 });
+        const current = new LinuxScanner(folder, replica);
+        const proposal = await current.plan(accepted, randomUUID(), device, key);
+        expect(entry(proposal, "offline")).toEqual(offline);
+        if (commitMode === "commit") proposal.commit();
+        else {
+          // Recreate the scan after restart with the authenticated accepted proposal.
+          replica.close();
+          replica = new ClientLocal(state, vault, device);
+          const recovery = await new LinuxScanner(folder, replica).plan(accepted, proposal.manifest.revisionId, device, key, proposal.manifest);
+          recovery.commitAcceptedBaseline!();
+        }
+        accepted = proposal.manifest;
+        expect(replica.entry(offline.id)).toMatchObject({ revision: accepted.revisionId, hydration: "evicted", fingerprint: offline.sha256 });
+        replica.close();
+        replica = new ClientLocal(state, vault, device);
+      }
+      const next = await new LinuxScanner(folder, replica).plan(accepted, randomUUID(), device, key);
+      expect(entry(next, "offline")).toEqual(offline);
+      expect(() => fs.lstatSync(join(folder, "offline"))).toThrow();
+    } finally { replica.close(); }
+  });
+}
+
 test("50 GB sparse file is accepted at the boundary without reading it; larger files fail", () => {
   const { folder, local, scanner } = setup();
   try {

@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { mock } from 'node:test';
 import { fetchWithDeadline } from "../src/request.ts";
 
 test("deadline cancels a stalled response body after headers have arrived", async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ['setTimeout'] });
   let cancelled = false;
   let signal: AbortSignal | undefined;
   const response = await fetchWithDeadline(async (_input, init) => {
@@ -9,7 +12,10 @@ test("deadline cancels a stalled response body after headers have arrived", asyn
     // Deliberately ignore the signal like a custom buffered native transport.
     return new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } }));
   }, "https://local/v1/head", {}, undefined, 20);
-  await expect(response.text()).rejects.toMatchObject({ name: "TimeoutError" });
+  const body = response.text();
+  expect(signal!.aborted).toBe(false);
+  timers.tick(20);
+  await expect(body).rejects.toMatchObject({ name: "TimeoutError" });
   expect(signal!.aborted).toBe(true);
   expect(cancelled).toBe(true);
 });
@@ -30,12 +36,14 @@ test("pre-aborted owners never reach transport and raw streaming bodies remain i
 });
 
 test("completed bodies detach owner cancellation and clear their deadline", async () => {
+  using timers = mock.timers;
+  timers.enable({ apis: ['setTimeout'] });
   const owner = new AbortController(); let signal: AbortSignal | undefined;
   const response = await fetchWithDeadline(async (_input, init) => {
     signal = init!.signal!; return new Response("complete");
   }, "https://local/v1/head", {}, owner.signal, 20);
   expect(await response.text()).toBe("complete");
   owner.abort();
-  await Bun.sleep(30);
+  timers.tick(30);
   expect(signal!.aborted).toBe(false);
 });

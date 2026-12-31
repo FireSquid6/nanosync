@@ -81,11 +81,11 @@ Counts:
   Corrupt: 0`);
 });
 
-test('sync reports only the supplied head and handles watch shutdown', () => {
+test('connect announces automatic sync and manual sync reports the supplied head', () => {
+  expect(formatHumanResult('client vaults connect', {}))
+    .toBe('Vault connected; automatic synchronization enabled.');
   expect(formatHumanResult('client sync', { revisionId: vaultId, sequence: 5 }))
     .toBe(`Sync complete.\nRevision ID: ${vaultId}\nSequence: 5`);
-  expect(formatHumanResult('client sync', { stopped: true }))
-    .toBe('Sync watch stopped.\nStopped: true');
 });
 
 test('bindings preserve all identifiers, path, version, and missing alias', () => {

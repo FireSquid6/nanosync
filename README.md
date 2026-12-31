@@ -62,7 +62,10 @@ nanosync client daemon
 # From a separate client terminal:
 nanosync client connections add --url http://127.0.0.1:7337 --alias home
 # Compare the printed code; approve the exact request in /admin or server devices approve.
+mkdir -p "$HOME/Sync"
+# Connecting enables automatic sync; it may begin immediately after registration.
 nanosync client vaults connect --server home --vault documents --path "$HOME/Sync"
+# Request a pass and wait, including when this binding is paused:
 nanosync client sync --path "$HOME/Sync"
 ```
 
@@ -72,7 +75,9 @@ of your files. Save it in a password manager or offline: anyone with this key an
 the encrypted vault data can decrypt your files. If you lose both this key and all
 clients’ saved vault keys, the owner password cannot recover your data.
 
-Create the destination directory first. Browser administration is **off by default**;
+Use the same `--client-dir` (default `~/.nanosync`) for the daemon and its CLI/desktop controllers. `client status` shows sync points; `client vaults pause|resume --path DIRECTORY` controls automatic work. Preexisting bindings without saved scheduling preferences start paused. `client sync` requests a daemon pass, not a standalone watcher; there is no CLI watch flag. `client daemon --make-systemd` installs a user unit without enabling or starting it.
+
+Browser administration is **off by default**;
 `--web-ui` embeds `/admin` on the existing listener, with no adjacent assets or
 frontend service. Remote browser access requires an HTTPS reverse proxy with explicit
 [external origin/proxy configuration](docs/clients-and-operations.md#reverse-proxy-example).

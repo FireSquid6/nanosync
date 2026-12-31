@@ -40,6 +40,18 @@ test("forced disconnect and server removal discard missing roots without bypassi
   expect(existsSync(credential)).toBe(false);
 });
 
+test("long paths remain readable and oversized records never enter the registry", () => {
+  const { global, first, second, vault, device } = fixture();
+  const nested = join(first, ...Array(10).fill('x'.repeat(200)));
+  mkdirSync(nested, { recursive: true });
+  const saved = createConnection(global, nested, randomUUID(), vault, device);
+  expect(Buffer.byteLength(JSON.stringify(saved))).toBeGreaterThan(2048);
+  expect(discoverConnection(global, nested)).toEqual(saved);
+  expect(() => createConnection(global, second, 'x'.repeat(65536), vault, device)).toThrow(/record too large/);
+  expect(existsSync(join(second, '.nanosync'))).toBe(false);
+  expect(records(global)).toEqual([saved]);
+});
+
 test("force does not accept a replaced root or touch its marker", () => {
   const e = fixture();
   const a = createConnection(e.global, e.first, "server", e.vault, e.device);

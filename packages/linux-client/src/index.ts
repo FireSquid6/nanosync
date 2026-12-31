@@ -338,7 +338,7 @@ export class LinuxScanner {
       if (this.local.wasIgnored(entry.id)) throw new Error(`previously ignored absence requires manual reconciliation: ${path}`);
       if (entry.parentId && !used.has(entry.parentId) && localPath.get(index(old.get(entry.parentId)!))?.hydration !== "evicted") continue;
       if (local?.id === entry.id && local.hydration === "evicted") {
-        entries.push(entry); updates.push(local); continue;
+        entries.push(entry); updates.push({ ...local, revision }); continue;
       }
       if (entry.parentId !== null) {
         entries.push({ id: entry.id, parentId: entry.parentId, name: entry.name, kind: "tombstone", deletedKind: entry.kind });
@@ -416,8 +416,10 @@ export class LinuxScanner {
       const baseline: Entry[] = [];
       for (const [path, entry] of hints) {
         const previous = localPath.get(path);
-        if (previous?.id === entry.id && (previous.hydration === "evicted" || ignoredLocalIds.has(entry.id)))
+        if (previous?.id === entry.id && ignoredLocalIds.has(entry.id))
           baseline.push(previous);
+        else if (previous?.id === entry.id && previous.hydration === "evicted")
+          baseline.push({ ...previous, revision });
         else baseline.push({ id: entry.id, path, kind: entry.kind, fingerprint: entry.sha256 ?? null,
           executable: entry.kind === "file" ? (entry.executable ? 1 : 0) : null, hydration: "downloaded", revision });
       }

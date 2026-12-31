@@ -198,6 +198,30 @@ test('headless daemon automatically converges two folders, persists pause and is
       status.find((point) => point.connectionId === b.connectionId)
         ?.lastSuccess,
     ).not.toBeNull();
+
+    const relative = 'third';
+    const third = join(base, relative);
+    mkdirSync(third);
+    async function cli(...args: string[]) {
+      const child = Bun.spawn([
+        process.execPath, join(import.meta.dir, '../src/main.ts'), 'client', ...args,
+        '--client-dir', directory, '--path', `./${relative}/`, '--non-interactive', '--json',
+      ], { cwd: base, stdout: 'pipe', stderr: 'pipe' });
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(code, stderr + stdout).toBe(0);
+      return JSON.parse(stdout).data;
+    }
+    expect(await cli('vaults', 'connect', '--server', 'local', '--vault', 'healthy')).toMatchObject({ root: third });
+    expect(await cli('vaults', 'pause')).toEqual({ paused: true });
+    await cli('sync');
+    expect(readFileSync(join(third, 'still-healthy.txt'), 'utf8')).toBe('alive');
+    expect(await cli('vaults', 'resume')).toEqual({ paused: false });
+    expect(await cli('vaults', 'disconnect')).toMatchObject({ disconnected: true });
+    expect(fs.existsSync(join(third, '.nanosync'))).toBe(false);
   } finally {
     for (const observer of observers) observer.close();
     await daemon?.stop();

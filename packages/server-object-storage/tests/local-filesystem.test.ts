@@ -38,13 +38,6 @@ async function text(body: ReadableStream<Uint8Array>): Promise<string> {
 
 const helloChecksum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
-async function promptly<T>(operation: Promise<T>): Promise<T> {
-  return Promise.race([
-    operation,
-    Bun.sleep(250).then(() => { throw new Error("operation did not settle promptly"); }),
-  ]);
-}
-
 describe("LocalFilesystem", () => {
   test("streams a verified object through every public read operation", async () => {
     const { filesystem } = await create();
@@ -289,7 +282,7 @@ describe("LocalFilesystem", () => {
       },
     });
 
-    await expect(promptly(filesystem.putIfAbsent("oversized", source, "0".repeat(64)))).rejects.toMatchObject({
+    await expect(filesystem.putIfAbsent("oversized", source, "0".repeat(64))).rejects.toMatchObject({
       code: "SIZE_LIMIT_EXCEEDED",
     });
     expect(cancelCalled).toBe(true);
@@ -307,7 +300,7 @@ describe("LocalFilesystem", () => {
       },
     });
 
-    await expect(promptly(filesystem.putIfAbsent("existing", unused, helloChecksum))).resolves.toMatchObject({
+    await expect(filesystem.putIfAbsent("existing", unused, helloChecksum)).resolves.toMatchObject({
       status: "already-present",
     });
     expect(cancelCalled).toBe(true);

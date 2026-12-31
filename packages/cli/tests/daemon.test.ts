@@ -224,6 +224,7 @@ test('shutdown cancels an in-flight unlock without exposing its recovery secret'
 test('RPC schema rejects extra fields, invalid types and nonfinite waits', () => {
   for (const params of [
     { path: '' },
+    { path: './relative' },
     { path: '/tmp', force: true },
     { path: 4 },
     [],

@@ -130,7 +130,7 @@ export async function runJobs(options: JobConnection & {
   setTimeout: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout: (timer: ReturnType<typeof setTimeout>) => void;
 } = { setTimeout, clearTimeout }): Promise<void> {
-  const { root, approved, signal, report } = options;
+  const { root, approved, report } = options;
   const groups = parseJobs(approved);
   if (!Object.hasOwn(groups, options.group)) throw new Error(`Unknown job group: ${options.group}`);
   const jobs = groups[options.group]!;
@@ -140,17 +140,29 @@ export async function runJobs(options: JobConnection & {
     }
   };
   await requireApproval();
-  let snapshot = await fileSnapshot(root);
+  const fileJobs = jobs.filter(job => job.file);
+  let snapshot = fileJobs.length ? await fileSnapshot(root) : new Map<string, string>();
+  const cancellation = new AbortController();
+  const signal = AbortSignal.any([options.signal, cancellation.signal]);
   const { lease } = await jobRequest(options, 'claim', { jobs: jobs.map(job => job.name) }, signal);
   const children = new Map<ChildProcess, Promise<void>>();
   const schedules: Cron[] = [];
   let active = true;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+  let heartbeatRequest: Promise<void> | undefined;
+  const stopped = Promise.withResolvers<void>();
+
   const stop = () => {
     active = false;
+    stopped.resolve();
+    cancellation.abort();
+    if (heartbeatTimer !== undefined) timers.clearTimeout(heartbeatTimer);
+
     for (const schedule of schedules) schedule.stop();
     for (const child of children.keys()) killProcessGroup(child);
   };
-  signal.addEventListener('abort', stop, { once: true });
+  options.signal.addEventListener('abort', stop, { once: true });
+  if (options.signal.aborted) stop();
   const execute = async (job: Job, event: string, path = '') => {
     await requireApproval();
     if (!active || signal.aborted) return;
@@ -177,32 +189,55 @@ export async function runJobs(options: JobConnection & {
     report(`Started job ${job.name} (${event})`);
   };
   try {
+    if (!active) return;
+    await jobRequest(options, 'heartbeat', { lease }, signal);
+    if (!active) return;
+    const heartbeatFailure = new Promise<never>((_resolve, reject) => {
+      const renew = () => {
+        heartbeatRequest = (async () => {
+          await requireApproval();
+          if (!active) return;
+          await jobRequest(options, 'heartbeat', { lease }, signal);
+          if (active) heartbeatTimer = timers.setTimeout(renew, 1_000);
+        })().catch(error => { reject(error); stop(); });
+      };
+      heartbeatTimer = timers.setTimeout(renew, 1_000);
+    });
     for (const job of jobs) if (job.cron) schedules.push(new Cron(job.cron, () => {
       void execute(job, 'cron').catch(error => { report(String(error)); stop(); });
     }));
-    while (active && !signal.aborted) {
-      await requireApproval();
-      await jobRequest(options, 'heartbeat', { lease }, signal);
-      const { triggers } = await jobRequest(options, 'poll', { lease }, signal);
-      for (const trigger of triggers) {
-        const job = jobs.find(candidate => candidate.name === trigger.name);
-        if (job) await execute(job, 'manual');
-      }
+    const scanFiles = async () => {
+      if (!active || !fileJobs.length) return;
       const next = await fileSnapshot(root);
+      if (!active) return;
       for (const change of fileChanges(snapshot, next)) {
-        for (const job of jobs) {
+        for (const job of fileJobs) {
           if (!job.file?.events.includes(change.event)) continue;
           if (new RegExp(job.file.pattern).test(change.path)) await execute(job, change.event, change.path);
         }
       }
       snapshot = next;
-      await delay(1_000, undefined, { signal });
-    }
+    };
+    const watch = async () => {
+      while (active && !signal.aborted) {
+        await requireApproval();
+        const { triggers } = await jobRequest(options, 'poll', { lease }, signal);
+        if (!active) return;
+        for (const trigger of triggers) {
+          const job = jobs.find(candidate => candidate.name === trigger.name);
+          if (job) await execute(job, 'manual');
+        }
+        await scanFiles();
+        await delay(1_000, undefined, { signal });
+      }
+    };
+    await Promise.race([watch(), heartbeatFailure, stopped.promise]);
   } catch (error) {
-    if (!signal.aborted) throw error;
+    if (!options.signal.aborted) throw error;
   } finally {
     stop();
-    signal.removeEventListener('abort', stop);
+    options.signal.removeEventListener('abort', stop);
+    await heartbeatRequest;
     await Promise.all(children.values());
     try { await jobRequest(options, 'release', { lease }); }
     catch (error) { report(`Runner release failed (lease will expire): ${String(error)}`); }

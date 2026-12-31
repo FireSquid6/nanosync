@@ -8,7 +8,7 @@ The single user who owns the server account, vault, recovery key, and synchroniz
 
 ### Approved device
 
-An approved Linux CLI client, native Android client, or integrator-provided client authorized to authenticate, obtain encrypted vault objects, and publish revisions. The CLI provisions credentials, manages enrollment, and can synchronize a Linux directory in the foreground.
+An approved Linux daemon (controlled by the CLI or optional desktop app), native Android or iOS client, or integrator-provided client authorized to authenticate, obtain encrypted vault objects, and publish revisions. The CLI manages enrollment and directory bindings through the daemon. Mobile clients are source builds with platform-specific acceptance limitations, not published releases.
 
 ### Server operator
 
@@ -75,7 +75,19 @@ Retention must never remove the current head, an unresolved conflict required by
 
 ### CLI
 
-Provide CLI commands for owner-password initialization/runtime, server-wide enrollment and local approval, vault creation/list/rename, directory setup/repair, administrator reports, one-shot Linux sync and foreground `sync --watch` with periodic rescan. Legacy bootstrap remains for existing deployments. Users choose how to launch the watcher at startup. Separate background services, local IPC, and local status/history/restore/conflict/eviction commands are out of scope; portable libraries retain primitives for integrators.
+- Provide server-local owner initialization/runtime, device approval/denial/revocation, vault view/create/rename/delete, and aggregate administrator reports.
+- Run `client daemon` for the selected private client state directory before client connection, binding, status or sync commands. The CLI and optional Linux desktop app share its private local socket and scheduling state.
+- Newly confirmed bindings enable automatic synchronization; preexisting bindings without saved scheduling preferences start paused. Binding setup does not itself transfer files, but its enabled daemon schedule may begin immediately after registration.
+- Provide `client status`, `client vaults pause|resume`, and `client sync --path DIRECTORY` (or CWD ancestor discovery). Manual sync waits for a daemon pass even while paused and does not change the saved pause preference.
+- Continuous sync combines filesystem events, authenticated remote long polling (polling fallback on older servers), and periodic recovery scans. There is no CLI watch flag.
+- `client daemon --make-systemd` optionally installs a systemd user unit without enabling or starting it; users explicitly choose startup integration. The daemon also runs headlessly in the foreground.
+- No legacy command aliases, bootstrap workflow or supported old-state migration. No CLI history, restore, conflict-resolution or eviction commands; portable libraries retain integrator primitives.
+
+See the [CLI contract](../packages/cli/README.md) and [operations](clients-and-operations.md) for flags, secret handling and destructive-operation safeguards.
+
+### iOS
+
+The native SwiftUI source build connects existing vaults to Files-visible local folders, with manual sync and best-effort background requests. It is simulator-tested, not a signed release or a version 1 device-acceptance gate. External editors, signed device installation and real background scheduling remain hardware checks; see [iOS acceptance](ios-implementation.md).
 
 ## Security requirements
 
@@ -101,7 +113,7 @@ Provide CLI commands for owner-password initialization/runtime, server-wide enro
 
 ## Non-goals for version 1
 
-- A separately packaged client service, its local IPC, or built-in startup integration.
+- A separately required client-service package or mandatory startup integration (the bundled daemon, private IPC and opt-in systemd user unit are supported).
 - Multiple users on one server (multiple independent vaults for one owner are supported).
 - Shared folders or access-control lists.
 - Peer-to-peer synchronization.

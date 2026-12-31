@@ -2,7 +2,7 @@
 
 ## Shared client engine
 
-Linux and Android share portable one-shot orchestration, protocol, cryptography and merge logic through platform adapters. The shipped CLI orchestrates foreground Linux synchronization in addition to server, enrollment, and administration. Integrators of other clients provide their own storage, event observation, background execution, secure credentials, and user interaction.
+Linux, Android and iOS share portable one-shot orchestration, protocol, cryptography and merge logic through platform adapters. The Linux CLI controls the bundled headless daemon for enrollment, bindings and synchronization, alongside server-local administration. Integrators of other clients provide their own storage, event observation, background execution, secure credentials, and user interaction.
 
 The shared libraries provide primitives and interfaces for (with scheduling and lifecycle orchestration supplied by the integrator):
 
@@ -27,7 +27,7 @@ For publication, call `freezeProposal(request, encryptedManifestFrame)` **before
 
 ### Local directory
 
-An integrator-provided Linux runner can manage an ordinary directory using the Linux adapter. Downloaded files are ordinary plaintext files usable by any application. Nanosync does not interpose a virtual filesystem.
+The bundled Linux daemon (or an integrator-provided runner) manages an ordinary directory using the Linux adapter. Downloaded files are ordinary plaintext files usable by any application. Nanosync does not interpose a virtual filesystem.
 
 ### Change observation
 
@@ -53,23 +53,13 @@ Because absence can mean either eviction or deletion, caller-initiated eviction 
 
 ### Unsupported filesystem cases
 
-Version 1 is optimized for Linux. The implementation still needs explicit rules for:
-
-- Symbolic links.
-- Unix modes and executable bits.
-- Hard links.
-- Sockets, devices, and named pipes.
-- Extended attributes and access-control lists.
-- Case-only renames.
-- Invalid or oversized names.
-
-Version 1 synchronizes only regular files, directories, and the owner-executable bit. It rejects symlinks, hard-linked files, sockets, devices, FIFOs, and unsafe/invalid names visibly rather than following or skipping them. Extended attributes, ACLs, sparse-file fidelity, and other mode bits are not preserved.
+Version 1 is optimized for Linux and synchronizes only regular files, directories, and the owner-executable bit. It rejects symlinks, hard-linked files, sockets, devices, FIFOs, and unsafe/invalid names visibly rather than following or skipping them. Extended attributes, ACLs, sparse-file fidelity, and other mode bits are not preserved. Cross-platform case-only rename fidelity is not promised.
 
 ## Android client
 
 ### Offline model
 
-Android maintains a complete local vault. Synchronization succeeds only when every current file is stored and verified locally.
+Android maintains a complete non-ignored local vault. Synchronization succeeds only when every current included file is stored and verified locally.
 
 Before downloading a revision, the client estimates required additional storage. If space is insufficient:
 
@@ -91,11 +81,19 @@ Background synchronization is best-effort and must be supplemented by:
 
 The native Android client synchronizes a supported ordinary shared folder, with Android-managed application access and explicit All files access for its native path adapter. Other applications edit that same folder; Nanosync does not create an authoritative private mirror or enforce an application allowlist. Arbitrary external exports/copies are outside its synchronization scope. See [mobile architecture](mobile.md) and the [Android build/operation guide](../apps/android/README.md).
 
-## CLI and foreground sync
+## iOS client
 
-The CLI initializes an owner password locally (`server init`), enrolls server-wide devices (`client connections add` and local `server devices approve --device-id UUID --server-dir DIR`), provisions vaults (`server vaults view|create|rename|delete`), connects directories (`client vaults connect`), and requests synchronization (`client sync`). Run `client daemon` first, or set it up as a systemd user service. See [CLI workflow](../packages/cli/README.md) for the commands and safe automation options. `sync` searches upward from cwd or `--path` for a secret-free `.nanosync` marker and waits for a daemon pass.
+The native SwiftUI source build connects existing vaults to Files-visible local folders. Foreground activation/manual sync and best-effort background processing use the shared engine; pause and one-shot sync are separate controls. Simulator interoperability is tested, but signed device installation, external editors and real background scheduling remain hardware checks. No signed release is published. See the [iOS operation guide](../apps/ios/README.md) and [acceptance limitations](ios-implementation.md). Uninstalling can delete app-owned folders and unsynced edits; keep independent backups.
 
-Each connection has its own global-state journal, cache, pending proposals, and lock. Keep sync roots separate from global private state and each other. Initial sync reconciles existing local files against the verified empty genesis even when another replica has already published remote data; it never treats untracked local files as implicit deletions. On each run, interrupted hydration/apply and frozen proposals resume before new edits. The CLI has no local IPC, status, history, restore, conflict-resolution, eviction, or download controls. By default the CLI presents readable, labeled output, prompts, warnings, and command errors on stdout, with colors and phase spinners on capable terminals. Redirecting output disables terminal styling, not human formatting. Command groups without a subcommand print their help and exit 0. Use `--json` explicitly in scripts: successful commands print `{ok:true,code,data}` and exit 0; pending enrollment exits 3, denied/expired enrollment exits 4, remote errors exit 5, local/input errors exit 2, and interruption exits 130. With `--json`, errors are structured on stderr and progress/instructions also remain on stderr. `--json` does not disable prompts; add `--non-interactive` for unattended execution. See the CLI README for the stable contract.
+<a id="cli-and-foreground-sync"></a>
+
+## CLI and daemon sync
+
+The CLI initializes an owner password locally (`server init`), enrolls server-wide devices (`client connections add` and local `server devices approve --device-id UUID --server-dir DIR`), provisions vaults (`server vaults view|create|rename|delete`), connects directories (`client vaults connect`), and requests synchronization (`client sync`). Run `client daemon` first using the same `--client-dir` as the controlling CLI/desktop. `client daemon --make-systemd` only installs a user unit; it does not enable or start it. See [CLI workflow](../packages/cli/README.md) for commands and automation options. `sync` searches upward from cwd or `--path` for a secret-free `.nanosync` marker and waits for a daemon pass, even while paused, without changing the saved preference.
+
+Newly confirmed bindings enable automatic sync, which may start immediately after registration; preexisting bindings without saved scheduling preferences start paused. Use `client status` and `client vaults pause|resume --path DIRECTORY`. Continuous sync reacts to filesystem events and authenticated remote long polling (five-second polling fallback on older servers), with roughly minute-long recovery rescans. There is no CLI watch flag. The optional Linux desktop app uses the same private local socket and daemon, not a second sync engine.
+
+Each connection has its own global-state journal, cache, pending proposals, and lock. Keep sync roots separate from global private state and each other. Initial sync reconciles existing local files against the verified empty genesis even when another replica has already published remote data; it never treats untracked local files as implicit deletions. On each run, interrupted hydration/apply and frozen proposals resume before new edits. The daemon exposes private local IPC and per-binding status/pause/resume. The CLI has no history, restore, conflict-resolution, eviction or download commands. By default the CLI presents readable, labeled output, prompts, warnings, and command errors on stdout, with colors and phase spinners on capable terminals. Redirecting output disables terminal styling, not human formatting. Command groups without a subcommand print their help and exit 0. Use `--json` explicitly in scripts: successful commands print `{ok:true,code,data}` and exit 0; pending enrollment exits 3, denied/expired enrollment exits 4, remote errors exit 5, local/input errors exit 2, and interruption exits 130. With `--json`, errors are structured on stderr and progress/instructions also remain on stderr. `--json` does not disable prompts; add `--non-interactive` for unattended execution. See the CLI README for the stable contract.
 
 Integrators of other clients can use `sync-core`, `client-local`, and `linux-client` directly. The portable library APIs remain available for history, merge, restoration, conflicts and hydration; these are not separate CLI commands.
 
@@ -136,11 +134,16 @@ first, or archive the old root and import a separate plaintext copy.
    `nanosync server vaults create --server-dir DIR --name documents`.
    Save and acknowledge the newly delivered recovery secret.
 3. `nanosync server run --server-dir DIR --web-ui` serves sync and optional owner UI.
-4. `nanosync client connections add --url URL --alias home` enrolls a device.
-   Compare the printed request code and approve its exact UUID in `/admin` or with
-   `nanosync server devices approve --server-dir DIR --device-id UUID`.
-5. `nanosync client vaults connect --server home --vault documents --path DIRECTORY`
-   binds without transfer; `nanosync client sync --path DIRECTORY` starts transfer.
+4. On the client, leave `nanosync client daemon` running (or explicitly enable/start
+   its installed systemd user unit). From another terminal using the same client
+   state directory, `nanosync client connections add --url URL --alias home` enrolls
+   a device. Compare the printed request code and approve its exact UUID in `/admin`
+   or with `nanosync server devices approve --server-dir DIR --device-id UUID`.
+5. Create the destination directory, then run
+   `nanosync client vaults connect --server home --vault documents --path DIRECTORY`.
+   Binding setup transfers nothing itself, but enables automatic sync, which may
+   start immediately. `nanosync client sync --path DIRECTORY` requests a pass and
+   waits; `client vaults pause --path DIRECTORY` pauses subsequent automatic work.
 
 Local owner operations require possession of the private server directory; browser
 operations require the owner password. Use the browser for live provisioning. Stop
@@ -194,22 +197,6 @@ The production server entrypoint starts `PeriodicIntegrityScanner` with `ServerM
 3. Open the staged database with `ServerMetadataDatabase` to validate migration checksums, foreign keys and SQLite integrity; confirm head revision and sequence and verify every catalog object referenced by all persisted accepted **and prepared** revisions using `ServerMaintenance.scan` (a full scan also catches abandoned uploads). Any missing or corrupt object blocks promotion. Verify account/device registry and recovery-wrap availability, and inspect candidate GC state; missing candidates are not evidence of a good restore.
 4. Only after verification atomically switch the stopped service to staged storage. Review and re-revoke credentials revoked since the backup, and reconcile clients that saw a newer head **before** network exposure. Preserve the previous copy until an operator confirms recovery. Never restore plaintext vault keys to the server.
 
-The operator must back up both metadata and immutable objects.
-
-A supported backup procedure should provide one of:
-
-- A server quiesce command that flushes metadata and pauses mutations.
-- A metadata snapshot operation paired with a documented object-store consistency point.
-
-Restore verification must check:
-
-- Database readability and schema version.
-- Presence of the current head revision.
-- Presence and checksums of all objects reachable from retained revisions.
-- Account and device registry consistency.
-
-A restored server may contain device credentials that were revoked after the backup. Restore documentation must therefore require reviewing and re-revoking devices before network exposure.
-
 ## Observability
 
 Logs and metrics must not include plaintext filenames, file contents, passwords, recovery keys, vault keys, or device secrets.
@@ -256,8 +243,7 @@ source asset map and standalone executable. No adjacent assets, CDN, or frontend
 service is needed. Unknown assets have no fallback. HTML/API are no-store; exact
 hashed assets are immutable. The programmatic `adminAssets` map is an explicit
 override for integrators/tests.
-Client provisioning mutations and legacy CLI aliases have been removed. Use `server vaults create|rename|delete` locally, or the owner browser API, for provisioning. The CLI no longer exposes a bootstrap workflow; historical protocol fixtures remain test-only.
-
+Approved-device APIs do not authorize vault provisioning mutations; use local/browser owner administration. Historical bootstrap protocol fixtures remain test-only, not a supported deployment path.
 
 ### Reverse proxy example
 

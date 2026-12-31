@@ -45,8 +45,17 @@ public final class FolderAccess {
     private final File root;
     private final File stages;
     private final AtomicFile commitIntent;
+    @FunctionalInterface
+    interface DirectorySync { void sync(File directory) throws Exception; }
+    private final DirectorySync destinationSync;
 
     public FolderAccess(Context context, File root, File journalDirectory) throws IOException {
+        this(context, root, journalDirectory, FolderAccess::syncDirectory);
+    }
+
+    FolderAccess(Context context, File root, File journalDirectory,
+            DirectorySync destinationSync) throws IOException {
+        this.destinationSync = destinationSync;
         this.context = context.getApplicationContext();
         this.root = root.getAbsoluteFile();
         File external = Environment.getExternalStorageDirectory().getCanonicalFile();
@@ -370,13 +379,17 @@ public final class FolderAccess {
         }
     }
 
-    private void syncIntentDirectory() throws Exception {
-        java.io.FileDescriptor fd = Os.open(stages.getParent(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+    static void syncDirectory(File directory) throws Exception {
+        java.io.FileDescriptor fd = Os.open(directory.getPath(),
+            OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
         try {
-            if (!OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) throw new IOException("Private intent parent is not a directory");
+            if (!OsConstants.S_ISDIR(Os.fstat(fd).st_mode))
+                throw new IOException("Sync parent is not a directory");
             Os.fsync(fd);
         } finally { Os.close(fd); }
     }
+
+    private void syncIntentDirectory() throws Exception { syncDirectory(stages.getParentFile()); }
 
     private void saveCommitIntent(JSONObject intent) throws Exception {
         FileOutputStream out = null;
@@ -436,6 +449,8 @@ public final class FolderAccess {
                 throw new IOException("Commit temporary changed or ownership is unverified; refusing deletion");
             Files.delete(temp.toPath());
         }
+        // Persist rename or cleanup before forgetting its recovery mapping, even if temp is absent.
+        destinationSync.sync(target.getParentFile());
         commitIntent.delete();
         syncIntentDirectory();
     }
@@ -445,6 +460,8 @@ public final class FolderAccess {
         File source = stage(id), target = resolve(path, false);
         if (!source.isFile()) throw new IOException("Stage missing");
         guard(target, expected);
+        // Reject unsupported destination directory synchronization before any shared mutation.
+        destinationSync.sync(target.getParentFile());
         String token = UUID.randomUUID().toString();
         StructStat parent = Os.stat(target.getParent());
         JSONObject intent = new JSONObject().put("version", 1).put("root", root.getCanonicalPath())
