@@ -3,6 +3,8 @@
 #include <unistd.h>
 #include <openssl/evp.h>
 static ssize_t checked_inspect_read(int fd, void *data, size_t size);
+static int checked_stage_link(int source, const char *name, int target, const char *leaf, int flags);
+#define linkat checked_stage_link
 static EVP_MD_CTX *checked_hash_new(void);
 static void checked_hash_free(EVP_MD_CTX *hash);
 static int checked_hash_init(EVP_MD_CTX *hash, const EVP_MD *type, ENGINE *engine);
@@ -16,6 +18,7 @@ static int checked_hash_final(EVP_MD_CTX *hash, unsigned char *out, unsigned int
 #define EVP_DigestFinal_ex checked_hash_final
 #include "../server-storage/disk.c"
 #undef read
+#undef linkat
 #undef EVP_MD_CTX_new
 #undef EVP_MD_CTX_free
 #undef EVP_DigestInit_ex
@@ -47,6 +50,16 @@ static int inspect_inject, inspect_calls;
 static size_t inspect_limit;
 static int hash_failure, hashes_live;
 static int stop_after_read, stop_on_final, cancel_signal, inspected_fd;
+static int stop_after_stage_link;
+
+static int checked_stage_link(int source, const char *name, int target, const char *leaf, int flags) {
+    int result = linkat(source, name, target, leaf, flags);
+    if (!result && stop_after_stage_link) {
+        stop_after_stage_link = 0;
+        assert(!raise(SIGTERM));
+    }
+    return result;
+}
 
 static EVP_MD_CTX *checked_hash_new(void) {
     if (hash_failure == 1) { hash_failure = 0; return NULL; }
@@ -610,7 +623,7 @@ static ssize_t stream_recv(int fd, void *data, size_t size, int flags) {
 }
 
 struct stream_stage {
-    struct staged_write write;
+    struct stream_validation validation;
     size_t calls, largest;
     int disposals, fail_append;
 };
@@ -621,13 +634,13 @@ static int stream_append(void *context, const unsigned char *bytes, size_t size)
     stage->calls++;
     if (size > stage->largest) stage->largest = size;
     if (stage->fail_append) return -EIO;
-    return staged_write_append(&stage->write, bytes, size);
+    return staged_write_append(&stage->validation.write, bytes, size);
 }
 
 static int stream_dispose(void *context) {
     struct stream_stage *stage = context;
     assert(stage->disposals++ == 0);
-    return staged_write_abort(&stage->write);
+    return stream_validation_abort(&stage->validation);
 }
 
 static void stream_send(int client, const unsigned char *bytes, size_t length) {
@@ -648,13 +661,13 @@ static void stream_held(struct ingress_handoff *handoff, struct stream_stage *st
     assert(slot->parse.parser.data == slot->conn);
     assert(slot->parse.parser.settings == &slot->parse.settings);
     assert(slot->parse.settings.on_body == body_part);
-    assert(handoff->sink.received == length && stage->write.received == length);
-    assert(!stage->disposals && stage->write.file >= 0 && stage->write.parent >= 0);
+    struct staged_write *write = &stage->validation.write;
+    assert(handoff->sink.received == length && write->received == length);
+    assert(!stage->disposals && write->file >= 0 && write->parent == -1);
     struct stat info;
-    assert(!fstat(stage->write.file, &info) && info.st_size == (off_t)length && info.st_nlink == 1);
-    assert(fstatat(stage->write.parent, stage->write.leaf, &info, AT_SYMLINK_NOFOLLOW) == -1 &&
-        errno == ENOENT);
-    int file = openat(stage->write.disk->temporary, stage->write.staged, O_RDONLY | O_CLOEXEC);
+    assert(!fstat(write->file, &info) && info.st_size == (off_t)length && info.st_nlink == 1);
+    assert(faccessat(write->disk->objects, "validated-target", F_OK, 0) == -1 && errno == ENOENT);
+    int file = openat(write->disk->temporary, write->staged, O_RDONLY | O_CLOEXEC);
     assert(file >= 0);
     unsigned char buffer[RECEIVE_SCRATCH];
     size_t used = 0;
@@ -674,7 +687,121 @@ static void stream_held(struct ingress_handoff *handoff, struct stream_stage *st
 }
 
 enum stream_case { STREAM_DONE, STREAM_EOF, STREAM_ABORT, STREAM_STOP,
-    STREAM_EXPIRE, STREAM_CLOSE, STREAM_IO_FAILURE };
+    STREAM_EXPIRE, STREAM_CLOSE, STREAM_IO_FAILURE, STREAM_BAD_DIGEST,
+    STREAM_BAD_LENGTH, STREAM_PUBLISH, STREAM_EXISTS, STREAM_VALID_STOP,
+    STREAM_POSTLINK_STOP, STREAM_VALIDATE_STOP, STREAM_INSPECT_ABORT, STREAM_FILE_LENGTH };
+
+// Structurally valid chunk frame, with deterministic opaque payload/tag (not authenticated).
+static void stream_frame(unsigned char *bytes, size_t length) {
+    for (size_t index = 0; index < length; index++) bytes[index] = (unsigned char)('a' + index % 26);
+    memset(bytes, 0, 80);
+    memcpy(bytes, "NSOBJ001", 8);
+    bytes[9] = bytes[11] = bytes[12] = 1;
+    const unsigned char vault[16] = {0x12,0x34,0x56,0x78,0x12,0x34,0x42,0x34,
+        0x82,0x34,0x12,0x34,0x56,0x78,0x9a,0xbc};
+    memcpy(bytes + 16, vault, sizeof(vault));
+    memset(bytes + 32, 0x11, 32);
+    for (size_t index = 0; index < 8; index++) {
+        bytes[71 - index] = bytes[79 - index] = (unsigned char)((length - 96) >> (8 * index));
+    }
+}
+
+static void stream_final(struct stream_stage *stage, enum stream_case action,
+    const unsigned char *bytes, size_t length) {
+    struct stream_validation *owner = &stage->validation;
+    struct staged_write *write = &owner->write;
+    unsigned char expected[112], out[112];
+    memcpy(expected, bytes, 80);
+    const char *hex = length == 97 ?
+        "febb999fbd46c9a696b917b0e77db6dd38f1f5a272a5ae776bea688419252958" :
+        "d5e56a9b48af595af13154e8c8a40347fa5a4d298d4053af93d03068f6a7f389";
+    for (size_t index = 0; index < 32; index++) {
+        unsigned int byte;
+        assert(sscanf(hex + index * 2, "%2x", &byte) == 1);
+        expected[80 + index] = (unsigned char)byte;
+    }
+    unsigned char digest[32];
+    memcpy(digest, expected + 80, 32);
+    if (action == STREAM_BAD_DIGEST) digest[0] ^= 1;
+    memset(out, 0xa5, sizeof(out));
+    assert(stream_validation_take(owner, out) == -EAGAIN);
+    for (size_t index = 0; index < sizeof(out); index++) assert(out[index] == 0xa5);
+    if (action == STREAM_FILE_LENGTH) assert(!ftruncate(write->file, (off_t)length - 1));
+    int result = stream_validation_start(owner, digest);
+    if (action == STREAM_INSPECT_ABORT) {
+        assert(!result && hashes_live == 1);
+        assert(stream_validation_step(owner) == -EAGAIN);
+        assert(inspected_fd == write->file && hashes_live == 1);
+        assert(stream_validation_abort(owner) == -ECANCELED && !hashes_live);
+        assert(stream_validation_abort(owner) == -ECANCELED);
+        assert(stream_validation_take(owner, out) == -ECANCELED);
+        assert(stream_validation_bind(owner, "validated-target/object") == -ECANCELED);
+        for (size_t index = 0; index < sizeof(out); index++) assert(out[index] == 0xa5);
+        return;
+    }
+    if (action == STREAM_VALIDATE_STOP) { stop_on_final = 1; cancel_signal = SIGTERM; }
+    size_t steps = 0;
+    if (!result) do {
+        result = stream_validation_step(owner);
+        steps++;
+        assert(steps <= length / 65536 + 2);
+        if (result == -EAGAIN) {
+            assert(stream_validation_take(owner, out) == -EAGAIN);
+            for (size_t index = 0; index < sizeof(out); index++) assert(out[index] == 0xa5);
+        }
+    } while (result == -EAGAIN);
+    if (action == STREAM_BAD_DIGEST || action == STREAM_BAD_LENGTH ||
+        action == STREAM_VALIDATE_STOP || action == STREAM_FILE_LENGTH) {
+        int wanted = action == STREAM_VALIDATE_STOP ? -ECANCELED : -EBADMSG;
+        stopping = 0;
+        assert(result == wanted);
+        assert(stream_validation_step(owner) == wanted);
+        assert(stream_validation_take(owner, out) == wanted);
+        for (size_t index = 0; index < sizeof(out); index++) assert(out[index] == 0xa5);
+        assert(stream_validation_bind(owner, "validated-target/object") == wanted);
+        return;
+    }
+    assert(!result && steps == length / 65536 + 1 + (length % 65536 != 0));
+    assert(!hashes_live && inspected_fd == write->file);
+    assert(!stream_validation_take(owner, out) && !memcmp(out, expected, sizeof(out)));
+    assert(stream_validation_take(owner, out) == -EAGAIN);
+    assert(write->parent == -1 && write->file == owner->inspect.file);
+    if (action == STREAM_DONE) return; // Valid evidence still aborts without an explicit bind.
+    struct stat verified, published;
+    assert(!fstat(write->file, &verified));
+    assert(!stream_validation_bind(owner, "validated-target/object"));
+    if (action == STREAM_EXISTS) {
+        int existing = openat(write->parent, write->leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        assert(existing >= 0 && pwrite(existing, "old", 3, 0) == 3);
+        assert(!close(existing));
+    }
+    if (action == STREAM_VALID_STOP) assert(!raise(SIGTERM));
+    if (action == STREAM_POSTLINK_STOP) stop_after_stage_link = 1;
+    int wanted = action == STREAM_EXISTS ? -EEXIST : action == STREAM_VALID_STOP ? -ECANCELED : 0;
+    assert(stream_validation_publish(owner) == wanted);
+    if (action == STREAM_POSTLINK_STOP) assert(stopping && !stop_after_stage_link);
+    stopping = 0;
+    assert(write->file == -1 && write->parent == -1 && owner->terminal);
+    assert(stream_validation_publish(owner) == (wanted ? wanted : -EBADF));
+    assert(stream_validation_abort(owner) == wanted);
+    int parent = openat(write->disk->objects, "validated-target", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(parent >= 0);
+    if (action == STREAM_PUBLISH || action == STREAM_POSTLINK_STOP) {
+        int file = openat(parent, "object", O_RDONLY | O_CLOEXEC);
+        assert(file >= 0 && !fstat(file, &published));
+        assert(published.st_dev == verified.st_dev && published.st_ino == verified.st_ino &&
+            published.st_size == (off_t)length && published.st_nlink == 1);
+        unsigned char actual[70003];
+        assert(read(file, actual, length) == (ssize_t)length && !memcmp(actual, bytes, length));
+        assert(!close(file) && !unlinkat(parent, "object", 0));
+    } else if (action == STREAM_EXISTS) {
+        unsigned char actual[3];
+        int file = openat(parent, "object", O_RDONLY | O_CLOEXEC);
+        assert(file >= 0 && read(file, actual, 3) == 3 && !memcmp(actual, "old", 3));
+        assert(!close(file) && !unlinkat(parent, "object", 0));
+    } else assert(faccessat(parent, "object", F_OK, 0) == -1 && errno == ENOENT);
+    assert(!close(parent) && !unlinkat(write->disk->objects, "validated-target", AT_REMOVEDIR));
+}
 
 static void stream_exercise(int listener, struct server_disk *disk, enum stream_case action,
     size_t length, size_t prefix) {
@@ -687,7 +814,7 @@ static void stream_exercise(int listener, struct server_disk *disk, enum stream_
     assert(client >= 0 && !connect(client, (struct sockaddr *)&address, address_size));
     unsigned char bytes[70003];
     assert(length <= sizeof(bytes));
-    for (size_t index = 0; index < length; index++) bytes[index] = (unsigned char)('a' + index % 26);
+    stream_frame(bytes, length);
     char headers[1024];
     int header_size = snprintf(headers, sizeof(headers),
         "PUT /v1/objects/chunk/"
@@ -708,10 +835,11 @@ static void stream_exercise(int listener, struct server_disk *disk, enum stream_
     assert(!slot->conn->body && !stream_body_allocations);
     assert(handoff.state.tail_size == prefix && !memcmp(handoff.state.tail, bytes, prefix));
 
-    // Caller selects only this framing-eligible slot. No auth/transaction/finish is invoked.
+    // Test-only selection: no production authorization or publication authority.
     struct stream_stage stage = {0};
-    assert(!staged_write_begin(&stage.write, disk, "unpublished-stream", length));
-    int file = stage.write.file, parent = stage.write.parent;
+    assert(!stream_validation_begin(&stage.validation, disk, length + (action == STREAM_BAD_LENGTH)));
+    int file = stage.validation.write.file;
+    assert(stage.validation.write.parent == -1);
     assert(!ingress_stream_begin(&handoff, &stage, stream_append, stream_dispose));
     assert(ingress_stream_begin(&handoff, &stage, stream_append, stream_dispose) == -EINVAL);
     enum ingress_stream_result result = ingress_stream_step(&handoff);
@@ -725,7 +853,7 @@ static void stream_exercise(int listener, struct server_disk *disk, enum stream_
         assert(handoff.sink.received == prefix && slot->deadline == deadline);
     }
 
-    if (action == STREAM_DONE) {
+    if (action == STREAM_DONE || action >= STREAM_BAD_DIGEST) {
         size_t sent = prefix;
         while (sent < length) {
             size_t piece = length - sent;
@@ -744,6 +872,7 @@ static void stream_exercise(int listener, struct server_disk *disk, enum stream_
         size_t calls = stage.calls;
         assert(ingress_stream_step(&handoff) == INGRESS_STREAM_COMPLETE && stage.calls == calls);
         puts("STREAM_DISTINCT_COMPLETE_EXACT_STAGE_HELD_NO_REQUEST_NO_PUBLICATION");
+        stream_final(&stage, action, bytes, length);
         assert(!ingress_handoff_abort(&handoff));
     } else if (action == STREAM_ABORT) assert(!ingress_handoff_abort(&handoff));
     else if (action == STREAM_CLOSE) ingress_handoff_close(&handoff);
@@ -762,11 +891,11 @@ static void stream_exercise(int listener, struct server_disk *disk, enum stream_
         assert(handoff.sink.error == error);
         stopping = 0;
     }
-    assert(stage.disposals == 1 && stage.write.file == -1 && stage.write.parent == -1);
+    assert(stage.disposals == 1 && stage.validation.write.file == -1 && stage.validation.write.parent == -1);
     assert(fcntl(socket, F_GETFD) == -1 && errno == EBADF);
     assert(fcntl(file, F_GETFD) == -1 && errno == EBADF);
-    assert(fcntl(parent, F_GETFD) == -1 && errno == EBADF);
-    assert(faccessat(disk->temporary, stage.write.staged, F_OK, 0) == -1 && errno == ENOENT);
+    assert(faccessat(disk->temporary, stage.validation.write.staged, F_OK, 0) == -1 && errno == ENOENT);
+    assert(faccessat(disk->objects, "validated-target", F_OK, 0) == -1 && errno == ENOENT);
     assert(faccessat(disk->objects, "unpublished-stream", F_OK, 0) == -1 && errno == ENOENT);
     assert(handoff.slot == -1 && !handoff.state.tail && !handoff.state.tail_size);
     for (size_t index = 0; index < sizeof(handoff.input); index++) assert(!handoff.input[index]);
@@ -794,7 +923,7 @@ static void streaming_checks(void) {
     int64_t packed = nanosync_server_listen(0);
     assert(packed >= 0);
     int listener = packed >> 16;
-    for (enum stream_case action = STREAM_DONE; action <= STREAM_IO_FAILURE; action++)
+    for (enum stream_case action = STREAM_DONE; action <= STREAM_FILE_LENGTH; action++)
         stream_exercise(listener, &disk, action, 70003, 513);
     stream_exercise(listener, &disk, STREAM_DONE, 97, 0);
     stream_exercise(listener, &disk, STREAM_DONE, 97, 97);
@@ -804,6 +933,7 @@ static void streaming_checks(void) {
     stream_testing = 0;
     assert(!stream_body_allocations && descriptor_count() == baseline);
     puts("PRIVATE_NATIVE_STREAM_STAGE_BOUNDED_EXACT_EOF_ABORT_STOP_EXPIRY_CLEAN_PASS");
+    puts("PRIVATE_FINAL_VALIDATION_EXACT_EVIDENCE_STICKY_REJECT_ABORT_NOREPLACE_STOP_PASS");
 }
 
 int main(void) {

@@ -662,6 +662,7 @@ int32_t nanosync_server_cleanup(void *handle, const char *vault, int32_t legacy)
 struct staged_write {
     struct server_disk *disk;
     int parent, file, result;
+    int unbound, sealed;
     uint64_t expected, received;
     char leaf[256];
     char staged[96];
@@ -671,22 +672,32 @@ static int staged_write_begin(struct staged_write *owner, struct server_disk *di
     const char *key, uint64_t expected) {
     *owner = (struct staged_write){ .disk = disk, .parent = -1, .file = -1, .expected = expected };
     if (nanosync_server_stop_requested()) return owner->result = -ECANCELED;
-    int parent = object_parent(disk, key, owner->leaf, 1);
-    if (parent < 0) return owner->result = parent;
+    int parent = key ? object_parent(disk, key, owner->leaf, 1) : -1;
+    if (key && parent < 0) return owner->result = parent;
     unsigned char random[16];
-    if (RAND_bytes(random, sizeof(random)) != 1) { close(parent); return owner->result = -EIO; }
+    if (RAND_bytes(random, sizeof(random)) != 1) {
+        if (parent >= 0) close(parent);
+        return owner->result = -EIO;
+    }
     char hex[33];
     for (size_t index = 0; index < sizeof(random); index++) {
         snprintf(hex + 2 * index, 3, "%02x", random[index]);
     }
     snprintf(owner->staged, sizeof(owner->staged), "%d-%.8s-%.4s-%.4s-%.4s-%.12s",
              getpid(), hex, hex+8, hex+12, hex+16, hex+20);
-    if (nanosync_server_stop_requested()) { close(parent); return owner->result = -ECANCELED; }
+    if (nanosync_server_stop_requested()) {
+        if (parent >= 0) close(parent);
+        return owner->result = -ECANCELED;
+    }
     int file = openat(disk->temporary, owner->staged,
-        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (file < 0) { close(parent); return owner->result = -errno; }
+        (key ? O_WRONLY : O_RDWR) | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (file < 0) {
+        if (parent >= 0) close(parent);
+        return owner->result = -errno;
+    }
     owner->parent = parent;
     owner->file = file;
+    owner->unbound = !key;
     if (fchmod(file, 0600)) owner->result = -errno;
     return owner->result;
 }
@@ -695,6 +706,7 @@ static int staged_write_begin(struct staged_write *owner, struct server_disk *di
 static int staged_write_append(struct staged_write *owner, const unsigned char *data, size_t length) {
     if (owner->result) return owner->result;
     if (owner->file < 0) return owner->result = -EBADF;
+    if (owner->sealed) return owner->result = -EPERM;
     if (length > 65536 || length > owner->expected - owner->received)
         return owner->result = -EFBIG;
     size_t used = 0;
@@ -710,10 +722,12 @@ static int staged_write_append(struct staged_write *owner, const unsigned char *
 }
 
 static int staged_write_release(struct staged_write *owner) {
-    if (owner->parent < 0) return owner->result;
+    if (owner->parent < 0 && !owner->unbound) return owner->result;
     if (unlinkat(owner->disk->temporary, owner->staged, 0) && !owner->result) owner->result = -errno;
-    if ((fsync(owner->parent) || fsync(owner->disk->temporary)) && !owner->result) owner->result = -errno;
-    close(owner->parent);
+    if (((owner->parent >= 0 && fsync(owner->parent)) || fsync(owner->disk->temporary)) &&
+        !owner->result) owner->result = -errno;
+    if (owner->parent >= 0) close(owner->parent);
+    owner->unbound = 0;
     owner->parent = -1;
     return owner->result;
 }
@@ -728,6 +742,7 @@ static int staged_write_abort(struct staged_write *owner) {
 
 static int staged_write_finish(struct staged_write *owner) {
     if (owner->file < 0) return owner->result ? owner->result : -EBADF;
+    if (owner->unbound || owner->sealed) return owner->result = -EPERM;
     if (!owner->result && owner->received != owner->expected) owner->result = -EBADMSG;
     if (!owner->result && nanosync_server_stop_requested()) owner->result = -ECANCELED;
     if (!owner->result && fsync(owner->file)) owner->result = -errno;
@@ -738,6 +753,123 @@ static int staged_write_finish(struct staged_write *owner) {
     if (!owner->result && linkat(owner->disk->temporary, owner->staged, owner->parent, owner->leaf, 0))
         owner->result = -errno;
     return staged_write_release(owner);
+}
+
+// Private fixed-address owner. The inspector borrows write.file; only abort/publish closes it.
+// Caller exclusively owns storage/owner through disposal, including the staged name and fd.
+struct stream_validation {
+    struct staged_write write;
+    struct file_inspect inspect;
+    unsigned char evidence[112], digest[32];
+    int inspecting, verified, taken, terminal;
+};
+
+static __attribute__((unused)) int stream_validation_begin(struct stream_validation *owner,
+    struct server_disk *disk, uint64_t expected) {
+    *owner = (struct stream_validation){ .write = { .file = -1, .parent = -1 } };
+    if (expected < 97 || expected > 67108864) return owner->write.result = -EINVAL;
+    return staged_write_begin(&owner->write, disk, NULL, expected);
+}
+
+static __attribute__((unused)) int stream_validation_abort(struct stream_validation *owner) {
+    if (owner->terminal) return owner->write.result;
+    owner->terminal = 1;
+    file_inspect_close(&owner->inspect);
+    if (!owner->write.result) owner->write.result = -ECANCELED;
+    return staged_write_abort(&owner->write);
+}
+
+// Seal before inspection: no append, reopen, descriptor transfer or partial evidence output.
+static __attribute__((unused)) int stream_validation_start(struct stream_validation *owner,
+    const unsigned char digest[32]) {
+    struct staged_write *write = &owner->write;
+    if (write->result) return write->result;
+    if (owner->terminal || write->sealed || write->file < 0) return write->result = -EBADF;
+    write->sealed = 1;
+    if (write->received != write->expected) return write->result = -EBADMSG;
+    if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
+    if (lseek(write->file, 0, SEEK_SET) < 0) return write->result = -errno;
+    memcpy(owner->digest, digest, sizeof(owner->digest));
+    file_inspect_init(&owner->inspect, write->file, write->expected, owner->evidence);
+    owner->inspecting = 1;
+    return 0;
+}
+
+// At most one existing 64 KiB inspector step. EAGAIN means drive again, not restart.
+static __attribute__((unused)) int stream_validation_step(struct stream_validation *owner) {
+    struct staged_write *write = &owner->write;
+    if (write->result) return write->result;
+    if (!owner->inspecting || owner->terminal) return write->result = -EBADF;
+    if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
+    file_inspect_step(&owner->inspect);
+    if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
+    if (!owner->inspect.done) return -EAGAIN;
+    if (owner->inspect.result != (int64_t)write->expected)
+        return write->result = owner->inspect.result < 0 ? (int)owner->inspect.result : -EBADMSG;
+    if (CRYPTO_memcmp(owner->evidence + 80, owner->digest, 32))
+        return write->result = -EBADMSG;
+    owner->verified = 1;
+    return 0;
+}
+
+// Evidence is not authorization. Blood must freshly authorize/replay and validate the
+// actual frame identity/length/checksum before explicitly binding a publication target.
+static __attribute__((unused)) int stream_validation_take(struct stream_validation *owner,
+    unsigned char out[112]) {
+    if (owner->write.result) return owner->write.result;
+    if (nanosync_server_stop_requested()) return owner->write.result = -ECANCELED;
+    if (!owner->verified || owner->taken || owner->terminal) return -EAGAIN;
+    memcpy(out, owner->evidence, sizeof(owner->evidence));
+    owner->taken = 1;
+    return 0;
+}
+
+static int stream_validation_identity(struct stream_validation *owner) {
+    struct stat current, named;
+    struct staged_write *write = &owner->write;
+    if (fstat(write->file, &current)) return -errno;
+    const struct stat *verified = &owner->inspect.info;
+    if (!stage_valid(&current) || current.st_nlink != 1 ||
+        current.st_dev != verified->st_dev || current.st_ino != verified->st_ino ||
+        current.st_size < 0 || (uint64_t)current.st_size != write->expected ||
+        current.st_mtim.tv_sec != verified->st_mtim.tv_sec ||
+        current.st_mtim.tv_nsec != verified->st_mtim.tv_nsec ||
+        current.st_ctim.tv_sec != verified->st_ctim.tv_sec ||
+        current.st_ctim.tv_nsec != verified->st_ctim.tv_nsec) return -EBADMSG;
+    if (fstatat(write->disk->temporary, write->staged, &named, AT_SYMLINK_NOFOLLOW)) return -errno;
+    return named.st_dev == current.st_dev && named.st_ino == current.st_ino ? 0 : -EBADMSG;
+}
+
+static __attribute__((unused)) int stream_validation_bind(struct stream_validation *owner,
+    const char *key) {
+    struct staged_write *write = &owner->write;
+    if (write->result) return write->result;
+    if (!owner->taken || owner->terminal || write->parent >= 0) return write->result = -EPERM;
+    if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
+    write->result = stream_validation_identity(owner);
+    if (write->result) return write->result;
+    int parent = object_parent(write->disk, key, write->leaf, 1);
+    if (parent < 0) return write->result = parent;
+    write->parent = parent;
+    return 0;
+}
+
+static __attribute__((unused)) int stream_validation_publish(struct stream_validation *owner) {
+    struct staged_write *write = &owner->write;
+    if (owner->terminal) return write->result ? write->result : -EBADF;
+    if (!write->result && (!owner->taken || write->parent < 0)) write->result = -EPERM;
+    if (!write->result && nanosync_server_stop_requested()) write->result = -ECANCELED;
+    if (!write->result && fsync(write->file)) write->result = -errno;
+    if (!write->result) write->result = stream_validation_identity(owner);
+    if (!write->result && nanosync_server_stop_requested()) write->result = -ECANCELED;
+    // Exclusive storage ownership keeps this identity-checked name bound to the verified fd.
+    if (!write->result && linkat(write->disk->temporary, write->staged, write->parent, write->leaf, 0))
+        write->result = -errno;
+    // After linking, finish old cleanup even on stop. The verified fd stays owned until here.
+    owner->terminal = 1;
+    file_inspect_close(&owner->inspect);
+    staged_write_release(write);
+    return staged_write_abort(write);
 }
 
 int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
