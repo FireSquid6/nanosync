@@ -43,6 +43,8 @@ The Blood CLI implements all `client` groups: foreground daemon and opt-in `--ma
 
 Binding, synchronization, unsynced-work checks, ownership locks, and guarded removal remain daemon/shared-engine operations. Neither `--yes` nor `--force` bypasses locks or deletes plaintext. The opt-in service targets this CLI's `client daemon`, is never automatically enabled/started, and refuses customized units.
 
+The [two-login VM proof](daemon-login-followup-evidence.md) covers the standalone daemon preview. A separate [normal CLI installed-entry attempt at `4907df4`](daemon-cli-login-evidence.md) initially stopped on a build-wrapper TMPDIR failure. The follow-up built and checked the standalone CLI in an isolated compiler namespace; no CLI-mode VM has booted, and the passing preview fixtures are unchanged.
+
 ## Server, administration and local jobs
 
 `server init|run`, `server devices view|approve|deny|revoke`, `server vaults view|create|rename|delete`, and all five `server admin` reports reuse the Blood storage/owner APIs. Every server operation requires an explicit server directory or a terminal prompt. Init never replaces existing credentials; run explicitly upgrades validated baseline metadata and holds storage ownership through shutdown. Metadata-only owner operations remain available while serving; provisioning and offline reports refuse a live owner. Missing pepper is never regenerated.
