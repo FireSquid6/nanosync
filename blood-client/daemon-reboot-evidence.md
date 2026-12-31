@@ -1,4 +1,8 @@
-# Bounded daemon REBOOT preparation at clean `b90ee0a` — blocked before guest launch
+# Bounded daemon REBOOT attempts — no reboot pass
+
+The [single scratch-home alternative after `c00dd93`](#scratch-home-alternative-after-clean-c00dd93) passed its offline small-closure prerequisite and reached an ordinary guest reboot request, but stalled during shutdown. No second boot/login was observed; owned QEMU/disk cleanup passed. Docs only; t41 checked the retained console and cleanup.
+
+## Earlier writable-root preparation at clean `b90ee0a` — blocked before guest launch
 
 **No reboot pass; docs only.** On minibox-one in
 `/home/firesquid/worktrees/nanosync/parity-cli`, the separate writable-root
@@ -151,3 +155,181 @@ No guest teardown success is claimed in place of a run that never happened.
 Only documentation/checklist changes are integrated. `git diff --check` and
 unchanged-fixture comparisons are the final checks; no full matrix, repeat
 login fixture, draft guest runtime test, reboot certification or t41 rerun.
+
+## Scratch-home alternative after clean `c00dd93`
+
+**One guest invocation; one ordinary reboot request; no completed reboot or pass.**
+Read the earlier blocker above, both login evidence files, passing
+`interop/daemon-login-vm.{nix,py}`, service helpers, owned runner, and the pinned
+`qemu-vm.nix` mechanisms. `git fetch origin` succeeded. Origin has no
+`parity-cli` branch (the attempted ff-only merge of that name was refused);
+`git merge --ff-only origin/blood-rewrite` reported `Already up to date` at
+`c00dd93`. The checkout was clean before preparation. No branch switch, merge
+commit, agent, goal, staging, commit or push. **t41 independently checked the console and cleanup hashes, the first-login/logout/reboot markers, absence of second-boot and pass markers, and absence of the owned QEMU PID/runtime. No guest rerun.**
+
+### Offline prerequisite, before any actual build
+
+Fresh mode-0700 ignored directory `.cache/daemon-reboot-scratch-vm/` retains
+all drafts and logs. Reused the identical cached binary; no Blood build.
+The draft retains `virtualisation.diskImage = null`, tmpfs root, copied
+read-only EROFS store closure, no host directory/store/cert sharing, no guest
+Nix/SSH, and `-nic none`. The only extra drive is a raw scratch filesystem
+with virtio serial `ns-reboot-7f09b2`; only `/home` (verifier home and private
+root-owned phase namespace) is persistent. No persistent-root filesystem,
+bootloader, on-disk boot chain, host mount, loop device or privileged operation.
+Cached ext4 kernel module loading and cached guest util-linux supply mounting;
+there is no `fileSystems` ext4 declaration pulling in root/initrd fsck tools.
+
+The **first command was a dry-run**, not an offline build:
+
+```sh
+hc exec --timeout 600 --cwd /home/firesquid/worktrees/nanosync/parity-cli \
+  bash -c '/nix/var/nix/profiles/default/bin/nix build --dry-run --offline \
+    --no-write-lock-file --impure \
+    --file .cache/daemon-reboot-scratch-vm/draft/daemon-reboot-vm.nix \
+    --argstr binary "$PWD/.cache/daemon-reboot-scratch-vm/daemon-preview" \
+    --out-link .cache/daemon-reboot-scratch-vm/result \
+    > .cache/daemon-reboot-scratch-vm/nix-dry-run.log 2>&1'
+python3 .cache/daemon-reboot-scratch-vm/check-dry-run.py
+```
+
+Exit 0: **19 derivations**, no fetch list. Inspected their exact derivation
+JSON/build commands, builder/source existence, and every required boundary
+output: **197 cached boundary derivations, zero missing outputs**. Only local
+text/config/unit/system/closure/launcher assembly and initrd repacking with
+cached make-initrd-ng/cpio/zstd. No uncached archive, source fetcher,
+compiler/toolchain/bootstrap or package compilation. This is the small local
+alternative to the historical 598-derivation root candidate, not another pin.
+The review checks pending outputs are not fixed-output fetch derivations.
+
+Then ran the same `hc exec`/Nix command **without `--dry-run`**, logging to
+`nix-build.log`: exit 0. Before any guest launch, added explicit creation of
+`/home` in the guest controller so mounting does not depend on activation
+having created the empty mountpoint. Archived those first logs as `initial-*`;
+repeated dry-run and derivation inspection: **10 local configuration/closure
+assembly derivations, 174 cached boundary derivations, zero missing outputs**.
+Then repeated only the offline build, exit 0. No guest ran between these two
+builds; no disk existed during either prerequisite/build. Final executed closure:
+`/nix/store/dlrnjpcnfmh957i90il7gvp5841qma3l-nixos-vm`.
+`initial-pending-derivations.json`, `pending-derivations.json`, both review JSONs
+and build/dry-run logs retain the exact plans. Offline local builder inspection,
+not `--offline` alone, is the basis for admitting these builds; no host network
+namespace isolation is claimed. No fetcher/build bootstrap ran. The authorized
+Git fetch is separate from the networkless guest/application verification.
+
+### Disk/path/fd guards and single execution
+
+Existing host `/usr/sbin/mkfs.ext4` resolves to `mke2fs`, version **1.47.2**;
+no tool install. The owned runner's root is the exact absolute evidence path,
+UID-owned mode 0700, with fresh mode-0700 `runtime` created without `exist_ok`.
+An `O_DIRECTORY|O_NOFOLLOW` directory fd is checked against its path. The
+**new** `scratch-7f09b2.ext4` is opened relative to that fd with
+`O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600, then sized to **134217728 bytes**.
+The second guard checks regular-file type, UID, single link, private mode,
+size, fd/path device+inode equality and exact `/proc/self/fd` resolution before
+formatting, before launch and on boot observation. Existing paths, symlinks,
+hardlinks, devices and mismatched/private-path identities cannot be formatted.
+The actual mkfs argument is the inherited owned **file fd**, never a device:
+
+```text
+/usr/sbin/mkfs.ext4 -q -L nsrb7f09b2 -E lazy_itable_init=0,lazy_journal_init=0 /proc/self/fd/4
+```
+
+No `-F`, host mount or host sharing. Guest guard requires its marker/PID1/UID,
+tmpfs root, read-only EROFS lower store, loopback only, no 9p/virtiofs/linger.
+Before mounting, the unique by-id and by-label symlinks must resolve to the
+same guest block device, with matching sysfs serial and probed ext4 type/label.
+The actual guest-only mount was `/dev/vdb` → `/home`, `ext4,nosuid,nodev`.
+Only a fresh `lost+found` is admitted when creating the root-owned 0700
+`/home/.ns-reboot-7f09b2` namespace and single-link 0600 marker. Phase state
+stays under that private namespace, not the host or guest root filesystem.
+
+```sh
+python3 .cache/daemon-reboot-scratch-vm/selfcheck.py
+hc exec --timeout 600 --cwd /home/firesquid/worktrees/nanosync/parity-cli \
+  bash -c 'python3 .cache/daemon-reboot-scratch-vm/run.py \
+    > .cache/daemon-reboot-scratch-vm/run.log 2>&1; \
+    result=$?; printf "runner_exit=%s\n" "$result"; exit "$result"'
+```
+
+Self-check passed AST/import safety, no sleeps, exclusive/no-follow refusal of
+existing/symlink paths, private regular/single-link checks, and host refusal at
+the missing guest marker. The single runner returned **1**, not a pass.
+It preserves the prior runner's fresh process group, DEVNULL stdin, clean
+`PATH=/usr/bin:/bin`, private `HOME`/`TMPDIR`, `USE_TMPDIR=1`,
+`QEMU_OPTS=-monitor none`, plus only `NANOSYNC_REBOOT_SCRATCH=/proc/self/fd/4`.
+Its **540-second** process wait is solely a hang guard, below Herdr's explicit
+**600-second** exec timeout. Journal events and process/RPC checks, not sleeps
+or elapsed-time assertions, remain the guest synchronization mechanism.
+
+At `FIRST_BOOT`, host observation verified exact cached QEMU executable
+`/nix/store/4mmw2bm4ck7hd48b0xpv1ars6xsnjw0m-qemu-host-cpu-only-11.1.1/bin/.qemu-system-x86_64-wrapped`,
+UID 1000, owned process group and scratch-fd identities. QEMU PID **2054347**
+held fds **4** and **10** to the exact scratch inode **4912485**, device
+**64512**, UID 1000, mode 0600. Argv retains `-nic none`, only copied-store and
+scratch drives, no export or `-no-reboot`. KVM denial led to the unchanged
+`accel=kvm:tcg -cpu max` fallback: **TCG**, with no permission/settings change.
+
+### Observed boundary and cleanup — stop, no retry
+
+First boot ID: **`570172bb-3b1b-4c0b-93f1-e4017a9fe076`**. Genuine PAM/logind
+tty login: session **1**, leader **698**, user-manager **731**; all existing
+tty/session/ancestry/UID/cgroup/no-linger checks passed. Normal installation
+created the private unit; normal user-bus `enable` alone left it enabled,
+inactive, `MainPID=0`, without client/owner/socket before the verifier created
+its empty private client directory. Unit inode **20**, SHA-256
+`a347ed0c0879c1db8cc24355afc717dbc7c673c80bdaa1a1a4abc787b306bf69`;
+enable target `/home/verifier/.config/systemd/user/nanosync.service`.
+No daemon `start`, `--now`, foreground substitute, fake bus or direct manager
+start occurred.
+
+The first real logout barrier passed: getty/session/user-manager/runtime units
+inactive; manager PID 0; prior leader/manager absent; no UID-1000 sessions,
+`/run/user/1000`, linger or daemon IPC. The controller wrote/flushed/fsynced
+root-owned phase state, called `os.sync()`, printed
+`NORMAL_GUEST_REBOOT_REQUEST`, and ordinary **`systemctl reboot` returned 0**.
+Guest shutdown **unmounted `/home`**, reported failed unmount of `/nix/store`,
+then finished `Generate shutdown ramfs` and unmounted `/nix/.ro-store`.
+**That is the end of the retained console.** No kernel restart completion,
+second boot ID, second PAM login, preserved-unit comparison, autostart/status
+RPC, explicit daemon stop/disable or final guest poweroff was observed.
+The console does not establish the cause of the shutdown stall; failed store
+unmount alone is not a proven root cause. No persistence/reboot success claim.
+
+The 540-second hang guard fired; the runner killed only owned process group
+**2054347**, reaped its launcher/QEMU, joined its console reader and verified
+`remaining_process_group=[]`, `launcher_absent=true`. It rechecked the owned
+disk fd, closed it and removed its private runtime including both scratch and
+copied-store images: `runtime_absent=true`, `disk_absent=true`. Independent
+post-run `/proc`/path checks confirmed absence. This is **host-owned forced
+teardown**, not successful guest shutdown or guest daemon cleanup. No retry,
+second launch, boot-chain fix, changed expectation, workaround or source
+integration followed. `interop` fixtures and both flake files remain byte-for-byte
+at `c00dd93`; drafts/runner are retained only as **failed local evidence**.
+
+Console SHA-256: `5668b10efa5f8bd9066288b1dc540eb7fc2d4a576247e818764452e84e3a5444`.
+Cleanup SHA-256: `467d9a0338e63761a9a549f62b9f2006650ef5015d5425e641fd638185140283`.
+`verification.json` retains these, build/dry-run/runner hashes, baseline fixture
+hash comparisons and post-cleanup assertions. No source was refactored after
+failure; no hygiene or full test-matrix pass is claimed.
+
+### Unchanged ABI and remaining limits
+
+Rechecked cached binary SHA-256
+`f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`
+and retained exact `readelf -h -l -d -n` in `abi.txt`: ELF64 little-endian
+x86-64 PIE, System V ABI 0, GNU/Linux ABI note 3.10.0, x86-64-baseline.
+Interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`;
+NEEDED `libllhttp.so.9.4`, `libsqlite3.so`, `libcurl.so.4`, `libcrypto.so.3`,
+`libunistring.so.5`, `libc.so.6`. RUNPATH is unchanged from the linked two-login
+proof, including the unused checkout output/lib entry (not supplied to guest).
+No rebuild, patch, CPU/ABI override or portability/minimum-OS claim.
+Same GitHub nixpkgs revision `c59305bab2065cfecc4944690d9eedbb56f3a9fa`, Nix
+2.35.6, QEMU 11.1.1, guest Linux 6.18.54, systemd 261.3, Python 3.14.7 and
+NixOS 26.11pre-git/stateVersion 26.05; lockfile unchanged.
+
+No host service/profile/PAM/security modification, public application network,
+real credential, host store/share/certificate exposure, tool installation,
+dependency/pin/default/production/mobile change or guest-fixture integration.
+No repeat login/lifecycle/full-matrix test, supported-release/distribution,
+lingering, reboot or all-gates claim. **All broad checklist gates stay open.**
