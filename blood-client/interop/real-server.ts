@@ -76,7 +76,10 @@ const binary = process.argv[2];
 if (!binary) {
   throw new Error('usage: bun blood-client/interop/real-server.ts BLOOD_INTEROP_BINARY | BLOOD_CLI --cli-vault-delete-only');
 }
-if (process.argv[3] === '--cli-vault-delete-only') {
+if (process.argv[3] === '--cli-scheduler-only') {
+  const { daemonRealScheduler } = await import('./daemon-real-scheduler.ts');
+  await daemonRealScheduler(binary, loopbackPort);
+} else if (process.argv[3] === '--cli-vault-delete-only') {
   const { cliVaultDelete } = await import('./cli-vault-delete.ts');
   await cliVaultDelete(binary, await loopbackPort());
 } else {
