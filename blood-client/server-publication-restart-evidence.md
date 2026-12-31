@@ -83,4 +83,19 @@ Built SHA-256:
 - Interposer: `e0e10809db98a278518b6e063c641fa88216b5fa630964a388b86308f71683b6`
 - Unchanged `server-storage/disk.c`: `1655db74306407efd97bdac386a01c3d05a434b547eefffa7bcd34471bac8992`
 
-No successful restart result, actual before-retry read classification, exact committed same-key result, no-duplicates/unrelated-state proof, normal successful lifecycle stop or coordinator verification is claimed. This remains an incomplete test-only handoff, not release evidence.
+No successful restart result, actual before-retry read classification, exact committed same-key result, no-duplicates/unrelated-state proof, normal successful lifecycle stop or coordinator verification is claimed. This historical attempt remains incomplete; see the separate passing follow-up below.
+
+## Ordinary HTTP crash, restart and retry at clean 3381883
+
+The retained test-only interposer, fixture and replay runner exercise the normal copied Blood CLI against an owned legacy-format singleton-vault store seeded via real enrollment. No production source, dependency or pin changed. The interposer calls real `linkat` first and holds only the exact scoped stage/destination from the fixture; fixed segmented `POST_LINK` and keepalive barriers precede the deliberate SIGKILL. Restart uses the ordinary CLI with no hook.
+
+The first focused run observed real authenticated post-link receipt, identical stage/destination inode and bytes (`nlink=2`), no committed target catalog or key, SIGKILL and reaping, stale lease replacement, stage reclaim with linked inode intact (`nlink=1`), an authorized pre-retry `404 NOT_FOUND`, and same-key `200 alreadyPresent` with committed catalog. It stopped at the exact result-ledger assertion. The fixture had expected a named-vault operation; the actual persisted vault is proved to be a legacy singleton (`singleton=1`), for which the correct operation is `put-object-v1`. Only the test oracle was corrected; digest, caller identity, exact stored result, one terminal record and expiry checks remain. Normal startup scanner changes on pre-existing catalog rows are restricted to verified integrity fields with bounded timestamps; all other authority and schema are compared exactly.
+
+One coordinator rebuild and focused runtime rerun passed after that correction: all stages above, `COMMITTED_KEY_PASS`, authenticated 200 byte-exact readback, repeat same-key 200 with unchanged committed state, no duplicate file/stage and unrelated-state preservation, ordinary SIGTERM, no residual owner, and private and host scratch cleanup. The earlier archive hashes still match. The first run and coordinator rerun are the only live invocations in this continuation.
+
+```sh
+bash -n blood-client/interop/server-publication-restart-replay.sh
+bash blood-client/interop/server-publication-restart-replay.sh "$PWD/.cache/server-publication-restart-3381883/replay-fresh"
+```
+
+Runner accepts the pinned base or a descendant with unchanged protected sources. It builds fresh offline in private net/PID/tmp with pinned Blood 0.0.23, Clang 21.1.8, Bun 1.4.2, strict TypeScript, normal CLI check, selected lint (0 findings), ELF/linker ABI check, and exact allowlisted runtime labels. CLI ELF64 x86-64 dynamic PIE uses the pinned Nix glibc 2.44-25 loader and imports `linkat@GLIBC_2.4`; test interposer exports the libc `linkat` ABI. Coordinator artifacts in `.cache/server-publication-restart-3381883/coordinator/` contain safe labels, ABI and source hashes, no ELF, database, frame, credential, or raw child streams. No cross-version deployment, power-loss, multi-tenant, or full recovery parity claim.
