@@ -24,13 +24,13 @@ const revisionId = (n: number) => `${n.toString(16).padStart(8, "0")}-1234-1234-
 
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
-async function setup(path = ":memory:", authorize: () => Promise<any> = async () => ({ vaultId, deviceId, principalId })) {
+async function setup(path = ":memory:", authorize: () => Promise<any> = async () => ({ vaultId, deviceId, principalId }), clock = () => 1_000) {
   const root = await mkdtemp(join(tmpdir(), "nanosync-revisions-")); roots.push(root);
   const filesystem = new LocalFilesystem(root);
   const database = new ServerMetadataDatabase(path);
   database.writeTransaction((tx) => tx.run("INSERT OR IGNORE INTO server_state(singleton, vault_id, current_head_revision_id, current_sequence) VALUES (1, ?, NULL, 0)", [vaultId]));
   const catalog = new ObjectCatalogRepository(database), revisions = new RevisionRepository(database);
-  const handle = createServerHandler({ filesystem, catalog, revisions, authorize, clock: () => 1_000 });
+  const handle = createServerHandler({ filesystem, catalog, revisions, authorize, clock });
   return { root, filesystem, database, catalog, revisions, handle };
 }
 
@@ -109,6 +109,35 @@ describe("revision head HTTP", () => {
     expect(fetched.sequence).toBe(2); expect(fetched.revision.createdAt).toBe("2026-01-02T00:00:00.000Z");
     const conflict = await env.handle(request({ ...next, createdAt: "2026-01-03T00:00:00.000Z" }, genesisId, "publish"));
     expect(conflict.status).toBe(409); expect((await body(conflict)).code).toBe("IDEMPOTENCY_KEY_REUSE");
+  });
+
+  test("offline advances replay accepted and stale outcomes past the stored expiry", async () => {
+    let now = 1_000;
+    const expires = now + 7 * 24 * 60 * 60_000;
+    const env = await setup(":memory:", undefined, () => now);
+    await bootstrap(env);
+    const first = await proposal(env, 30, [genesisId]);
+    const stale = await proposal(env, 31, [genesisId]);
+    const advance = (revision: RevisionEnvelope, base: string, key: string) => env.handle(request(revision, base, key));
+    expect(await body(await advance(first, genesisId, "first"))).toMatchObject({ status: "accepted", sequence: 2 });
+    const staleResult = { status: "staleHead", currentRevisionId: first.revisionId };
+    expect(await body(await advance(stale, genesisId, "stale"))).toEqual(staleResult);
+    expect(env.database.all("SELECT DISTINCT expires_at_ms FROM idempotency_records")).toEqual([{ expires_at_ms: expires }]);
+
+    const latest = await proposal(env, 32, [first.revisionId]);
+    expect(await body(await advance(latest, first.revisionId, "latest"))).toMatchObject({ status: "accepted", sequence: 3 });
+    for (now of [expires - 1, expires, expires + 1, expires * 10]) {
+      expect(await body(await advance(first, genesisId, "first"))).toEqual({
+        status: "alreadyAccepted", revisionId: first.revisionId, sequence: 2,
+      });
+      expect(await body(await advance(stale, genesisId, "stale"))).toEqual(staleResult);
+      const conflict = await advance(stale, genesisId, "first");
+      expect(conflict.status).toBe(409);
+      expect(await body(conflict)).toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE" });
+    }
+    expect(await body(await env.handle(new Request("http://local/v1/head")))).toMatchObject({
+      revisionId: latest.revisionId, sequence: 3,
+    });
   });
 
   test("serializes concurrent proposals with one winner and preserves stale ancestry for merge", async () => {

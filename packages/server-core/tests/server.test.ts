@@ -19,7 +19,7 @@ const principalId = "323e4567-e89b-12d3-a456-426614174000";
 const objectId = "ab" + "0".repeat(62);
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
-async function setup(authorize: (request: Request) => Promise<any> = async () => ({ vaultId, deviceId, principalId }), seed = true) {
+async function setup(authorize: (request: Request) => Promise<any> = async () => ({ vaultId, deviceId, principalId }), seed = true, clock?: () => number) {
   const root = await mkdtemp(join(tmpdir(), "nanosync-core-")); roots.push(root);
   const filesystem = new LocalFilesystem(root); const database = new ServerMetadataDatabase(":memory:");
   await filesystem.existsBatch([]);
@@ -28,7 +28,7 @@ async function setup(authorize: (request: Request) => Promise<any> = async () =>
   ));
   const catalog = new ObjectCatalogRepository(database);
   const revisions = new RevisionRepository(database);
-  return { root, filesystem, database, catalog, revisions, handle: createServerHandler({ filesystem, catalog, revisions, authorize }) };
+  return { root, filesystem, database, catalog, revisions, handle: createServerHandler({ filesystem, catalog, revisions, authorize, clock }) };
 }
 function uuidBytes(uuid: string): Uint8Array { return Uint8Array.from(uuid.replaceAll("-", "").match(/../g)!, (part) => Number.parseInt(part, 16)); }
 function frame(type: "chunk" | "manifest" | "revision-private" = "chunk", id = objectId, payloadLength = 5): Uint8Array {
@@ -95,6 +95,25 @@ describe("streaming object routes", () => {
     expect(downloaded.status).toBe(200); expect(downloaded.headers.get("content-length")).toBe(String(bytes.byteLength));
     expect(downloaded.headers.get("x-nanosync-object-type")).toBe("chunk");
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(new Uint8Array(bytes));
+  });
+  test("object PUT replay and key conflicts survive the stored expiry", async () => {
+    let now = 1_000;
+    const expiry = now + 7 * 24 * 60 * 60_000;
+    const { handle, database } = await setup(undefined, true, () => now);
+    const bytes = frame();
+    const stored = { protocolVersion: 1, status: "stored" };
+    expect(await body(await handle(putRequest(bytes)))).toEqual(stored);
+    const record = database.get<{ expires_at_ms: number }>("SELECT expires_at_ms FROM idempotency_records");
+    expect(record?.expires_at_ms).toBe(expiry);
+
+    for (now of [expiry - 1, expiry, expiry + 1]) {
+      expect(await body(await handle(putRequest(bytes)))).toEqual(stored);
+      const conflict = await handle(putRequest(bytes, "upload-1", objectId, {
+        "x-nanosync-ciphertext-sha256": "1".repeat(64),
+      }));
+      expect(conflict.status).toBe(409);
+      expect(await body(conflict)).toMatchObject({ code: "IDEMPOTENCY_KEY_REUSE" });
+    }
   });
   test("supports closed, open, and suffix ranges and rejects malformed ranges", async () => {
     const { handle } = await setup(); const bytes = frame(); await handle(putRequest(bytes));
