@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes, X509Certificate } from 'node:crypto';
+import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   readlinkSync, rmSync, unlinkSync, writeFileSync,
@@ -9,7 +9,10 @@ import { join, resolve } from 'node:path';
 import { checkServerIdentity } from 'node:tls';
 import { adminAssets } from '../../packages/admin-ui/generated/assets.ts';
 
-// Test-only six-request proxy; not a deployment proxy or a streaming/upload fixture.
+import { decodeRecoverySecret, decryptObject, encryptChunk, unwrapMasterKey } from '../../packages/sync-core/src/index.ts';
+import { relayObject } from './server-deployment-relay.ts';
+
+// Test-only six-request proxy, optionally one exact chunk route; not a deployment proxy.
 let stage = 'arguments';
 let scratch: string | undefined;
 let child: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
@@ -32,7 +35,9 @@ function listeners() {
 }
 
 try {
-  check(Bun.version === '1.4.2' && process.argv.length === 6, 'pinned_bun_arguments');
+  const chunkMode = process.argv[6] === '--ordinary-chunk';
+  check(Bun.version === '1.4.2' && (process.argv.length === 6
+    || (chunkMode && process.argv.length === 7)), 'pinned_bun_arguments');
   const binary = resolve(process.argv[2]!);
   const openssl = resolve(process.argv[3]!);
   check(readlinkSync('/proc/self/ns/net') !== process.argv[4], 'new_network_namespace');
@@ -73,6 +78,26 @@ try {
     && !initOut.includes(password) && !initErr.includes(password), 'normal_password_file_init');
   unlinkSync(passwordFile);
 
+  async function owner(args: string[]) {
+    const operation = Bun.spawn([cli, 'server', ...args, '--server-dir', root,
+      '--json', '--non-interactive'], {
+      env, cwd: scratch!, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    });
+    const [code, out, err] = await Promise.all([operation.exited,
+      new Response(operation.stdout).text(), new Response(operation.stderr).text()]);
+    check(code === 0 && !out.includes(password) && !err.includes(password), 'normal_owner_cli');
+    const result = JSON.parse(out);
+    check(result.ok === true && result.code === 'OK', 'normal_owner_result');
+    return result.data;
+  }
+  const recoveryFile = join(scratch, 'recovery');
+  let vaultId = '';
+  if (chunkMode) {
+    stage = 'normal_cli_vault_creation';
+    vaultId = (await owner(['vaults', 'create', '--name', 'TLS chunk fixture',
+      '--recovery-output', recoveryFile])).vaultId;
+  }
+
   function certificate(args: string[]) {
     stage = 'local_certificate_generation';
     const result = Bun.spawnSync([openssl, ...args], {
@@ -102,6 +127,8 @@ try {
   let origin = '';
   let forwarded = 0;
   let proxyFailure = false;
+  let objectPath: string | undefined;
+  let objectsForwarded = 0;
   proxy = Bun.serve({ hostname: '127.0.0.1', port: 0,
     tls: { cert: leaf, key: readFileSync(join(scratch, 'leaf.key')) },
     async fetch(incoming) {
@@ -109,14 +136,28 @@ try {
         const url = new URL(incoming.url);
         assert.equal(url.origin, origin);
         assert.equal(incoming.headers.get('host'), new URL(origin).host);
-        assert(['/v1/capabilities', '/admin', '/admin/api/session'].includes(url.pathname));
+        const objectRoute = chunkMode && objectPath !== undefined && url.pathname === objectPath;
+        const setupRoute = chunkMode && ['/v1/auth/password', '/v1/auth/enrollments',
+          '/v1/auth/enrollments/status', '/v1/recovery-wrap'].includes(url.pathname);
+        assert(objectRoute || setupRoute
+          || ['/v1/capabilities', '/admin', '/admin/api/session'].includes(url.pathname));
         assert.equal(url.search, '');
         assert(![...incoming.headers.keys()].some(name =>
           name === 'forwarded' || name.startsWith('x-forwarded-')));
         const headers = new Headers({ host: new URL(origin).host });
-        for (const name of ['origin', 'x-nanosync-csrf', 'content-type', 'cookie']) {
+        const names = ['origin', 'x-nanosync-csrf', 'content-type', 'cookie'];
+        if (chunkMode) names.push('authorization', 'x-nanosync-vault-id', 'content-length',
+          'x-nanosync-protocol-version', 'x-nanosync-object-format-version',
+          'x-nanosync-ciphertext-sha256', 'idempotency-key');
+        for (const name of names) {
           const value = incoming.headers.get(name);
           if (value !== null) headers.set(name, value);
+        }
+        if (objectRoute) {
+          assert(['GET', 'PUT'].includes(incoming.method));
+          const response = await relayObject(incoming, backend + objectPath, headers);
+          objectsForwarded++;
+          return response;
         }
         const body = await incoming.arrayBuffer();
         assert(body.byteLength <= 4096);
@@ -162,8 +203,10 @@ try {
     .map(port => `0100007F:${port.toString(16).toUpperCase().padStart(4, '0')}`).sort();
   check(JSON.stringify(listeners()) === JSON.stringify(expectedListeners), 'only_two_private_listeners');
 
-  function request(path: string, method = 'GET', headers: Record<string, string> = {}, body?: string) {
-    return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: string }>(
+  function request(path: string, method = 'GET', headers: Record<string, string> = {},
+    body?: string | Uint8Array, limit = 262144) {
+    return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders;
+      body: string; bytes: Buffer }>(
       (resolveResponse, reject) => {
         const request = httpsRequest({ hostname: '127.0.0.1', port: tlsPort, servername: 'localhost',
           path, method, ca, rejectUnauthorized: true, agent: false,
@@ -176,14 +219,19 @@ try {
           const socket = response.socket as import('node:tls').TLSSocket;
           check(socket.authorized && socket.remoteAddress === '127.0.0.1'
             && socket.remotePort === tlsPort, 'verified_local_tls_peer');
-          let text = '';
-          response.on('data', bytes => {
-            text += bytes.toString();
-            if (text.length > 262144) response.destroy(Error('response bound'));
+          const chunks: Buffer[] = [];
+          let length = 0;
+          response.on('data', (bytes: Buffer) => {
+            length += bytes.length;
+            if (length > limit) response.destroy(Error('response bound'));
+            else chunks.push(bytes);
           });
           response.on('error', reject);
-          response.on('end', () => resolveResponse({ status: response.statusCode!,
-            headers: response.headers, body: text }));
+          response.on('end', () => {
+            const bytes = Buffer.concat(chunks);
+            resolveResponse({ status: response.statusCode!, headers: response.headers,
+              body: bytes.toString(), bytes });
+          });
         });
         request.on('error', reject);
         request.end(body);
@@ -241,6 +289,72 @@ try {
   check(loggedOut.headers['cache-control'] === 'no-store', 'logged_out_no_store');
   check(!proxyFailure && forwarded === 6, 'six_normal_requests_forwarded');
   console.log('HTTPS_OWNER_SESSION_LOGOUT_PASS');
+
+  if (chunkMode) {
+    async function api(path: string, expected: number, token?: string, body?: unknown,
+      extra: Record<string, string> = {}) {
+      const response = await request(path, body === undefined ? 'GET' : 'POST', {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...extra,
+      }, body === undefined ? undefined : JSON.stringify(body));
+      check(response.status === expected && response.headers['cache-control'] === 'no-store',
+        'normal_authenticated_api');
+      return JSON.parse(response.body);
+    }
+    stage = 'normal_https_password_login';
+    const token = (await api('/v1/auth/password', 200, undefined,
+      { protocolVersion: 1, password })).sessionToken as string;
+    check(typeof token === 'string' && token.length > 0, 'normal_device_token');
+    const deviceId = randomUUID();
+    stage = 'normal_https_pending_enrollment';
+    check((await api('/v1/auth/enrollments', 202, token, { protocolVersion: 1, deviceId,
+      displayName: 'TLS chunk fixture', platform: 'linux', clientVersion: '1',
+      fingerprint: randomBytes(32).toString('base64url') })).status === 'pending', 'pending_device');
+    stage = 'normal_cli_owner_approval';
+    await owner(['devices', 'approve', '--device-id', deviceId]);
+    check((await api('/v1/auth/enrollments/status', 200, token)).status === 'approved',
+      'approved_device');
+    stage = 'normal_https_recovery_wrap';
+    const wrap = await api('/v1/recovery-wrap', 200, token, undefined,
+      { 'x-nanosync-vault-id': vaultId });
+    const recovery = await decodeRecoverySecret(readFileSync(recoveryFile, 'utf8').trim());
+    unlinkSync(recoveryFile);
+    const master = await unwrapMasterKey(wrap.recoveryWrap, recovery, vaultId);
+    recovery.fill(0);
+    try {
+      const plaintext = new Uint8Array(4 * 1024 * 1024);
+      for (let index = 0; index < plaintext.length; index++) plaintext[index] = index % 251;
+      const object = await encryptChunk(plaintext, master, vaultId);
+      check(object.frame.length === 4_194_400, 'ordinary_chunk_frame_length');
+      objectPath = `/v1/objects/chunk/${object.reference.objectId}`;
+      const authorization = { authorization: `Bearer ${token}`, 'x-nanosync-vault-id': vaultId };
+      stage = 'https_ordinary_chunk_upload';
+      const upload = await request(objectPath, 'PUT', { ...authorization,
+        'content-length': String(object.frame.length), 'x-nanosync-protocol-version': '1',
+        'x-nanosync-object-format-version': '1',
+        'x-nanosync-ciphertext-sha256': object.reference.ciphertextChecksum,
+        'idempotency-key': randomBytes(32).toString('hex'),
+      }, object.frame);
+      check(upload.status === 201 && upload.body === '{"protocolVersion":1,"status":"stored"}'
+        && upload.headers['cache-control'] === 'no-store', 'ordinary_chunk_stored');
+      stage = 'https_ordinary_chunk_download';
+      const download = await request(objectPath, 'GET', authorization, undefined, object.frame.length);
+      check(download.status === 200 && download.headers['content-type'] === 'application/octet-stream'
+        && download.headers['x-nanosync-protocol-version'] === '1'
+        && download.headers['x-nanosync-object-format-version'] === '1'
+        && download.headers['x-nanosync-object-type'] === 'chunk'
+        && download.headers['x-nanosync-ciphertext-sha256'] === object.reference.ciphertextChecksum
+        && download.headers['cache-control'] === 'no-store'
+        && (download.headers['content-length'] === undefined
+          || download.headers['content-length'] === String(object.frame.length)), 'ordinary_chunk_headers');
+      check(download.bytes.equals(Buffer.from(object.frame)), 'ordinary_chunk_exact_frame_eof');
+      check(Buffer.from(await decryptObject(download.bytes, master, vaultId, object.reference))
+        .equals(Buffer.from(plaintext)), 'ordinary_chunk_authenticated_plaintext_equality');
+      check(!proxyFailure && Number(forwarded) === 10 && objectsForwarded === 2,
+        'bounded_setup_and_two_object_requests');
+      console.log('HTTPS_ORDINARY_CHUNK_EXACT_DECRYPTED_PASS');
+    } finally { master.fill(0); }
+  }
 
   stage = 'normal_sigterm_shutdown';
   child.kill('SIGTERM');
