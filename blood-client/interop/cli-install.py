@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import secrets
+import uuid
 import shutil
 import stat
 import subprocess
@@ -80,7 +82,79 @@ def smoke(cli, environment, work):
             assert (actual.returncode, actual.stdout, actual.stderr) == (2, *streams)
 
 
-def exercise(first, second, *, upgrade_rollback=False):
+class InstalledState:
+    """Small genesis-only handoff through the one installer-owned path."""
+
+    def __init__(self, cli, environment, work, root):
+        self.cli, self.environment, self.work = cli, {**environment, "PATH": str(cli.parent)}, work
+        self.server = root / "handoff-server"
+        self.server.mkdir(mode=0o700)
+        self.password = root / "handoff-password"
+        with self.password.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(secrets.token_hex(32).encode() + b"\n")
+        self.vaults = []
+        self.protected = {}
+        self.root = root
+
+    def invoke(self, arguments, expected=None):
+        # Do not use the logging runner: unverified output may contain recovery material.
+        result = subprocess.run(
+            [self.cli, "server", "--server-dir", str(self.server), "--non-interactive",
+             *arguments, "--json"], env=self.environment, cwd=self.work,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        assert result.returncode == 0 and result.stderr == b"", "state command failed; output discarded"
+        envelope = json.loads(result.stdout)
+        data = envelope["data"] if expected is None else expected
+        encoded = (json.dumps({"ok": True, "code": "OK", "data": data},
+                              separators=(",", ":")) + "\n").encode()
+        assert result.stdout == encoded, "state command envelope differs; output discarded"
+        return data
+
+    def files(self):
+        # DB contents legitimately change on create; preserve its identity/mode, not its bytes.
+        protected = [self.server / "metadata.sqlite", self.server / "pepper.hex",
+                     self.password, *self.root.glob("handoff-*-recovery")]
+        snapshot = {}
+
+        for path in protected:
+            info = path.lstat()
+            assert (info.st_uid == os.getuid() and stat.S_ISREG(info.st_mode) and
+                    stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1), "nonprivate state file"
+            identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink)
+            snapshot[path] = (identity, None if path.name == "metadata.sqlite" else digest(path))
+        unchanged = all(snapshot.get(path) == value for path, value in self.protected.items())
+        assert unchanged, "protected file changed"
+        self.protected = snapshot
+        directory = self.server.stat()
+        assert directory.st_uid == os.getuid() and stat.S_IMODE(directory.st_mode) == 0o700
+
+    def initialize(self):
+        self.invoke(["init", "--password-file", str(self.password)],
+                    {"initialized": True, "serverDirectory": str(self.server)})
+        self.files()
+        self.view("legacy-empty")
+
+    def create(self, name):
+        recovery = self.root / f"handoff-{len(self.vaults)}-recovery"
+        assert not recovery.exists(), "recovery path is not fresh"
+        data = self.invoke(["vaults", "create", "--name", name, "--recovery-output", str(recovery)])
+        identity = data["vaultId"]
+        assert str(uuid.UUID(identity)) == identity and data == {"vaultId": identity, "name": name}
+        assert identity not in [vault["vaultId"] for vault in self.vaults]
+        self.vaults.append({"vaultId": identity, "name": name, "sequence": 1})
+        self.files()
+
+    def view(self, phase):
+        expected = {"vaults": sorted(self.vaults, key=lambda vault: vault["name"].lower())}
+        self.invoke(["vaults", "view"], expected)
+        self.files()
+        print(json.dumps({"phase": phase, "installed_path": str(self.cli), **expected,
+                          "protected_files_unchanged": True, "private_modes": True}))
+
+
+def exercise(first, second, *, upgrade_rollback=False, state_handoff=False):
+    assert not state_handoff or upgrade_rollback, "state handoff requires --upgrade-rollback"
     assert platform.system() == "Linux" and platform.machine() == "x86_64"
     for binary in [first, second]:
         header = binary.read_bytes()[:20]
@@ -157,6 +231,11 @@ def exercise(first, second, *, upgrade_rollback=False):
         install(contains=f"Installed nanosync {FIRST}")
         owned = receipt(FIRST, first)
         smoke(cli, environment, work)
+        state = InstalledState(cli, environment, work, root) if state_handoff else None
+        if state is not None:
+            state.initialize()
+            state.create("handoff-legacy-genesis")
+            state.view("legacy-created")
         if not upgrade_rollback:
             install(overrides={"PATH": f"{cli.parent}:{tools}"})
             receipt(FIRST, first)
@@ -165,6 +244,10 @@ def exercise(first, second, *, upgrade_rollback=False):
         install(contains=f"Installed nanosync {SECOND}")
         receipt(SECOND, second)
         smoke(cli, environment, work)
+        if state is not None:
+            state.view("native-prior-exact")
+            state.create("handoff-native-genesis")
+            state.view("native-created-both")
         before = cli.read_bytes(), owned.read_bytes()
 
         def refused(contains, flags=(), overrides=None):
@@ -177,10 +260,16 @@ def exercise(first, second, *, upgrade_rollback=False):
         refused("downgrade", overrides={"NANOSYNC_VERSION": FIRST})
         if upgrade_rollback:
             smoke(cli, environment, work)
+            if state is not None:
+                state.view("native-after-refusal")
             install(contains=f"Installed nanosync {FIRST}", flags=["--allow-downgrade"],
                     overrides={"NANOSYNC_VERSION": FIRST})
             receipt(FIRST, first)
             smoke(cli, environment, work)
+            if state is not None:
+                state.view("legacy-explicit-rollback-both")
+                print("PASS: installed genesis-only state handoff; two exact IDs/names/sequence-1 heads; "
+                      "first vault unchanged; protected non-DB bytes and file identities/modes preserved")
         else:
             checksum = root / "assets" / SECOND / (ASSET + ".sha256")
             checksum.write_text(f"{'0' * 64}  {ASSET}\n")
@@ -244,8 +333,11 @@ if __name__ == "__main__":
         upgrade_rollback = arguments[:1] == ["--upgrade-rollback"]
         if upgrade_rollback:
             arguments = arguments[1:]
+        state_handoff = arguments[:1] == ["--state-handoff"]
+        if state_handoff:
+            arguments = arguments[1:]
         assert len(arguments) == 2, (
             "Usage: python3 cli-install.py FIRST_BLOOD_CLI SECOND_BLOOD_CLI\n"
-            "   or: python3 cli-install.py --upgrade-rollback LEGACY_CLI BLOOD_CLI")
+            "   or: python3 cli-install.py --upgrade-rollback [--state-handoff] LEGACY_CLI BLOOD_CLI")
         exercise(*[Path(argument).resolve(strict=True) for argument in arguments],
-                 upgrade_rollback=upgrade_rollback)
+                 upgrade_rollback=upgrade_rollback, state_handoff=state_handoff)
