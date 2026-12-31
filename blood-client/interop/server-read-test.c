@@ -2,6 +2,11 @@
 #define _GNU_SOURCE
 #include <unistd.h>
 #include <openssl/evp.h>
+#include <sys/stat.h>
+static ssize_t checked_compare_pread(int fd, void *data, size_t size, off_t offset);
+static int checked_compare_stat(int fd, struct stat *info);
+#define pread checked_compare_pread
+#define fstat checked_compare_stat
 static ssize_t checked_inspect_read(int fd, void *data, size_t size);
 static int checked_stage_link(int source, const char *name, int target, const char *leaf, int flags);
 #define linkat checked_stage_link
@@ -18,6 +23,8 @@ static int checked_hash_final(EVP_MD_CTX *hash, unsigned char *out, unsigned int
 #define EVP_DigestFinal_ex checked_hash_final
 #include "../server-storage/disk.c"
 #undef read
+#undef pread
+#undef fstat
 #undef linkat
 #undef EVP_MD_CTX_new
 #undef EVP_MD_CTX_free
@@ -51,6 +58,34 @@ static size_t inspect_limit;
 static int hash_failure, hashes_live;
 static int stop_after_read, stop_on_final, cancel_signal, inspected_fd;
 static int stop_after_stage_link;
+static int compare_behavior, compare_calls, compare_stage, compare_writer;
+
+static int checked_compare_stat(int fd, struct stat *info) {
+    if (compare_behavior == 7 && compare_calls) { errno = EIO; return -1; }
+    return fstat(fd, info);
+}
+
+static ssize_t checked_compare_pread(int fd, void *data, size_t size, off_t offset) {
+    assert(size <= 65536);
+    compare_calls++;
+    if (compare_behavior == 2 || (compare_behavior == 3 && fd == compare_stage)) {
+        errno = EIO; return -1;
+    }
+    if (compare_behavior == 4) return 0;
+    if (compare_behavior == 5 && compare_calls == 1) { errno = EINTR; return -1; }
+    if (compare_behavior == 1 && size > 4093) size = 4093;
+    off_t position = lseek(fd, 0, SEEK_CUR);
+    assert(position >= 0);
+    ssize_t result = pread(fd, data, size, offset);
+    assert(lseek(fd, 0, SEEK_CUR) == position);
+    if (compare_calls == 1) {
+        if (compare_behavior == 6) assert(!raise(SIGTERM));
+        if (compare_behavior == 8) assert(!fchmod(compare_writer, 0640));
+        if (compare_behavior == 9) assert(pwrite(compare_stage, "x", 1, 0) == 1);
+        if (compare_behavior == 10) assert(!ftruncate(compare_writer, 1));
+    }
+    return result;
+}
 
 static int checked_stage_link(int source, const char *name, int target, const char *leaf, int flags) {
     int result = linkat(source, name, target, leaf, flags);
@@ -689,7 +724,11 @@ static void stream_held(struct ingress_handoff *handoff, struct stream_stage *st
 enum stream_case { STREAM_DONE, STREAM_EOF, STREAM_ABORT, STREAM_STOP,
     STREAM_EXPIRE, STREAM_CLOSE, STREAM_IO_FAILURE, STREAM_BAD_DIGEST,
     STREAM_BAD_LENGTH, STREAM_PUBLISH, STREAM_EXISTS, STREAM_VALID_STOP,
-    STREAM_POSTLINK_STOP, STREAM_VALIDATE_STOP, STREAM_INSPECT_ABORT, STREAM_FILE_LENGTH };
+    STREAM_POSTLINK_STOP, STREAM_VALIDATE_STOP, STREAM_INSPECT_ABORT, STREAM_FILE_LENGTH,
+    STREAM_IDENTICAL_CASE, STREAM_DIFFERENT_CASE, STREAM_SHORT_COMPARE,
+    STREAM_EXISTING_READ_ERROR, STREAM_STAGE_READ_ERROR, STREAM_COMPARE_EOF,
+    STREAM_COMPARE_EINTR, STREAM_COMPARE_STOP, STREAM_COMPARE_STAT_ERROR,
+    STREAM_COMPARE_MODE_ERROR, STREAM_COMPARE_STAGE_CHANGE, STREAM_COMPARE_LENGTH_CHANGE };
 
 // Structurally valid chunk frame, with deterministic opaque payload/tag (not authenticated).
 static void stream_frame(unsigned char *bytes, size_t length) {
@@ -770,20 +809,44 @@ static void stream_final(struct stream_stage *stage, enum stream_case action,
     struct stat verified, published;
     assert(!fstat(write->file, &verified));
     assert(!stream_validation_bind(owner, "validated-target/object"));
-    if (action == STREAM_EXISTS) {
-        int existing = openat(write->parent, write->leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        assert(existing >= 0 && pwrite(existing, "old", 3, 0) == 3);
-        assert(!close(existing));
+    int duplicate = action >= STREAM_IDENTICAL_CASE;
+    struct stat original = {0};
+    if (action == STREAM_EXISTS || duplicate) {
+        compare_writer = openat(write->parent, write->leaf, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        assert(compare_writer >= 0);
+        assert(pwrite(compare_writer, duplicate ? bytes : (const unsigned char *)"old",
+            duplicate ? length : 3, 0) == (ssize_t)(duplicate ? length : 3));
+        if (action == STREAM_DIFFERENT_CASE)
+            assert(pwrite(compare_writer, "!", 1, (off_t)length - 1) == 1);
+        assert(!fstat(compare_writer, &original));
     }
     if (action == STREAM_VALID_STOP) assert(!raise(SIGTERM));
     if (action == STREAM_POSTLINK_STOP) stop_after_stage_link = 1;
-    int wanted = action == STREAM_EXISTS ? -EEXIST : action == STREAM_VALID_STOP ? -ECANCELED : 0;
+    compare_calls = 0;
+    compare_stage = write->file;
+    compare_behavior = action >= STREAM_SHORT_COMPARE ? action - STREAM_SHORT_COMPARE + 1 : 0;
+    int wanted = STREAM_STORED;
+    if (action == STREAM_EXISTS || action == STREAM_DIFFERENT_CASE) wanted = STREAM_CONFLICT;
+    if (action == STREAM_IDENTICAL_CASE || action == STREAM_SHORT_COMPARE) wanted = STREAM_IDENTICAL;
+    if (action == STREAM_VALID_STOP || action == STREAM_COMPARE_STOP) wanted = -ECANCELED;
+    if (action == STREAM_EXISTING_READ_ERROR || action == STREAM_STAGE_READ_ERROR ||
+        action == STREAM_COMPARE_EOF || action == STREAM_COMPARE_STAT_ERROR) wanted = -EIO;
+    if (action == STREAM_COMPARE_EINTR) wanted = STREAM_IDENTICAL;
+    if (action == STREAM_COMPARE_MODE_ERROR) wanted = -EPERM;
+    if (action == STREAM_COMPARE_STAGE_CHANGE) wanted = -EBADMSG;
+    if (action == STREAM_COMPARE_LENGTH_CHANGE) wanted = -EIO;
     assert(stream_validation_publish(owner) == wanted);
+    if (action == STREAM_EXISTS || action == STREAM_VALID_STOP || action == STREAM_POSTLINK_STOP)
+        assert(!compare_calls);
+    if (action == STREAM_IDENTICAL_CASE || action == STREAM_DIFFERENT_CASE) assert(compare_calls == 6);
+    if (action == STREAM_COMPARE_EINTR) assert(compare_calls == 7);
+    compare_behavior = 0;
+    if (action == STREAM_EXISTS || duplicate) assert(!close(compare_writer));
     if (action == STREAM_POSTLINK_STOP) assert(stopping && !stop_after_stage_link);
     stopping = 0;
     assert(write->file == -1 && write->parent == -1 && owner->terminal);
-    assert(stream_validation_publish(owner) == (wanted ? wanted : -EBADF));
-    assert(stream_validation_abort(owner) == wanted);
+    assert(stream_validation_publish(owner) == (wanted < 0 ? wanted : -EBADF));
+    assert(stream_validation_abort(owner) == (wanted < 0 ? wanted : 0));
     int parent = openat(write->disk->objects, "validated-target", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     assert(parent >= 0);
     if (action == STREAM_PUBLISH || action == STREAM_POSTLINK_STOP) {
@@ -794,10 +857,19 @@ static void stream_final(struct stream_stage *stage, enum stream_case action,
         unsigned char actual[70003];
         assert(read(file, actual, length) == (ssize_t)length && !memcmp(actual, bytes, length));
         assert(!close(file) && !unlinkat(parent, "object", 0));
-    } else if (action == STREAM_EXISTS) {
-        unsigned char actual[3];
+    } else if (action == STREAM_EXISTS || duplicate) {
+        unsigned char actual[70003];
         int file = openat(parent, "object", O_RDONLY | O_CLOEXEC);
-        assert(file >= 0 && read(file, actual, 3) == 3 && !memcmp(actual, "old", 3));
+        assert(file >= 0 && !fstat(file, &published));
+        assert(published.st_dev == original.st_dev && published.st_ino == original.st_ino);
+        size_t retained = action == STREAM_COMPARE_LENGTH_CHANGE ? 1 : duplicate ? length : 3;
+        assert(published.st_size == (off_t)retained);
+        assert(read(file, actual, retained) == (ssize_t)retained);
+        if (action == STREAM_DIFFERENT_CASE) {
+            assert(actual[length - 1] == '!');
+            actual[length - 1] = bytes[length - 1];
+        }
+        assert(!memcmp(actual, duplicate ? bytes : (const unsigned char *)"old", retained));
         assert(!close(file) && !unlinkat(parent, "object", 0));
     } else assert(faccessat(parent, "object", F_OK, 0) == -1 && errno == ENOENT);
     assert(!close(parent) && !unlinkat(write->disk->objects, "validated-target", AT_REMOVEDIR));
@@ -923,7 +995,7 @@ static void streaming_checks(void) {
     int64_t packed = nanosync_server_listen(0);
     assert(packed >= 0);
     int listener = packed >> 16;
-    for (enum stream_case action = STREAM_DONE; action <= STREAM_FILE_LENGTH; action++)
+    for (enum stream_case action = STREAM_DONE; action <= STREAM_COMPARE_LENGTH_CHANGE; action++)
         stream_exercise(listener, &disk, action, 70003, 513);
     stream_exercise(listener, &disk, STREAM_DONE, 97, 0);
     stream_exercise(listener, &disk, STREAM_DONE, 97, 97);
@@ -934,10 +1006,12 @@ static void streaming_checks(void) {
     assert(!stream_body_allocations && descriptor_count() == baseline);
     puts("PRIVATE_NATIVE_STREAM_STAGE_BOUNDED_EXACT_EOF_ABORT_STOP_EXPIRY_CLEAN_PASS");
     puts("PRIVATE_FINAL_VALIDATION_EXACT_EVIDENCE_STICKY_REJECT_ABORT_NOREPLACE_STOP_PASS");
+    puts("PRIVATE_EXISTING_EXACT_DUPLICATE_CONFLICT_PREAD_ERRORS_STOP_DISPOSAL_PASS");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     streaming_checks();
+    if (argc == 2 && !strcmp(argv[1], "--stream-only")) return 0;
     char directory[] = "/tmp/nanosync-read-test-XXXXXX";
     assert(mkdtemp(directory));
     int parent = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

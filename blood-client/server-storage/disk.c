@@ -854,6 +854,75 @@ static __attribute__((unused)) int stream_validation_bind(struct stream_validati
     return 0;
 }
 
+// Nonnegative publication outcomes; negative errno is always an operational failure.
+enum stream_publication { STREAM_STORED, STREAM_IDENTICAL, STREAM_CONFLICT };
+
+static int stream_existing_stat(int parent, const char *leaf, int file, struct stat *info) {
+    int result = private_stat(file, 0);
+    if (result) return result;
+    struct stat named;
+    if (fstat(file, info) || fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW)) return -errno;
+    if (info->st_size < 0) return -EIO;
+    return info->st_dev == named.st_dev && info->st_ino == named.st_ino ? 0 : -EBADMSG;
+}
+
+static ssize_t stream_compare_pread(int file, unsigned char *buffer, size_t length, off_t offset) {
+    for (;;) {
+        if (nanosync_server_stop_requested()) return -ECANCELED;
+        ssize_t count = pread(file, buffer, length, offset);
+        if (count < 0 && errno == EINTR) continue;
+        return count < 0 ? -errno : count;
+    }
+}
+
+static int stream_compare_read(int file, unsigned char *buffer, size_t length, off_t offset) {
+    size_t used = 0;
+    while (used < length) {
+        ssize_t count = stream_compare_pread(file, buffer + used, length - used, offset + (off_t)used);
+        if (count <= 0) return count ? (int)count : -EIO;
+        used += (size_t)count;
+    }
+    return 0;
+}
+
+// Only after genuine link EEXIST, while the verified stage fd is still owned.
+static int stream_validation_existing(struct stream_validation *owner) {
+    struct staged_write *write = &owner->write;
+    int file = openat(write->parent, write->leaf, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (file < 0) return -errno;
+    struct stat before, after;
+    int result = stream_existing_stat(write->parent, write->leaf, file, &before);
+    int outcome = STREAM_IDENTICAL;
+    unsigned char existing[65536], staged[65536];
+    if (!result && (uint64_t)before.st_size != write->expected) outcome = STREAM_CONFLICT;
+    for (uint64_t offset = 0; !result && (uint64_t)before.st_size == write->expected &&
+        offset < write->expected;) {
+        size_t count = write->expected - offset;
+        if (count > sizeof(existing)) count = sizeof(existing);
+        result = stream_compare_read(file, existing, count, (off_t)offset);
+        if (!result) result = stream_compare_read(write->file, staged, count, (off_t)offset);
+        if (!result && memcmp(existing, staged, count)) outcome = STREAM_CONFLICT;
+        offset += count;
+    }
+    if (!result && (uint64_t)before.st_size == write->expected) {
+        int files[] = { file, write->file };
+        for (size_t index = 0; !result && index < 2; index++) {
+            ssize_t count = stream_compare_pread(files[index], existing, 1, (off_t)write->expected);
+            if (count) result = count < 0 ? (int)count : -EBADMSG;
+        }
+    }
+    if (!result) result = stream_existing_stat(write->parent, write->leaf, file, &after);
+    if (!result && (before.st_dev != after.st_dev || before.st_ino != after.st_ino ||
+        before.st_size != after.st_size || before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+        before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) result = -EBADMSG;
+    if (!result) result = stream_validation_identity(owner);
+    if (!result && nanosync_server_stop_requested()) result = -ECANCELED;
+    if (close(file) && !result) result = -errno;
+    return result ? result : outcome;
+}
+
 static __attribute__((unused)) int stream_validation_publish(struct stream_validation *owner) {
     struct staged_write *write = &owner->write;
     if (owner->terminal) return write->result ? write->result : -EBADF;
@@ -863,13 +932,20 @@ static __attribute__((unused)) int stream_validation_publish(struct stream_valid
     if (!write->result) write->result = stream_validation_identity(owner);
     if (!write->result && nanosync_server_stop_requested()) write->result = -ECANCELED;
     // Exclusive storage ownership keeps this identity-checked name bound to the verified fd.
-    if (!write->result && linkat(write->disk->temporary, write->staged, write->parent, write->leaf, 0))
-        write->result = -errno;
+    int outcome = STREAM_STORED;
+    if (!write->result && linkat(write->disk->temporary, write->staged, write->parent, write->leaf, 0)) {
+        if (errno == EEXIST) {
+            int compared = stream_validation_existing(owner);
+            if (compared < 0) write->result = compared;
+            else outcome = compared;
+        } else write->result = -errno;
+    }
     // After linking, finish old cleanup even on stop. The verified fd stays owned until here.
     owner->terminal = 1;
     file_inspect_close(&owner->inspect);
     staged_write_release(write);
-    return staged_write_abort(write);
+    int result = staged_write_abort(write);
+    return result ? result : outcome;
 }
 
 int32_t nanosync_server_put(void *handle, const char *key, const unsigned char *data, uint64_t length) {
