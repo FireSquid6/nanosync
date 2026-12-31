@@ -43,7 +43,7 @@ The Blood CLI implements all `client` groups: foreground daemon and opt-in `--ma
 
 Binding, synchronization, unsynced-work checks, ownership locks, and guarded removal remain daemon/shared-engine operations. Neither `--yes` nor `--force` bypasses locks or deletes plaintext. The opt-in service targets this CLI's `client daemon`, is never automatically enabled/started, and refuses customized units.
 
-The [two-login VM proof](daemon-login-followup-evidence.md) covers the standalone daemon preview. A separate [normal CLI installed-entry attempt at `4907df4`](daemon-cli-login-evidence.md) initially stopped on a build-wrapper TMPDIR failure. The follow-up built and checked the standalone CLI in an isolated compiler namespace; no CLI-mode VM has booted, and the passing preview fixtures are unchanged.
+The [two-login VM proof](daemon-login-followup-evidence.md) covers the standalone daemon preview. The [normal CLI follow-up at clean `0388209`](daemon-cli-login-evidence.md#bounded-normal-cli-follow-up-at-clean-0388209) passed one disposable networkless two-login guest using the verified generic CLI without rebuilding: first-login generation/enable-only, full logout barrier, second-login autostart with exact escaped unit/CLI argv and status RPC, graceful stop/disable and teardown. `interop/daemon-login-vm.nix` opts in with `--arg normalCli true`; omitting it retains preview behavior. The coordinator independently reran the identical integrated closure. This is not installed-release, supported-distro or reboot certification.
 
 ## Server, administration and local jobs
 

@@ -31,6 +31,11 @@ def login():
     guard(1000)
     assert Path.home() == Path("/home/verifier")
     helper = SimpleNamespace(**runpy.run_path(sys.argv[2]))
+    normal_cli = sys.argv[4:] == ["normal-cli"]
+    if normal_cli:
+        helper.EXECUTABLE = Path.home() / "private %$/bin/nanosync"
+    arguments = ["client", "daemon"] if normal_cli else []
+    announcement = f"Client daemon listening at {helper.SOCKET}" if normal_cli else "ready"
     state = Path.home() / "login-state.json"
     session = os.environ["XDG_SESSION_ID"]
     metadata = dict(line.split("=", 1) for line in command(
@@ -56,9 +61,17 @@ def login():
     unit = Path.home() / ".config/systemd/user/nanosync.service"
     if not state.exists():
         assert not helper.CLIENT.exists()
+        if normal_cli:
+            helper.EXECUTABLE.parent.parent.mkdir(mode=0o700)
+            helper.EXECUTABLE.parent.mkdir(mode=0o700)
         shutil.copyfile(sys.argv[1], helper.EXECUTABLE)
         helper.EXECUTABLE.chmod(0o700)
-        command(str(helper.EXECUTABLE), "--client-dir", str(helper.CLIENT), "--make-systemd")
+        command(str(helper.EXECUTABLE), *arguments, "--client-dir", str(helper.CLIENT), "--make-systemd")
+        executable_word = '"' + str(helper.EXECUTABLE).replace("%", "%%") + '"'
+        client_word = '"' + str(helper.CLIENT).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+        tokens = " client daemon" if normal_cli else ""
+        expected = f'ExecStart={executable_word}{tokens} "--client-dir" {client_word}'
+        assert [line for line in unit.read_text().splitlines() if line.startswith("ExecStart=")] == [expected]
         assert unit.stat().st_uid == 1000 and unit.stat().st_mode & 0o777 == 0o600
         assert not helper.CLIENT.exists()
         assert not (unit.parent / "default.target.wants/nanosync.service").exists()
@@ -87,7 +100,11 @@ def login():
         ["journalctl", "--user-unit=" + helper.UNIT, "--follow", "--no-tail",
          "--output=json", "--no-pager"], stdout=subprocess.PIPE, text=True)
     try:
-        daemon_pid = helper.ready(journal)
+        daemon_pid = helper.ready(journal, announcement=announcement)
+        expected_arguments = [str(helper.EXECUTABLE), *arguments, "--client-dir", str(helper.CLIENT)]
+        assert Path(f"/proc/{daemon_pid}/cmdline").read_bytes().split(b"\0") == [
+            item.encode() for item in expected_arguments] + [b""]
+        print("EXACT_DAEMON_ARGV", expected_arguments, flush=True)
         assert Path(f"/proc/{daemon_pid}").stat().st_uid == 1000
         assert Path(f"/proc/{daemon_pid}/exe").resolve() == helper.EXECUTABLE
         assert "user@1000.service/app.slice/nanosync.service" in Path(
@@ -95,6 +112,17 @@ def login():
         assert helper.property_value("NRestarts") == "0"
         print("SECOND_LOGIN_AUTOSTART", session, "manager", manager, "daemon", daemon_pid, flush=True)
         helper.stopped()
+        if normal_cli:
+            output = []
+            for line in journal.stdout:
+                record = json.loads(line)
+                if record.get("_PID") != str(daemon_pid):
+                    continue
+                output.append(record.get("MESSAGE"))
+                if record.get("MESSAGE") == "Stopped: true":
+                    break
+            assert output == ["Client daemon", "Stopped: true"], output
+            print("CLI_GRACEFUL_OUTPUT", output, flush=True)
         assert not Path(f"/proc/{daemon_pid}").exists()
         helper.control("disable", helper.UNIT)
         assert helper.property_value("UnitFileState") == "disabled"
@@ -104,6 +132,9 @@ def login():
         assert not helper.OWNER.exists() and not helper.SOCKET.exists()
         shutil.rmtree(helper.CLIENT)
         helper.EXECUTABLE.unlink()
+        if normal_cli:
+            helper.EXECUTABLE.parent.rmdir()
+            helper.EXECUTABLE.parent.parent.rmdir()
         state.write_text(json.dumps({"session": session, "manager": manager,
                                      "leader": int(metadata["Leader"]), "done": True}))
         print("SECOND_LOGIN_STOP_DISABLED: logging out", flush=True)

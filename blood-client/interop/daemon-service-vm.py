@@ -32,12 +32,12 @@ def property_value(name):
     return control("show", UNIT, "--property=" + name, "--value")
 
 
-def ready(journal, previous=0):
+def ready(journal, previous=0, announcement="ready"):
     for line in journal.stdout:
         record = json.loads(line)
         print("JOURNAL", record.get("MESSAGE"), flush=True)
         assert record.get("MESSAGE") != "Blood daemon stopped on a control or state error", record
-        if record.get("MESSAGE") != "ready":
+        if record.get("MESSAGE") != announcement:
             continue
         pid = int(record["_PID"])
         if pid == previous:

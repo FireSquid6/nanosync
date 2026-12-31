@@ -1,5 +1,5 @@
 # Opt-in disposable two-login proof; no host shares or direct user-manager start.
-{ binary }:
+{ binary, normalCli ? false }:
 let
   nixpkgs = (builtins.getFlake (toString ../.)).inputs.nixpkgs;
   pkgs = nixpkgs.legacyPackages.x86_64-linux;
@@ -10,6 +10,7 @@ let
     cp ${builtins.path { path = binary; name = "daemon-preview"; }} $out/bin/daemon-preview
   '';
   fixture = "${pkgs.python3}/bin/python3 -I -u ${./daemon-login-vm.py} ${daemon}/bin/daemon-preview ${./daemon-service-vm.py}";
+  mode = pkgs.lib.optionalString normalCli " normal-cli";
   machine = import (nixpkgs + "/nixos") {
     system = "x86_64-linux";
     configuration = { lib, pkgs, ... }: {
@@ -38,7 +39,7 @@ let
       };
       environment.loginShellInit = ''
         if [ "$(id -u)" = 1000 ] && [ "$(tty)" = /dev/ttyS0 ]; then
-          exec ${fixture} login
+          exec ${fixture} login${mode}
         fi
       '';
       virtualisation = {
@@ -59,7 +60,7 @@ let
         path = [ pkgs.systemd pkgs.coreutils ];
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = "${fixture} orchestrate";
+          ExecStart = "${fixture} orchestrate${mode}";
           ExecStopPost = "+${pkgs.systemd}/bin/systemctl --force --force poweroff";
           StandardOutput = "journal+console";
           StandardError = "journal+console";
