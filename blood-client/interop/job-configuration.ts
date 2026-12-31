@@ -316,9 +316,68 @@ function mergeCases(): Case[] {
       }
     }
   }
-  for (const source of ['<<: {jobs: {dev: []}}', 'jobs: {<<: {dev: []}}']) {
-    add('root/groups stay excluded', source, true, 'refused');
+  for (const key of ['<<', '"<<"', "'<<'", '"\\x3c<"', '!!str <<', '!!merge <<', '!custom <<']) {
+    for (const body of [
+      `${key}: {jobs: {kept: []}}`,
+      `jobs: {kept: []}, ${key}: {jobs: invalid}`,
+      `${key}: {jobs: invalid}, jobs: {kept: []}`,
+      `${key}: [{jobs: {kept: []}}, {jobs: invalid}]`,
+      `${key}: {jobs: {kept: []}}, ${key}: {jobs: invalid}`,
+      `${key}: [{<<: {jobs: {kept: []}}}, {jobs: invalid}]`,
+      `${key}: {jobs: invalid, jobs: {kept: []}}`,
+      `jobs: {kept: []}, ${key}: [null, {}, ~]`,
+    ]) {
+      const source = `{${body}}`;
+      assert.deepEqual(oracle({ mode: 'config', source }).group_order, ['kept']);
+      add(`root ${body}`, source, true);
+    }
   }
+  for (const body of [
+    '<<: {jobs: {}, unknown: private-sentinel}',
+    'jobs: {}, <<: [{jobs: {}}, {unknown: private-sentinel}]',
+    '<<: [{jobs: invalid}, {jobs: {}}]',
+    '<<: {jobs: {dev: [{name: x, command: []}]}}',
+    'jobs: {}, <<: null', 'jobs: {}, <<: ~', 'jobs: {}, <<: *missing',
+  ]) add(`root invalid ${body}`, `{${body}}`, false);
+  for (const merge of ['private-sentinel', '[private-sentinel]', '[[]]', '[false]', '[1]']) {
+    const accepted = merge !== 'private-sentinel';
+    add(`root unsupported ${merge}`, `{jobs: {}, <<: ${merge}}`, accepted, accepted ? 'refused' : undefined);
+  }
+  for (const [source, order] of [
+    ['jobs: {<<: {dev: []}}', ['dev']],
+    ['jobs: {before: [], <<: {middle: [], before: invalid}, after: []}', ['before', 'middle', 'after']],
+    ['jobs: {<<: {middle: [], end: invalid}, after: [], end: []}', ['end', 'middle', 'after']],
+    ['jobs: {<<: [{z: [], same: []}, {a: [], same: invalid}], last: []}', ['same', 'z', 'a', 'last']],
+    ['jobs: {before: [], <<: {10: [], 2: [], true: [], null: [], 1.5: [], "01": []}, after: []}',
+      ['2', '10', 'before', '01', '1.5', 'null', 'true', 'after']],
+    ['jobs: {<<: {!!str 01: [], !!int 2: [], !!bool true: [], !!null null: []}}', ['2', 'null', 'true', '01']],
+    ['jobs: {dev: [], <<: {dev: invalid}}', ['dev']],
+    ['jobs: {<<: {9007199254740993: []}}', ['9007199254740992']],
+  ] as const) {
+    assert.deepEqual(oracle({ mode: 'config', source }).group_order, order);
+    add('group order residual', source, true, 'refused');
+  }
+  for (const source of ['jobs: {<<: {"bad/group": []}}', 'jobs: {<<: {dev: []}, dev: invalid}']) {
+    add('group invalid effective value', source, false);
+  }
+  add('root unsafe numeric group stays refused', '<<: {jobs: {9007199254740993: []}}', true, 'refused');
+  for (const branching of [false, true]) {
+    const within = branching ? 12 : 30;
+    let source = '{jobs: [&a0 {jobs: {}}';
+    for (let index = 1; index <= within + 1; index++) {
+      const previous = index - 1;
+      const merge = branching ? `[*a${previous}, *a${previous}]` : `*a${previous}`;
+      source += `,&a${index} {<<: ${merge}}`;
+    }
+    source += '], jobs: {}';
+    add(`root ${branching ? 'work' : 'depth'} within`, `${source}, <<: *a${within}}`, true);
+    add(`root ${branching ? 'work' : 'depth'} over`, `${source}, <<: *a${within + 1}}`, true, 'refused');
+  }
+  const rootWork = `{<<: {${'jobs: invalid,'.repeat(1000)}}, jobs: {dev: [&sample {name: base, `
+    + 'command: [echo],'.repeat(1000) + '}'
+    + Array.from({ length: 31 }, (_, index) => `,{<<: *sample, name: j${index}}`).join('');
+  add('root shared job budget within', `${rootWork}]}}`, true);
+  add('root shared job budget over', `${rootWork},{<<: *sample, name: over}]}}`, true, 'refused');
   const base = `jobs: {dev: [&sample {name: base, ${'command: [echo],'.repeat(1000)}}`;
   const aliases = Array.from({ length: 32 }, (_, index) => `,{<<: *sample, name: j${index}}`);
   const within = base + aliases.join('');

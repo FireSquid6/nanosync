@@ -22,12 +22,6 @@ pub fn job_name(name: str) -> bool {
     true
 }
 
-priv fn yaml_node(doc: yaml.Doc, map: yaml.NodeId, key: str) -> yaml.NodeId fails { Failure } {
-    let .Some(node) = doc.get(map, key) else { fail invalid_jobs("Missing job field: $key") }
-    let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias") }
-    resolved
-}
-
 priv fn yaml_string(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure } {
     let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias") }
     if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a string") }
@@ -118,17 +112,6 @@ priv fn yaml_group_order(nodes: Map<str, yaml.NodeId>) -> Vec<str> {
     for index in indices { result.push(std.text.show(index)) }
     for key in nodes.keys_view() { if yaml_index_key(key).is_none() { result.push(key.clone()) } }
     result
-}
-
-priv fn yaml_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>) fails { Failure } {
-    if doc.kind(node) != .Map { fail invalid_jobs("Expected a YAML mapping") }
-    let child = doc.first_child(node)
-    while child is .Some(key) {
-        let name = yaml_string(doc, key)?
-        if !allowed.contains(name) { fail invalid_jobs("Unexpected job field: $name") }
-        let .Some(value) = doc.next_child(node, key) else { fail invalid_jobs("Invalid YAML mapping") }
-        child = doc.next_child(node, value)
-    }
 }
 
 priv fn yaml_merge_charge(doc: yaml.Doc, node: yaml.NodeId, mut merge_budget: u64) fails { Failure } {
@@ -243,8 +226,9 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Fa
     options.max_alias_expansions = 1000
     let doc = yaml.parse_with(source, options) catch { _ => fail invalid_jobs("Invalid or oversized job YAML") }
     let .Some(root) = doc.root_id() else { fail invalid_jobs("Expected jobs: mapping of group names to job arrays") }
-    yaml_fields(doc, root, ["jobs"])?
-    let groups = yaml_node(doc, root, "jobs")?
+    let merge_budget: u64 = 65_536
+    let fields = yaml_job_fields(doc, root, ["jobs"], 0, mut merge_budget)?
+    let groups = yaml_job_node(doc, fields, "jobs")?
     if doc.kind(groups) != .Map { fail invalid_jobs("Expected jobs mapping with at most 100 job groups") }
     let group_nodes: Map<str, yaml.NodeId> = Map.new()
     let child = doc.first_child(groups)
@@ -258,7 +242,6 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Fa
         child = doc.next_child(groups, value)
     }
     let result: Map<str, Vec<Job>> = Map.new()
-    let merge_budget: u64 = 65_536
     for group in yaml_group_order(group_nodes) {
         let .Some(value) = group_nodes.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
         let .Some(list) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }

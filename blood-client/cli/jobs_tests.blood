@@ -381,8 +381,65 @@ test "job YAML merges preserve schema validation and refuse expanded merge shape
     ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
     assert((try parse_jobs("jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}" )).is_err())
     assert((try parse_jobs("jobs: {dev: [&sample {<<: *sample, name: x, command: [echo]}]}" )).is_err())
-    assert((try parse_jobs("<<: {jobs: {dev: []}}" )).is_err())
     assert((try parse_jobs("jobs: {<<: {dev: []}}" )).is_err())
+} }
+
+test "job YAML root merges retain explicit jobs and first effective source" { provide { Native } {
+    for body in [
+        "<<: {jobs: {kept: []}}",
+        "jobs: {kept: []}, <<: {jobs: invalid}",
+        "<<: {jobs: invalid}, jobs: {kept: []}",
+        "<<: [{jobs: {kept: []}}, {jobs: invalid}]",
+        "<<: {jobs: {kept: []}}, <<: {jobs: invalid}",
+        "<<: [{<<: {jobs: {kept: []}}}, {jobs: invalid}]",
+        "<<: {jobs: invalid, jobs: {kept: []}}",
+        "jobs: {kept: []}, <<: [null, {}, ~]",
+    ] { assert(parse_jobs("{$body}")?.keys_view() == ["kept"]) }
+    for body in [
+        "<<: {jobs: {}, unknown: private-sentinel}",
+        "jobs: {}, <<: [{jobs: {}}, {unknown: private-sentinel}]",
+        "<<: [{jobs: invalid}, {jobs: {}}]",
+        "<<: {jobs: {dev: [{name: x, command: []}]}}",
+        "<<: {jobs: {9007199254740993: []}}",
+        "<<: {jobs: {<<: {dev: []}}}",
+    ] { assert((try parse_jobs("{$body}")).is_err()) }
+    for merge in ["null", "private-sentinel", "[private-sentinel]", "[[]]"] {
+        let result = try { parse_jobs("{jobs: {}, <<: $merge}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "Expected a YAML mapping")
+    }
+} }
+
+test "job YAML root aliases retain merge depth and work bounds" { provide { Native } {
+    for branching in [false, true] {
+        let within: u64 = if branching { 12 } else { 30 }
+        let source = "{jobs: [&a0 {jobs: {}}"
+        for index in 1..=within + 1 {
+            let previous = index - 1
+            let merge = if branching { "[*a$previous, *a$previous]" } else { "*a$previous" }
+            source.push(",&a$index {<<: $merge}")
+        }
+        source.push("], jobs: {}")
+        assert(parse_jobs("$source, <<: *a$within}")?.is_empty())
+        let over = within + 1
+        let expected = if branching { "YAML merge work budget exceeded" } else { "YAML merge depth limit exceeded" }
+        let result = try { parse_jobs("$source, <<: *a$over}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == expected)
+    }
+} }
+
+test "job YAML root and job merges share one work allowance" { provide { Native } {
+    let source = "{<<: {"
+    for _ in 0..1000 { source.push("jobs: invalid,") }
+    source.push("}, jobs: {dev: [&sample {name: base,")
+    for _ in 0..1000 { source.push("command: [echo],") }
+    source.push("}")
+    for index in 0..31 { source.push(",{<<: *sample, name: j$index}") }
+    assert(parse_jobs("$source]}}")?.len() == 1)
+    let result = try { parse_jobs("$source,{<<: *sample, name: over}]}}")?; "" }
+        catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+    assert(result == "YAML merge work budget exceeded")
 } }
 
 test "job YAML nested merges retain resolved source precedence" { provide { Native } {
