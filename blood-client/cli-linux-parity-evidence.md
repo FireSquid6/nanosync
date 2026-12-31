@@ -4753,3 +4753,125 @@ runtime, crypto research, persistent goal, commit, staging or push. Not run:
 PTY on populated stores, physical cleanup/GC, legacy singleton migration,
 whole suites, other platforms, installer/release qualification or broader
 parity gates. No physical object-GC parity claim is made.
+
+## Cross-implementation physical deletion attempt at clean `4499d1c` — blocked
+
+Started clean at `4499d1c`, extending the paired populated fixture from
+`e10d34c`. **No completed physical-cleanup proof and no runtime mismatch are
+established.** The attempted harness extension failed twice in its read-only
+observer; stopped at the one-correction/rerun limit. The coordinator independently checked the retained fixture and ELF hashes, safe failure summaries, and clean tracked runtime/fixture diff; no coordinator runtime replay was run against the failing candidate. The tracked fixture was restored
+exactly to `4499d1c`, preserving the prior working opt-in and its pending-state
+claims. Only this evidence changes. The unshipped final candidate is retained at
+`.cache/cli-cross-cleanup-4499d1c/cli-vault-delete.candidate.ts`, SHA-256
+`7b08e168a000937145aef7dfcc3e111862de605a0c4d4197d8330589322c03d1`.
+
+### Intended boundary and actual gap
+
+The candidate retained the existing exact confirmation/refusal/success streams,
+status checks, pending tombstone/audit and unchanged stored-state assertions. It
+added ciphertext hashes and attempted normal **opposite** CLI `server run` on
+each independent stopped legacy-format copy: copied Blood local deletion → Bun
+normal server; Bun local deletion → copied Blood normal server. Execution order
+remained Blood deletion first. Neither attempt reached a completed paired
+summary; the Bun-deletion → Blood-server branch was not reached.
+
+The planned positive barriers were the ordinary JSON-mode listening diagnostic,
+HTTP `/v1/health` 200 with exact body, and a read-only SQLite `cleanup_state =
+'complete'` query driven by directory filesystem notifications. A 60-second
+internal guard and 300-second outer timeout were failure guards only, not
+latency assertions. No sleeps or fabricated state transitions were used.
+
+The first run (`focused`) exited 1 at candidate observer line 81. Its generic
+`read-only cleanup observation failed` error discarded the underlying exception;
+there is **no recorded SQLite error code**. The callback was permitted to query
+during startup. The sole correction deferred querying until ordinary readiness
+and successful HTTP health, followed immediately by a state read so an earlier
+completion would not be lost. The corrected run (`fixed`) also exited 1 in that
+callback, now line 83. This second callback failure was after the health barrier,
+but the handler did not record whether it occurred during cleanup or shutdown.
+Neither timeout fired; its error string merely appeared in Bun's source excerpt.
+No additional runtime attempt, diagnostic rerun or second fix was made.
+
+Thus the precise blocker is an insufficiently diagnosed live read-only observer,
+not demonstrated cleanup incompatibility. The candidate's final physical/path,
+metadata, survivor, durable tombstone/audit, HTTP and graceful-stop assertion
+group did not complete. Do not infer pending or complete database state at the
+failure, infer a specific SQLite locking error, or claim successful SIGTERM
+streams/listener release from these runs. Future work must preserve and safely
+classify the original observer error and its phase before choosing a correction.
+
+Source inspection agrees on the intended semantics in
+`packages/server-core/src/maintenance.ts`,
+`packages/server-metadata/src/maintenance.ts` and
+`blood-client/server-storage/maintenance.blood`: remove selected scoped object
+files, catalog, history/parent/reference rows, wraps, uploads, creation and
+scoped idempotency records; retain a cleared `server_state` identity row plus
+complete tombstone and deletion audit. The candidate encoded those checks,
+survivor full-row digests and ciphertext hashes, and per-copy survivor inode,
+device, owner, mode, link count, size, mtime and birthtime preservation. Authorized
+head checks targeted deleted 410 and survivor 200, without printing credentials.
+These remain **unverified candidate assertions**, not observations. This is
+current compatible v6 metadata/vault-scoped layout interoperability, not a
+historical release/schema migration, secure erasure or general GC qualification.
+
+### Focused offline preparation and bounded isolated attempts
+
+Owned 0700 OUT was `/tmp/ns-cli-cross-cleanup.C9OWYI`. Reused the preceding
+populated-deletion `build.sh` and `run.sh` verbatim in that fresh OUT, with fresh
+copied package cache, private compiler store and HOME/XDG directories. The exact
+build, shell paths, `BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic`, closure,
+ABI and bwrap commands are those in the preceding section; no pin/dependency
+change or installation. Executed once each:
+
+```sh
+bash "$OUT/build.sh" > "$OUT/build.log" 2>&1
+bash "$OUT/build.sh" check cli > "$OUT/check.log" 2>&1
+bash "$OUT/build.sh" lint cli > "$OUT/lint.log" 2>&1
+# Strict tsc argv and offline hygiene argv are exactly those above, on the candidate.
+# Refresh artifact.sha256 and fixture.sha256 after each candidate edit.
+bash "$OUT/run.sh" focused   # exit 1
+# Only observer-readiness correction; strict tsc repeated, fixture digest refreshed.
+bash "$OUT/run.sh" fixed     # exit 1; STOP, no coordinator replay
+```
+
+Build/check/lint and both strict TypeScript checks passed. Final offline hygiene
+execution exited 0; inherited dense SQL/assertion and matrix/layout findings are
+not a clean structural-lint claim. No Blood source changed or Blood tests/broad
+suites ran. Fresh ordinary ELF SHA-256 was
+`d3708bf76eb648b7a1db3e22a42692bdba133c314e77e7a7d46d10afd2e7e612`.
+`file`, `readelf -h -l -d -n`, and `ldd` recorded x86-64 dynamic PIE, the preceding
+Nix glibc interpreter and no unresolved libraries; the same 22-path offline
+runtime closure verified. This is a copied-prefix Nix Linux artifact, not release
+or portability qualification.
+
+Both attempts used actual `bwrap --unshare-all` network/PID isolation, private
+proc/dev/tmp, read-only closure/repository/ELF, empty environment, absent fallback
+and no personal HOME. Socket-only strace found IPv4 **127.0.0.1 only**, **80**
+traced process/thread IDs in each attempt, and **zero** of those IDs alive after
+each command returned. No fixture scratch directory existed on host `/tmp`.
+Private namespace destruction removes its disposable stores and listeners even
+on failure. This establishes failure teardown, not normal graceful-stop parity.
+No application database, recovery files, token or ciphertext survived runtime.
+
+Retained inert preparation/ABI/typecheck/hygiene/closure logs and exact executed
+scripts and filtered failure summaries under `.cache/cli-cross-cleanup-4499d1c`. The coordinator removed the exact private OUT, including ELF and socket captures, after verifying its digest. The executed fixture digest identifies the archived
+candidate, **not** the restored tracked fixture: do not run archived `run.sh`
+as though its candidate hashes still describe HEAD. It fails its digest gate
+rather than silently replaying a different fixture. No green replay is handed
+off. Safe numeric failure/teardown summaries are retained without raw child
+streams. Removed only owned compiler scratch as follows:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" \
+  "$OUT/data" "$OUT/state" "$OUT/runtime"
+# Verify each listed path absent; remove this run's /tmp pointer and raw child streams.
+git diff --quiet 4499d1c -- blood-client/interop/cli-vault-delete.ts blood-client/interop/real-server.ts packages blood-client/cli bun.lock package.json blood-client/flake.nix blood-client/flake.lock blood-client/package.lock flake.nix flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+No runtime fix, default change, dependency/crypto work, agent, commit, push, goal,
+host/mobile runtime or broad suite. Physical cleanup, unchanged survivor,
+durable audit/tombstone and opposite-server normal shutdown remain open evidence
+gates; prior populated logical deletion/pending-state evidence is unchanged.
