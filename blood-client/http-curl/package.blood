@@ -1,0 +1,11 @@
+Package {
+    name: "nanosync_http_curl"
+    caps: []
+    test_caps: [.Net, .Scheduler]
+    deps: [Dep { name: "nanosync_http", source: .Path { path: "../http" }, caps: [] }]
+    test_deps: [Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }]
+    ffi: Ffi {
+        symbols: ["nanosync_http_capture_cancellation", "nanosync_http_restore_cancellation", "nanosync_http_peer_fd", "nanosync_http_cancel_fd", "nanosync_http_request", "nanosync_http_valid_base", "nanosync_http_canonical_base"]
+        common: Link { c_sources: ["http.c"], libs: ["curl", "crypto"] }
+    }
+}

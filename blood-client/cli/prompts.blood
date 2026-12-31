@@ -1,0 +1,88 @@
+namespace nanosync_cli
+
+pub fn can_prompt(input: Invocation) -> bool needs { Native, std.sys.Env } {
+    !input.flags.contains("--non-interactive") && std.sys.Env.var("TERM") != .Some("dumb") && Native.interactive(if input.machine { 2 } else { 1 }) != 0
+}
+
+pub fn prompt(label: str, input: Invocation, secret: bool = false, fallback: str = "") -> str
+    needs { Native, std.sys.Env } fails { Failure, std.Malformed } {
+    if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$label is required; supply its flag in scripts" } }
+    let output = if input.machine { 2 } else { 1 }
+    let hint = if fallback.is_empty() { "" } else { " ($fallback)" }
+    let title = "${readable(label).replace("\n", " ")}$hint: "
+    let bytes: Vec<u8> = Vec.filled(8192, 0)
+    defer {
+        let buffer = bytes.items.slice_mut(0, 8192)
+        std.mem.volatile_zero(mut buffer)
+    }
+    let length = Native.prompt(output, if secret { 1 } else { 0 }, title, mut bytes.items.slice_mut(0, 8192))
+    if length == -std.os.EINTR {
+        let suffix = if Native.interrupted() == std.os.SIGINT { " with SIGINT" } else { "" }
+        fail Failure { code: "INTERRUPTED", message: "User force closed the prompt$suffix", exit_code: 130 }
+    }
+    if length < 0 { fail Failure { code: "OPERATION_FAILED", message: "Could not read terminal input." } }
+    let value = std.text.from_utf8_slice(bytes[0..length.to_u64()])?
+    if value.is_empty() && !fallback.is_empty() { fallback.clone() } else { value }
+}
+
+pub fn need(input: Invocation, flag: str, title: str) -> str
+    needs { Native, std.sys.Env } fails { Failure, std.Malformed } {
+    if input.values.lookup(flag) is .Some(value) { return value.clone() }
+    prompt(title, input)?
+}
+
+pub fn acknowledge(title: str, input: Invocation) -> bool
+    needs { Native, std.sys.Env, std.sys.Stdio } fails { Failure, std.Malformed, std.sys.IoError } {
+    if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$title; explicit confirmation flag required" } }
+    while true {
+        let response = prompt("$title (y/N)", input)?
+        let normalized = std.text.ascii_lower_str(response.trim())
+        if normalized == "y" || normalized == "ye" || normalized == "yes" { return true }
+        if normalized.is_empty() || normalized == "n" || normalized == "no" { return false }
+        diagnostic("You must answer with \"Yes\" or \"No\"", input.machine)?
+    }
+    false
+}
+
+pub struct Choice { pub name: str, pub value: str }
+
+pub fn choose(title: str, choices: Vec<Choice>, input: Invocation, empty: str) -> str
+    needs { Native, std.sys.Env, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$title is required; supply its flag in scripts" } }
+    if choices.is_empty() { fail Failure { code: "NOT_FOUND", message: empty.clone() } }
+    let labels: str = ""
+    for index in 0..choices.len() {
+        let name = readable(choices[index].name).replace("\n", " ")
+        diagnostic("${index + 1}) $name", input.machine)?
+        labels.push("$name\n")
+    }
+    let heading = "${readable(title).replace("\n", " ")} (Up/Down, Enter or number)\n"
+    let index = Native.choose(if input.machine { 2 } else { 1 }, heading, labels)
+    if index == -std.os.EINTR {
+        let suffix = if Native.interrupted() == std.os.SIGINT { " with SIGINT" } else { "" }
+        fail Failure { code: "INTERRUPTED", message: "User force closed the prompt$suffix", exit_code: 130 }
+    }
+    if index < 0 || index.to_u64() >= choices.len() { fail Failure { code: "OPERATION_FAILED", message: "Could not read terminal selection." } }
+    choices[index.to_u64()].value.clone()
+}
+
+pub fn secret(input: Invocation, variable: str, flag: str, title: str, durable: bool = false) -> str
+    needs { Native, std.sys.Env } fails { Failure, std.Malformed } {
+    if input.values.lookup(flag) is .Some(path) {
+        let bytes: Vec<u8> = Vec.filled(4096, 0)
+        defer {
+            let buffer = bytes.items.slice_mut(0, 4096)
+            std.mem.volatile_zero(mut buffer)
+        }
+        let size = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(path) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Invalid secret file path" } }
+            if durable { Native.secret_sync(name, mut bytes.items.slice_mut(0, 4096)) } else { Native.secret(name, mut bytes.items.slice_mut(0, 4096)) }
+        }
+        if size < 0 { fail Failure { code: "OPERATION_FAILED", message: "Secret input must be an owned regular mode-0600 file, at most 4096 bytes." } }
+        let text = std.text.from_utf8_slice(bytes[0..size.to_u64()])?
+        return text.trim_end()
+    }
+    if std.sys.Env.var(variable) is .Some(value) { return value.clone() }
+    if !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "$title is required; set $variable or supply $flag <file>." } }
+    prompt(title, input, true)?
+}

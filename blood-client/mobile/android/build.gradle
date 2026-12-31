@@ -1,0 +1,23 @@
+plugins {
+    id 'com.android.application' version '9.5.0'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.2.10'
+}
+
+android {
+    namespace 'dev.blood.mobile'
+    compileSdk { version = release(37) }
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        applicationId 'org.nanosync.blood.preview.android'
+        minSdk 28
+        targetSdk 37
+        testInstrumentationRunner 'dev.blood.mobile.PreviewCheck'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    buildFeatures { compose = true }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.compose.material3:material3:1.3.2'
+}

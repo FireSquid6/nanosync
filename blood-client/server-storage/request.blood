@@ -1,0 +1,108 @@
+namespace nanosync_server_storage
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub authorization: str = ""
+    pub bootstrap_proof: str = ""
+    pub vault: str = ""
+    pub content_type: str = ""
+    pub content_length: str = ""
+    pub protocol_version: str = ""
+    pub object_version: str = ""
+    pub checksum: str = ""
+    pub idempotency_key: str = ""
+    pub range: str = ""
+    pub range_empty: bool = false
+    pub host: str = ""
+    pub peer: str = ""
+    pub origin: str = ""
+    pub cookie: str = ""
+    pub csrf: str = ""
+    pub body: Vec<u8> = []
+}
+
+pub linear struct Reply {
+    pub status: u64 = 200
+    pub headers: str = ""
+    pub body: Vec<u8>
+    priv file: i32 = -1
+    priv file_length: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+pub fn Reply.close(move reply: Reply) needs { Native } {
+    let Reply { status: _, headers: _, body: _, file, file_length: _, start: _, end: _ } = move reply
+    if file >= 0 { let _ = Native.close_fd(file) }
+}
+
+pub fn json_reply(body: str, status: u64 = 200, headers: str = "") -> Reply {
+    Reply { status, headers: "Content-Type: application/json; charset=utf-8\r\n$headers", body: std.bytes.of_str(body) }
+}
+
+pub fn error_reply(status: u64, code: str, headers: str = "") -> Reply {
+    json_reply("{\"protocolVersion\":1,\"code\":${std.json.encode(code)},\"message\":\"Request failed\"}", status, headers)
+}
+
+pub fn method(request: Request, allowed: str) fails { Error } {
+    if request.method != allowed { fail Error.Api { status: 405, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn json_body(request: Request, maximum: u64) fails { Error } {
+    if request.body.len() > maximum { fail Error.Api { status: 413, code: "BODY_LIMIT_EXCEEDED" } }
+    let content_type = std.text.ascii_lower_str(request.content_type.split(";")[0].trim())
+    if content_type != "application/json" { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if !request.content_length.is_empty() && request.content_length != "${request.body.len()}" {
+        fail Error.Api { status: 400, code: "MALFORMED_REQUEST" }
+    }
+}
+
+pub fn decode_request(handle: std.ffi.Ptr<u8>) -> Request needs { Native } fails { Error } {
+    let size = Native.body_length(handle)
+    if size < 0 || size.to_u64() > OBJECT_LIMIT { fail Error.Storage }
+    // Decode fallible fields before copying a body that may contain secrets.
+    let request = Request {
+        method: request_field(handle, 0)?, path: request_field(handle, 1)?,
+        authorization: request_field(handle, 2)?, vault: request_field(handle, 3)?, bootstrap_proof: request_field(handle, 13)?,
+        content_type: request_field(handle, 4)?, content_length: request_field(handle, 5)?,
+        protocol_version: request_field(handle, 6)?, object_version: request_field(handle, 7)?,
+        checksum: request_field(handle, 8)?, idempotency_key: request_field(handle, 9)?, range: request_field(handle, 10)?,
+        host: request_field(handle, 14)?, origin: request_field(handle, 15)?, cookie: request_field(handle, 16)?, csrf: request_field(handle, 17)?,
+        peer: request_field(handle, 18)?, range_empty: request_field(handle, 19)? == "1",
+    }
+    let body: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if Native.body(handle, mut body.items.slice_mut(0, body.len())) != size {
+        let bytes = body.items.slice_mut(0, body.len())
+        std.mem.volatile_zero(mut bytes)
+        fail Error.Storage
+    }
+    request.body = move body
+    move request
+}
+
+priv fn request_field(handle: std.ffi.Ptr<u8>, index: u32) -> str needs { Native } fails { Error } {
+    let bytes: [u8; 1024] = [0; 1024]
+    let size = Native.field(handle, index, mut bytes)
+    if size < 0 || size > 1024 { fail Error.Storage }
+    std.text.from_utf8_slice(bytes[0..size.to_u64()]) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+// A true result transfers the socket to ingress; failures retain caller ownership.
+pub fn write_reply(fd: i32, move reply: Reply, ingress: Option<std.ffi.Ptr<u8>> = .None) -> bool needs { Native } fails { Error } {
+    defer reply.close()
+    let length = if reply.file >= 0 { reply.end - reply.start } else { reply.body.len() }
+    let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: $length\r\nConnection: close\r\n$cache\r\n"
+    if reply.file >= 0 {
+        if ingress is .Some(owner) {
+            if Native.ingress_file(owner, fd, reply.file, reply.file_length, reply.start, reply.end, header) != 0 { fail Error.Storage }
+            reply.file = -1
+            return true
+        }
+        if Native.file_reply(fd, reply.file, reply.file_length, reply.start, reply.end, header) != 0 { fail Error.Storage }
+        return false
+    }
+    if Native.reply(fd, header) != 0 || Native.reply(fd, reply.body) != 0 { fail Error.Storage }
+    false
+}

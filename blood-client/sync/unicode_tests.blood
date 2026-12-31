@@ -1,0 +1,12 @@
+namespace nanosync_sync
+
+test "native Unicode names match the manifest NFC and lowercase rules" {
+    provide { nanosync_sync_native.Unistring } {
+        assert(unicode_name_key("Étage") == .Some("étage"))
+        assert(unicode_name_key("E\u{301}tage").is_none())
+        assert(unicode_name_key("ΟΣ") == .Some("ος"))
+        assert(unicode_name_key("İ") == .Some("i\u{307}"))
+        assert(unicode_name_key("😀") == .Some("😀"))
+        assert(unicode_name_key("").is_none())
+    }
+}

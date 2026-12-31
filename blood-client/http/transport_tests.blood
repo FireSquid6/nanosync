@@ -1,0 +1,43 @@
+namespace nanosync_http
+
+priv const TEST_TOKEN: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+priv layer ScriptedTransport: Native {
+    fn cancel_fd(fd: i32) { assert(fd == -1) }
+    fn peer_fd(fd: i32) { assert(fd == -1) }
+    fn valid_base(url: Endpoint) -> bool { url.address() == "https://example.test/base" }
+    fn canonical_base(url: Endpoint) -> str {
+        assert(url.address() == "example.test/base/")
+        "https://example.test/base"
+    }
+    fn request(input: Request, payload: [u8]) -> Response {
+        assert(input.url() == "https://example.test/base/v1/head")
+        assert(input.token() == TEST_TOKEN && input.vault() == FIXTURE_VAULT)
+        assert(input.timeout_ms() == 30_000 && input.response_limit() == 2048)
+        assert(payload.is_empty() && input.idempotency_key().is_empty())
+        Response { status: 200, json: true, bytes: std.bytes.of_str(
+            "{\"protocolVersion\":1,\"status\":\"head\",\"revisionId\":\"$FIXTURE_REVISION\",\"sequence\":17}") }
+    }
+}
+
+test "a non-FFI transport canonicalizes an endpoint and reads a head" {
+    provide { ScriptedTransport, std.sys.Threads.Live } {
+        let base = canonical_base("example.test/base/")?
+        assert(valid_registered_endpoint(base, TEST_TOKEN))
+        let remote = Remote { base_url: move base, token: TEST_TOKEN, vault_id: FIXTURE_VAULT }
+        match move std.sys.Thread.spawn(move remote, std.sys.Thread.Options {}, { move target => read_fixture_head(target) }) {
+            .Ok(worker) => assert(std.sys.Thread.join(move worker)),
+            .Err { .. } => assert(false),
+        }
+        assert(try { let _ = get("https://example.test/\0", "", "", 2048)?; false }
+            catch { std.Malformed { at } => at == 21, _ => ? })
+    }
+}
+
+priv fn read_fixture_head(remote: Remote) -> bool needs { Native } {
+    Native.cancel_fd(-1)
+    Native.peer_fd(-1)
+    let reply: Option<nanosync_protocol.Head> = try get_head(remote)
+    let .Some(head) = reply else { return false }
+    head.sequence == 17 && head.revision_id == .Some(FIXTURE_REVISION)
+}

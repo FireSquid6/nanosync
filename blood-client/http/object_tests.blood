@@ -1,0 +1,10 @@
+namespace nanosync_http
+
+test "upload validates successful statuses" {
+    let stored = std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"stored\"}")
+    let duplicate = std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"alreadyPresent\"}")
+    assert(decode_upload(Response { status: 201, json: true, bytes: move stored })? == .Stored)
+    assert(decode_upload(Response { status: 200, json: true, bytes: duplicate.clone() })? == .AlreadyPresent)
+    let invalid: Option<UploadResult> = try decode_upload(Response { status: 201, json: true, bytes: move duplicate })
+    assert(invalid.is_none())
+}

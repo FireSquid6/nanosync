@@ -1,0 +1,19 @@
+Package {
+    name: "nanosync_interop"
+    entry: "nanosync_interop.main"
+    caps: [.Stdio, .Random, .Fs, .Env, .Process, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["nanosync_interop_arm_crash", "nanosync_interop_arm_drain"]
+        common: Link { c_sources: ["crash.c"], libs: ["sqlite3"] }
+    }
+    deps: [
+        Dep { name: "nanosync_daemon", source: .Path { path: "../daemon" }, allow_ffi: true, caps: [.Fs, .Random, .Env, .Stdio, .Clock] }
+        Dep { name: "nanosync_replica", source: .Path { path: "../replica" }, allow_ffi: true, caps: [.Random, .Fs] }
+        Dep { name: "nanosync_sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../http" }, caps: [] }
+        Dep { name: "nanosync_http_curl", source: .Path { path: "../http-curl" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../sync" }, caps: [.Random] }
+        Dep { name: "nanosync_sync_native", source: .Path { path: "../sync-native" }, allow_ffi: true, caps: [.Random] }
+        Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }
+    ]
+}

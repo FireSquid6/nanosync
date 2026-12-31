@@ -1,0 +1,58 @@
+namespace nanosync_http
+
+// The caller must authenticate and decrypt the returned frame before using its plaintext.
+pub fn download_frame(remote: Remote, reference: nanosync_protocol.ObjectReference) -> Vec<u8>
+    needs { Native } fails { HttpError, std.Malformed, nanosync_protocol.FrameError } {
+    let framing: u64 = if reference.kind == .Chunk { 96 } else { 108 }
+    let size = reference.ciphertext_length
+    if size <= framing || size > nanosync_protocol.CHUNK_SIZE + framing ||
+        !nanosync_protocol.valid_hex256(reference.object_id) || !nanosync_protocol.valid_hex256(reference.checksum) { fail .Input }
+    let kind = object_kind_name(reference.kind)
+    let id = reference.object_id
+    let url = remote_url(remote, "/v1/objects/$kind/$id")?
+    let expected = ObjectTransfer { kind: move kind, checksum: reference.checksum.clone(), size }
+    let limit = std.num.max(size, 2048)
+    let reply = transfer(url, remote.token, remote.vault_id, limit, 30_000, [], expected)?
+    if reply.status != 200 { return remote_failure(reply)? }
+    validate_frame(reply.bytes, remote.vault_id, reference)?
+    reply.bytes
+}
+
+@derive(Copy, Eq)
+pub enum UploadResult { Stored, AlreadyPresent }
+
+pub fn upload_frame(remote: Remote, reference: nanosync_protocol.ObjectReference, frame: [u8], key: str) -> UploadResult
+    needs { Native } fails { HttpError, std.Malformed, nanosync_protocol.FrameError } {
+    let framing: u64 = if reference.kind == .Chunk { 96 } else { 108 }
+    if frame.len() <= framing || frame.len() > nanosync_protocol.CHUNK_SIZE + framing ||
+        !nanosync_protocol.valid_idempotency_key(key) || !nanosync_protocol.valid_hex256(reference.checksum) { fail .Input }
+    validate_frame(frame, remote.vault_id, reference)?
+    let kind = object_kind_name(reference.kind)
+    let id = reference.object_id
+    let url = remote_url(remote, "/v1/objects/$kind/$id")?
+    let options = ObjectTransfer { checksum: reference.checksum.clone(), idempotency: key.clone() }
+    let reply = transfer(url, remote.token, remote.vault_id, 2048, 30_000, frame, options)?
+    decode_upload(reply) catch { std.json.Bad { .. } => fail .UnexpectedResponse, _ => ? }
+}
+
+priv fn decode_upload(reply: Response) -> UploadResult fails { HttpError, std.json.Bad } {
+    if reply.status != 200 && reply.status != 201 { return remote_failure(reply)? }
+    if !reply.json { fail .UnexpectedResponse }
+    let value = std.json.Cursor.new(reply.bytes)
+    require_members(value, 2)?
+    if value.field("protocolVersion")?.as_f64()? != 1.0 { fail .UnexpectedResponse }
+    match value.field("status")?.as_str()? {
+        "stored" => .Stored,
+        "alreadyPresent" if reply.status == 200 => .AlreadyPresent,
+        _ => fail .UnexpectedResponse,
+    }
+}
+
+priv fn validate_frame(frame: [u8], vault: str, reference: nanosync_protocol.ObjectReference)
+    fails { HttpError, nanosync_protocol.FrameError } {
+    let width = nanosync_protocol.OBJECT_HEADER_BYTES
+    if frame.len() < width || frame.len() != reference.ciphertext_length { fail .UnexpectedResponse }
+    let header = nanosync_protocol.parse_object_header(frame[0..width])?
+    if header.vault_id != vault || header.kind != reference.kind || header.object_id != reference.object_id ||
+        header.complete_length != frame.len() { fail .UnexpectedResponse }
+}

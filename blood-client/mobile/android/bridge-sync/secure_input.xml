@@ -1,0 +1,12 @@
+<dev.blood.mobile.PasswordField xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:allowUndo="false"
+    android:filterTouchesWhenObscured="true"
+    android:inputType="textPassword|textNoSuggestions"
+    android:imeOptions="actionNone|flagNoExtractUi|flagNoFullscreen|flagNoPersonalizedLearning"
+    android:importantForAccessibility="yes"
+    android:importantForAutofill="noExcludeDescendants"
+    android:importantForContentCapture="noExcludeDescendants"
+    android:longClickable="false"
+    android:saveEnabled="false" />

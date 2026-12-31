@@ -1,0 +1,31 @@
+namespace nanosync_replica
+
+test "branch verification refuses same-size edits made after the proposal was frozen" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
+        std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-branch-verify")?
+        defer scratch.close_quiet()
+        let path = scratch.join("file")?
+        std.sys.write_text(path, "abc")?
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let manifest = nanosync_sync.Manifest {
+            vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE,
+            entries: [
+                nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },
+                nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "file", data: .File {
+                    size: 3, sha256: digest.clone(), executable: false,
+                    chunks: [nanosync_sync.Chunk { object_id: move digest, length: 3 }],
+                } },
+            ],
+        }
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let evicted: Set<str> = Set.new()
+        verify_local_branch(scratch.path(), manifest, ignore, evicted)?
+        std.sys.write_text(path, "xyz")?
+        let rejected = { verify_local_branch(scratch.path(), manifest, ignore, evicted)?; false } catch {
+            PreflightError.Content { path } => path == "file",
+            _ => ?,
+        }
+        assert(rejected && std.sys.Fs.read_text(path)? == "xyz")
+    }
+}

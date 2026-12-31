@@ -1,0 +1,106 @@
+// Focused private lifecycle self-check; no disk, policy substitute or replacement serving loop.
+#include "owned-stage.c"
+
+static int primary_peer;
+
+static int check_dispose(void *context) {
+    struct preview_stage *owner = context;
+    assert(owner->live && !owner->disposals);
+    unsigned char byte;
+    assert(recv(primary_peer, &byte, 1, MSG_DONTWAIT) == 0);
+    owner->live = 0;
+    owner->disposals++;
+    return 0;
+}
+
+#ifdef PREVIEW_STAGE_MAX
+static void large_manifest_admission_check(void) {
+    _Static_assert(BODY_LIMIT == 8388608, "shipping body limit unchanged");
+    _Static_assert(RECEIVE_HEAP_LIMIT == 16889256, "shipping receive heap unchanged");
+    const char *lengths[] = { "9437292", "9437293", "10485761", "4294967296", "18446744073709551615" };
+    for (unsigned index = 0; index < sizeof(lengths) / sizeof(*lengths); index++) {
+        char header[1024];
+        int size = snprintf(header, sizeof(header), "PUT /v1/objects/manifest/%064d HTTP/1.1\r\n"
+            "Host: localhost\r\nContent-Length: %s\r\nIdempotency-Key: large-stage-opaque\r\n\r\n", 0, lengths[index]);
+        assert(size > 0 && (size_t)size < sizeof(header));
+        struct server_connection *conn = calloc(1, sizeof(*conn));
+        assert(conn);
+        struct request_admission admission;
+        request_admission_init(&admission, conn);
+        assert(request_admission_feed(&admission, header, (size_t)size) ==
+            (index ? ADMISSION_REFUSED : ADMISSION_READY));
+        assert(!conn->body && !conn->body_length);
+        if (!index) {
+            assert(conn->body_capacity == PREVIEW_MANIFEST_LENGTH);
+            assert(request_admission_resume(&admission) == ADMISSION_INPUT);
+            assert(request_admission_feed(&admission, "x", 1) == ADMISSION_REFUSED);
+            assert(!conn->body); // No enlarged buffered fallback after admission.
+        }
+        nanosync_server_connection_close(conn);
+        conn = calloc(1, sizeof(*conn));
+        assert(conn);
+        struct request_parse ordinary;
+        request_parse_init(&ordinary, conn);
+        assert(request_parse_feed(&ordinary, header, (size_t)size) == REQUEST_REFUSED);
+        assert(conn->error == 1 && !conn->body);
+        nanosync_server_connection_close(conn);
+    }
+    puts("OPAQUE_MANIFEST_BOUNDED_WIDTH_DEFAULT_SECONDARY_NO_BUFFERED_FALLBACK_PASS");
+}
+#endif
+
+int main(void) {
+#ifdef PREVIEW_STAGE_MAX
+    large_manifest_admission_check();
+#endif
+    static const unsigned char response[] =
+        "HTTP/1.1 201 Response\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for (int terminal = 0; terminal < 3; terminal++) {
+        for (int partial = 0; partial < 2; partial++) {
+            int primary[2], secondary[2];
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, primary));
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, secondary));
+            primary_peer = primary[1];
+            struct ingress ingress = {0};
+            ingress.slots[0].conn = request_new(primary[0]);
+            ingress.slots[1].conn = request_new(secondary[0]);
+            assert(ingress.slots[0].conn && ingress.slots[1].conn);
+            ingress.slots[0].deadline = ingress.slots[1].deadline = monotonic_ms() + 10000;
+            struct preview_stage owner = { .live = 1, .stages = 1, .read_slot = 1 };
+            owner.ingress.owner = &ingress;
+            owner.ingress.slot = 0;
+            owner.ingress.sink.context = &owner;
+            owner.ingress.sink.append = preview_append;
+            owner.ingress.sink.dispose = check_dispose;
+            owner.ingress.sink.terminal = terminal == 1 ? INGRESS_STREAM_EOF_REPLY : INGRESS_STREAM_COMPLETE;
+            assert(!ns_preview_reply(&owner, response, sizeof(response) - 1));
+            if (partial) {
+                assert(send(secondary[0], response, 7, MSG_DONTWAIT | MSG_NOSIGNAL) == 7);
+                owner.reply_offset = 7;
+            }
+            stopping = terminal == 2;
+            int64_t result = -1;
+            assert(!ns_preview_step(&owner, &result, 1));
+            assert(result == (terminal == 2 ? -ECANCELED : terminal == 1 ? 2 : 0));
+            assert(owner.read_slot == 1 && owner.reply_size == sizeof(response) - 1);
+            assert(owner.reply_offset == (partial ? 7 : 0));
+            ns_preview_release(&owner);
+            unsigned char received[sizeof(response)] = {0};
+            size_t used = 0;
+            for (;;) {
+                ssize_t count = recv(secondary[1], received + used, sizeof(received) - used, MSG_DONTWAIT);
+                assert(count >= 0);
+                if (!count) break;
+                used += (size_t)count;
+                assert(used < sizeof(received));
+            }
+            assert(used == sizeof(response) - 1 && !memcmp(received, response, used));
+            assert(owner.read_slot == -1 && owner.ingress.slot == -1 && !owner.live);
+            close(primary[1]);
+            close(secondary[1]);
+        }
+    }
+    stopping = 0;
+    puts("BOUNDED_SECONDARY_FULL_PARTIAL_REPLY_PRIMARY_COMPLETE_EOF_STOP_EXACT_EOF_PASS");
+    return 0;
+}

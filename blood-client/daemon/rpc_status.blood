@@ -1,0 +1,157 @@
+namespace nanosync_daemon
+
+// The host holds daemon ownership and drains scheduler actions between requests.
+pub fn serve_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, now: u64, client: str)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
+        nanosync_http.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall }
+    fails { Error, ScheduleFileError, std.os.Errno, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let .Some(request) = receive_scheduler_request(peer)? else { return }
+    dispatch_scheduler_request(peer, mut scheduler, now, client, request)?
+}
+
+priv fn receive_scheduler_request(peer: std.os.Fd) -> Option<RpcRequest>
+    needs { NativeControl, NativeRpcHttp } fails { Error, std.os.Errno } {
+    let request = read_control_request(peer) catch {
+        Error.Invalid => {
+            write_rpc_failure(peer, "INVALID_INPUT", "invalid daemon request")?
+            return .None
+        },
+        std.os.Errno { code } if code == std.os.EMSGSIZE || code == std.os.EINVAL => {
+            let message = if code == std.os.EMSGSIZE { "daemon request too large" } else { "invalid daemon request" }
+            write_rpc_failure(peer, "INVALID_INPUT", message)?
+            return .None
+        },
+        _ => ?,
+    }
+    .Some(move request)
+}
+
+priv fn dispatch_scheduler_request(peer: std.os.Fd, mut scheduler: Scheduler, now: u64, client: str, request: RpcRequest)
+    needs { NativeForeground, NativeRpcHttp, ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random,
+        nanosync_http.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_replica.NativeInstall }
+    fails { Error, ScheduleFileError, std.os.Errno, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let result = match request.method {
+        .Status => scheduler_status_json(scheduler, client) catch {
+            _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not read local sync status")?; return },
+        },
+        .PointsList => bindings_json(client)?,
+        .VaultsList => {
+            let choice = std.json.Cursor.new(request.params).field("server")?.as_str()?
+            list_vaults_json(client, choice) catch {
+                Error.Unknown => { write_rpc_failure(peer, "OPERATION_FAILED", "server not found; run nanosync client connections add")?; return },
+                Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "server is ambiguous; select by ID")?; return },
+                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "server $status: ${body.code}", 5)?; return },
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not list vaults")?; return },
+            }
+        },
+        .Remove => {
+            let params = std.json.Cursor.new(request.params)
+            remove_connection(client, params.field("server")?.as_str()?, params.bool_or("force", false)?, mut scheduler) catch {
+                Error.Removing => { write_rpc_failure(peer, "CONNECTION_IN_USE", "Vaults remain attached; disconnect them or explicitly use --force")?; return },
+                Error.PersistenceUncertain => fail Error.PersistenceUncertain,
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not remove connection; check binding identity and active ownership")?; return },
+            }
+        },
+        .Enroll => { serve_enrollment(peer, client, request.params, now)?; return },
+        .ConnectionsList => {
+            let summary: Option<str> = try connections_json(client, now)
+            let .Some(value) = summary else {
+                write_rpc_failure(peer, "OPERATION_FAILED", "Invalid connection state")?
+                return
+            }
+            value
+        },
+        .Unlock => {
+            let params = std.json.Cursor.new(request.params)
+            let unlock = UnlockRequest { server: params.field("server")?.as_str()?, vault: params.field("vault")?.as_str()?,
+                recovery_secret: params.field("recoverySecret")?.as_str()? }
+            unlock_registered_vault(client, unlock) catch {
+                Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "vault key differs from stored key; inspect local state")?; return },
+                nanosync_http.HttpError.Remote { status, body } => { write_rpc_failure(peer, body.code, "server $status: ${body.code}", 5)?; return },
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not unlock vault")?; return },
+            }
+            "{\"unlocked\":true}"
+        },
+        .Connect => {
+            let params = std.json.Cursor.new(request.params)
+            let input = ConnectRequest { server: params.field("server")?.as_str()?, vault: params.field("vault")?.as_str()?,
+                path: params.field("path")?.as_str()?, confirm_nonempty: params.bool_or("confirmNonempty", false)? }
+            let binding = connect_binding(client, input) catch {
+                Error.PersistenceUncertain => fail Error.PersistenceUncertain,
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                Error.Invalid => { write_rpc_failure(peer, "INVALID_INPUT", "Invalid destination or confirmation required for existing files")?; return },
+                Error.Duplicate => { write_rpc_failure(peer, "OPERATION_FAILED", "Sync roots may not overlap or already be bound")?; return },
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not connect vault")?; return },
+            }
+            scheduler.add(binding.connection_id, true, now) catch { _ => fail Error.PersistenceUncertain }
+            binding_record_json(binding)
+        },
+        .Repair => {
+            let params = std.json.Cursor.new(request.params)
+            let binding = repair_binding(client, params.field("path")?.as_str()?, params.field("mode")?.as_str()?,
+                params.bool_or("confirmNonempty", false)?, mut scheduler, now) catch {
+                Error.PersistenceUncertain => fail Error.PersistenceUncertain,
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                Error.Invalid => { write_rpc_failure(peer, "INVALID_INPUT", "Repair requires move or copy mode and explicit copy confirmation")?; return },
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not repair binding; check roots, marker identity and active ownership")?; return },
+            }
+            binding_record_json(binding)
+        },
+        .Disconnect => {
+            let params = std.json.Cursor.new(request.params)
+            disconnect_binding(client, params.field("path")?.as_str()?, params.bool_or("force", false)?, mut scheduler) catch {
+                Error.PersistenceUncertain => fail Error.PersistenceUncertain,
+                ScheduleFileError.CommitUnknown => fail ScheduleFileError.CommitUnknown,
+                Error.Unsynced => { write_rpc_failure(peer, "OPERATION_FAILED", "Possible unsynced work; use --force to discard pending synchronization state (files are preserved)")?; return },
+                _ => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not disconnect; check root, marker identity and active ownership")?; return },
+            }
+        },
+        .Pause | .Resume => {
+            let id = std.json.Cursor.new(request.params).field("connectionId")?.as_str()?
+            let paused = request.method == .Pause
+            {
+                if paused { scheduler.pause(id)? } else { scheduler.resume(id, now)? }
+            } catch {
+                Error.Unknown => { write_rpc_failure(peer, "OPERATION_FAILED", "unknown sync point")?; return },
+                Error.Persistence => { write_rpc_failure(peer, "OPERATION_FAILED", "Could not save the sync schedule")?; return },
+                Error.Stopped => { write_rpc_failure(peer, "DAEMON_STOPPING", "Client daemon is stopping")?; return },
+                Error.Removing => { write_rpc_failure(peer, "OPERATION_FAILED", "sync point is being removed")?; return },
+                _ => ?,
+            }
+            "{\"paused\":$paused}"
+        },
+        _ => {
+            write_rpc_failure(peer, "OPERATION_FAILED", "Daemon method is not available")?
+            return
+        },
+    }
+    write_control_reply(peer, "{\"ok\":true,\"result\":$result}\n")?
+}
+
+priv fn write_rpc_failure(peer: std.os.Fd, code: str, message: str, exit_code: u64 = 2)
+    needs { NativeRpcHttp } fails { Error, std.os.Errno } {
+    write_control_reply(peer, "{\"ok\":false,\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)},\"exitCode\":$exit_code}\n")?
+}
+
+priv fn scheduler_status_json(scheduler: Scheduler, client: str, busy: bool = false,
+    executing: Option<str> = .None, coordinated: bool = false) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_sqlite.Native }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let counts: Option<Map<str, Option<u64>>> = if busy { .None } else { local_conflict_counts(client)? }
+    let points: Vec<str> = []
+    for status in scheduler.list()? {
+        let id = std.json.encode(status.connection_id)
+        let running = status.running && (!coordinated || executing == .Some(status.connection_id.clone()))
+        let queued = status.queued || (status.running && !running)
+        let state = if running { "running" } else if queued { "queued" } else {
+            match status.state { .Running => "idle", .Paused => "paused", .Error => "error", .Idle => "idle" }
+        }
+        let count: Option<u64> = if counts is .Some(values) { values.lookup(status.connection_id) ?? .Some(0) } else { .None }
+        let conflicts = if count is .Some(value) { "$value" } else { "null" }
+        let last = if status.last_success is .Some(at) { "$at" } else { "null" }
+        let message = if status.error is .Some(text) { std.json.encode(text) } else { "null" }
+        points.push("{\"connectionId\":$id,\"paused\":${status.paused},\"running\":$running,\"queued\":$queued,\"status\":\"$state\",\"error\":$message,\"lastSuccess\":$last,\"openConflicts\":$conflicts}")
+    }
+    "{\"points\":[${std.text.join(points, ",") }]}"
+}

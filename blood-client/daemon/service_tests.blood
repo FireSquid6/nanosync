@@ -1,0 +1,81 @@
+namespace nanosync_daemon
+
+test "service quoting separates systemd expansion from argument boundaries" {
+    assert(systemd_quote("/tmp/a%$\"\\'") == "\"/tmp/a%%${r"$$"}\\\"\\\\'\"")
+    assert(systemd_quote("$").len() == 4)
+    assert(systemd_executable("/tmp/preview %$")? == "\"/tmp/preview %%$\"")
+    for path in ["/tmp/quote\"", "/tmp/apostrophe'", "/tmp/back\\slash"] {
+        assert((try systemd_executable(path)).is_err())
+    }
+    for path in ["relative", "/tmp/new\nline", "/tmp/tab\there", "/tmp/nul\0"] {
+        assert((try service_path(path)).is_err())
+    }
+}
+
+test "service installation is private idempotent and never overwrites customized units" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-service")?
+        defer scratch.close_quiet()
+        let units = scratch.join("config/systemd/user")?
+        let state = scratch.join("missing client %$ state")?
+        let executable = std.sys.Fs.resolve("/proc/self/exe")?
+        let installed = install_daemon_service(executable, state, units)?
+        assert(installed.changed && !std.sys.Fs.exists(state)?)
+        let before = std.os.lstat(installed.unit_path)?
+        assert((std.sys.stat_mode(before) & 0o777) == 0o600)
+        assert((std.sys.stat_mode(std.os.lstat(units)?) & 0o777) == 0o700)
+        let unit = std.sys.Fs.read_text(installed.unit_path)?
+        assert(unit.contains("ExecStart=${systemd_executable(executable)?} \"--client-dir\" ${systemd_quote(state)}\n"))
+        assert(unit.contains("Restart=on-failure\n") && unit.contains("UMask=0077\n"))
+        assert(unit.contains("TimeoutStopSec=infinity\n"))
+        assert(!std.sys.Fs.exists(std.path.join(units, "default.target.wants"))?)
+        assert(!install_daemon_service(executable, state, units)?.changed)
+        assert(same_schedule_stamp(before, std.os.lstat(installed.unit_path)?))
+        let refused = { install_daemon_service(executable, "$state-other", units)?; false } catch {
+            ServiceError.Customized => true,
+            _ => ?,
+        }
+        assert(refused && std.sys.Fs.read_text(installed.unit_path)? == unit)
+        std.sys.write_text(installed.unit_path, "custom")?
+        let refused = { install_daemon_service(executable, state, units)?; false } catch {
+            ServiceError.Customized => true,
+            _ => ?,
+        }
+        assert(refused && std.sys.Fs.read_text(installed.unit_path)? == "custom")
+        std.sys.Fs.remove(installed.unit_path)?
+        let missing = scratch.join("never create")?
+        std.sys.Fs.symlink(missing, installed.unit_path)?
+        let refused = { install_daemon_service(executable, state, units)?; false } catch {
+            ServiceError.Customized => true,
+            _ => ?,
+        }
+        assert(refused && !std.sys.Fs.exists(missing)?)
+    }
+}
+
+test "invalid executable and unsafe service directory do not install a unit" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-service-invalid")?
+        defer scratch.close_quiet()
+        let units = scratch.join("units")?
+        for executable in ["relative", "/usr/bin/bun", "/usr/bin/node", scratch.path()] {
+            let refused = { install_daemon_service(executable, scratch.path(), units)?; false } catch {
+                ServiceError.InvalidPath => true,
+                _ => ?,
+            }
+            assert(refused)
+            assert(!std.sys.Fs.exists(units)?)
+        }
+        std.sys.Fs.create_dir_mode(units, 0o777)?
+        let fd = std.os.DirFd.open_dir(units)?
+        defer fd.close() ?? ()
+        std.os.fchmod(fd.borrow().raw_fd(), 0o777)?
+        let executable = std.sys.Fs.resolve("/proc/self/exe")?
+        let refused = { install_daemon_service(executable, scratch.path(), units)?; false } catch {
+            ServiceError.Unsafe => true,
+            _ => ?,
+        }
+        assert(refused)
+        assert(!std.sys.Fs.exists(std.path.join(units, "nanosync.service"))?)
+    }
+}

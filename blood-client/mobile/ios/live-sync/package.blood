@@ -1,0 +1,15 @@
+Package {
+    name: "nanosync_ios_live_sync"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "nanosync_protocol", source: .Path { path: "../../../protocol" }, caps: [] }
+        Dep { name: "nanosync_replica", source: .Path { path: "../../../replica" }, allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "nanosync_sqlite", source: .Path { path: "../../../sqlite" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../../../http" }, caps: [] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../../../sync" }, caps: [.Random] }
+        Dep { name: "nanosync_http_ios", source: .Path { path: "../transport" }, allow_ffi: true, caps: [] }
+        Dep { name: "nanosync_sync_ios", source: .Path { path: "../sync-crypto" }, allow_ffi: true, caps: [.Random] }
+        Dep { name: "nanosync_unicode_mobile", source: .Path { path: "../../unicode" }, allow_ffi: true, caps: [.Random] }
+    ]
+    ffi: Ffi { symbols: ["nanosync_ios_live_pass"] }
+}

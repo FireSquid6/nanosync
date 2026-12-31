@@ -1,0 +1,90 @@
+namespace nanosync_daemon
+
+pub struct RemoteFailure { pub status: i32, pub code: str }
+pub struct BoundRunResult { pub entered: bool, pub remote_error: Option<RemoteFailure> }
+
+// Retain only protocol code/status for the explicit caller, never private server diagnostics.
+pub fn dispatch_bound_run(mut scheduler: Scheduler, action: Action, client: str,
+    revision_id: str, created_at: str, now: () -> u64) -> BoundRunResult
+    needs { ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error } {
+    let .Run { connection_id: id, token } = action else { fail .Invalid }
+    check_dispatch_token(scheduler, id, token, true)?
+    let completed = run_bound_io(client, BoundRunInput { id: id.clone(), revision_id: revision_id.clone(), created_at: created_at.clone() })
+    complete_run_dispatch(mut scheduler, id, token, completed.reply, now())?
+    BoundRunResult { entered: completed.entered, remote_error: completed.remote_error.clone() }
+}
+
+priv struct BoundCompletion {
+    priv entered: bool
+    priv remote_error: Option<RemoteFailure>
+    priv reply: Option<nanosync_replica.SyncPassResult>
+}
+
+priv struct BoundRunInput { priv id: str, priv revision_id: str, priv created_at: str }
+
+// Both leases cover the complete pass, including draining local mutations on failure.
+priv fn run_bound_io(client: str, input: BoundRunInput) -> BoundCompletion
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let id = input.id
+    let revision_id = input.revision_id
+    let created_at = input.created_at
+    let entered = false
+    let remote_error: Option<RemoteFailure> = .None
+    let reply: Option<nanosync_replica.SyncPassResult> = try {
+        let registry = ensure_state_directory(client, "registry-lock")?
+        let result: Option<nanosync_replica.SyncPassResult> = .None
+        with_daemon_owner(registry, { =>
+            let bindings = read_bindings(client)?
+            let .Some(binding) = bindings.find { entry => entry.connection_id == id } else { fail Error.Unknown }
+            let replicas = ensure_state_directory(client, "replicas")?
+            let state = ensure_state_directory(replicas, id)?
+            with_daemon_owner(state, { =>
+                let ignore = read_bound_ignore_rules(client, binding)?
+                let remote = read_bound_remote(client, binding)?
+                let present = with_vault_key(client, binding.server_id, binding.vault_id, { master =>
+                    let stage = open_schedule_directory(state)?
+                    defer stage.close() ?? ()
+                    if std.sys.stat_dev(stage.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) !=
+                        std.sys.stat_dev(std.os.lstat(binding.root)?) { fail ScheduleFileError.Unsafe }
+                    let database = nanosync_replica.open_replica(state, binding.vault_id, binding.device_id)?
+                    defer database.close() ?? ()
+                    let cache = nanosync_replica.open_cache(database, state)?
+                    entered = true
+                    let synced = nanosync_replica.sync_replica(database, cache, remote, master, binding.root,
+                        stage, ignore, revision_id, created_at) catch {
+                        nanosync_http.HttpError.Remote { status, body } => {
+                            remote_error = .Some(RemoteFailure { status, code: body.code.clone() })
+                            fail nanosync_http.HttpError.Remote { status, body: move body }
+                        },
+                        _ => ?,
+                    }
+                    result = .Some(move synced)
+                })?
+                if !present { fail Error.Unknown }
+            })?
+        })?
+        let .Some(completed) = result else { fail Error.Invalid }
+        completed
+    }
+    BoundCompletion { entered, remote_error, reply }
+}
+
+priv fn ensure_state_directory(parent: str, leaf: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let directory = open_schedule_directory(parent)?
+    defer directory.close() ?? ()
+    let child = {
+        directory.mkdir_at_bytes(leaf, 0o700)?
+        directory.open_dir_at_nofollow(leaf)?
+    } catch {
+        std.os.Errno { code } if code == std.os.EEXIST => directory.open_dir_at_nofollow(leaf)?,
+        _ => ?,
+    }
+    defer child.close() ?? ()
+    let path = std.path.join(parent, leaf)
+    check_schedule_directory(path, child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    path
+}

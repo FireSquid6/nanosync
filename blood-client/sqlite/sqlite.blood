@@ -1,0 +1,120 @@
+namespace nanosync_sqlite
+
+@derive(Copy)
+pub enum SqlError { Native { code: i32 }, Open, Prepare, Type, Limit }
+
+pub linear struct Database { priv handle: std.ffi.Ptr<u8> }
+pub linear struct Statement { priv handle: std.ffi.Ptr<u8>, priv on_row: bool = false, priv done: bool = false }
+
+// The library must support threads; connections/statements stay confined to their owning task.
+pub shareable extern service Native {
+    fn open(path: std.ffi.CStr, readonly: i32) -> Option<std.ffi.Ptr<u8>> = "nanosync_sqlite_open"
+    fn close(handle: std.ffi.Ptr<u8>) -> i32 = "sqlite3_close_v2"
+    fn exec(handle: std.ffi.Ptr<u8>, sql: std.ffi.CStr) -> i32 = "nanosync_sqlite_exec"
+    fn prepare(handle: std.ffi.Ptr<u8>, sql: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "nanosync_sqlite_prepare"
+    fn finalize(handle: std.ffi.Ptr<u8>) -> i32 = "sqlite3_finalize"
+    fn step(handle: std.ffi.Ptr<u8>) -> i32 = "sqlite3_step"
+    fn bind_text(handle: std.ffi.Ptr<u8>, index: i32, value: [u8]) -> i32 = "nanosync_sqlite_bind_text"
+    fn bind_blob(handle: std.ffi.Ptr<u8>, index: i32, value: [u8]) -> i32 = "nanosync_sqlite_bind_blob"
+    fn bind_int(handle: std.ffi.Ptr<u8>, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_null(handle: std.ffi.Ptr<u8>, index: i32) -> i32 = "sqlite3_bind_null"
+    fn column_count(handle: std.ffi.Ptr<u8>) -> i32 = "sqlite3_column_count"
+    fn column_type(handle: std.ffi.Ptr<u8>, index: i32) -> i32 = "sqlite3_column_type"
+    fn column_int(handle: std.ffi.Ptr<u8>, index: i32) -> i64 = "sqlite3_column_int64"
+    fn column_bytes(handle: std.ffi.Ptr<u8>, index: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy_column(handle: std.ffi.Ptr<u8>, index: i32, mut output: [u8]) -> i32 = "nanosync_sqlite_copy_column"
+}
+
+priv fn check(code: i32) fails { SqlError } {
+    if code != 0 { fail .Native { code } }
+}
+
+pub fn Database.open_existing(path: str, readonly: bool = false) -> Database needs { Native } fails { SqlError, std.Malformed } {
+    provide { std.mem.Arena } {
+        let path_c = std.ffi.CStr.from_str(path)?
+        let .Some(handle) = Native.open(path_c, if readonly { 1 } else { 0 }) else { fail .Open }
+        Database { handle }
+    }
+}
+
+pub fn Database.close(move database: Database) needs { Native } fails { SqlError } {
+    let Database { handle } = move database
+    check(Native.close(handle))?
+}
+
+pub fn Database.exec(database: Database, sql: str) needs { Native } fails { SqlError, std.Malformed } {
+    provide { std.mem.Arena } {
+        check(Native.exec(database.handle, std.ffi.CStr.from_str(sql)?))?
+    }
+}
+
+pub fn Database.prepare(database: Database, sql: str) -> Statement needs { Native } fails { SqlError, std.Malformed } {
+    provide { std.mem.Arena } {
+        let .Some(handle) = Native.prepare(database.handle, std.ffi.CStr.from_str(sql)?) else { fail .Prepare }
+        Statement { handle }
+    }
+}
+
+pub fn Statement.finish(move statement: Statement) needs { Native } fails { SqlError } {
+    let Statement { handle, on_row: _, done: _ } = move statement
+    check(Native.finalize(handle))?
+}
+
+pub fn Statement.bind_text(mut statement: Statement, index: i32, value: str) needs { Native } fails { SqlError } {
+    check(Native.bind_text(statement.handle, index, value))?
+}
+
+pub fn Statement.bind_blob(mut statement: Statement, index: i32, value: [u8]) needs { Native } fails { SqlError } {
+    check(Native.bind_blob(statement.handle, index, value))?
+}
+
+pub fn Statement.bind_int(mut statement: Statement, index: i32, value: i64) needs { Native } fails { SqlError } {
+    check(Native.bind_int(statement.handle, index, value))?
+}
+
+pub fn Statement.bind_null(mut statement: Statement, index: i32) needs { Native } fails { SqlError } {
+    check(Native.bind_null(statement.handle, index))?
+}
+
+pub fn Statement.next(mut statement: Statement) -> bool needs { Native } fails { SqlError } {
+    if statement.done { return false }
+    statement.on_row = false
+    match Native.step(statement.handle) {
+        100 => { statement.on_row = true; true }
+        101 => { statement.done = true; false }
+        code => { statement.done = true; fail .Native { code } },
+    }
+}
+
+pub fn Statement.is_null(statement: Statement, index: i32) -> bool needs { Native } fails { SqlError } {
+    column_type(statement, index)? == 5
+}
+
+pub fn Statement.integer(statement: Statement, index: i32) -> i64 needs { Native } fails { SqlError } {
+    if column_type(statement, index)? != 1 { fail .Type }
+    Native.column_int(statement.handle, index)
+}
+
+pub fn Statement.blob(statement: Statement, index: i32, maximum: u64) -> Vec<u8> needs { Native } fails { SqlError } {
+    if column_type(statement, index)? != 4 { fail .Type }
+    column_data(statement, index, maximum)?
+}
+
+pub fn Statement.text(statement: Statement, index: i32, maximum: u64) -> str needs { Native } fails { SqlError, std.Malformed } {
+    if column_type(statement, index)? != 3 { fail .Type }
+    std.text.from_utf8(column_data(statement, index, maximum)?)?
+}
+
+priv fn column_type(statement: Statement, index: i32) -> i32 needs { Native } fails { SqlError } {
+    if !statement.on_row || index < 0 || index >= Native.column_count(statement.handle) { fail .Type }
+    Native.column_type(statement.handle, index)
+}
+
+priv fn column_data(statement: Statement, index: i32, maximum: u64) -> Vec<u8> needs { Native } fails { SqlError } {
+    let length = Native.column_bytes(statement.handle, index)
+    if length < 0 || length.to_u64() > maximum { fail .Limit }
+    let bytes: Vec<u8> = Vec.filled(length.to_u64(), 0)
+    let content = bytes.items.slice_mut(0, length.to_u64())
+    check(Native.copy_column(statement.handle, index, mut content))?
+    bytes
+}

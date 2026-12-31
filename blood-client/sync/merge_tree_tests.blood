@@ -1,0 +1,124 @@
+namespace nanosync_sync
+
+test "direct tree merge uses a clean text resolution instead of a conflict copy" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let base = fixture([root(), file(FIRST, "report.txt", 4, 4)])
+        let local = fixture([root(), file(FIRST, "report.txt", 5, 5)])
+        local.revision_id = SECOND
+        local.parents = [FIRST]
+        let remote = fixture([root(), file(FIRST, "renamed.txt", 6, 6)])
+        remote.revision_id = ABSENT
+        remote.parents = [FIRST]
+        let output = MergeRevision { id: "123e4567-e89b-42d3-a456-426614174006", device: ROOT,
+            local_time: "2026-01-02T03:04:05.006Z", remote_time: "2026-01-02T03:04:05.006Z" }
+        let master: [u8; 32] = [0; 32]
+        let expected = "x\nb\ny\n"
+        let encrypted = encrypt_chunk(expected, master, ROOT)?
+        let data = EntryData.File { size: expected.len(), sha256: std.enc.hex_str(sha256(expected)?),
+            executable: false, chunks: [Chunk { object_id: encrypted.reference.object_id.clone(), length: expected.len() }] }
+        let merged = merge_direct_trees(base, local, remote, output, { old, left, right =>
+            if old.id != FIRST || left.id != FIRST || right.id != FIRST { return .None }
+            if merge_text_lines(["a\n", "b\n", "c\n"], ["x\n", "b\n", "c\n"], ["a\n", "b\n", "y\n"])? == .Some(expected.clone()) {
+                .Some(data.clone())
+            } else { .None }
+        })?
+        assert(merged.notices.is_empty() && merged.manifest.entries.len() == 2)
+        assert(merged.manifest.entries[1].name == "renamed.txt" && merged.manifest.entries[1].data == data)
+    }
+}
+
+test "direct tree merge removes unchanged descendants only under a directory tombstone" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let folder = directory(SECOND, ROOT, "docs")
+        let child = directory(ABSENT, SECOND, "nested")
+        let leaf = file(FIRST, "notes.txt", 4, 4)
+        leaf.parent_id = .Some(ABSENT)
+        let base = fixture([root(), leaf.clone(), folder.clone(), child.clone()])
+        let deleted = folder.clone()
+        deleted.data = .Tombstone { deleted_kind: .Directory }
+        let local = fixture([root(), deleted.clone()])
+        local.revision_id = SECOND
+        local.parents = [FIRST]
+        let remote = base.clone()
+        remote.revision_id = ABSENT
+        remote.parents = [FIRST]
+        let output = MergeRevision { id: "123e4567-e89b-42d3-a456-426614174006", device: ROOT,
+            local_time: "2026-01-02T03:04:05.006Z", remote_time: "2026-01-02T03:04:05.006Z" }
+        let merged = merge_direct_trees(base, local, remote, output, no_text_merge)?
+        assert(merged.manifest.entries == [root(), deleted.clone()] && merged.notices.is_empty())
+
+        let missing = local.clone()
+        missing.entries = [root(), folder, child]
+        let unproven = { merge_direct_trees(base, missing, remote, output, no_text_merge)?; false } catch {
+            TreeMergeError.DivergentIdentity => true,
+            _ => ?,
+        }
+        assert(unproven)
+        remote.entries[1].name = "edited.txt"
+        let contested = merge_direct_trees(base, local, remote, output, no_text_merge)?
+        let .DirectoryDelete { entry_id, copy_id } = contested.notices[0] else { assert(false); return }
+        assert(entry_id == SECOND && contested.manifest.entries.len() == 5)
+        let .Some(rescue) = merge_entry_at(contested.manifest, copy_id) else { assert(false); return }
+        assert(rescue.data is .Directory && rescue.name.starts_with("docs (conflict "))
+        assert(rescue.conflict == .Some(Conflict { source_entry_id: SECOND, source_revision_id: ABSENT }))
+        let .Some(nested) = merge_entry_at(contested.manifest, ABSENT) else { assert(false); return }
+        assert(nested.parent_id == .Some(copy_id.clone()))
+        let .Some(saved) = merge_entry_at(contested.manifest, FIRST) else { assert(false); return }
+        assert(saved.name == "edited.txt" && saved.data == leaf.data && saved.parent_id == .Some(ABSENT))
+    }
+}
+
+test "direct tree merge coalesces identical imports and reparents unmatched children" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let base = fixture([root()])
+        let local_file = file(FIRST, "same.txt", 4, 4)
+        local_file.parent_id = .Some(SECOND)
+        let extra = file(ABSENT, "local.txt", 4, 4)
+        extra.parent_id = .Some(SECOND)
+        let local = fixture([root(), local_file.clone(), directory(SECOND, ROOT, "docs"), extra.clone()])
+        local.revision_id = SECOND
+        local.parents = [FIRST]
+        let remote_file = local_file.clone()
+        remote_file.id = "123e4567-e89b-42d3-a456-426614174004"
+        let remote_folder = "123e4567-e89b-42d3-a456-426614174005"
+        remote_file.parent_id = .Some(remote_folder.clone())
+        let remote = fixture([root(), remote_file.clone(), directory(remote_folder, ROOT, "docs")])
+        remote.revision_id = ABSENT
+        remote.parents = [FIRST]
+        let output = MergeRevision { id: "123e4567-e89b-42d3-a456-426614174006", device: ROOT,
+            local_time: "2026-01-02T03:04:05.006Z", remote_time: "2026-01-02T03:04:05.006Z" }
+        let result = merge_direct_trees(base, local, remote, output, no_text_merge)?
+        assert(result.notices.is_empty() && result.manifest.entries.len() == 4)
+        assert(result.manifest.entries[1].id == ABSENT && result.manifest.entries[1].parent_id == .Some(remote_folder.clone()))
+        assert(result.manifest.entries[2] == remote_file && result.manifest.entries[3].id == remote_folder)
+    }
+}
+
+test "direct tree merge preserves a concurrent edit beside its tombstone" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let old = file(FIRST, "report.txt", 4, 4)
+        let base = fixture([root(), old.clone()])
+        let edited = old.clone()
+        edited.data = .File { size: 4, sha256: MANIFEST_ID, executable: false,
+            chunks: [Chunk { object_id: MANIFEST_ID, length: 4 }] }
+        let local = fixture([root(), edited.clone()])
+        local.revision_id = SECOND
+        local.parents = [FIRST]
+        let deleted = old.clone()
+        deleted.data = .Tombstone { deleted_kind: .File }
+        let remote = fixture([root(), deleted.clone()])
+        remote.revision_id = ABSENT
+        remote.parents = [FIRST]
+        let timestamp = "2026-01-02T03:04:05.006Z"
+        let next = MergeRevision { id: "123e4567-e89b-42d3-a456-426614174004", device: ROOT,
+            local_time: timestamp.clone(), remote_time: timestamp }
+        let result = merge_direct_trees(base, local, remote, next, no_text_merge)?
+        assert(result.manifest.parents == [SECOND, ABSENT])
+        assert(result.manifest.entries.len() == 3 && result.manifest.entries[1] == deleted)
+        let copy = result.manifest.entries[2]
+        assert(copy.id == "cb0e43bf-6869-456e-87a8-b8647d0f30e2" && copy.data == edited.data)
+        assert(copy.name == "report (conflict 123e4567 20260102T030405006Z 123e4567 cb0e43bf-1).txt")
+        assert(copy.conflict == .Some(Conflict { source_entry_id: FIRST, source_revision_id: SECOND }))
+        assert(result.notices.len() == 2 && result.notices[0] is .DeleteEdit { .. } && result.notices[1] is .Name { .. })
+    }
+}

@@ -1,0 +1,33 @@
+namespace nanosync_prompt_fixture
+
+/// Test-only public prompt probe; never dispatched or installed by the CLI.
+pub fn main() -> u8 {
+    provide { nanosync_cli.Native, std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("Prompt fixture mode required"); return 2 }
+        let input = nanosync_cli.parse(args)
+        if nanosync_cli.Native.signals() != 0 { return 2 }
+        defer nanosync_cli.Native.finish()
+        let result = {
+            let mode = args[0]
+            if mode == "confirm" {
+                std.json.encode(nanosync_cli.acknowledge("Continue?", input)?)
+            } else if mode == "choose" || mode == "empty" {
+                let choices: Vec<nanosync_cli.Choice> = if mode == "empty" { [] } else {
+                    [nanosync_cli.Choice { name: "Alpha", value: "alpha" }, nanosync_cli.Choice { name: "Beta", value: "beta" }]
+                }
+                std.json.encode(nanosync_cli.choose("Choose item", choices, input, "No fixture choices")?)
+            } else {
+                std.json.encode(nanosync_cli.prompt("Fixture text", input, false, if mode == "default" { "fallback" } else { "" })?)
+            }
+        } catch {
+            nanosync_cli.Failure { code, message, exit_code } => return nanosync_cli.report(nanosync_cli.Failure { code, message, exit_code }, input.machine),
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid prompt fixture text"); return 2 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Prompt fixture I/O failed"); return 2 },
+        }
+        std.sys.Stdio.write_out("RESULT $result\n") catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Prompt fixture output failed"); return 2 }
+        }
+        0
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "nanosync_sync_native"
+    caps: [.Random]
+    deps: [Dep { name: "nanosync_sync", source: .Path { path: "../sync" }, allow_ffi: true, caps: [.Random] }]
+    ffi: Ffi {
+        symbols: ["nanosync_unicode_name_key", "nanosync_sha256", "nanosync_sha256_begin", "nanosync_sha256_update", "nanosync_sha256_final", "EVP_MD_CTX_free", "nanosync_hmac_sha256", "nanosync_hkdf_sha256", "nanosync_aes256_gcm", "CRYPTO_memcmp"]
+        common: Link { c_sources: ["unicode.c", "crypto_native.c"], libs: ["unistring", "crypto"] }
+    }
+}

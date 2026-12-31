@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1790822859,
+        "narHash": "sha256-69xHQhAeMAD2wDXO7T2pcOZIF9Sga2W+JkmY2a11Ops=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c59305bab2065cfecc4944690d9eedbb56f3a9fa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c59305bab2065cfecc4944690d9eedbb56f3a9fa",
+        "type": "github"
+      }
+    },
+    "quickjs-regexp": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798232238,
+        "narHash": "sha256-oE/vf0SAAmmn8vXtapnOK6NmkhXQEDcRitC3do1qBSs=",
+        "owner": "quickjs-ng",
+        "repo": "quickjs",
+        "rev": "f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "quickjs-ng",
+        "repo": "quickjs",
+        "rev": "f7a7f0748a4a9fa05e6efc3a2c9e5c6eaefaba7a",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "quickjs-regexp": "quickjs-regexp"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

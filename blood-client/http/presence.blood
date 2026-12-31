@@ -1,0 +1,74 @@
+namespace nanosync_http
+
+pub fn missing_objects(remote: Remote, kind: nanosync_protocol.ObjectKind, ids: Vec<str>, batch_limit: u64) -> Vec<str>
+    needs { Native } fails { HttpError, std.Malformed } {
+    if batch_limit == 0 || batch_limit > nanosync_protocol.MAX_PRESENCE_QUERY { fail .Limit }
+    let url = remote_url(remote, "/v1/objects/presence")?
+    let sorted = ordered_unique(ids)?
+    let kind_name = object_kind_name(kind)
+    let missing: Vec<str> = []
+    let start: u64 = 0
+    while start < sorted.len() {
+        let end = std.num.min(start + batch_limit, sorted.len())
+        let batch = sorted.slice(start, end)
+        let body = presence_body(kind_name, batch)
+        let reply = check_json(transfer(url, remote.token, remote.vault_id, nanosync_protocol.MAX_JSON_METADATA_BYTES, 30_000, body)?)?
+        let absent = decode_presence(reply.bytes, kind_name, batch) catch {
+            std.json.Bad { .. } => fail HttpError.UnexpectedResponse,
+            _ => ?,
+        }
+        for id in absent { missing.push(id.clone()) }
+        start = end
+    }
+    missing
+}
+
+priv fn ordered_unique(ids: Vec<str>) -> Vec<str> fails { HttpError } {
+    let sorted = ids.clone()
+    for id in sorted { if !nanosync_protocol.valid_hex256(id) { fail .Input } }
+    sorted.sort()
+    let unique: Vec<str> = []
+    for id in sorted {
+        if unique.is_empty() || unique[unique.len() - 1] != id { unique.push(id.clone()) }
+    }
+    unique
+}
+
+priv fn presence_body(kind: str, ids: Vec<str>) -> str {
+    "{\"protocolVersion\":1,\"objectType\":${std.json.encode(kind)},\"objectIds\":${std.json.encode(ids)}}"
+}
+
+priv fn decode_presence(bytes: [u8], kind: str, batch: Vec<str>) -> Vec<str> fails { HttpError, std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    require_members(root, 3)?
+    if root.field("protocolVersion")?.as_f64()? != 1.0 || root.field("objectType")?.as_str()? != kind {
+        fail .UnexpectedResponse
+    }
+    let objects = root.field("objects")?
+    let missing: Vec<str> = []
+    let index: u64 = 0
+    while (objects.next_elem()?) is .Some(item) {
+        if index >= batch.len() { fail .UnexpectedResponse }
+        require_members(item, 2)?
+        let id = item.field("objectId")?.as_str()?
+        if id != batch[index] { fail .UnexpectedResponse }
+        if !item.field("present")?.as_bool()? { missing.push(move id) }
+        index += 1
+    }
+    if index != batch.len() { fail .UnexpectedResponse }
+    missing
+}
+
+priv fn object_kind_name(kind: nanosync_protocol.ObjectKind) -> str {
+    match kind { .Chunk => "chunk", .Manifest => "manifest", .RevisionPrivate => "revision-private" }
+}
+
+priv fn require_members(root: std.json.Cursor, expected: u64) fails { HttpError, std.json.Bad } {
+    let members = root
+    let count: u64 = 0
+    while (members.next_field()?).is_some() {
+        count += 1
+        if count > expected { fail .UnexpectedResponse }
+    }
+    if count != expected || !members.at_end() { fail .UnexpectedResponse }
+}

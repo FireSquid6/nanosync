@@ -1,0 +1,6 @@
+Package {
+    name: "nanosync_http"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }]
+}

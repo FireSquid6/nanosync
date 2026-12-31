@@ -1,0 +1,95 @@
+namespace nanosync_sync_android_proof
+
+// Exact public fixtures from sync/crypto_native_tests.blood and sync/object_crypto_tests.blood.
+priv const MESSAGE: str = "nanosync interoperability"
+priv const DIGEST: str = "d624b662c4b076df1b1aed26641520598695574ee9ba9a25bd1734525289cd01"
+priv const EMPTY_DIGEST: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const CHUNK: str = "portable chunk vector"
+priv const FRAME: str = "4e534f424a3030310001000101000000123e4567e89b42d3a456426614174000824e2c4eee04e4ee77686fc05498fed2449dd653d893247df97e45d267bed17d000000000000001500000000000000153a4ec94f5494fedcc7dfe95c9beeb99f71032cbfab7232471cf9d4198a50cbe9ea6abeee6f"
+
+priv extern service Bounds {
+    fn exercise(scenario: i32) -> i32 = "nanosync_android_sync_bounds"
+}
+
+@export("nanosync_android_sync_proof_enter")
+pub fn enter(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { nanosync_sync_android.JniScope } {
+        nanosync_sync_android.JniScope.enter(env, type)
+    }
+}
+
+@export("nanosync_android_sync_proof_leave")
+pub fn leave() -> i32 {
+    provide { nanosync_sync_android.JniScope } {
+        nanosync_sync_android.JniScope.leave()
+    }
+}
+
+@export("nanosync_android_sync_proof_bounds")
+pub fn bounds(scenario: i32) -> i32 {
+    provide { Bounds } { Bounds.exercise(scenario) }
+}
+
+@export("nanosync_android_sync_proof_trap")
+pub fn trap(input: [u8]) -> u64 { input.len() }
+
+@export("nanosync_android_sync_proof")
+pub fn probe() -> i32 {
+    provide { nanosync_sync_android.Android } {
+        let primitives: Option<bool> = try primitive_vectors()
+        if primitives != .Some(true) { return 1 }
+        let streaming: Option<bool> = try digest_vectors()
+        if streaming != .Some(true) { return 2 }
+        let chunk: Option<bool> = try chunk_vector()
+        if chunk != .Some(true) { return 3 }
+        4
+    }
+}
+
+priv fn primitive_vectors() -> bool needs { nanosync_sync.NativeCrypto }
+    fails { nanosync_sync.CryptoError, std.Malformed } {
+    let key: [u8; 32] = [7; 32]
+    let nonce: [u8; 12] = [0; 12]
+    let aad = "v1 header fixture"
+    if std.enc.hex_str(nanosync_sync.sha256(MESSAGE)?) != DIGEST { return false }
+    if std.enc.hex_str(nanosync_sync.sha256([])?) != EMPTY_DIGEST { return false }
+    if std.enc.hex_str(nanosync_sync.hmac_sha256(key, MESSAGE)?) != "0c1fcddc4b17b86c7a99bc5533b6b032b5acb200e5268c22ac7081e3b48d99b8" { return false }
+    if std.enc.hex_str(nanosync_sync.hkdf_sha256(key, nonce, aad)?) != "d2566da9b8fd4700a624a537e1f6064eb9012caad6b58358150f53ebc1c51f9d" { return false }
+    let sealed = nanosync_sync.seal_aes256(key, nonce, aad, MESSAGE)?
+    if std.enc.hex_str(sealed) != "0fb9cadd88eb658bc16ee110a10924ded89dc89b1ab0c22f6fe827e9129b360628438f7af0a4738d42" { return false }
+    if std.text.from_utf8(nanosync_sync.open_aes256(key, nonce, aad, sealed)?)? != MESSAGE { return false }
+    let wrong_aad: Option<Vec<u8>> = try nanosync_sync.open_aes256(key, nonce, "another header", sealed)
+    if wrong_aad.is_some() { return false }
+    sealed[0] = 0
+    let tampered: Option<Vec<u8>> = try nanosync_sync.open_aes256(key, nonce, aad, sealed)
+    if tampered.is_some() { return false }
+    let empty = nanosync_sync.seal_aes256(key, nonce, aad, [])?
+    if !nanosync_sync.open_aes256(key, nonce, aad, empty)?.is_empty() { return false }
+    let no_aad = nanosync_sync.seal_aes256(key, nonce, [], [])?
+    nanosync_sync.open_aes256(key, nonce, [], no_aad)?.is_empty()
+}
+
+priv fn digest_vectors() -> bool needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    let first = nanosync_sync.Sha256.start()?
+    defer first.close()
+    first.update("nano")?
+    let second = nanosync_sync.Sha256.start()?
+    defer second.close()
+    second.update([])?
+    first.update("sync interoperability")?
+    if std.enc.hex_str(second.finish()?) != EMPTY_DIGEST { return false }
+    let after_final: Option<()> = try second.update(MESSAGE)
+    after_final.is_none() && std.enc.hex_str(first.finish()?) == DIGEST
+}
+
+priv fn chunk_vector() -> bool needs { nanosync_sync.NativeCrypto }
+    fails { nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, std.Malformed, nanosync_protocol.FrameError } {
+    let master: [u8; 32] = [0; 32]
+    for index in 0..32 { master[index] = index.to_u8() }
+    let chunk = nanosync_sync.encrypt_chunk(CHUNK, master, VAULT)?
+    if std.enc.hex_str(chunk.frame) != FRAME ||
+        chunk.reference.checksum != "903128993d5ebdea0abe1f15a0eebcb4bf3afa06f283fd79709e24f6d1315879" { return false }
+    let legacy = std.enc.hex_decode_vec(FRAME)?
+    std.text.from_utf8(nanosync_sync.decrypt_object(legacy, master, VAULT, chunk.reference)?)? == CHUNK
+}

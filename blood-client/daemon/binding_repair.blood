@@ -1,0 +1,65 @@
+namespace nanosync_daemon
+
+priv fn repair_binding(client: str, path: str, mode: str, confirm_nonempty: bool, mut scheduler: Scheduler, now: u64) -> Binding
+    needs { ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_replica.NativeInstall }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if mode != "move" && mode != "copy" { fail .Invalid }
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let repaired: Option<Binding> = .None
+    with_daemon_owner(registry, { =>
+        let absolute = if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Fs.resolve(".")?, path) }
+        let root = std.path.normalize(absolute)
+        if paths_overlap(root, client) || std.sys.Fs.resolve(root)? != root { fail ScheduleFileError.Unsafe }
+        check_binding_overlap(client, root, true)?
+        let worktree = std.os.DirFd.open_dir_nofollow(root)?
+        defer worktree.close() ?? ()
+        let stamp = worktree.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        if std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail ScheduleFileError.Unsafe }
+        let .Some(marker) = read_private_state(worktree, ".nanosync", 512)? else { fail Error.Unknown }
+        let id = std.json.Cursor.new(marker).field("connectionId")?.as_str()?
+        let bindings = read_bindings(client)?
+        let .Some(source) = bindings.find { entry => entry.connection_id == id } else { fail Error.Unknown }
+        let updated = source.clone()
+        updated.root = root.clone()
+        let _ = read_bound_ignore_rules(client, updated)?
+        let original = updated.clone()
+        if scheduler.status(id)?.running { fail Error.Busy }
+        let replicas = ensure_state_directory(client, "replicas")?
+        let state = ensure_state_directory(replicas, id)?
+        with_daemon_owner(state, { =>
+            if mode == "copy" {
+                if !confirm_nonempty { fail Error.Invalid }
+                updated.connection_id = enrollment_identity()?
+            } else {
+                let missing = { std.os.lstat(source.root)?; false } catch {
+                    std.os.Errno { code } if code == std.os.ENOENT => true,
+                    _ => ?,
+                }
+                if !missing { fail Error.Duplicate }
+            }
+            let records_path = ensure_state_directory(client, "connections")?
+            let records = open_schedule_directory(records_path)?
+            defer records.close() ?? ()
+            if std.sys.stat_dev(stamp) != std.sys.stat_dev(records.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) ||
+                !same_schedule_stamp(stamp, std.os.lstat(root)?) { fail ScheduleFileError.Unsafe }
+            let _ = read_bound_ignore_rules(client, original)?
+            if mode == "copy" {
+                create_private_record(records, records_path, "${updated.connection_id}.json", binding_record_json(updated))?
+                replace_private_record(worktree, root, ".nanosync", "{\"version\":1,\"connectionId\":\"${updated.connection_id}\"}", true) catch {
+                    _ => fail Error.PersistenceUncertain,
+                }
+                scheduler.add(updated.connection_id, true, now) catch { _ => fail Error.PersistenceUncertain }
+            } else {
+                replace_private_record(records, records_path, "$id.json", binding_record_json(updated))?
+            }
+            repaired = .Some(updated.clone())
+        })?
+    }) catch {
+        error => {
+            if repaired.is_some() { fail Error.PersistenceUncertain }
+            fail error
+        },
+    }
+    let .Some(binding) = repaired else { fail .Invalid }
+    binding
+}

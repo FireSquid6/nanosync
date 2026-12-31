@@ -1,0 +1,46 @@
+namespace nanosync_replica
+
+@derive(Copy)
+priv enum ScanFixtureError { UnexpectedObject }
+
+priv fn ignore_scanned_chunk(object: nanosync_sync.EncryptedObject) fails { ScanFixtureError } {
+    if object.reference.kind != .Chunk { fail .UnexpectedObject }
+}
+
+test "file scan emits full and final partial chunks and hashes their concatenation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.OpenSsl } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-file-scan")?
+        defer scratch.close_quiet()
+        let path = scratch.join("source")?
+        let chunk_size = nanosync_protocol.CHUNK_SIZE
+        let data: Vec<u8> = Vec.filled(chunk_size, 'x')
+        let tail: [u8; 3] = ['a', 'b', 'c']
+        for byte in tail { data.push(byte) }
+        std.sys.Fs.write(path, data)?
+        let handle = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move handle) ?? ()
+        let expected = handle.fstat()?
+        let master: [u8; 32] = [0; 32]
+        let scanned = scan_file<ScanFixtureError>(handle, expected, master, VAULT, ignore_scanned_chunk)?
+        let .File { size, sha256, chunks, .. } = scanned else { assert(false); return }
+        assert(size == chunk_size + 3 && sha256 == "c924123ffaf60a2296c059fdbd46106c793a9e9b2f4f67ea3dfc7a7a18a2a0b7")
+        assert(chunks.len() == 2 && chunks[0].length == chunk_size && chunks[1].length == 3)
+        assert(chunks[1].object_id == nanosync_sync.encrypt_chunk("abc", master, VAULT)?.reference.object_id)
+    }
+}
+
+test "file scan rejects a descriptor whose inventory stamp changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, nanosync_sync_native.OpenSsl } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-file-changed")?
+        defer scratch.close_quiet()
+        let path = scratch.join("source")?
+        std.sys.write_text(path, "before")?
+        let handle = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move handle) ?? ()
+        let expected = handle.fstat()?
+        std.sys.write_text(path, "a different length")?
+        let master: [u8; 32] = [0; 32]
+        let outcome: Option<nanosync_sync.EntryData> = try scan_file<ScanFixtureError>(handle, expected, master, VAULT, ignore_scanned_chunk)
+        assert(outcome.is_none())
+    }
+}

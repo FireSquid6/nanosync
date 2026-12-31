@@ -1,0 +1,717 @@
+namespace nanosync_interop
+
+priv extern service CrashCheckpoint {
+    fn arm() -> i32 = "nanosync_interop_arm_crash"
+    fn arm_drain(path: std.ffi.CStr) -> i32 = "nanosync_interop_arm_drain"
+}
+
+@derive(std.Json)
+priv struct Fixture {
+    base_url: str
+    token: str
+    vault_id: str
+    source: str
+    expected_object_id: str
+    expected_checksum: str
+    manifest_wire: str
+    stale_revision_id: str
+    master_hex: str
+    root_id: str
+    merge_text_id: str
+    stale_worktree: str
+    journal_dir: str
+}
+
+@derive(std.Json)
+priv struct ResumeFixture {
+    base_url: str
+    token: str
+    vault_id: str
+    device_id: str
+    master_hex: str
+    journal_dir: str
+    merge_id: str
+    stale_worktree: str
+    published_worktree: str
+    target_path: str = "Hydration/file.txt"
+    historical_id: str = ""
+}
+
+@derive(std.Json)
+priv struct Recovered {
+    revision_id: str
+    sequence: u64
+    reconciliation_base: str
+    reconciliation_local: str
+    reconciliation_remote: str
+    file_install_confirmed: bool
+    received_applied_sequence: u64
+    merge_sequence: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    head: Option<str>
+    sequence: u64
+    stored: bool
+    replayed: bool
+    downloaded: bool
+    chunk_cache_repaired: bool
+    file_staged: bool
+    wrong_digest_rejected: bool
+    revision_read: bool
+    wrong_key_rejected: bool
+    presence_verified: bool
+    published_sequence: u64
+    stale_branch_retained: bool
+}
+
+priv fn exercise(fixture: Fixture) -> Report
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        nanosync_sqlite.Native, nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError,
+        nanosync_replica.JournalError, nanosync_replica.SchemaError, nanosync_replica.ProposalError,
+        std.sys.IoError, std.os.Errno, nanosync_replica.CacheError, nanosync_replica.TreeScanError,
+        nanosync_replica.FileScanError, nanosync_sync.IgnoreError, nanosync_replica.InstallError, nanosync_replica.PreflightError,
+        nanosync_replica.ApplyError, nanosync_replica.ProjectionError, std.json.Bad } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let caps = nanosync_http.get_capabilities(remote)?
+    let head = nanosync_http.get_head(remote)?
+    let .Some(id) = head.revision_id else { fail nanosync_http.HttpError.UnexpectedResponse }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let fetched = nanosync_sync.fetch_manifest(remote, id, master)?
+    let revision_read = fetched.sequence == .Some(head.sequence) && fetched.manifest.revision_id == id &&
+        fetched.manifest.entries.len() == 2 && nanosync_sync.entry_index(fetched.manifest.entries, fixture.root_id).is_some()
+    let wrong: [u8; 32] = [0; 32]
+    let wrong_key_rejected = { nanosync_sync.fetch_manifest(remote, id, wrong)?; false } catch {
+        nanosync_sync.CryptoError.Authentication => true,
+        _ => ?,
+    }
+    let manifest = nanosync_sync.decode_manifest(fixture.manifest_wire)?
+    if manifest.vault_id != remote.vault_id { fail nanosync_http.HttpError.Input }
+    let manifest_paths = nanosync_sync.materialized_paths(manifest)?
+    let file_index = file_at(manifest_paths, "Nested/fixture.txt")?
+    let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+    let scanned = nanosync_replica.scan_tree(fixture.source, ignore)?
+    if scanned.len() != 3 || scanned[2].path != "Nested/fixture.txt" { fail nanosync_http.HttpError.Input }
+    let objects: Vec<nanosync_sync.EncryptedObject> = []
+    let data = nanosync_replica.scan_inventory_file<nanosync_http.HttpError>(fixture.source, scanned[0].stamp, scanned[2], master, remote.vault_id, { object =>
+        if !objects.is_empty() { fail nanosync_http.HttpError.Input }
+        objects.push(object.clone())
+    })?
+    manifest.entries[file_index].data = move data
+    let chunk = objects.pop() catch { NotFound { .. } => fail nanosync_http.HttpError.Input }
+    let reference = chunk.reference
+    let frame = chunk.frame
+    if reference.object_id != fixture.expected_object_id || reference.checksum != fixture.expected_checksum {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let ids: Vec<str> = [reference.object_id.clone()]
+    let absent = nanosync_http.missing_objects(remote, .Chunk, ids, caps.presence_batch)? == ids
+    let stored = nanosync_http.upload_frame(remote, reference, frame, "blood-interop")? == .Stored
+    let replayed = nanosync_http.upload_frame(remote, reference, frame, "blood-interop-replay")? == .AlreadyPresent
+    let downloaded = nanosync_http.download_frame(remote, reference)?.view_of() == frame.view_of()
+    let present = nanosync_http.missing_objects(remote, .Chunk, ids, caps.presence_batch)?.is_empty()
+    let remote_text = set_merge_text(mut manifest, fixture.merge_text_id, master, "a\nb\ny\n")?
+    let _ = nanosync_http.upload_frame(remote, remote_text.reference, remote_text.frame, remote_text.reference.object_id)?
+    let chunks: Vec<nanosync_protocol.ObjectReference> = [reference.clone(), remote_text.reference.clone()]
+    let proposal = nanosync_sync.build_proposal(manifest, chunks, master, id, "2026-01-01T00:00:00.000Z", caps)?
+    let published_sequence = publish(remote, proposal, fixture.journal_dir, manifest.creating_device_id)?
+    let journal = nanosync_replica.open_replica(fixture.journal_dir, remote.vault_id, manifest.creating_device_id)?
+    defer journal.close() ?? ()
+    let cache = nanosync_replica.open_cache(journal, fixture.journal_dir)?
+    let expected = nanosync_replica.read_chunk_cached(journal, cache, remote, reference, master)?
+    let path = std.path.join(fixture.journal_dir, "chunks/${reference.object_id}")
+    std.sys.Fs.write(path, Vec.filled(expected.len(), 0))?
+    let repaired = nanosync_replica.read_chunk_cached(journal, cache, remote, reference, master)?
+    let offline = nanosync_http.Remote { base_url: "", token: remote.token.clone(), vault_id: remote.vault_id.clone() }
+    let cached = nanosync_replica.read_chunk_cached(journal, cache, offline, reference, master)?
+    let chunk_cache_repaired = repaired == expected && cached == expected &&
+        std.text.from_utf8(expected)? == "nanosync Blood transport fixture"
+    let verified = nanosync_sync.fetch_manifest(remote, manifest.revision_id, master)?
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    let staged_index = file_at(paths, "Nested/fixture.txt")?
+    let bad_file_index = file_at(paths, "Nested/wrong-digest.txt")?
+    let lines = nanosync_replica.read_text_merge_input(journal, cache, remote, verified, staged_index, master)?
+    if lines != .Some(["nanosync Blood transport fixture"]) { fail nanosync_http.HttpError.UnexpectedResponse }
+    let rejected_text = {
+        nanosync_replica.read_text_merge_input(journal, cache, remote, verified, bad_file_index, master)?
+        false
+    } catch {
+        nanosync_sync.ManifestError.FileContent => true,
+        _ => ?,
+    }
+    if !rejected_text { fail nanosync_http.HttpError.UnexpectedResponse }
+    let staging = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+    defer staging.close() ?? ()
+    let stage = std.path.join(fixture.journal_dir, "fixture.stage")
+    let stage_stamp = nanosync_replica.stage_file(journal, cache, remote, verified, staged_index, master, staging, "fixture.stage")?
+    let received = std.path.join(fixture.journal_dir, "received")
+    std.sys.Fs.create_dir_mode(received, 0o700)?
+    let receiver = std.os.DirFd.open_dir_nofollow(received)?
+    defer receiver.close() ?? ()
+    let directory_entry = verified.manifest.entries[file_at(paths, "Nested")?]
+    let directory_stage = "nested.stage"
+    let install_path = std.path.join(fixture.journal_dir, "install-journal")
+    let install_head = nanosync_protocol.Head { revision_id: .Some(manifest.revision_id.clone()), sequence: published_sequence }
+    let directory_operation = nanosync_replica.install_operation(manifest.revision_id, directory_entry.id)?
+    let operation = nanosync_replica.install_operation(manifest.revision_id, verified.manifest.entries[staged_index].id)?
+    {
+        let apply_db = nanosync_replica.open_replica(install_path, remote.vault_id, manifest.creating_device_id)?
+        defer apply_db.close() ?? ()
+        nanosync_replica.record_head(apply_db, .Accepted, install_head)?
+        let previous = nanosync_replica.read_inventory(apply_db)?
+        let _ = nanosync_replica.begin_stationary_apply(apply_db, verified, received, previous, "/Nested/wrong-digest.txt")?
+        let _ = nanosync_replica.stage_directory(staging, directory_stage)?
+        let directory_stamp = staging.fstatat(directory_stage, std.os.AT_SYMLINK_NOFOLLOW)?
+        nanosync_replica.prepare_entry_install(apply_db, directory_operation, install_head, staging, directory_stage,
+            directory_stamp, receiver, directory_entry)?
+        nanosync_replica.resume_worktree_install(apply_db, directory_operation, verified, staging, received)?
+        let destination = receiver.open_dir_at_nofollow("Nested")?
+        defer destination.close() ?? ()
+        nanosync_replica.prepare_entry_install(apply_db, operation, install_head, staging, "fixture.stage", stage_stamp,
+            destination, verified.manifest.entries[staged_index])?
+        // Leave the operation running after rename; only the next process confirms it.
+        nanosync_replica.start_apply(apply_db, operation)?
+        nanosync_replica.install_new_file(staging, "fixture.stage", stage_stamp, destination, "fixture.txt")?
+    }
+    let installed = std.path.join(received, "Nested/fixture.txt")
+    let file_staged = !std.sys.Fs.exists(stage)? && std.sys.Fs.read(installed)? == expected &&
+        (std.sys.stat_mode(std.os.lstat(installed)?) & 0o777) == 0o700
+    let bad_stage = std.path.join(fixture.journal_dir, "wrong-digest.stage")
+    let wrong_digest_rejected = {
+        nanosync_replica.stage_file(journal, cache, remote, verified, bad_file_index, master, staging, "wrong-digest.stage")?
+        false
+    } catch {
+        nanosync_sync.ManifestError.FileContent => true,
+        _ => ?,
+    }
+    let stale_branch_retained = exercise_stale(remote, fixture, fetched.manifest, head, master, caps, manifest.revision_id)?
+    Report {
+        head: move head.revision_id, sequence: head.sequence, stored, replayed, downloaded, chunk_cache_repaired,
+        file_staged, wrong_digest_rejected: wrong_digest_rejected && !std.sys.Fs.exists(bad_stage)?,
+        revision_read, wrong_key_rejected, presence_verified: absent && present, published_sequence, stale_branch_retained,
+    }
+}
+
+priv fn exercise_stale(remote: nanosync_http.Remote, fixture: Fixture, genesis: nanosync_sync.Manifest,
+    base: nanosync_protocol.Head, master: [u8], caps: nanosync_protocol.Capabilities, winner: str) -> bool
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError,
+        nanosync_replica.JournalError, nanosync_replica.SchemaError, nanosync_replica.ProposalError,
+        std.sys.IoError, std.os.Errno, std.json.Bad, nanosync_replica.CacheError, nanosync_replica.PreflightError,
+        nanosync_replica.TreeScanError, nanosync_replica.FileScanError, nanosync_replica.InstallError, nanosync_sync.IgnoreError } {
+    let .Some(base_id) = base.revision_id else { fail nanosync_http.HttpError.UnexpectedResponse }
+    let local = genesis.clone()
+    local.revision_id = fixture.stale_revision_id.clone()
+    local.parents = [base_id.clone()]
+    local.entries.push(nanosync_sync.Entry {
+        id: fixture.stale_revision_id.clone(), parent_id: .Some(fixture.root_id.clone()), name: "Local-only", data: .Directory,
+    })
+    local.entries.sort_unstable_by { a, b => if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+    let plaintext = "x\nb\nc\n"
+    let local_text = set_merge_text(mut local, fixture.merge_text_id, master, plaintext)?
+    let proposal = nanosync_sync.build_proposal(local, [local_text.reference.clone()], master, base_id, "2026-01-01T00:00:00.000Z", caps)?
+    let directory = std.path.join(fixture.journal_dir, "stale-replica")
+    let journal = nanosync_replica.open_replica(directory, remote.vault_id, local.creating_device_id)?
+    defer journal.close() ?? ()
+    nanosync_replica.record_head(journal, .Accepted, base)?
+    nanosync_replica.record_head(journal, .Applied, base)?
+    nanosync_replica.freeze_proposal(journal, proposal.wire, proposal.manifest_object.frame)?
+    let .Some(.MissingObjects { object_ids }) = nanosync_replica.replay_proposal(journal, remote, master)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    if object_ids != [local_text.reference.object_id.clone()] || nanosync_replica.read_head(journal, .Accepted)? != base {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let cache = nanosync_replica.open_cache(journal, directory)?
+    let damaged: Vec<u8> = Vec.filled(plaintext.len(), 0)
+    nanosync_replica.cache_put(journal, cache, remote.vault_id, local_text.reference, damaged)?
+    let .Some(.MissingObjects { object_ids: still_missing }) = nanosync_replica.replay_cached_proposal(journal, cache, remote, master, caps)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    if still_missing != object_ids || nanosync_replica.read_head(journal, .Accepted)? != base {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+    let evicted: Set<str> = Set.new()
+    let wrong: [u8; 32] = [0; 32]
+    let rejected = {
+        let _ = nanosync_replica.recover_prepared_proposal(journal, cache, remote, wrong, caps, fixture.stale_worktree, ignore, evicted)?
+        false
+    } catch {
+        nanosync_sync.CryptoError.Authentication => true,
+        _ => ?,
+    }
+    if !rejected || (nanosync_replica.read_proposal(journal)?).is_none() ||
+        (nanosync_replica.read_reconciliation(journal)?).is_some() { return false }
+    let .Some(.StaleHead { current_revision_id: .Some(current) }) =
+        nanosync_replica.recover_prepared_proposal(journal, cache, remote, master, caps, fixture.stale_worktree, ignore, evicted)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    if current != winner { fail nanosync_http.HttpError.UnexpectedResponse }
+    let .Some(branch) = nanosync_replica.read_reconciliation(journal)? else { return false }
+    branch.base_revision == base_id && branch.local_revision == local.revision_id &&
+        (nanosync_replica.read_proposal(journal)?).is_none() && nanosync_replica.read_head(journal, .Applied)? == base
+}
+
+priv fn set_merge_text(mut manifest: nanosync_sync.Manifest, id: str,
+    master: [u8], text: str) -> nanosync_sync.EncryptedObject
+    needs { nanosync_sync.NativeCrypto }
+    fails { nanosync_http.HttpError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, std.Malformed } {
+    let .Some(index) = nanosync_sync.entry_index(manifest.entries, id) else { fail nanosync_http.HttpError.Input }
+    let object = nanosync_sync.encrypt_chunk(text, master, manifest.vault_id)?
+    let reference = object.reference
+    manifest.entries[index].data = .File { size: text.len(), sha256: std.enc.hex_str(nanosync_sync.sha256(text)?),
+        executable: false, chunks: [nanosync_sync.Chunk { object_id: reference.object_id.clone(), length: text.len() }] }
+    object
+}
+
+priv fn file_at(paths: Vec<str>, path: str) -> u64 fails { nanosync_http.HttpError } {
+    for index in 0..paths.len() {
+        if paths[index] == path { return index }
+    }
+    fail .UnexpectedResponse
+}
+
+priv fn publish(remote: nanosync_http.Remote, proposal: nanosync_sync.BuiltProposal, journal_dir: str, device: str) -> u64
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sqlite.Native, std.sys.Fs, std.os.Libc }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.CryptoError, std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError,
+        nanosync_replica.JournalError, nanosync_replica.SchemaError, nanosync_replica.ProposalError,
+        std.sys.IoError, std.os.Errno } {
+    let frame = proposal.manifest_object.frame
+    let wire = proposal.wire
+    {
+        let journal = nanosync_replica.open_replica(journal_dir, remote.vault_id, device)?
+        defer journal.close() ?? ()
+        nanosync_replica.freeze_proposal(journal, wire, frame)?
+    }
+    if nanosync_http.upload_frame(remote, proposal.manifest_object.reference, frame, "blood-interop-manifest")? != .Stored {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let .Accepted { already_accepted, sequence, .. } = nanosync_http.advance_head(remote, wire)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    if already_accepted { fail nanosync_http.HttpError.UnexpectedResponse }
+    // Exit without recording the server acknowledgement, so the next process must replay the journal.
+    sequence
+}
+
+priv fn resume_and_crash(fixture: ResumeFixture)
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_sqlite.Native,
+        nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio, std.sys.Process }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError,
+        nanosync_replica.JournalError, nanosync_replica.SchemaError, nanosync_replica.ProposalError,
+        std.sys.IoError, std.os.Errno, std.json.Bad, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError, nanosync_replica.CacheError,
+        nanosync_replica.PreflightError, nanosync_replica.TreeScanError, nanosync_replica.InstallError, nanosync_sync.IgnoreError,
+        nanosync_replica.ApplyError, nanosync_replica.ProjectionError, nanosync_replica.FileScanError } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let journal = nanosync_replica.open_replica(fixture.journal_dir, remote.vault_id, fixture.device_id)?
+    defer journal.close() ?? ()
+    let wrong: [u8; 32] = [0; 32]
+    let rejected = { nanosync_replica.replay_proposal(journal, remote, wrong)?; false } catch {
+        nanosync_sync.CryptoError.Authentication => true,
+        _ => ?,
+    }
+    if !rejected || (nanosync_replica.read_head(journal, .Accepted)?).sequence != 0 {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let .Some(.Accepted { already_accepted: true, sequence, revision_id }) = nanosync_replica.replay_proposal(journal, remote, master)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let accepted = nanosync_replica.read_head(journal, .Accepted)?
+    let applied = nanosync_replica.read_head(journal, .Applied)?
+    if accepted.sequence != sequence || accepted.revision_id != .Some(revision_id.clone()) || applied.sequence != 0 {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let received_applied_sequence = {
+        let install_path = std.path.join(fixture.journal_dir, "install-journal")
+        let reopened = nanosync_replica.open_replica(install_path, remote.vault_id, fixture.device_id)?
+        defer reopened.close() ?? ()
+        let pending = nanosync_replica.pending_applies(reopened)?
+        if pending.len() != 3 || !(pending.all { intent => intent.state == .Running && intent.head == accepted }) {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+        let verified = nanosync_sync.fetch_manifest(remote, revision_id, master)?
+        let staging = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+        defer staging.close() ?? ()
+        let root = std.path.join(fixture.journal_dir, "received")
+        let install_paths = nanosync_sync.materialized_paths(verified.manifest)?
+        let file_entry = verified.manifest.entries[file_at(install_paths, "Nested/fixture.txt")?]
+        let file_id = nanosync_replica.install_operation(revision_id, file_entry.id)?
+        let nested = std.path.join(root, "Nested")
+        let held = std.path.join(root, "held")
+        std.sys.Fs.rename(nested, held)?
+        std.sys.Fs.symlink(held, nested)?
+        let rejected = { nanosync_replica.resume_worktree_install(reopened, file_id, verified, staging, root)?; false } catch {
+            nanosync_replica.InstallError.UnsafeDestination => true,
+            _ => ?,
+        }
+        if !rejected { fail nanosync_http.HttpError.UnexpectedResponse }
+        std.sys.Fs.remove(nested)?
+        std.sys.Fs.rename(held, nested)?
+        let install_cache = nanosync_replica.open_cache(reopened, install_path)?
+        let changed_rules = {
+            nanosync_replica.pull_remote_revision(reopened, install_cache, remote, master, root, staging, "")?
+            false
+        } catch {
+            nanosync_replica.ApplyError.Conflict => true,
+            _ => ?,
+        }
+        if !changed_rules || nanosync_replica.read_head(reopened, .Applied)?.sequence != 0 { fail nanosync_http.HttpError.UnexpectedResponse }
+        let .Applied { head: pulled } = nanosync_replica.pull_remote_revision(reopened, install_cache, remote, master, root, staging, "/Nested/wrong-digest.txt")? else {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+        if pulled != accepted { fail nanosync_http.HttpError.UnexpectedResponse }
+        let ignore = nanosync_sync.IgnoreMatcher.parse("/Nested/wrong-digest.txt")?
+        let received = nanosync_replica.read_head(reopened, .Applied)?
+        if received != accepted || !(nanosync_replica.pending_applies(reopened)?).is_empty() {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+        let inventory = nanosync_replica.read_inventory(reopened)?
+        let _ = nanosync_replica.verify_apply_inventory(root, inventory, ignore)?
+        received.sequence
+    }
+    {
+        let cache = nanosync_replica.open_cache(journal, fixture.journal_dir)?
+        let staging = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+        defer staging.close() ?? ()
+        let rules = "/Nested/wrong-digest.txt"
+        let root = fixture.published_worktree
+        let text_path = std.path.join(root, "merge.txt")
+        let rejected = {
+            nanosync_replica.pull_remote_revision(journal, cache, remote, master, root, staging, rules)?
+            false
+        } catch {
+            nanosync_replica.PreflightError.MissingPath { .. } => true,
+            _ => ?,
+        }
+        if !rejected || (nanosync_replica.read_proposal(journal)?).is_none() || std.sys.Fs.exists(text_path)? ||
+            nanosync_replica.read_head(journal, .Applied)?.sequence != 0 { fail nanosync_http.HttpError.UnexpectedResponse }
+        std.sys.write_text(text_path, "a\nb\ny\n")?
+        let before = std.os.lstat(text_path)?
+        let .Applied { head: adopted } = nanosync_replica.pull_remote_revision(journal, cache, remote, master, root, staging, rules)? else {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+        if adopted != accepted || (nanosync_replica.read_proposal(journal)?).is_some() ||
+            std.sys.stat_ino(std.os.lstat(text_path)?) != std.sys.stat_ino(before) { fail nanosync_http.HttpError.UnexpectedResponse }
+        let ignore = nanosync_sync.IgnoreMatcher.parse(rules)?
+        if (nanosync_replica.publish_local_changes(journal, remote, master, root, ignore, fixture.merge_id, "2026-01-02T00:00:00.000Z")?).is_some() {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+    }
+    let stale_path = std.path.join(fixture.journal_dir, "stale-replica")
+    let stale = nanosync_replica.open_replica(stale_path, remote.vault_id, fixture.device_id)?
+    defer stale.close() ?? ()
+    let .Some(inputs) = nanosync_replica.load_reconciliation(stale, remote, master)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    if inputs.remote_path.len() != 1 || inputs.remote_path[0].sequence != .Some(sequence) {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let cache = nanosync_replica.open_cache(stale, stale_path)?
+    let ignore = nanosync_sync.IgnoreMatcher.parse("/Nested/")?
+    let counts = nanosync_replica.SyncCounts {}
+    let .Some(.Accepted { sequence: merge_sequence, .. }) = nanosync_replica.prepare_sync(stale, cache, remote, master,
+        fixture.stale_worktree, ignore, fixture.merge_id, "2026-01-02T00:00:00.000Z", mut counts)? else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let inventory = nanosync_replica.read_inventory(stale)?
+    if inventory.entries.len() != inputs.local.manifest.entries.len() || inventory.identities.len() != inventory.entries.len() {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    for entry in inventory.entries {
+        if entry.revision != .Some(inputs.local.revision.revision_id.clone()) { fail nanosync_http.HttpError.UnexpectedResponse }
+    }
+    let _ = nanosync_replica.verify_apply_inventory(fixture.stale_worktree, inventory, ignore)?
+    let durable = nanosync_replica.read_head(stale, .Accepted)?
+    if durable.revision_id != .Some(fixture.merge_id.clone()) || durable.sequence != merge_sequence ||
+        nanosync_replica.read_head(stale, .Applied)?.revision_id != .Some(inputs.base.revision.revision_id.clone()) ||
+        (nanosync_replica.read_reconciliation(stale)?).is_none() { fail nanosync_http.HttpError.UnexpectedResponse }
+    let applied_merge = nanosync_sync.fetch_manifest(remote, fixture.merge_id, master)?
+    let merge_paths = nanosync_sync.materialized_paths(applied_merge.manifest)?
+    let text_index = file_at(merge_paths, "merge.txt")?
+    let text_entry = applied_merge.manifest.entries[text_index]
+    let .Some(old_index) = nanosync_sync.entry_index(inputs.local.manifest.entries, text_entry.id) else {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let .File { sha256, executable, .. } = inputs.local.manifest.entries[old_index].data else { fail nanosync_http.HttpError.UnexpectedResponse }
+    let staging = std.os.DirFd.open_dir_nofollow(stale_path)?
+    defer staging.close() ?? ()
+    let destination = std.os.DirFd.open_dir_nofollow(fixture.stale_worktree)?
+    defer destination.close() ?? ()
+    let old = destination.fstatat("merge.txt", std.os.AT_SYMLINK_NOFOLLOW)?
+    let prior = nanosync_replica.PriorInstallFile {
+        device: "${std.sys.stat_dev(old)}", inode: "${std.sys.stat_ino(old)}", fingerprint: sha256.clone(), executable: .Some(executable),
+    }
+    let previous = nanosync_replica.read_inventory(stale)?
+    let _ = nanosync_replica.begin_stationary_apply(stale, applied_merge, fixture.stale_worktree, previous, "/Nested/")?
+    let stamp = nanosync_replica.stage_file(stale, cache, remote, applied_merge, text_index, master, staging, "merge.stage")?
+    let operation = nanosync_replica.install_operation(fixture.merge_id, text_entry.id)?
+    nanosync_replica.prepare_entry_install(stale, operation, durable, staging, "merge.stage", stamp, destination, text_entry, .Some(prior))?
+    nanosync_replica.start_apply(stale, operation)?
+    nanosync_replica.exchange_installed_file(staging, "merge.stage", stamp, destination, "merge.txt", old, sha256)?
+    let report = Recovered {
+        revision_id: move revision_id, sequence, merge_sequence, file_install_confirmed: true, received_applied_sequence,
+        reconciliation_base: inputs.base.revision.revision_id.clone(),
+        reconciliation_local: inputs.local.revision.revision_id.clone(),
+        reconciliation_remote: inputs.remote_path[0].revision_id.clone(),
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    // Kill before defers close the SQLite handles or confirm the installed replacement.
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.SIGKILL)?
+}
+
+priv fn verify_replacement(fixture: ResumeFixture) -> bool
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_sqlite.Native,
+        nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError,
+        nanosync_replica.JournalError, nanosync_replica.SchemaError, nanosync_replica.ApplyError,
+        std.sys.IoError, std.os.Errno, std.json.Bad, nanosync_replica.InstallError, nanosync_replica.CacheError,
+        nanosync_sync.IgnoreError, nanosync_replica.ProjectionError, nanosync_replica.PreflightError, nanosync_replica.TreeScanError,
+        nanosync_replica.ProposalError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let stale_path = std.path.join(fixture.journal_dir, "stale-replica")
+    let journal = nanosync_replica.open_replica(stale_path, remote.vault_id, fixture.device_id)?
+    defer journal.close() ?? ()
+    let verified = nanosync_sync.fetch_manifest(remote, fixture.merge_id, master)?
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    let entry = verified.manifest.entries[file_at(paths, "merge.txt")?]
+    let operation = nanosync_replica.install_operation(fixture.merge_id, entry.id)?
+    let pending = nanosync_replica.pending_applies(journal)?
+    let applied = nanosync_replica.read_head(journal, .Applied)?
+    if applied.revision_id != .Some(fixture.merge_id.clone()) &&
+        (pending.len() != 2 || !pending.any { intent => intent.id == operation && intent.state == .Running }) {
+        fail nanosync_http.HttpError.UnexpectedResponse
+    }
+    let staging = std.os.DirFd.open_dir_nofollow(stale_path)?
+    defer staging.close() ?? ()
+    let cache = nanosync_replica.open_cache(journal, stale_path)?
+    if applied.revision_id != .Some(fixture.merge_id.clone()) {
+        let premature = { nanosync_replica.clean_committed_replacement(journal, operation, staging)?; false } catch {
+            nanosync_replica.ApplyError.Transition => true,
+            _ => ?,
+        }
+        if !premature { fail nanosync_http.HttpError.UnexpectedResponse }
+    }
+    {
+        let _ = nanosync_replica.pull_remote_revision(journal, cache, remote, master, fixture.stale_worktree, staging, "/Nested/")?
+        if nanosync_replica.read_head(journal, .Applied)? != nanosync_replica.read_head(journal, .Accepted)? ||
+            (nanosync_replica.read_proposal(journal)?).is_some() || (nanosync_replica.read_reconciliation(journal)?).is_some() {
+            fail nanosync_http.HttpError.UnexpectedResponse
+        }
+        let install_path = std.path.join(fixture.journal_dir, "install-journal")
+        let receiver = nanosync_replica.open_replica(install_path, remote.vault_id, fixture.device_id)?
+        defer receiver.close() ?? ()
+        let receiver_cache = nanosync_replica.open_cache(receiver, install_path)?
+        let receiver_stage = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+        defer receiver_stage.close() ?? ()
+        let root = std.path.join(fixture.journal_dir, "received")
+        let rules = "/Nested/wrong-digest.txt"
+        let pull = nanosync_replica.pull_remote_revision(receiver, receiver_cache, remote, master, root, receiver_stage, rules)?
+        let received = match pull { .Applied { head } | .Unchanged { head } => head.clone() }
+        let idle = nanosync_replica.pull_remote_revision(receiver, receiver_cache, remote, master, root, receiver_stage, rules)?
+        if idle is .Unchanged { head } && head == received { return received.revision_id == .Some(fixture.merge_id.clone()) }
+        false
+    } catch {
+        nanosync_replica.InstallError.Changed => {
+            if (nanosync_replica.read_proposal(journal)?).is_none() || (nanosync_replica.read_reconciliation(journal)?).is_none() {
+                fail nanosync_http.HttpError.UnexpectedResponse
+            }
+            false
+        },
+        _ => ?,
+    }
+}
+
+priv fn sync_edit(fixture: ResumeFixture, mode: str) -> bool
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_sqlite.Native,
+        nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError, nanosync_replica.JournalError,
+        nanosync_replica.SchemaError, nanosync_replica.ApplyError, std.sys.IoError, std.os.Errno, std.json.Bad,
+        nanosync_replica.InstallError, nanosync_replica.CacheError, nanosync_sync.IgnoreError, nanosync_replica.ProjectionError,
+        nanosync_replica.PreflightError, nanosync_replica.TreeScanError, nanosync_replica.FileScanError,
+        nanosync_replica.ProposalError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError, nanosync_daemon.Error,
+        nanosync_daemon.ScheduleFileError } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let publish = mode == "publish-edit" || mode == "merge-edit"
+    let state = if publish { std.path.join(fixture.journal_dir, "install-journal") } else { fixture.journal_dir.clone() }
+    let root = if publish { std.path.join(fixture.journal_dir, "received") } else { fixture.published_worktree.clone() }
+    let journal = nanosync_replica.open_replica(state, remote.vault_id, fixture.device_id)?
+    defer journal.close() ?? ()
+    let cache = nanosync_replica.open_cache(journal, state)?
+    let stage = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+    defer stage.close() ?? ()
+    let rules = "/Nested/wrong-digest.txt"
+    if mode == "schedule-edit" {
+        let state = std.path.join(fixture.journal_dir, "scheduler")
+        std.sys.Fs.create_dir_mode(state, 0o700)?
+        provide { nanosync_daemon.ScheduleStore.File(state) } {
+            let scheduler = nanosync_daemon.Scheduler.new("{}", 100, true)?
+            let point = fixture.device_id
+            scheduler.add(point, true, 200)?
+            let first = scheduler.take_actions()
+            if first != [nanosync_daemon.Action.Run { connection_id: point.clone(), token: 1 }] { return false }
+            let client = std.path.join(fixture.journal_dir, "scheduler-client")
+            nanosync_daemon.dispatch_bound_run(mut scheduler, first[0], client,
+                fixture.merge_id, "2026-01-03T00:00:00.000Z", dispatch_time_200)?
+            let _ = scheduler.take_actions()
+            let before = nanosync_daemon.load_schedule_file(state)?
+            if scheduler.status(point)?.last_success != .Some(200) { return false }
+            scheduler.tick(300)?
+            let poll = scheduler.take_actions()
+            if poll != [nanosync_daemon.Action.Head { connection_id: point.clone(), token: 2 }] { return false }
+            nanosync_daemon.dispatch_bound_head(mut scheduler, poll[0], client, dispatch_time_300)?
+            let replies = scheduler.take_actions()
+            if replies.len() != 1 || !(replies[0] is .Resolve { token: 2, .. }) ||
+                nanosync_daemon.load_schedule_file(state)? != before { return false }
+            let request = scheduler.sync_now(point, 300)?
+            let manual = scheduler.take_actions()
+            if manual != [nanosync_daemon.Action.Run { connection_id: point.clone(), token: request }] { return false }
+            nanosync_daemon.dispatch_bound_run(mut scheduler, manual[0], client,
+                fixture.merge_id, "2026-01-03T00:00:00.000Z", dispatch_time_300)?
+            return scheduler.status(point)?.last_success == .Some(300)
+        }
+    }
+    if mode != "pull-edit" {
+        let result = {
+            nanosync_replica.sync_replica(journal, cache, remote, master, root, stage, rules,
+                fixture.merge_id, "2026-01-03T00:00:00.000Z")?
+        } catch {
+            nanosync_replica.ApplyError.UnsupportedLayout => return false,
+            _ => ?,
+        }
+        let .Applied { head } = result else { return false }
+        return (mode == "merge-edit" || head.revision_id == .Some(fixture.merge_id.clone())) &&
+            (nanosync_replica.read_proposal(journal)?).is_none() && (nanosync_replica.read_reconciliation(journal)?).is_none()
+    }
+    let before = nanosync_replica.read_head(journal, .Accepted)?
+    let result = {
+        nanosync_replica.pull_remote_revision(journal, cache, remote, master, root, stage, rules)?
+    } catch {
+        nanosync_replica.PreflightError.UnexpectedPath { .. } => {
+            if nanosync_replica.read_head(journal, .Accepted)? != before ||
+                !(nanosync_replica.pending_applies(journal)?).is_empty() { fail nanosync_http.HttpError.UnexpectedResponse }
+            return false
+        },
+        _ => ?,
+    }
+    let .Applied { head } = result else { return false }
+    head.revision_id == .Some(fixture.merge_id.clone()) && (nanosync_replica.read_proposal(journal)?).is_none()
+}
+
+priv fn dispatch_time_200() -> u64 { 200 }
+priv fn dispatch_time_300() -> u64 { 300 }
+
+// The fixture serves one real request while the legacy daemon attempts to acquire ownership.
+priv fn ownership_probe(root: str)
+    needs { nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, nanosync_sqlite.Native, nanosync_replica.NativeInstall, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, nanosync_daemon.Error,
+        std.os.Errno, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let client = std.path.parent(root) catch { NotFound { .. } => fail nanosync_daemon.Error.Invalid }
+    provide { nanosync_daemon.ScheduleStore.File(client) } {
+        nanosync_daemon.with_owned_control_listener(root, { listener =>
+            let scheduler = nanosync_daemon.load_bound_scheduler(client, 5_000, 0)?
+            if !scheduler.take_actions().is_empty() { fail nanosync_daemon.Error.Invalid }
+            std.sys.Stdio.write_out("ready\n")?
+            for _ in 0..3 {
+                let peer = nanosync_daemon.accept_control_peer(listener)?
+                defer std.os.close_quiet(move peer)
+                nanosync_daemon.serve_scheduler_request(peer, mut scheduler, 9_007_199_254_740_991, client)?
+            }
+        })?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Threads.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, nanosync_sqlite.Native,
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, nanosync_replica.NativeInstall,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp, CrashCheckpoint } {
+        try {
+            let input = std.sys.Stdio.read_all_bytes(8192)?.to_str()?
+            let args = std.os.args()
+            let output = if args.is_empty() {
+                std.json.encode(exercise(std.json.decode<Fixture>(input)?)?)
+            } else if args.len() == 1 && args[0] == "resume-crash" {
+                resume_and_crash(std.json.decode<ResumeFixture>(input)?)?
+                return 2
+            } else if args.len() == 2 && args[0] == "scheduler-drain-host" {
+                let armed = provide { std.mem.Arena } { CrashCheckpoint.arm_drain(std.ffi.CStr.from_str(args[1])?) }
+                if armed != 0 { return 3 }
+                nanosync_daemon.foreground(std.json.decode<str>(input)?)?
+                return 0
+            } else if args.len() == 1 && args[0] == "scheduler-host" {
+                nanosync_daemon.foreground(std.json.decode<str>(input)?, true)?
+                return 0
+            } else if args.len() == 1 && args[0] == "owner-probe" {
+                ownership_probe(std.json.decode<str>(input)?) catch { nanosync_daemon.OwnershipError.Busy => return 3, _ => ? }
+                return 0
+            } else if args.len() == 1 && args[0] == "verify-replacement" {
+                std.json.encode(verify_replacement(std.json.decode<ResumeFixture>(input)?)?)
+            } else if args.len() == 1 && (args[0].starts_with("hydration-") || args[0].starts_with("restore-")) {
+                std.json.encode(hydration_probe(std.json.decode<ResumeFixture>(input)?, args[0])?)
+            } else if args.len() == 1 && args[0].starts_with("recovery-") {
+                if CrashCheckpoint.arm() != 0 { return 3 }
+                std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
+            } else if args.len() == 1 && (args[0] == "import-edit" || args[0] == "import-freeze" || args[0] == "import-blocked" || args[0] == "import-idle" || args[0] == "import-rollback" || args[0].starts_with("history-") || args[0].starts_with("layout-")) {
+                std.json.encode(sync_import(std.json.decode<ResumeFixture>(input)?, args[0])?)
+            } else if args.len() == 1 && (args[0] == "publish-edit" || args[0] == "pull-edit" || args[0] == "source-edit" || args[0] == "merge-edit" || args[0] == "schedule-edit") {
+                std.json.encode(sync_edit(std.json.decode<ResumeFixture>(input)?, args[0])?)
+            } else {
+                std.sys.Stdio.eprintln("Unknown interop probe command")
+                return 2
+            }
+            std.sys.Stdio.write_out("$output\n")?
+            0
+        } catch {
+            nanosync_replica.ApplyError.Conflict => { std.sys.Stdio.eprintln("Interop apply conflict"); 2 },
+            nanosync_replica.ApplyError.UnsupportedLayout => { std.sys.Stdio.eprintln("Interop unsupported layout"); 2 },
+            nanosync_replica.PreflightError.UnexpectedPath { path } => { std.sys.Stdio.eprintln("Interop unexpected path: $path"); 2 },
+            nanosync_replica.PreflightError.MissingPath { path } => { std.sys.Stdio.eprintln("Interop missing path: $path"); 2 },
+            nanosync_replica.InstallError.Changed => { std.sys.Stdio.eprintln("Interop install changed"); 2 },
+            _ => {
+                std.sys.Stdio.eprintln("Interop request failed")
+                2
+            },
+        }
+    }
+}

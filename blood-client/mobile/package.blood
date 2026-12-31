@@ -1,0 +1,13 @@
+Package {
+    name: "nanosync_mobile"
+    caps: []
+    deps: [Dep {
+        name: "mobile"
+        source: .Git {
+            url: "https://github.com/FireSquid6/blood-mobile.git"
+            rev: "3a38d458aedd8ffe67a973c8a4335eb111914897"
+            path: "framework"
+        }
+    }, Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }]
+    ffi: Ffi { symbols: ["mobile_step", "mobile_dispatch", "nanosync_decode_capabilities"] }
+}

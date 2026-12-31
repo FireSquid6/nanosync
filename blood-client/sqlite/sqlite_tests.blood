@@ -1,0 +1,40 @@
+namespace nanosync_sqlite
+
+test "SQLite prepared statements preserve typed data and transactional rollback" {
+    provide { Native } {
+        let database = Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        database.exec("CREATE TABLE sample(value INTEGER, label TEXT, data BLOB, missing TEXT) STRICT")?
+        database.exec("BEGIN IMMEDIATE")?
+        {
+            let write = database.prepare("INSERT INTO sample VALUES(?,?,?,?)")?
+            defer write.finish() ?? ()
+            write.bind_int(1, 42)?
+            write.bind_text(2, "O'Brien")?
+            write.bind_blob(3, [0, 255])?
+            write.bind_null(4)?
+            assert(!write.next()?)
+        }
+        database.exec("COMMIT")?
+        {
+            let read = database.prepare("SELECT * FROM sample")?
+            defer read.finish() ?? ()
+            assert(read.next()?)
+            assert(read.integer(0)? == 42)
+            assert(read.text(1, 32)? == "O'Brien")
+            assert(read.blob(2, 2)? == [0, 255])
+            assert(read.is_null(3)?)
+            assert((try read.blob(2, 1)).is_err())
+            assert((try read.integer(1)).is_err())
+            assert((try read.is_null(-1)).is_err())
+            assert((try read.is_null(99)).is_err())
+            assert(!read.next()?)
+            assert(!read.next()?)
+        }
+        database.exec("BEGIN IMMEDIATE; DELETE FROM sample; ROLLBACK")?
+        let count = database.prepare("SELECT count(*) FROM sample")?
+        defer count.finish() ?? ()
+        assert(count.next()?)
+        assert(count.integer(0)? == 1)
+    }
+}

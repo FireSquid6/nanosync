@@ -1,0 +1,42 @@
+namespace nanosync_protocol
+
+// /v1/capabilities from the Blood Linux preview, without --web-ui.
+priv const LINUX_PREVIEW_CAPABILITIES: str = "{\"webAdministration\":{\"enabled\":false},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":8388608,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}"
+
+test "capabilities decode the headless Blood Linux preview response" {
+    let caps = decode_capabilities(LINUX_PREVIEW_CAPABILITIES)?
+    assert(caps.object_types == [.Chunk, .Manifest, .RevisionPrivate])
+    assert(caps.object_bytes == 8388608 && caps.metadata_bytes == 8388608)
+    assert(caps.references == 20000 && caps.parents == 2)
+    assert(caps.presence_batch == 1000 && caps.page_size == 1000)
+    assert(caps.idempotency_key_length == 128 && !caps.web_admin_enabled)
+}
+
+test "capabilities accept lower peer limits and two required object types" {
+    let wire = LINUX_PREVIEW_CAPABILITIES.replace(",\"revision-private\"", "")
+        .replace("CiphertextBytes\":8388608", "CiphertextBytes\":4194412")
+        .replace("Length\":128", "Length\":32").replace("Query\":1000", "Query\":20")
+    let caps = decode_capabilities(wire)?
+    assert(caps.object_types == [.Chunk, .Manifest])
+    assert(caps.object_bytes == 4194412 && caps.idempotency_key_length == 32 && caps.presence_batch == 20)
+}
+
+test "capabilities reject unsupported versions, shapes and limits" {
+    let wire = LINUX_PREVIEW_CAPABILITIES
+    assert(invalid_capabilities(wire.replace("[1]", "[1,2]")))
+    assert(invalid_capabilities(wire.replace("\"chunk\",\"manifest\"", "\"manifest\",\"chunk\"")))
+    assert(invalid_capabilities(wire.replace("\"chunk\",", "")))
+    assert(invalid_capabilities(wire.replace("CiphertextBytes\":8388608", "CiphertextBytes\":4194411")))
+    assert(invalid_capabilities(wire.replace("Length\":128", "Length\":31")))
+    assert(invalid_capabilities(wire.replace("Query\":1000", "Query\":1001")))
+    assert(invalid_capabilities(wire.replace("PageSize\":1000", "PageSize\":2.5")))
+    assert(invalid_capabilities(wire.replace("\"enabled\":false", "\"enabled\":false,\"url\":\"https://example.test/admin\"")))
+    assert(invalid_capabilities("$wire {}"))
+}
+
+priv fn invalid_capabilities(wire: str) -> bool {
+    try { decode_capabilities(wire)?; false } catch {
+        CapabilityError.InvalidResponse => true,
+        std.json.Bad { .. } => false,
+    }
+}

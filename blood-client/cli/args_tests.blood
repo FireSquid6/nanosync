@@ -1,0 +1,51 @@
+namespace nanosync_cli
+
+test "options can surround native subcommands" {
+    let argv: Vec<str> = ["--client-dir", "/state", "client", "vaults", "pause", "--path", "/my folder", "--json"]
+    let input = parse(argv)
+    assert(method(input) == "points.pause")
+    assert(input.directory == .Some("/state"))
+    assert(input.path == .Some("/my folder"))
+    assert(input.machine)
+}
+
+test "native dispatch cannot discard unknown or duplicate options" {
+    let unknown: Vec<str> = ["client", "sync", "--unknown"]
+    let duplicate: Vec<str> = ["--json", "client", "status", "--json"]
+    let extraneous: Vec<str> = ["client", "status", "--path", "/other"]
+    assert(method(parse(unknown)).is_empty())
+    assert(method(parse(duplicate)).is_empty())
+    assert(method(parse(extraneous)).is_empty())
+}
+
+test "repair requires an explicit mode and never leaks its flags to other commands" {
+    let copy: Vec<str> = ["client", "vaults", "repair", "--path", "/copied", "--mode", "copy", "--confirm-nonempty"]
+    let input = parse(copy)
+    assert(method(input) == "points.repair" && input.confirm_nonempty && input.repair_mode == .Some("copy"))
+    for args in [
+        "client vaults repair",
+        "client vaults repair --mode wrong",
+        "client vaults repair --mode move --force",
+        "client vaults repair --mode move --mode copy",
+        "client status --confirm-nonempty",
+        "client sync --mode move",
+    ] { assert(method(parse(args.split(" "))).is_empty()) }
+}
+
+test "force only routes to explicit remove or disconnect" {
+    let pause: Vec<str> = ["client", "vaults", "pause", "--force"]
+    let unspecified: Vec<str> = ["client", "connections", "remove", "--force"]
+    let removal: Vec<str> = ["client", "connections", "remove", "--server", "mine", "--force"]
+    let disconnect: Vec<str> = ["client", "vaults", "disconnect", "--path", "/bound", "--force"]
+    assert(method(parse(pause)).is_empty())
+    assert(method(parse(unspecified)) == "connections.remove")
+    assert(method(parse(removal)) == "connections.remove")
+    assert(method(parse(disconnect)) == "points.disconnect")
+}
+
+test "JSON presentation requires the exact option before the terminator" {
+    assert(!parse(["--json=true"]).machine)
+    assert(!parse(["--", "--json"]).machine)
+    assert(parse(["--json=true", "--json"]).machine)
+    assert(parse(["--json=true"]).error == "error: unknown option '--json=true'")
+}

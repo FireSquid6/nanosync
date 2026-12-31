@@ -1,0 +1,131 @@
+namespace nanosync_cli
+
+priv fn creation_timestamp(timestamp: std.time.Timestamp) -> str {
+    // RFC 3339's shortest fraction is not the protocol's fixed millisecond format.
+    let text = std.time.format_rfc3339(timestamp)
+    let fraction = if text.len() > 20 { text[20..text.len() - 1].clone() } else { "" }
+    fraction.push("000")
+    "${text[0..19]}.${fraction[0..3]}Z"
+}
+
+priv fn creation_request(name: str) -> (str, str)
+    needs { nanosync_server_storage.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.sys.Random, std.sys.Clock }
+    fails { Failure } {
+    try {
+        let vault = nanosync_server_storage.owner_uuid()?
+        let revision_id = nanosync_server_storage.owner_uuid()?
+        let master = std.sys.Random.bytes(32)?
+        defer { let bytes = master.items.slice_mut(0, master.len()); std.mem.volatile_zero(mut bytes) }
+        let recovery = std.sys.Random.bytes(32)?
+        defer { let bytes = recovery.items.slice_mut(0, recovery.len()); std.mem.volatile_zero(mut bytes) }
+        let manifest = nanosync_sync.Manifest {
+            vault_id: vault.clone(), revision_id: revision_id.clone(), parents: [], creating_device_id: nanosync_server_storage.OWNER_AUTHOR,
+            entries: [nanosync_sync.Entry { id: nanosync_server_storage.owner_uuid()?, parent_id: .None, name: "", data: .Directory }],
+        }
+        let encrypted = nanosync_sync.encrypt_manifest(manifest, master)?
+        let revision = nanosync_protocol.Revision {
+            vault_id: vault.clone(), revision_id, parents: [], creating_device_id: nanosync_server_storage.OWNER_AUTHOR,
+            created_at: creation_timestamp(std.time.Timestamp { ns: std.time.wall_ns() }),
+            manifest_id: encrypted.reference.object_id.clone(), references: [encrypted.reference.clone()], reference_set_mac: nanosync_server_storage.ZERO_DIGEST,
+        }
+        revision.reference_set_mac = std.enc.hex_str(nanosync_sync.revision_mac(revision, master)?)
+        let wrap = nanosync_sync.wrap_master_key(master, recovery, vault)?
+        let request = "{\"vaultId\":${std.json.encode(vault)},\"name\":${std.json.encode(name)},\"recoveryWrap\":${nanosync_protocol.encode_recovery_wrap(wrap)},\"genesisRevision\":${nanosync_protocol.canonical_revision_text(revision)?},\"frame\":\"${std.enc.base64_str(encrypted.frame, .UrlNoPad)}\"}"
+        (request, nanosync_sync.format_recovery_key(recovery)?)
+    } catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Could not prepare encrypted vault creation." } }
+}
+
+priv fn secret_digest(secret: str) -> str needs { nanosync_sync.NativeCrypto } fails { Failure } {
+    std.enc.hex_str(nanosync_sync.sha256(secret) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Could not verify recovery delivery." } })
+}
+
+priv struct CreationReceipt { pub request: str, pub phase: str, pub digest: str, pub output: Option<str> }
+
+priv fn save_receipt(root: str, file: str, receipt: CreationReceipt)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { Failure } {
+    private_save(root, file, "{\"request\":${receipt.request},\"phase\":${std.json.encode(receipt.phase)},\"recoveryDigest\":${std.json.encode(receipt.digest)},\"output\":${std.json.encode(receipt.output)}}")?
+}
+
+pub fn provision(directory: str, input: Invocation) -> str
+    needs { Native, nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Failure, std.Malformed } {
+    let name = need(input, "--name", "Vault name (--name)")?
+    if !input.values.contains("--recovery-output") && !can_prompt(input) { fail Failure { code: "INPUT_REQUIRED", message: "--recovery-output is required in scripts" } }
+    try {
+        progress("Creating vault…", input.machine)?
+        nanosync_daemon.with_daemon_owner(directory, { => provision_owned(directory, name, input)? })?
+    } catch {
+        Failure { code, message, exit_code } => fail Failure { code: code.clone(), message: message.clone(), exit_code },
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Vault creation refused unsafe, busy or conflicting state; retain recovery output and retry the same command." },
+    }
+}
+
+priv fn provision_owned(directory: str, name: str, input: Invocation) -> str
+    needs { Native, nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    // Validate owner authority before delivering any recovery material.
+    let database = nanosync_server_storage.open_metadata(directory) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Server metadata is unsafe or unavailable." } }
+    defer database.close() ?? ()
+    let output: Option<str> = if input.values.lookup("--recovery-output") is .Some(path) { .Some(absolute(path)?) } else { .None }
+    let receipts = if output.is_some() { std.path.join(directory, "owner-creations") } else { directory.clone() }
+    if output.is_some() { private_folder(receipts)? }
+    let file = if output is .Some(path) { "${secret_digest(path)?}.json" } else { "owner-creation.json" }
+    let saved = private_read(receipts, file, 32768)?
+    let request = ""
+    let phase = ""
+    let digest = ""
+    if saved is .Some(text) {
+        let receipt = std.json.Cursor.new(text)
+        phase = receipt.field("phase")?.as_str()?
+        digest = receipt.field("recoveryDigest")?.as_str()?
+        request = std.text.from_utf8_slice(receipt.field("request")?.raw()?)?
+        let old_output = std.json.decode<Option<str>>(std.text.from_utf8_slice(receipt.field("output")?.raw()?)?)?
+        if !among(phase, ["prepared", "delivered", "complete"]) || old_output != output || !nanosync_protocol.valid_hex256(digest) { fail Failure { code: "OPERATION_FAILED", message: "Invalid owner creation receipt" } }
+        let request_root = std.json.Cursor.new(request)
+        if request_root.field("name")?.as_str()? != name {
+            if output.is_some() || phase != "complete" { fail Failure { code: "OPERATION_FAILED", message: "Another vault creation uses this recovery delivery; retry its name or select a new output file" } }
+            phase = ""
+        }
+    }
+    if !phase.is_empty() {
+        if output is .Some(path) {
+            if std.sys.Fs.exists(path)? {
+                let options = input.clone()
+                options.values.insert("--recovery-output", path.clone())
+                let delivered = secret(options, "NANOSYNC_RECOVERY_SECRET", "--recovery-output", "Vault recovery key", phase == "prepared")?
+                if secret_digest(delivered)? != digest { fail Failure { code: "OPERATION_FAILED", message: "Recovery output differs from creation receipt; no vault published" } }
+                if phase == "prepared" {
+                    phase = "delivered"
+                    save_receipt(receipts, file, CreationReceipt { request: request.clone(), phase: phase.clone(), digest: digest.clone(), output: output.clone() })?
+                }
+            } else if phase == "prepared" { phase = "" } else { fail Failure { code: "OPERATION_FAILED", message: "Delivered recovery output is missing; restore it before retrying" } }
+        } else if phase == "prepared" { phase = "" }
+    }
+    if phase.is_empty() {
+        let (prepared, recovery) = creation_request(name)?
+        request = prepared
+        digest = secret_digest(recovery)?
+        save_receipt(receipts, file, CreationReceipt { request: request.clone(), phase: "prepared", digest: digest.clone(), output: output.clone() })?
+        if output is .Some(path) {
+            deliver_file(path, "$recovery\n")?
+            let options = input.clone()
+            options.values.insert("--recovery-output", path.clone())
+            if secret_digest(secret(options, "NANOSYNC_RECOVERY_SECRET", "--recovery-output", "Vault recovery key", true)?)? != digest {
+                fail Failure { code: "OPERATION_FAILED", message: "Recovery delivery could not be verified" }
+            }
+        } else {
+            diagnostic("Your vault recovery key unlocks this vault’s encryption key on new devices. It is not your owner password or a backup of your files.", input.machine)?
+            warning("Save it in a password manager or offline. Anyone with this key and the encrypted vault data can decrypt your files.", input.machine)?
+            diagnostic("Vault recovery key: $recovery", input.machine)?
+            if prompt("Retype vault recovery key to confirm you saved it", input, true)? != recovery { fail Failure { code: "INVALID_INPUT", message: "recovery key acknowledgement mismatch; no vault created" } }
+        }
+        save_receipt(receipts, file, CreationReceipt { request: request.clone(), phase: "delivered", digest: digest.clone(), output: output.clone() })?
+    }
+    let envelope = "{\"operation\":\"createVault\",\"input\":$request}"
+    let result = nanosync_server_storage.owned_request(directory, "createVault", envelope) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Vault publication refused; preserve receipt and recovery output for retry." } }
+    save_receipt(receipts, file, CreationReceipt { request: request.clone(), phase: "complete", digest: digest.clone(), output: output.clone() })?
+    let id = std.json.Cursor.new(result).field("vaultId")?.as_str()?
+    "{\"vaultId\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}"
+}

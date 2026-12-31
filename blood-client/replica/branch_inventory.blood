@@ -1,0 +1,102 @@
+namespace nanosync_replica
+
+// Under the replica lock, record the verified local side as the apply baseline without advancing the head.
+pub fn record_reconciliation_inventory(database: nanosync_sqlite.Database, root: str,
+    local: nanosync_sync.RemoteManifest, ignore: nanosync_sync.IgnoreMatcher,
+    import_target: Option<nanosync_sync.Manifest> = .None)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ApplyError, ProposalError, JournalError, ProjectionError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let .Some(intent) = read_reconciliation(database)? else { fail ProposalError.Missing }
+    let manifest = local.manifest
+    let applied = read_head(database, .Applied)?
+    if local.sequence.is_some() || manifest.revision_id != intent.local_revision ||
+        applied.revision_id != .Some(intent.base_revision.clone()) || !manifest.parents.contains(intent.base_revision) ||
+        !identity_exists(database, manifest.vault_id, manifest.creating_device_id)? { fail ProposalError.Identity }
+    if !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+    let no_evictions: Set<str> = Set.new()
+    let inventory = verified_inventory(root, manifest, read_inventory(database)?, ignore, no_evictions)?
+    if import_target is .Some(target) { align_import_inventory(mut inventory, manifest, target)? }
+    record_scan(database, inventory.entries, inventory.identities)?
+}
+
+// Identical independent imports may adopt remote IDs without changing any local path or content.
+priv fn align_import_inventory(mut inventory: Inventory, local: nanosync_sync.Manifest, target: nanosync_sync.Manifest)
+    needs { nanosync_sync.UnicodeNames, std.sys.Random }
+    fails { nanosync_sync.ManifestError, std.sys.IoError, ApplyError } {
+    let paths = nanosync_sync.materialized_paths(target)?
+    let by_path: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..paths.len() { by_path.insert(paths[index].clone(), index) }
+    let aliases: Map<str, str> = Map.new()
+    for entry in mut inventory.entries {
+        if nanosync_sync.entry_index(target.entries, entry.id).is_some() { continue }
+        let .Some(old) = nanosync_sync.entry_index(local.entries, entry.id) else { fail ApplyError.Invalid }
+        let .Some(next) = by_path.get_cloned(entry.path) else { fail ApplyError.UnsupportedLayout }
+        let source = local.entries[old]
+        let destination = target.entries[next]
+        if source.data != destination.data || source.conflict != destination.conflict { fail ApplyError.UnsupportedLayout }
+        aliases.insert(entry.id.clone(), destination.id.clone())
+        entry.id = destination.id.clone()
+    }
+    for identity in mut inventory.identities {
+        if aliases.lookup(identity.entry_id) is .Some(id) { identity.entry_id = id.clone() }
+    }
+}
+
+// The executor has made its changes durable. A partial or altered tree cannot advance Applied.
+pub fn finish_verified_apply(database: nanosync_sqlite.Database, operations: Vec<str>, root: str,
+    verified: nanosync_sync.RemoteManifest, ignore: nanosync_sync.IgnoreMatcher, evict: Set<str>)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ApplyError, JournalError, ProjectionError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    finish_apply_with_additions(database, operations, root, verified, ignore, evict, [])?
+}
+
+priv fn finish_apply_with_additions(database: nanosync_sqlite.Database, operations: Vec<str>, root: str,
+    verified: nanosync_sync.RemoteManifest, ignore: nanosync_sync.IgnoreMatcher, evict: Set<str>, additions: Vec<ApplyAddition>)
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ApplyError, JournalError, ProjectionError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let accepted = read_head(database, .Accepted)?
+    if accepted.revision_id != .Some(verified.manifest.revision_id.clone()) || verified.sequence != .Some(accepted.sequence) {
+        fail ApplyError.Conflict
+    }
+    verify_apply_batch(database, operations, accepted)?
+    {
+        let row = database.prepare("SELECT vault FROM identity WHERE singleton=1")?
+        defer row.finish() ?? ()
+        if !row.next()? || row.text(0, 36)? != verified.manifest.vault_id { fail ApplyError.Conflict }
+    }
+    let inventory = verified_inventory(root, verified.manifest, read_inventory(database)?, ignore, evict, additions)?
+    finish_apply(database, operations, accepted, inventory.entries, inventory.identities, .Some(verified.manifest.clone()))?
+}
+
+priv fn verified_inventory(root: str, manifest: nanosync_sync.Manifest, previous: Inventory,
+    ignore: nanosync_sync.IgnoreMatcher, requested: Set<str>, additions: Vec<ApplyAddition> = []) -> Inventory
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ProjectionError, PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let projection = project_apply(manifest, previous.entries, ignore, requested)?
+    let evicted: Set<str> = Set.new()
+    for entry in projection.desired {
+        if entry.evicted { let _ = evicted.insert(entry.id.clone()) }
+    }
+    let snapshot = verify_local_branch_with_additions(root, manifest, ignore, evicted, previous, additions)?
+    let paths: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..snapshot.len() { paths.insert(snapshot[index].path.clone(), index) }
+    let identities: Vec<FileIdentity> = []
+    for entry in projection.desired {
+        if entry.kind == .Tombstone || entry.evicted || ignore.ignores(entry.path, entry.kind == .Directory) { continue }
+        let .Some(index) = paths.get_cloned(entry.path) else { fail PreflightError.MissingPath { path: entry.path.clone() } }
+        let st = snapshot[index].stamp
+        identities.push(FileIdentity { entry_id: entry.id.clone(), device: "${std.sys.stat_dev(st)}", inode: "${std.sys.stat_ino(st)}" })
+    }
+    let ignored: Set<str> = Set.new()
+    for entry in projection.desired {
+        if ignore.ignores(entry.path, entry.kind == .Directory) { let _ = ignored.insert(entry.id.clone()) }
+    }
+    for identity in previous.identities {
+        if ignored.contains(identity.entry_id) { identities.push(identity.clone()) }
+    }
+    Inventory { entries: projection.desired.clone(), identities: move identities }
+}

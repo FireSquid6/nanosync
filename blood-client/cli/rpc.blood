@@ -1,0 +1,128 @@
+namespace nanosync_cli
+
+pub struct Failure { pub code: str, pub message: str, pub exit_code: u8 = 2 }
+
+pub extern service Native {
+    pub fn pattern_compile(source: [u16], mut output: [u8]) -> i32 = "nanosync_cli_pattern_compile"
+    pub fn pattern_match(bytecode: [u8], input: [u16], polls: u32) -> i32 = "nanosync_cli_pattern_match"
+    pub fn signals() -> i32 = "nanosync_cli_signals"
+    pub fn interrupted() -> i32 = "nanosync_cli_interrupted"
+    pub fn standalone_prompts() = "nanosync_cli_standalone_prompts"
+    pub fn prompt_terminated() -> i32 = "nanosync_cli_prompt_terminated"
+    pub fn terminate_prompt() = "nanosync_cli_terminate_prompt"
+    pub fn job_start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 = "nanosync_cli_job_start"
+    pub fn job_kill(pid: i32) -> i32 = "nanosync_cli_job_kill"
+    pub fn job_reap(pid: i32, wait: i32) -> i32 = "nanosync_cli_job_reap"
+    pub fn finish() = "nanosync_cli_finish"
+    pub fn hostname(mut output: [u8]) -> i32 = "nanosync_cli_hostname"
+    pub fn interactive(output: i32) -> i32 = "nanosync_cli_interactive"
+    pub fn executable(path: std.ffi.CStr) -> i32 = "nanosync_cli_executable"
+    pub fn prompt(output: i32, secret: i32, title: [u8], mut buffer: [u8]) -> i32 = "nanosync_cli_prompt"
+    pub fn choose(output: i32, title: [u8], labels: [u8]) -> i32 = "nanosync_cli_choose"
+    pub fn secret(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret"
+    pub fn secret_sync(path: std.ffi.CStr, mut buffer: [u8]) -> i32 = "nanosync_cli_secret_sync"
+}
+
+// Each handle owns its parser, socket and buffers; no signal installation in workers.
+pub shareable extern service Rpc {
+    priv fn open(path: std.ffi.CStr, body: [u8], timeout: u64) -> i64 = "nanosync_cli_rpc_open"
+    priv fn line(handle: i64, mut output: [u8]) -> i32 = "nanosync_cli_rpc_line"
+    priv fn close(handle: i64) = "nanosync_cli_rpc_close"
+}
+
+priv fn safe_node(path: str, expected: u16) needs { std.os.Libc, std.sys.Fs } fails { Failure, std.os.Errno, std.sys.IoError } {
+    let stat = std.os.lstat(path)?
+    let mode = std.sys.stat_mode(stat)
+    if (mode & 0o170077) != expected || std.os.current_euid() != .Some(std.sys.stat_uid(stat)) || std.sys.Fs.resolve(path)? != path {
+        fail Failure { code: "OPERATION_FAILED", message: "Client directory and daemon socket must be real, private, and owned by you." }
+    }
+}
+
+pub fn unavailable(directory: str) -> Failure {
+    let quoted = std.json.encode(directory)
+    Failure { code: "DAEMON_UNAVAILABLE", message: "Client daemon is not running. Start it with: nanosync client daemon --client-dir $quoted" }
+}
+
+pub fn socket_path(directory: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    let folder = std.path.join(directory, "daemon")
+    let path = std.path.join(folder, "control.sock")
+    if path.len() > 103 { fail Failure { code: "OPERATION_FAILED", message: "Client directory is too long for a Unix socket." } }
+    try {
+        safe_node(directory, 0o040000)?
+        safe_node(folder, 0o040000)?
+        safe_node(path, 0o140000)?
+        path
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { fail unavailable(directory) }
+            fail Failure { code: "OPERATION_FAILED", message: "Cannot inspect the client daemon socket." }
+        }
+        std.sys.IoError { .. } => fail Failure { code: "OPERATION_FAILED", message: "Cannot resolve the client daemon socket." },
+        _ => ?,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RpcEvents { Terminal, Silent }
+
+pub fn exchange(directory: str, method: str, params: str, machine: bool, timeout: u64 = 30_000, events: RpcEvents = .Terminal) -> str
+    needs { Rpc, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let socket = socket_path(directory)?
+    let body = "{\"version\":1,\"method\":${std.json.encode(method)},\"params\":$params}"
+    let handle = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(socket) catch { _ => fail invalid_reply() }
+        Rpc.open(path, body, timeout)
+    }
+    if handle < 0 {
+        if handle == -std.os.ECONNREFUSED.to_i64() || handle == -std.os.ENOENT.to_i64() { fail unavailable(directory) }
+        fail transport_error(handle)
+    }
+    defer Rpc.close(handle)
+    let bytes: Vec<u8> = Vec.filled(1_000_000, 0)
+    let result: Option<str> = .None
+    while true {
+        let length = Rpc.line(handle, mut bytes.items.slice_mut(0, 1_000_000))
+        if length < 0 { fail transport_error(length.to_i64()) }
+        if length == 0 { break }
+        if result.is_some() { fail invalid_reply() }
+        let text = std.text.from_utf8_slice(bytes[0..length.to_u64()])?
+        let complete = std.json.Cursor.new(text)
+        complete.skip_value()?
+        if !complete.at_end() { fail invalid_reply() }
+        let record = std.json.Cursor.new(text)
+        if (record.get_field("event")?) is .Some(value) {
+            let event = value.as_str()?
+            let message = record.field("message")?.as_str()?
+            if event != "info" && event != "progress" && event != "warning" { fail invalid_reply() }
+            if events == .Silent { continue }
+            if machine && event == "progress" && method == "sync" {
+                diagnostic("{\"event\":\"sync-progress\",\"message\":${std.json.encode(message)}}", true)?
+            } else if !machine || event != "progress" { diagnostic(message, machine)? }
+        } else {
+            if !record.field("ok")?.as_bool()? {
+                let code = record.field("code")?.as_str()?
+                let message = record.field("message")?.as_str()?
+                let exit_code = record.u64_or("exitCode", 2)?
+                if exit_code == 0 || exit_code > 255 { fail invalid_reply() }
+                fail Failure { code, message, exit_code: exit_code.to_u8() }
+            }
+            result = .Some(std.text.from_utf8_slice(record.field("result")?.raw()?)?)
+        }
+    }
+    let .Some(value) = result else { fail invalid_reply() }
+    value
+}
+
+priv fn transport_error(error: i64) -> Failure {
+    if error == -std.os.EINTR.to_i64() { return Failure { code: "INTERRUPTED", message: "Enrollment interrupted; retry the same command to resume", exit_code: 130 } }
+    Failure { code: "OPERATION_FAILED", message: "Daemon request did not complete." }
+}
+
+pub fn terminal_string(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    out.to_str() ?? ""
+}
+
+priv fn invalid_reply() -> Failure { Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." } }

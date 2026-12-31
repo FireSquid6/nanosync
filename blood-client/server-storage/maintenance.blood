@@ -1,0 +1,193 @@
+namespace nanosync_server_storage
+
+pub fn storage_status(database: nanosync_sqlite.Database) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    let rows = query(database, "SELECT integrity_status,count(*),coalesce(sum(ciphertext_length),0) FROM object_catalog GROUP BY integrity_status")?
+    defer rows.finish() ?? ()
+    let counts: [i64; 4] = [0; 4]
+    let total: i64 = 0
+    let bytes: i64 = 0
+    while step(mut rows)? {
+        let count = integer(rows, 1)?
+        match text(rows, 0)? { "unchecked" => counts[0] = count, "verified" => counts[1] = count, "missing" => counts[2] = count, "corrupt" => counts[3] = count, _ => fail Error.Storage }
+        total += count
+        bytes += integer(rows, 2)?
+    }
+    "{\"total\":$total,\"unchecked\":${counts[0]},\"verified\":${counts[1]},\"missing\":${counts[2]},\"corrupt\":${counts[3]},\"ciphertextBytes\":$bytes}"
+}
+
+// Gregorian month key, including valid JS dates beyond SQLite's year-9999 limit.
+pub fn retention_month(day: i64) -> i64 {
+    let shifted = day + 719468
+    let era = shifted / 146097
+    let within = shifted - era * 146097
+    let year_of_era = (within - within / 1460 + within / 36524 - within / 146096) / 365
+    let year = year_of_era + era * 400
+    let year_day = within - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * year_day + 2) / 153
+    let month = march_month + (if march_month < 10 { 3 } else { -9 })
+    (year + (if month <= 2 { 1 } else { 0 })) * 12 + month
+}
+
+pub fn retention_report(database: nanosync_sqlite.Database, time: i64) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    let rows = query(database, "SELECT r.vault_id,r.revision_id,r.accepted_sequence,r.server_created_at_ms,EXISTS(SELECT 1 FROM server_state s WHERE s.vault_id=r.vault_id AND s.current_head_revision_id=r.revision_id) OR EXISTS(SELECT 1 FROM revision_parents p WHERE p.vault_id=r.vault_id AND p.parent_revision_id=r.revision_id) FROM revisions r ORDER BY r.server_created_at_ms DESC,r.accepted_sequence DESC,r.revision_id LIMIT 10001")?
+    defer rows.finish() ?? ()
+    let daily: Set<str> = Set.new()
+    let monthly: Set<str> = Set.new()
+    let selected: u64 = 0
+    let protected: u64 = 0
+    let unselected: u64 = 0
+    let count: u64 = 0
+    while step(mut rows)? {
+        count += 1
+        if count > 10000 { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
+        let vault = text(rows, 0)?
+        let created = integer(rows, 3)?
+        let prepared = rows.is_null(2) catch { _ => fail Error.Storage }
+        let exceptional = created > time || created > 8_640_000_000_000_000
+        let chosen = false
+        if !prepared {
+            if exceptional { chosen = true } else {
+                let age = time - created
+                let day = "$vault:${created / 86_400_000}"
+                let month = "$vault:${retention_month(created / 86_400_000)}"
+                if age <= 259_200_000 { chosen = true }
+                if age <= 2_592_000_000 && !daily.contains(day) { let _ = daily.insert(day); chosen = true }
+                if age <= 31_536_000_000 && !monthly.contains(month) { let _ = monthly.insert(month); chosen = true }
+            }
+        }
+        let keep = prepared || exceptional || integer(rows, 4)? == 1
+        if chosen { selected += 1 }
+        if keep { protected += 1 }
+        if !chosen && !keep { unselected += 1 }
+    }
+    // No historical pruning without a client-acknowledged merge-base protocol.
+    "{\"selected\":$selected,\"protected\":$protected,\"notSelected\":$unselected,\"deletableRevisions\":0}"
+}
+
+pub const GC_UNREFERENCED: str = "o.integrity_status='verified' AND o.durable_created_at_ms<=? AND NOT EXISTS(SELECT 1 FROM revision_objects r WHERE r.vault_id=o.vault_id AND r.object_id=o.object_id) AND NOT EXISTS(SELECT 1 FROM revisions r WHERE r.vault_id=o.vault_id AND r.manifest_object_id=o.object_id) AND NOT EXISTS(SELECT 1 FROM upload_sessions u WHERE u.vault_id=o.vault_id AND u.object_id=o.object_id AND u.state='active')"
+
+pub fn gc_report(database: nanosync_sqlite.Database, time: i64) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    let threshold = std.num.max(0, time - 86_400_000)
+    let potential = scalar(database, "SELECT count(*) FROM object_catalog o WHERE $GC_UNREFERENCED", ["$threshold"])?
+    let pending = scalar(database, "SELECT count(*) FROM gc_candidates")?
+    let eligible = scalar(database, "SELECT count(*) FROM gc_candidates c JOIN object_catalog o USING(vault_id,object_id) WHERE c.marked_at_ms<=? AND $GC_UNREFERENCED", ["$threshold", "$threshold"])?
+    "{\"potential\":$potential,\"eligible\":$eligible,\"pending\":$pending,\"graceMs\":86400000}"
+}
+
+pub struct ScanBatch { pub cursor: str, pub done: bool, pub verified: u64 = 0, pub missing: u64 = 0, pub corrupt: u64 = 0 }
+
+pub fn scan_batch(database: nanosync_sqlite.Database, disk: Disk, time: i64, cursor: str = "") -> ScanBatch
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let parts = cursor.split(":")
+    let vault_cursor = parts[0]
+    let object_cursor = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if !cursor.is_empty() && (parts.len() != 2 || !nanosync_protocol.valid_uuid(vault_cursor) || !nanosync_protocol.valid_hex256(object_cursor)) { fail Error.Storage }
+    let rows = query(database, "SELECT o.vault_id,o.object_id,o.object_type,o.ciphertext_checksum,o.ciphertext_length,o.object_format_version,o.integrity_status,o.integrity_checked_at_ms,s.singleton FROM object_catalog o JOIN server_state s USING(vault_id) WHERE o.vault_id>? OR (o.vault_id=? AND o.object_id>?) ORDER BY o.vault_id,o.object_id LIMIT 100", [vault_cursor.clone(), vault_cursor.clone(), object_cursor])?
+    defer rows.finish() ?? ()
+    let result = ScanBatch { cursor: cursor.clone(), done: false }
+    let count: u64 = 0
+    while step(mut rows)? {
+        count += 1
+        let vault = text(rows, 0)?
+        let id = text(rows, 1)?
+        let kind: nanosync_protocol.ObjectKind = match text(rows, 2)? { "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate, _ => fail Error.Storage }
+        let legacy = !(rows.is_null(8) catch { _ => fail Error.Storage })
+        let key = object_key(legacy, vault, kind, id)
+        let status = inspect_catalog(disk, key, rows, vault, id, kind)?
+        let checked = optional_integer(rows, 7)?
+        execute(database, "UPDATE object_catalog SET integrity_status=?,integrity_checked_at_ms=? WHERE vault_id=? AND object_id=? AND ciphertext_checksum=? AND ciphertext_length=? AND integrity_status=? AND integrity_checked_at_ms IS CAST(NULLIF(?,'null') AS INTEGER)", [status.clone(), "$time", vault.clone(), id.clone(), text(rows, 3)?, "${integer(rows, 4)?}", text(rows, 6)?, checked])?
+        if scalar(database, "SELECT changes()")? == 1 {
+            match status { "verified" => result.verified += 1, "missing" => result.missing += 1, "corrupt" => result.corrupt += 1, _ => fail Error.Storage }
+        }
+        result.cursor = "$vault:$id"
+    }
+    result.done = count < 100
+    result
+}
+
+priv fn inspect_catalog(disk: Disk, key: str, row: nanosync_sqlite.Statement, vault: str, id: str, kind: nanosync_protocol.ObjectKind) -> str
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Storage }
+        let out: [u8; 112] = [0; 112]
+        let length = Native.inspect(disk.handle, name, integer(row, 4)?.to_u64(), mut out)
+        if length == -2 { return "missing" }
+        if length == -1 || length == -20 || length == -22 || length == -40 { return "corrupt" }
+        if length < 0 { fail Error.Storage }
+        if length != integer(row, 4)? || std.enc.hex_str(out[80..112]) != text(row, 3)? { return "corrupt" }
+        let header = nanosync_protocol.parse_object_header(out[0..80]) catch {
+            nanosync_protocol.FrameError.Invalid { .. } | nanosync_protocol.FrameError.UnsupportedVersion { .. } | nanosync_protocol.FrameError.Limit { .. } => return "corrupt",
+        }
+        if header.vault_id != vault || header.object_id != id || header.kind != kind || header.complete_length != length.to_u64() || integer(row, 5)? != 1 { return "corrupt" }
+        "verified"
+    }
+}
+
+pub fn scan_counts(batch: ScanBatch) -> str { "{\"verified\":${batch.verified},\"missing\":${batch.missing},\"corrupt\":${batch.corrupt}}" }
+
+pub fn maintenance_report(database: nanosync_sqlite.Database, disk: Disk, operation: str, time: i64) -> str
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    match operation {
+        "storage" => storage_status(database)?,
+        "retention-dry-run" => retention_report(database, time)?,
+        "gc-dry-run" => gc_report(database, time)?,
+        "scan" => {
+            let batch = scan_batch(database, disk, time)?
+            "{\"cursor\":${std.json.encode(batch.cursor)},\"done\":${batch.done},\"counts\":${scan_counts(batch)}}"
+        },
+        "diagnostics" => "{\"storage\":${storage_status(database)?},\"retention\":${retention_report(database, time)?},\"gc\":${gc_report(database, time)?}}",
+        _ => fail Error.Api { status: 404, code: "NOT_FOUND" },
+    }
+}
+
+pub fn maintenance_route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request, path: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let scan = path == "/v1/admin/integrity/scan"
+    method(request, if scan { "POST" } else { "GET" })?
+    let actor = credential(database, request, pepper)?
+    require_admin(database, actor.device)?
+    if request.path.len() > path.len() + 1 || !request.body.is_empty() { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let time = now()?
+    if scan {
+        let batch = scan_batch(database, disk, time, state.scan_cursor)?
+        state.scan_cursor = if batch.done { "" } else { batch.cursor.clone() }
+        return json_reply("{\"protocolVersion\":1,\"limit\":100,\"done\":${batch.done},\"counts\":${scan_counts(batch)}}")
+    }
+    let operation = match path { "/v1/admin/storage" => "storage", "/v1/admin/retention/dry-run" => "retention-dry-run", "/v1/admin/gc/dry-run" => "gc-dry-run", _ => "diagnostics" }
+    let result = maintenance_report(database, disk, operation, time)?
+    json_reply("{\"protocolVersion\":1,${result[1..result.len()]}")
+}
+
+pub fn cleanup_deleted(database: nanosync_sqlite.Database, disk: Disk) -> u64 needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let rows = query(database, "SELECT d.vault_id,s.singleton FROM vault_deletions d JOIN server_state s USING(vault_id) WHERE d.cleanup_state='pending' ORDER BY d.deleted_at_ms,d.vault_id")?
+    defer rows.finish() ?? ()
+    let failed: u64 = 0
+    while step(mut rows)? {
+        let vault = text(rows, 0)?
+        let legacy = !(rows.is_null(1) catch { _ => fail Error.Storage })
+        if !nanosync_protocol.valid_uuid(vault) { fail Error.Storage }
+        let removed = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(vault) catch { _ => fail Error.Storage }
+            Native.cleanup(disk.handle, name, if legacy { 1 } else { 0 }) == 0
+        }
+        if !removed { failed += 1; continue }
+        finish_deletion(database, vault, legacy) catch { Error.Storage => { failed += 1; continue }, _ => ? }
+    }
+    failed
+}
+
+priv fn finish_deletion(database: nanosync_sqlite.Database, vault: str, legacy: bool) needs { nanosync_sqlite.Native } fails { Error } {
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    if !exists(database, "SELECT 1 FROM vault_deletions WHERE vault_id=?", [vault.clone()])? { fail Error.Storage }
+    execute(database, "UPDATE server_state SET name=NULL,current_head_revision_id=NULL,current_sequence=0 WHERE vault_id=?", [vault.clone()])?
+    for table in ["revision_parents", "revision_objects", "revisions", "upload_sessions", "recovery_wraps", "object_catalog", "vault_creations"] {
+        execute(database, "DELETE FROM $table WHERE vault_id=?", [vault.clone()])?
+    }
+    for operation in ["put-object-v1", "advance-head-v1"] {
+        let key = if legacy { operation.clone() } else { "$operation.$vault" }
+        execute(database, "DELETE FROM idempotency_records WHERE operation=?", [key])?
+    }
+    execute(database, "UPDATE vault_deletions SET cleanup_state='complete' WHERE vault_id=? AND cleanup_state='pending'", [vault.clone()])?
+    control(database, "COMMIT")?
+}

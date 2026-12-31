@@ -1,0 +1,115 @@
+namespace nanosync_sync
+
+priv const ROOT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const FIRST: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const SECOND: str = "123e4567-e89b-42d3-a456-426614174002"
+priv const ABSENT: str = "123e4567-e89b-42d3-a456-426614174003"
+priv const DIGEST: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const MANIFEST_ID: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn root() -> Entry { Entry { id: ROOT, parent_id: .None, name: "", data: .Directory } }
+
+priv fn directory(id: str, parent: str, name: str) -> Entry {
+    Entry { id: id.clone(), parent_id: .Some(parent.clone()), name: name.clone(), data: .Directory }
+}
+
+priv fn fixture(move entries: Vec<Entry>) -> Manifest {
+    Manifest { vault_id: ROOT, revision_id: FIRST, parents: [], creating_device_id: SECOND, entries: move entries }
+}
+
+// These fixture names are ASCII; mixed Unicode needs the native name profile.
+priv fn ascii_key(name: str) -> Option<str> { .Some(std.text.ascii_lower_str(name)) }
+
+test "manifest tree rejects unsafe names, duplicate siblings, invalid ancestry and ordering" {
+    validate_tree(fixture([root(), directory(FIRST, ROOT, "Folder"), directory(SECOND, FIRST, "Child")]), ascii_key)?
+    assert((try validate_tree(fixture([root(), directory(FIRST, ROOT, "Folder"), directory(SECOND, ROOT, "folder")]), ascii_key)).is_err())
+    for unsafe_name in ["a/../b", "NUL.txt", "LPT8", "name.", "bad\\name", "bad\nname"] {
+        assert((try validate_tree(fixture([root(), directory(FIRST, ROOT, unsafe_name)]), ascii_key)).is_err())
+    }
+    assert((try validate_tree(fixture([root(), directory(FIRST, ABSENT, "orphan")]), ascii_key)).is_err())
+    assert((try validate_tree(fixture([root(), directory(FIRST, SECOND, "a"), directory(SECOND, FIRST, "b")]), ascii_key)).is_err())
+    assert((try validate_tree(fixture([root(), directory(FIRST, FIRST, "self")]), ascii_key)).is_err())
+    assert((try validate_tree(fixture([root(), directory(SECOND, ROOT, "b"), directory(FIRST, ROOT, "a")]), ascii_key)).is_err())
+}
+
+test "materialized paths follow parent identities regardless of entry order" {
+    provide { nanosync_sync_native.Unistring } {
+        let deleted = Entry {
+            id: FIRST, parent_id: .Some(SECOND), name: "gone.txt",
+            data: .Tombstone { deleted_kind: .File },
+        }
+        let manifest = fixture([root(), deleted, directory(SECOND, ABSENT, "Nested"), directory(ABSENT, ROOT, "Étage")])
+        assert(materialized_paths(manifest)? == ["", "Étage/Nested/gone.txt", "Étage/Nested", "Étage"])
+    }
+}
+
+test "materialized paths reject paths beyond the replica inventory limit" {
+    provide { nanosync_sync_native.Unistring } {
+        let name = ""
+        for _ in 0..255 { name.push("x") }
+        let parent = ROOT.clone()
+        let entries: Vec<Entry> = [root()]
+        for number in 10..26 {
+            let id = "123e4567-e89b-42d3-a456-4266141740$number"
+            entries.push(directory(id, parent, name))
+            parent = move id
+        }
+        let paths = materialized_paths(fixture(entries.clone()))?
+        assert(paths[16].len() == 4095)
+        entries.push(directory("123e4567-e89b-42d3-a456-426614174026", parent, "x"))
+        let exceeded = { materialized_paths(fixture(entries))?; false } catch {
+            ManifestError.PathLength => true,
+            _ => ?,
+        }
+        assert(exceeded)
+    }
+}
+
+priv fn file(id: str, name: str, size: u64, length: u64) -> Entry {
+    let data = EntryData.File { size, sha256: DIGEST, executable: false, chunks: [Chunk { object_id: DIGEST, length }] }
+    Entry { id: id.clone(), parent_id: .Some(ROOT), name: name.clone(), data: move data }
+}
+
+priv fn envelope(length: u64) -> nanosync_protocol.Revision {
+    nanosync_protocol.Revision {
+        vault_id: ROOT, revision_id: FIRST, parents: [], creating_device_id: SECOND, created_at: "2026-09-28T12:34:56.000Z",
+        manifest_id: MANIFEST_ID, reference_set_mac: DIGEST,
+        references: [
+            nanosync_protocol.ObjectReference { object_id: DIGEST, kind: .Chunk, checksum: DIGEST, ciphertext_length: length },
+            nanosync_protocol.ObjectReference { object_id: MANIFEST_ID, kind: .Manifest, checksum: DIGEST, ciphertext_length: 109 },
+        ],
+    }
+}
+
+test "manifest codec preserves canonical v1 bytes and rejects alternate representations" {
+    let wire = "{\"creatingDeviceId\":\"$SECOND\",\"entries\":[{\"id\":\"$ROOT\",\"kind\":\"directory\",\"name\":\"\",\"parentId\":null},{\"chunks\":[{\"length\":4,\"objectId\":\"$DIGEST\"}],\"executable\":false,\"id\":\"$FIRST\",\"kind\":\"file\",\"name\":\"first\",\"parentId\":\"$ROOT\",\"sha256\":\"$DIGEST\",\"size\":4}],\"parents\":[],\"revisionId\":\"$FIRST\",\"vaultId\":\"$ROOT\",\"version\":1}"
+    provide { nanosync_sync_native.Unistring } {
+        let decoded = decode_manifest(wire)?
+        assert(decoded.entries.len() == 2 && decoded.entries[1].name == "first")
+        assert(encode_manifest(decoded)?.to_str()? == wire)
+        assert(rejects_wire(" $wire"))
+        assert(rejects_wire("\u{feff}$wire"))
+        assert(rejects_wire(wire.replace("\"version\":1", "\"version\":1,\"version\":1")))
+        assert(rejects_wire(wire.replace("\"id\":\"$ROOT\"", "\"extra\":false,\"id\":\"$ROOT\"")))
+        assert(rejects_wire(wire.replace("\"length\":4", "\"length\":4.0")))
+        assert(rejects_wire(wire.replace("\"first\"", "\"\\u0066irst\"")))
+        assert(rejects_wire(wire.replace("first", "E\u{301}tage")))
+        let unicode_wire = wire.replace("first", "Étage")
+        assert(encode_manifest(decode_manifest(unicode_wire)?)?.to_str()? == unicode_wire)
+    }
+}
+
+priv fn rejects_wire(wire: str) -> bool needs { UnicodeNames } {
+    let parsed: Option<Manifest> = try decode_manifest(wire)
+    parsed.is_none()
+}
+
+test "file chunk counts and revision references bind the exact distinct chunks" {
+    let manifest = fixture([root(), file(FIRST, "first", 4, 4), file(SECOND, "second", 4, 4)])
+    validate_tree(manifest, ascii_key)?
+    validate_manifest_references(manifest, envelope(100))?
+    assert((try validate_manifest_references(manifest, envelope(101))).is_err())
+    assert((try validate_manifest_references(fixture([root(), file(FIRST, "first", 4, 4), file(SECOND, "second", 5, 5)]), envelope(100))).is_err())
+    assert((try validate_tree(fixture([root(), file(FIRST, "first", 4, 3)]), ascii_key)).is_err())
+    assert((try validate_tree(fixture([root(), file(FIRST, "first", 4, 4), directory(SECOND, FIRST, "child")]), ascii_key)).is_err())
+}

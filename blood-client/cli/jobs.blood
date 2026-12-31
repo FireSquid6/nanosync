@@ -1,0 +1,117 @@
+namespace nanosync_cli
+
+pub fn read_jobs(root: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    try {
+        let path = std.path.join(root, "nanosync-jobs.yaml")
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        let before = fd.fstat()?
+        if (std.sys.stat_mode(before) & 0o170000) != 0o100000 || std.sys.stat_size(before) > 65_536 { fail invalid_jobs("Job config must be a regular file of at most 64 KiB") }
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() <= 65_536 { if std.sys.Fs.read_some_max(fd, mut bytes, 65_537 - bytes.len())? == 0 { break } }
+        let after = std.os.lstat(path)?
+        let before_time = std.sys.stat_ctime(before)
+        let after_time = std.sys.stat_ctime(after)
+        if bytes.len() > 65_536 || std.sys.stat_dev(before) != std.sys.stat_dev(after) || std.sys.stat_ino(before) != std.sys.stat_ino(after) || before_time.sec != after_time.sec || before_time.nsec != after_time.nsec { fail invalid_jobs("Job configuration changed while reading") }
+        bytes.to_str()?
+    } catch {
+        Failure { code, message, exit_code } => fail Failure { code: code.clone(), message: message.clone(), exit_code },
+        _ => fail invalid_jobs("Job config must be a regular file of at most 64 KiB"),
+    }
+}
+
+priv fn job_remote(directory: str, input: Invocation, vault: str) -> nanosync_http.Remote
+    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let registrations = nanosync_daemon.read_registrations(directory) catch { _ => fail invalid_jobs("Unsafe or invalid server registrations") }
+    let choices: Vec<Choice> = []
+    for record in registrations { choices.push(Choice { name: "${record.alias}: ${record.url}", value: record.id.clone() }) }
+    let choice = if input.server is .Some(value) { value.clone() } else { choose("Choose a server (--server)", choices, input, "No server connections. Run nanosync client connections add.")? }
+    let found: Option<nanosync_http.Remote> = .None
+    for record in registrations {
+        if choice == record.id || choice == record.alias {
+            if found.is_some() { fail Failure { code: "NOT_FOUND", message: "server not found or ambiguous" } }
+            found = .Some(nanosync_http.Remote { base_url: record.url.clone(), token: record.token.clone(), vault_id: vault.clone() })
+        }
+    }
+    let .Some(remote) = found else { fail Failure { code: "NOT_FOUND", message: "server not found or ambiguous" } }
+    remote
+}
+
+pub fn job_error_code(bytes: [u8]) -> str {
+    try { std.json.Cursor.new(bytes).field("code")?.as_str()? } catch { std.json.Bad { .. } => "ERROR" }
+}
+
+pub fn job_request(remote: nanosync_http.Remote, group: str, action: str, fields: str = "") -> str
+    needs { nanosync_http.Native } fails { Failure, std.Malformed } {
+    let body = "{\"group\":${std.json.encode(group)}$fields}"
+    let response = nanosync_http.post_json("${remote.base_url}/v1/jobs/$action", remote.token, body, 5000, remote.vault_id) catch { _ => fail invalid_jobs("Job coordinator request failed") }
+    if response.status < 200 || response.status >= 300 {
+        let code = job_error_code(response.bytes)
+        fail Failure { code: code.clone(), message: "server ${response.status}: $code", exit_code: 5 }
+    }
+    std.text.from_utf8_slice(response.bytes)?
+}
+
+pub fn job_command(directory: str, input: Invocation) -> str
+    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Threads }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    job_command_with_runner(directory, input, { state, binding, remote, group, approved, machine =>
+        run_jobs(state, binding, remote, group, approved, machine)?
+    })?
+}
+
+priv fn curl_job_command(directory: str, input: Invocation) -> str
+    needs { Native, nanosync_http_curl.Curl, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Threads }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    job_command_with_runner(directory, input, { state, binding, remote, group, approved, machine =>
+        run_curl_jobs(state, binding, remote, group, approved, machine)?
+    })?
+}
+
+priv fn job_command_with_runner(directory: str, input: Invocation,
+    runner: (str, nanosync_daemon.Binding, nanosync_http.Remote, str, str, bool) -> () fails E) -> str
+    needs { Native, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed, E } {
+    let action = input.words[1]
+    if action == "trigger" && input.words.len() != 3 {
+        fail Failure { code: "INVALID_INPUT", message: if input.words.len() < 3 { "error: missing required argument 'name'" } else { "error: too many arguments for 'trigger'. Expected 1 argument but got ${input.words.len() - 2}." } }
+    }
+    if action != "trigger" && input.words.len() != 2 { fail Failure { code: "INVALID_INPUT", message: "error: too many arguments for '$action'. Expected 0 arguments but got ${input.words.len() - 2}." } }
+    private_folder(directory)?
+    let group = if action == "approve" { "" } else { need(input, "--group", "Job group (--group)")? }
+    if action == "trigger" && (input.values.contains("--server") || input.values.contains("--vault")) {
+        let remote = job_remote(directory, input, checked_uuid(need(input, "--vault", "vault (--vault)")?)?)?
+        let _ = job_request(remote, group, "trigger", ",\"name\":${std.json.encode(input.words[2])}")?
+        return "{\"group\":${std.json.encode(group)},\"triggered\":${std.json.encode(input.words[2])}}"
+    }
+    let path = input.path ?? std.sys.Fs.resolve(".")?
+    let binding = nanosync_daemon.binding_at_path(directory, path) catch { _ => fail invalid_jobs("no .nanosync connection found or binding identity changed; run nanosync client vaults connect") }
+    let remote = nanosync_daemon.read_bound_remote(directory, binding) catch { _ => fail invalid_jobs("Unsafe or invalid server registration") }
+    if action == "trigger" {
+        let _ = job_request(remote, group, "trigger", ",\"name\":${std.json.encode(input.words[2])}")?
+        return "{\"group\":${std.json.encode(group)},\"triggered\":${std.json.encode(input.words[2])}}"
+    }
+    let approvals = std.path.join(directory, "job-approvals")
+    private_folder(approvals)?
+    let file = "${binding.connection_id}.yaml"
+    if action == "approve" {
+        let source = read_jobs(binding.root)?
+        let jobs = parse_jobs(source)?
+        warning("Approving these commands grants code execution as your local user, including manual triggers from other authenticated clients.", input.machine)?
+        diagnostic(source, input.machine)?
+        if !input.flags.contains("--yes") && !acknowledge("Approve this exact job configuration?", input)? { fail Failure { code: "CANCELLED", message: "approval cancelled" } }
+        private_save(approvals, file, source)?
+        let approved: Map<str, Vec<str>> = Map.new()
+        for key in jobs.keys_view() {
+            let names: Vec<str> = []
+            let list = jobs.lookup(key) ?? []
+            for job in list { names.push(job.name.clone()) }
+            approved.insert(key.clone(), move names)
+        }
+        return "{\"approved\":${std.json.encode(approved)}}"
+    }
+    let .Some(approved) = private_read(approvals, file, 65_536)? else { fail Failure { code: "INPUT_REQUIRED", message: "Review nanosync-jobs.yaml and run nanosync job approve first" } }
+    runner(directory, binding, remote, group, approved, input.machine)?
+    "{\"stopped\":true}"
+}

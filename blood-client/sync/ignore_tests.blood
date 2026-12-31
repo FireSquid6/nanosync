@@ -1,0 +1,40 @@
+namespace nanosync_sync
+
+test "ignore policy matches the baseline glob fixture and reserves root metadata" {
+    let policy = IgnoreMatcher.parse("# local config\r\n.venv/\n/build/\n*.tmp\nproject/**/cache/\n")?
+    assert(policy.ignores("nested/.venv/lib/link"))
+    assert(policy.ignores(".venv", true))
+    assert(!policy.ignores(".venv"))
+    assert(!policy.ignores("nested/build", true))
+    assert(policy.ignores("build", true))
+    assert(policy.ignores("nested/x.tmp"))
+    assert(policy.ignores("project/lib/cache/item"))
+    assert(policy.ignores("project/cache/item"))
+    assert(policy.ignores(".nanosyncignore"))
+    assert(policy.ignores(".nanosync"))
+    assert(!policy.ignores("nested/.nanosyncignore"))
+    assert(!policy.ignores("nested/.nanosync"))
+    assert(!policy.ignores("", true))
+}
+
+test "wildcards match segment boundaries and baseline UTF-16 widths" {
+    let policy = IgnoreMatcher.parse("/a*b\n/a**c\n/a**/end\n/one/?\n/two/??\n\u{feff}literal+()$.txt\u{a0}")?
+    assert(policy.ignores("axyb"))
+    assert(!policy.ignores("a/yb"))
+    assert(policy.ignores("a/x/c"))
+    assert(policy.ignores("aend"))
+    assert(policy.ignores("a/dir/end"))
+    assert(policy.ignores("one/é"))
+    assert(!policy.ignores("one/😀"))
+    assert(policy.ignores("two/😀"))
+    assert(policy.ignores("nested/literal+()$.txt"))
+    assert(!policy.ignores("nested/literal.txt"))
+    assert(!policy.ignores("a/x\ny/c"))
+}
+
+test "unsupported ignore patterns are rejected instead of silently included" {
+    for invalid in ["!keep", "../private", "foo\\bar", "[ab]", "***", "/", "a//b", "a/./b", "a/.."] {
+        assert((try IgnoreMatcher.parse(invalid)).is_err())
+    }
+    assert(!IgnoreMatcher.parse("")?.ignores("included"))
+}

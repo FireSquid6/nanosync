@@ -1,0 +1,48 @@
+namespace nanosync_replica
+
+priv const CACHED_ID: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const CACHED_CHECKSUM: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "replica chunk cache repairs truncated and orphaned files and rejects unsafe entries" {
+    provide { nanosync_sqlite.Native, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-cache")?
+        defer scratch.close_quiet()
+        let db = open_replica(scratch.path(), VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, scratch.path())?
+        let reference = nanosync_protocol.ObjectReference { kind: .Chunk, object_id: CACHED_ID, checksum: CACHED_CHECKSUM, ciphertext_length: 99 }
+        assert(cache_get(db, cache, VAULT, reference)?.is_none())
+        cache_put(db, cache, VAULT, reference, "abc")?
+        let .Some(plain) = cache_get(db, cache, VAULT, reference)? else { assert(false); return }
+        assert(std.text.from_utf8(plain)? == "abc")
+        let path = scratch.join("chunks/$CACHED_ID")?
+        std.sys.write_text(path, "ab")?
+        assert(cache_get(db, cache, VAULT, reference)?.is_none())
+        let stage = scratch.join("chunks/.stage-abandoned")?
+        std.sys.write_text(stage, "temporary")?
+        let _ = open_cache(db, scratch.path())?
+        assert(!std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(path)?)
+        std.sys.Fs.symlink(scratch.join("local.sqlite")?, stage)?
+        let unsafe: Option<Cache> = try open_cache(db, scratch.path())
+        assert(unsafe.is_none() && std.sys.Fs.exists(stage)?)
+    }
+}
+
+test "replica chunk cache evicts oldest entries to stay within its budget" {
+    provide { nanosync_sqlite.Native, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-cache-budget")?
+        defer scratch.close_quiet()
+        let db = open_replica(scratch.path(), VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let budget = nanosync_protocol.CHUNK_SIZE
+        let cache = open_cache(db, scratch.path(), budget)?
+        let large = nanosync_protocol.ObjectReference { kind: .Chunk, object_id: CACHED_ID, checksum: CACHED_CHECKSUM, ciphertext_length: budget + 96 }
+        let small = nanosync_protocol.ObjectReference { kind: .Chunk, object_id: CACHED_CHECKSUM, checksum: CACHED_ID, ciphertext_length: 97 }
+        let bytes: Vec<u8> = Vec.filled(budget, 0)
+        cache_put(db, cache, VAULT, large, bytes)?
+        cache_put(db, cache, VAULT, small, "a")?
+        assert(cache_get(db, cache, VAULT, large)?.is_none())
+        assert(cache_get(db, cache, VAULT, small)?.is_some())
+        assert(!std.sys.Fs.exists(scratch.join("chunks/$CACHED_ID")?)?)
+    }
+}

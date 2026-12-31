@@ -1,0 +1,86 @@
+namespace nanosync_daemon
+
+priv fn connections_json(client: str, now: u64) -> str
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native, nanosync_sync.NativeCrypto }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let approved = connection_summaries(client, false, now)?
+    let pending = connection_summaries(client, true, now)?
+    "{\"connections\":[${std.text.join(approved, ",")}],\"pending\":[${std.text.join(pending, ",")}]}"
+}
+
+priv fn connection_summaries(client: str, pending: bool, now: u64) -> Vec<str>
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native, nanosync_sync.NativeCrypto }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    read_connection_records<str, Error>(client, pending, { text, id =>
+        connection_summary(text, id, pending, now) catch { _ => fail Error.Invalid }
+    })?
+}
+
+priv fn read_connection_records<T, E>(client: str, pending: bool, decode: (str, str) -> T fails E) -> Vec<T>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, E } {
+    let parent = open_schedule_directory(client)?
+    defer parent.close() ?? ()
+    let leaf = if pending { "pending" } else { "servers" }
+    let dir = parent.open_dir_at_nofollow(leaf) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return [],
+        _ => ?,
+    }
+    defer dir.close() ?? ()
+    let path = std.path.join(client, leaf)
+    let stamp = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_schedule_directory(path, stamp)?
+    let fd = dir.borrow_dir().raw_fd()
+    let listing = std.sys.Fs.list_lossless("/proc/self/fd/$fd")?
+    if !listing.invalid.is_empty() { fail .Invalid }
+    let entries = listing.entries
+    entries.sort_unstable_by { a, b => if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater } }
+    let summaries: Vec<T> = []
+    for entry in entries {
+        let length: u64 = if pending { 64 } else { 36 }
+        let name = entry.name
+        if name.len() != length + 5 || !name.ends_with(".json") || !name.is_char_boundary(length) { fail .Invalid }
+        let id = name[0..length].clone()
+        let .Some(text) = read_private_state(dir, name, if pending { 4096 } else { 2048 })? else { fail ScheduleFileError.Unsafe }
+        summaries.push(decode(text, id)?)
+    }
+    check_schedule_directory(path, stamp)?
+    summaries
+}
+
+priv fn connection_summary(text: str, id: str, pending: bool, now: u64) -> str
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto }
+    fails { Error, std.Malformed, std.json.Bad, nanosync_sync.CryptoError } {
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) {
+        if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !fields.at_end() { fail .Invalid }
+    let record = std.json.Cursor.new(text)
+    let device = record.field("deviceId")?.as_str()?
+    let server = record.field("serverId")?.as_str()?
+    let url = record.field(if pending { "url" } else { "baseUrl" })?.as_str()?
+    let token = record.field("token")?.as_str()?
+    if !nanosync_protocol.valid_uuid(device) || !nanosync_protocol.valid_uuid(server) ||
+        !nanosync_http.valid_registered_endpoint(url, token) { fail .Invalid }
+    let name = record.field("name")?.as_str()?
+    if !pending {
+        if server != id || record.field("version")?.as_f64()? != 1.0 { fail .Invalid }
+        return "{\"serverId\":\"$server\",\"alias\":${std.json.encode(name)},\"url\":${std.json.encode(url)},\"deviceId\":\"$device\",\"status\":\"approved\"}"
+    }
+    if std.enc.hex_str(nanosync_sync.sha256(url)?) != id ||
+        std.enc.base64_decode_vec(token, .UrlNoPad)?.len() != 32 { fail .Invalid }
+    let alias = record.field("alias")?.as_str()?
+    let status = if seen.contains("status") { record.field("status")?.as_str()? } else { "pending" }
+    let expires = record.field("expiresAtMs")?.as_f64()?
+    if name.is_empty() || alias.is_empty() || expires.floor() != expires || expires.abs() > 9_007_199_254_740_991.0 ||
+        (status != "pending" && status != "denied" && status != "expired") { fail .Invalid }
+    let visible = if now.to_f64() >= expires { "expired" } else { status.clone() }
+    let fingerprint = record.field("fingerprint")?.as_str()?
+    if fingerprint.len() != 43 { fail .Invalid }
+    let decoded = std.enc.base64_decode_vec(fingerprint, .UrlNoPad)?
+    if decoded.len() != 32 { fail .Invalid }
+    let code = std.text.ascii_upper_str("$device-${std.enc.hex_str(decoded.view_of()[0..8])}")
+    "{\"alias\":${std.json.encode(alias)},\"url\":${std.json.encode(url)},\"deviceId\":\"$device\",\"deviceName\":${std.json.encode(name)},\"status\":\"$visible\",\"verificationCode\":\"$code\"}"
+}

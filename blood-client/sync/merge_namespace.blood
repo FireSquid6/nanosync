@@ -1,0 +1,62 @@
+namespace nanosync_sync
+
+priv struct MergeCandidate {
+    entry: Entry
+    remote_origin: bool
+}
+
+priv struct MergeAuthor {
+    device: str
+    revision: str
+    timestamp: str
+}
+
+// Reserve tombstone names first, then prefer remote entries and break ties by identity.
+priv fn resolve_merge_names(mut candidates: Vec<MergeCandidate>, local: MergeAuthor, remote: MergeAuthor) -> Vec<str>
+    needs { UnicodeNames, std.sys.Random } fails { ConflictAllocationError, std.sys.IoError } {
+    candidates.sort_unstable_by { left, right =>
+        let a = namespace_rank(left)
+        let b = namespace_rank(right)
+        if a < b || (a == b && left.entry.id < right.entry.id) { .Less }
+        else if a == b && left.entry.id == right.entry.id { .Equal }
+        else { .Greater }
+    }
+    let occupied: std.SecureMap<str, bool> = std.SecureMap.new()?
+    let renamed: Vec<str> = []
+    for candidate in mut candidates {
+        let .Some(parent) = candidate.entry.parent_id else { continue }
+        let key = namespace_key(parent, candidate.entry.name)?
+        if occupied.get_cloned(key).is_none() {
+            occupied.insert(move key, true)
+            continue
+        }
+        if candidate.entry.data is .Tombstone { .. } { fail .Name }
+        let author = if candidate.remote_origin { remote } else { local }
+        let name = free_conflict_name(candidate.entry, parent, author, mut occupied)?
+        candidate.entry.name = move name
+        renamed.push(candidate.entry.id.clone())
+    }
+    renamed
+}
+
+priv fn namespace_rank(candidate: MergeCandidate) -> u8 {
+    if candidate.entry.data is .Tombstone { .. } { 0 } else if candidate.remote_origin { 1 } else { 2 }
+}
+
+priv fn namespace_key(parent: str, name: str) -> str needs { UnicodeNames } fails { ConflictAllocationError } {
+    let .Some(folded) = unicode_name_key(name) else { fail .Name }
+    "$parent/$folded"
+}
+
+priv fn free_conflict_name(entry: Entry, parent: str, author: MergeAuthor, mut occupied: std.SecureMap<str, bool>) -> str
+    needs { UnicodeNames } fails { ConflictAllocationError } {
+    for attempt in 1..=32 {
+        let name = conflict_name(entry, author.device, author.revision, author.timestamp, attempt)?
+        let key = namespace_key(parent, name)?
+        if occupied.get_cloned(key).is_none() {
+            occupied.insert(move key, true)
+            return name
+        }
+    }
+    fail .Limit
+}

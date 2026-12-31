@@ -1,0 +1,235 @@
+namespace nanosync_desktop
+
+pub struct Config {
+    cli: str = ""
+    directory: Option<str> = .None
+    error: str = ""
+}
+
+pub fn config(cli: Option<str>, directory: Option<str>) -> Config {
+    let path = cli ?? ""
+    let error = if !absolute(path) {
+        "Set NANOSYNC_CLI_PATH to an explicit absolute executable path, then restart. PATH lookup is never used."
+    } else if directory is .Some(dir) && !absolute(dir) {
+        "NANOSYNC_CLIENT_DIRECTORY must be an absolute path without NUL bytes."
+    } else { "" }
+    Config { cli: path.clone(), directory: if directory is .Some(dir) { .Some(std.path.normalize(dir)) } else { .None }, error }
+}
+
+pub fn absolute(path: str) -> bool {
+    path.starts_with("/") && path.len() > 1 && !path.contains("\0")
+}
+
+@derive(Eq)
+pub enum Action { Refresh, Sync { root: str }, Pause { root: str }, Resume { root: str } }
+
+pub fn command(cfg: Config, action: Action) -> std.sys.Command {
+    let cmd = std.sys.command(cfg.cli)
+    std.sys.arg(mut cmd, "client")
+    match action {
+        .Refresh => std.sys.arg(mut cmd, "status")
+        .Sync { root } => {
+            std.sys.arg(mut cmd, "sync")
+            std.sys.arg(mut cmd, "--path")
+            std.sys.arg(mut cmd, root)
+        }
+        .Pause { root } => vault_command(mut cmd, "pause", root)
+        .Resume { root } => vault_command(mut cmd, "resume", root)
+    }
+    common(mut cmd, cfg)
+    std.sys.timeout(mut cmd, if action is .Sync { root: _ } { 45_000_000_000 } else { 5_000_000_000 })
+    cmd
+}
+
+priv fn vault_command(mut cmd: std.sys.Command, verb: str, root: str) {
+    std.sys.arg(mut cmd, "vaults")
+    std.sys.arg(mut cmd, verb)
+    std.sys.arg(mut cmd, "--path")
+    std.sys.arg(mut cmd, root)
+}
+
+priv fn common(mut cmd: std.sys.Command, cfg: Config) {
+    std.sys.arg(mut cmd, "--json")
+    std.sys.arg(mut cmd, "--non-interactive")
+    if cfg.directory is .Some(dir) {
+        std.sys.arg(mut cmd, "--client-dir")
+        std.sys.arg(mut cmd, dir)
+    }
+}
+
+priv fn view_command(cfg: Config, group: str) -> std.sys.Command {
+    let cmd = std.sys.command(cfg.cli)
+    for arg in ["client", group.clone(), "view"] { std.sys.arg(mut cmd, arg) }
+    common(mut cmd, cfg)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd
+}
+
+@derive(std.Json)
+pub struct Server { serverId: str, alias: str, url: str, deviceId: str, status: str }
+@derive(std.Json)
+pub struct Enrollment {
+    alias: str, url: str, deviceId: str, deviceName: str, status: str
+    verificationCode: str = ""
+    administrationUrl: Option<str> = .None
+}
+@derive(std.Json)
+pub struct Connections { connections: Vec<Server>, pending: Vec<Enrollment> }
+@derive(std.Json)
+pub struct Binding { connectionId: str, serverId: str, vaultId: str, root: str, serverAlias: Option<str> = .None }
+@derive(std.Json)
+pub struct Bindings { bindings: Vec<Binding> }
+@derive(std.Json)
+pub struct Point {
+    connectionId: str, paused: bool, running: bool
+    queued: bool = false
+    error: Option<str> = .None
+    lastSuccess: Option<i64> = .None
+    openConflicts: Option<u64> = .None
+}
+@derive(std.Json)
+pub struct Status { points: Vec<Point> }
+
+pub struct ClientError { message: str }
+
+pub fn error_message(code: str) -> str {
+    match code {
+        "DAEMON_UNAVAILABLE" | "DAEMON_DOWN" => "Daemon unavailable. Start client daemon with the same CLI and client directory, then Refresh."
+        "INVALID_INPUT" => "Check the supplied values and try again."
+        "INPUT_REQUIRED" => "Unlock the vault with its recovery key before linking."
+        "NONEMPTY" => "Folder contains files. Explicitly confirm existing files may participate in synchronization."
+        "CONNECTION_IN_USE" => "Server has linked folders. Disconnect them first or explicitly confirm forced removal."
+        "UNSYNCED_WORK" => "Pending work remains. Sync first or explicitly confirm discarding pending sync state."
+        "ENROLLMENT_DENIED" | "ENROLLMENT_EXPIRED" => "Enrollment denied or expired. Start a new enrollment deliberately."
+        "RECOVERY_FAILED" => "Recovery key rejected. Check the key for this vault and try again."
+        "NOT_FOUND" | "CONFLICT" => "Saved state changed. Refresh before retrying."
+        "UNAUTHORIZED" | "FORBIDDEN" => "Access denied. Check device approval with the server owner."
+        "VAULT_DELETED" => "Vault deleted remotely. Files and cached keys are preserved; resolve deliberately with the CLI."
+        "REQUEST_TIMEOUT" => "Server request timed out. Check connectivity before retrying."
+        _ => "CLI operation failed. Check daemon availability and folder permissions with the CLI."
+    }
+}
+
+priv fn result_document(text: str) -> str fails { std.json.Bad } {
+    let document: Option<str> = try std.json.format_pretty(text)
+    if document.is_some() { return text.clone() }
+    let result: Option<str> = .None
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        std.json.format_pretty(line)?
+        if result.is_some() { fail std.json.Bad { at: 0, expected: "final CLI result", found: .Other } }
+        let record = std.json.Cursor.new(line)
+        if (record.get_field("event")?) is .Some(event) {
+            if event.as_str()? != "sync-progress" { fail std.json.Bad { at: 0, expected: "sync progress", found: .Other } }
+            let _ = record.field("message")?.as_str()?
+        } else { result = .Some(line.clone()) }
+    }
+    let .Some(final) = result else { fail std.json.Bad { at: 0, expected: "CLI result", found: .Other } }
+    final
+}
+
+pub fn payload(output: std.sys.Output) -> str fails { ClientError } {
+    if output.timed_out {
+        fail ClientError { message: "CLI timed out. Outcome may be unknown; Refresh before retrying. The GUI does not roll back sync." }
+    }
+    let success = output.status is .Code { code: 0 }
+    let text = if success { output.stdout } else { output.stderr }
+    if text.len() > 2_097_152 { fail ClientError { message: "CLI response exceeds the 2 MiB dashboard limit." } }
+    try {
+        // Validate progress frames as well as the final result; never display their diagnostics.
+        let document = result_document(text)?
+        let bytes = std.bytes.of_str(document)
+        let doc = std.json.Cursor.new(bytes)
+        let ok = doc.field("ok")?.as_bool()?
+        let code = doc.field("code")?.as_str()?
+        if !success || !ok { fail ClientError { message: error_message(code) } }
+        if code != "OK" { fail ClientError { message: "Unexpected CLI result code. Check CLI compatibility." } }
+        std.text.from_utf8_slice(doc.field("data")?.raw()?)?
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "Invalid CLI JSON response. Expected the nanosync v1 result envelope." }
+        std.Malformed { .. } => fail ClientError { message: "CLI response is not valid UTF-8." }
+        _ => ?
+    }
+}
+
+priv fn execute(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { ClientError } {
+    try { payload(std.sys.Process.run_status(cmd)?)? } catch {
+        std.sys.IoError { .. } => fail ClientError { message: "Cannot execute the CLI. Check the absolute path, executable permission and runtime dependencies." }
+        _ => ?
+    }
+}
+
+priv fn fetch<T: std.Json>(cmd: std.sys.Command) -> T needs { std.sys.Process } fails { ClientError } {
+    let data = execute(cmd)?
+    try { std.json.decode<T>(data)? } catch {
+        std.json.Bad { .. } => fail ClientError { message: "Unsupported CLI data shape. Expected status points, connection summaries, or vault bindings." }
+    }
+}
+
+pub struct Work { cfg: Config, action: Action }
+pub struct Report {
+    setup: Option<SetupOutcome> = .None
+    connections: Option<Connections> = .None
+    bindings: Option<Bindings> = .None
+    status: Option<Status> = .None
+    connections_error: str = ""
+    bindings_error: str = ""
+    status_error: str = ""
+    notice: str = ""
+}
+
+pub fn perform(work: Work) -> Report needs { std.sys.Process, nanosync_http.Native } {
+    let report = Report {}
+    if !(work.action is .Refresh) {
+        try {
+            let result = execute(command(work.cfg, work.action))?
+            report.notice = match work.action {
+                .Sync { .. } => sync_notice(result)?
+                .Pause { .. } => "Automatic sync paused. Manual sync is still available."
+                .Resume { .. } => "Automatic sync resumed."
+                .Refresh => ""
+            }
+        } catch { ClientError { message } => report.notice = message }
+    }
+    try {
+        let data = fetch<Connections>(view_command(work.cfg, "connections"))?
+        for pending in mut data.pending { pending.administrationUrl = discover_admin(pending.url) }
+        report.connections = .Some(move data)
+    }
+    catch { ClientError { message } => report.connections_error = message }
+    try { report.bindings = .Some(fetch<Bindings>(view_command(work.cfg, "vaults"))?) }
+    catch { ClientError { message } => report.bindings_error = message }
+    try { report.status = .Some(fetch<Status>(command(work.cfg, .Refresh))?) }
+    catch { ClientError { message } => report.status_error = message }
+    report
+}
+
+pub fn point_status(status: Status, id: str) -> Option<Point> {
+    for point in status.points { if point.connectionId == id { return .Some(point.clone()) } }
+    .None
+}
+
+pub fn point_label(point: Point) -> str {
+    if point.running { if point.queued { "Syncing (follow-up queued)" } else { "Syncing" } }
+    else if point.queued { "Sync queued" } else if point.error.is_some() { "Needs attention" }
+    else if point.paused { "Paused" } else { "Watching" }
+}
+
+@derive(std.Json, Copy)
+priv struct SyncSummary { conflictCopies: u64 = 0, autoMergedFiles: u64 = 0 }
+
+pub fn sync_notice(data: str) -> str fails { ClientError } {
+    let result = std.json.decode<SyncSummary>(data) catch {
+        std.json.Bad { .. } => fail ClientError { message: "Unsupported sync result. Refresh before retrying; the pass may have completed." }
+    }
+    let text = "Sync completed. Paused folders remain paused."
+    if result.autoMergedFiles > 0 { text.push(" Auto-merged files: ${result.autoMergedFiles}.") }
+    if result.conflictCopies > 0 { text.push(" Conflict copies created: ${result.conflictCopies}. Review both versions in the folder; no winner was chosen here.") }
+    text
+}
+
+pub fn success_label(time: Option<i64>) -> str {
+    let .Some(ms) = time else { return "Not synced yet" }
+    if ms < 0 || ms > 9_223_372_036_854 { return "Unknown time; refresh status" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+}

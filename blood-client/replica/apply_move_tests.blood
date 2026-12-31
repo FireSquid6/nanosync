@@ -1,0 +1,67 @@
+namespace nanosync_replica
+
+test "journaled move resumes after rename without advancing the applied head" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, NativeInstall,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-journaled-move")?
+        defer scratch.close_quiet()
+        let db_path = scratch.join("replica")?
+        let root = std.os.DirFd.open_dir_nofollow(scratch.path())?
+        defer root.close() ?? ()
+        let folder = scratch.join("from")?
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        let source = root.open_dir_at_nofollow("from")?
+        defer source.close() ?? ()
+        let path = scratch.join("from/old.txt")?
+        std.sys.write_text(path, "abc")?
+        let stamp = std.os.lstat(path)?
+        let identity = FileIdentity { entry_id: DEVICE, device: "${std.sys.stat_dev(stamp)}", inode: "${std.sys.stat_ino(stamp)}" }
+        let old = InventoryEntry { id: DEVICE, path: "from/old.txt", kind: .File,
+            fingerprint: .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") }
+        let target = head(SECOND, 2)
+        let verified = {
+            let db = open_replica(db_path, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            let cache = open_cache(db, db_path)?
+            let key: [u8; 32] = [0; 32]
+            let limits = nanosync_protocol.Capabilities {
+                object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+                references: 100, parents: 2, presence_batch: 100, page_size: 100,
+                metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+                web_admin_enabled: false,
+            }
+            let revision = cached_text_revision(db, cache, SECOND, FIRST, "abc", key, limits)?
+            revision.sequence = .Some(2)
+            record_head(db, .Accepted, target)?
+            prepare_entry_move(db, FIRST, target, source, root, old, identity, revision.manifest.entries[1])?
+            start_apply(db, FIRST)?
+            let inode = InstallIdentity { device: std.sys.stat_dev(stamp), inode: std.sys.stat_ino(stamp) }
+            resume_entry_move(source, "old.txt", root, "test.txt", inode, old.fingerprint)?
+            revision
+        }
+        let reopened = open_replica(db_path, VAULT, DEVICE)?
+        defer reopened.close() ?? ()
+        let other = scratch.join("other")?
+        std.sys.Fs.create_dir_mode(other, 0o700)?
+        let wrong_parent = std.os.DirFd.open_dir_nofollow(other)?
+        defer wrong_parent.close() ?? ()
+        let refused = { resume_journaled_move(reopened, FIRST, verified, source, wrong_parent)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(refused)
+        let held = scratch.join("held")?
+        std.sys.Fs.rename(folder, held)?
+        std.sys.Fs.symlink(held, folder)?
+        let rejected_link = { resume_worktree_move(reopened, FIRST, verified, scratch.path())?; false } catch {
+            InstallError.UnsafeDestination => true,
+            _ => ?,
+        }
+        assert(rejected_link)
+        std.sys.Fs.remove(folder)?
+        std.sys.Fs.rename(held, folder)?
+        resume_worktree_move(reopened, FIRST, verified, scratch.path())?
+        assert(!std.sys.Fs.exists(path)? && std.sys.Fs.read_text(scratch.join("test.txt")?)? == "abc")
+        assert(read_head(reopened, .Applied)?.sequence == 0 && pending_applies(reopened)?.len() == 1)
+    }
+}

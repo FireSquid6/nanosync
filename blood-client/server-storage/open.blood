@@ -1,0 +1,81 @@
+namespace nanosync_server_storage
+
+pub fn check_private_files(root: str) needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        for name in ["metadata.sqlite", "pepper.hex", "bootstrap.hex", "metadata.sqlite-wal", "metadata.sqlite-shm", "metadata.sqlite-journal"] {
+            let file = std.ffi.CStr.from_str(name) catch { _ => fail Error.Unsafe }
+            let optional = if name == "metadata.sqlite" || name == "pepper.hex" { 0 } else { 1 }
+            if Native.private_file(path, file, optional) != 0 { fail Error.Unsafe }
+        }
+    }
+}
+
+pub fn read_pepper(root: str) -> Vec<u8> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        let encoded: [u8; 64] = [0; 64]
+        defer std.mem.volatile_zero(mut encoded)
+        if Native.pepper(path, mut encoded) != 0 { fail Error.Unsafe }
+        let hex = std.text.from_utf8_slice(encoded) catch { _ => fail Error.Unsafe }
+        if !nanosync_protocol.valid_hex256(hex) { fail Error.Unsafe }
+        std.enc.hex_decode_vec(hex) catch { _ => fail Error.Unsafe }
+    }
+}
+
+pub fn open_metadata(root: str, upgrade: bool = false) -> nanosync_sqlite.Database
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    check_private_files(root)?
+    let database = nanosync_sqlite.Database.open_existing(std.path.join(root, "metadata.sqlite")) catch { _ => fail Error.Storage }
+    errdefer database.close() ?? ()
+    control(database, "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?
+    if upgrade { upgrade_metadata(database)? }
+    for (setting, expected) in [("user_version", "6"), ("foreign_keys", "1"), ("synchronous", "2"), ("busy_timeout", "5000")] {
+        let statement = query(database, "PRAGMA $setting")?
+        defer statement.finish() ?? ()
+        if !step(mut statement)? || "${integer(statement, 0)?}" != expected { fail Error.Unsafe }
+    }
+    let journal = query(database, "PRAGMA journal_mode")?
+    defer journal.finish() ?? ()
+    if !step(mut journal)? || text(journal, 0)? != "wal" { fail Error.Unsafe }
+    validate_metadata(database)?
+    check_private_files(root)?
+    database
+}
+
+pub fn validate_metadata(database: nanosync_sqlite.Database, version: u64 = 6)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if version == 0 {
+        if scalar(database, "SELECT count(*) FROM sqlite_schema")? != 0 { fail Error.Unsafe }
+        return
+    }
+    let ledger = query(database, "SELECT version,name,checksum FROM metadata_migrations ORDER BY version")?
+    defer ledger.finish() ?? ()
+    for index in 0..version {
+        let (name, checksum, _, _) = SCHEMA_MIGRATIONS[index]
+        if !step(mut ledger)? || integer(ledger, 0)? != (index + 1).to_i64() || text(ledger, 1)? != name || text(ledger, 2)? != checksum {
+            fail Error.Unsafe
+        }
+    }
+    if step(mut ledger)? { fail Error.Unsafe }
+    let schema = query(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")?
+    defer schema.finish() ?? ()
+    let bytes = std.bytes.Bytes.new()
+    let first = true
+    while step(mut schema)? {
+        for column in 0..4 {
+            if !first { bytes.push_byte(0) }
+            first = false
+            bytes.push_str(text(schema, column.to_i32())?)
+        }
+    }
+    // Exact v6 tables, indices and safeguards, not merely a matching user_version.
+    let (_, _, expected, _) = SCHEMA_MIGRATIONS[version - 1]
+    if digest(bytes)? != expected { fail Error.Unsafe }
+    let integrity = query(database, "PRAGMA quick_check")?
+    defer integrity.finish() ?? ()
+    if !step(mut integrity)? || text(integrity, 0)? != "ok" || step(mut integrity)? { fail Error.Unsafe }
+    let foreign = query(database, "PRAGMA foreign_key_check")?
+    defer foreign.finish() ?? ()
+    if step(mut foreign)? { fail Error.Unsafe }
+}

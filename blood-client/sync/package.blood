@@ -1,0 +1,11 @@
+Package {
+    name: "nanosync_sync"
+    deps: [
+        Dep { name: "nanosync_protocol", source: .Path { path: "../protocol" }, caps: [] }
+        Dep { name: "nanosync_http", source: .Path { path: "../http" }, caps: [] }
+    ]
+    caps: [.Random]
+    // Blood 0.0.23 requires local FFI permission and the adapter's incoming allow_ffi for native tests.
+    ffi: Ffi {}
+    test_deps: [Dep { name: "nanosync_sync_native", source: .Path { path: "../sync-native" }, allow_ffi: true, caps: [.Random] }]
+}

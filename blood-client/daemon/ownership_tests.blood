@@ -1,0 +1,142 @@
+namespace nanosync_daemon
+
+test "daemon ownership refuses contention and releases its record after socket shutdown" {
+    provide { NativeControl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-owner")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = std.path.join(root, ".sync-owner")
+        with_owned_control_listener(root, { _ =>
+            let record = std.sys.Fs.read_text(path)?
+            assert(record == proc_owner_record(std.sys.Fs.read_text("/proc/self/stat")?)?)
+            let busy = { with_daemon_owner(root, { => assert(false) })?; false } catch {
+                OwnershipError.Busy => true,
+                _ => ?,
+            }
+            assert(busy && std.sys.Fs.read_text(path)? == record)
+        })?
+        assert(!std.sys.Fs.exists(path)? && !std.sys.Fs.exists(std.path.join(root, "control.sock"))?)
+        with_daemon_owner(root, { => assert(std.sys.Fs.exists(path)?) })?
+        assert(!std.sys.Fs.exists(path)?)
+    }
+}
+
+test "owned listener recovers a refused socket but leaves a live listener alone" {
+    provide { NativeControl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-stale")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = std.path.join(root, "control.sock")
+        {
+            let dir = open_schedule_directory(root)?
+            defer dir.close() ?? ()
+            let stale = std.os.unix_listen(path, 1)?
+            defer std.os.close_quiet(move stale)
+            assert(NativeControl.make_private(dir.borrow_dir().raw_fd()) == 0)
+            let before = std.os.lstat(path)?
+            let busy = { with_owned_control_listener(root, { _ => assert(false) })?; false } catch {
+                std.os.Errno { code } if code == std.os.EADDRINUSE => true,
+                _ => ?,
+            }
+            assert(busy && same_control_inode(before, std.os.lstat(path)?))
+        }
+        with_owned_control_listener(root, { listener =>
+            let client = std.os.unix_connect(path)?
+            defer std.os.close_quiet(move client)
+            let peer = accept_control_peer(listener)?
+            defer std.os.close_quiet(move peer)
+        })?
+        assert(!std.sys.Fs.exists(path)?)
+        std.sys.write_text(path, "keep")?
+        let unsafe = { with_owned_control_listener(root, { _ => assert(false) })?; false } catch {
+            ScheduleFileError.Unsafe => true,
+            _ => ?,
+        }
+        assert(unsafe && std.sys.Fs.read_text(path)? == "keep")
+    }
+}
+
+test "stale PID reuse and interrupted hardlink publication recover without weakening validation" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-owner-recover")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let directory = open_schedule_directory(root)?
+        defer directory.close() ?? ()
+        let record = proc_owner_record(std.sys.Fs.read_text("/proc/self/stat")?)?
+        let fields = owner_fields(record)?
+        let tick = std.num.parse_u64(fields[1])? + 1
+        let stale = "${fields[0]}:$tick\n"
+        let path = std.path.join(root, OWNER_NAME)
+        let staged = ".sync-owner-123e4567-e89b-42d3-a456-426614174011"
+        for interrupted in [false, true] {
+            std.sys.write_text(path, stale)?
+            if interrupted { directory.link_at_bytes(OWNER_NAME, directory, staged, 0)? }
+            let before = std.os.lstat(path)?
+            with_daemon_owner(root, { =>
+                assert(std.sys.Fs.read_text(path)? == record)
+                assert(std.sys.stat_ino(before) != std.sys.stat_ino(std.os.lstat(path)?))
+                assert(!std.sys.Fs.exists(std.path.join(root, staged))?)
+            })?
+            assert(!std.sys.Fs.exists(path)?)
+        }
+        assert(process_owner_record(fields[0])? == .Some(record.clone()))
+    }
+}
+
+test "ambiguous malformed and changed ownership fails closed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-owner-unsafe")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = std.path.join(root, OWNER_NAME)
+        let directory = open_schedule_directory(root)?
+        defer directory.close() ?? ()
+        let record = proc_owner_record(std.sys.Fs.read_text("/proc/self/stat")?)?
+        let fields = owner_fields(record)?
+        let stale = "${fields[0]}:${std.num.parse_u64(fields[1])? + 1}\n"
+        for text in ["", "0:1\n", "01:1\n", "1:0\n", "1:01\n", "2147483648:1\n", "1:2", "1:2\nextra", "-1:2\n"] {
+            std.sys.write_text(path, text)?
+            let before = std.os.lstat(path)?
+            let refused = { with_daemon_owner(root, { => assert(false) })?; false } catch {
+                OwnershipError.Unsafe => true,
+                _ => ?,
+            }
+            assert(refused)
+            assert(same_schedule_stamp(before, std.os.lstat(path)?) && std.sys.Fs.read_text(path)? == text)
+            std.sys.Fs.remove(path)?
+        }
+        std.sys.write_text(path, stale)?
+        directory.link_at_bytes(OWNER_NAME, directory, "unknown-hardlink", 0)?
+        let refused = { with_daemon_owner(root, { => assert(false) })?; false } catch {
+            OwnershipError.Unsafe => true,
+            _ => ?,
+        }
+        assert(refused && std.sys.Fs.read_text(path)? == stale)
+        directory.unlink_at("unknown-hardlink", 0)?
+        let fd = directory.open_at_bytes(OWNER_NAME, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+        defer std.os.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o644)?
+        let refused = { with_daemon_owner(root, { => assert(false) })?; false } catch {
+            OwnershipError.Unsafe => true,
+            _ => ?,
+        }
+        assert(refused)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        let stamp = std.os.lstat(path)?
+        directory.rename_at_bytes(OWNER_NAME, directory, "old-owner")?
+        std.sys.write_text(path, record)?
+        let refused = { release_owner(directory, stamp)?; false } catch {
+            OwnershipError.Unsafe => true,
+            _ => ?,
+        }
+        assert(refused)
+        assert(std.sys.Fs.read_text(path)? == record)
+    }
+}
+
+test "owner record reads Linux start time after the last command-name delimiter" {
+    let stat = "42 (name) with ) spaces) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 900 999"
+    assert(proc_owner_record(stat)? == "42:900\n")
+    assert((try proc_owner_record("42 (wrong) S 1 2")).is_err())
+}

@@ -1,0 +1,705 @@
+namespace nanosync_cli
+
+priv const JOB_FIXTURE: str = "jobs:\n  dev:\n    - name: build\n      command: [echo, 'literal; not a shell', '']\n      timeoutMs: 60000\n      file:\n        pattern: '\\.ts$'\n        events: [create, update, delete]\n      cron: '0 9 * * *'\n  other: []\n"
+
+test "job YAML retains literal argv and group scope" { provide { Native } {
+    let groups = parse_jobs(JOB_FIXTURE)?
+    assert(groups.len() == 2)
+    let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+    assert(jobs.len() == 1)
+    assert(jobs[0].argv == ["echo", "literal; not a shell", ""])
+    assert(jobs[0].timeout_ms == .Some(60000))
+    assert(groups.lookup("constructor").is_none())
+    assert(jobs[0].cron.is_some() && jobs[0].pattern.is_some())
+} }
+
+test "invalid job configuration cannot be approved" { provide { Native } {
+    for invalid in [
+        "jobs: []", "jobs: {dev: null}", "jobs: {bad/group: []}",
+        "jobs: {dev: [{name: x, command: []}]}",
+        "jobs: {dev: [{name: x, command: [false]}]}",
+        "jobs: {dev: [{name: x, command: [echo], file: {pattern: '[', events: [create]}}]}",
+        "jobs: {dev: [{name: x, command: [echo], cron: nonsense}]}",
+        "jobs: {dev: [{name: x, command: [echo]}, {name: x, command: [echo]}]}",
+        "jobs: {dev: [{name: x, command: [echo], timezone: UTC}]}",
+        "jobs: {dev: [{name: x, command: [echo], file: {pattern: x, events: [read]}}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 0}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 2147483648}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: '1000'}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: 1.5}]}",
+        "jobs: {dev: [{name: x, command: [echo], timeoutMs: true}]}",
+    ] { assert((try parse_jobs(invalid)).is_err()) }
+} }
+
+test "job YAML duplicate fields and groups use the final value without executing shadowed values" { provide { Native } {
+    let source = "jobs: null\njobs:\n  dev: invalid-shadowed-list\n  other: []\n  dev:\n    - name: ignored\n      name: kept\n      command: invalid-shadowed-argv\n      command: [echo, literal]\n      timeoutMs: 0\n      timeoutMs: 12\n      file: invalid-shadowed-file\n      file: {pattern: '[', pattern: literal, events: [read], events: [create]}\n      cron: invalid-shadowed-cron\n      cron: '@daily'\n"
+    let groups = parse_jobs(source)?
+    assert(groups.keys_view() == ["dev", "other"])
+    let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept")
+    assert(jobs[0].argv == ["echo", "literal"] && jobs[0].timeout_ms == .Some(12))
+    assert(jobs[0].events == ["create"])
+    let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+    assert(match_job_pattern(pattern, "literal")?)
+    let repeated = "jobs: {"
+    for index in 0..101 {
+        if index != 0 { repeated.push(",") }
+        repeated.push("dev: []")
+    }
+    repeated.push("}")
+    assert(parse_jobs(repeated)?.len() == 1)
+    assert((try parse_jobs("jobs: {dev: [{name: x, command: [echo], command: []}]}")).is_err())
+} }
+
+test "job YAML scalar group keys coerce before duplicate replacement and integer ordering" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], 10: [], 2: invalid, '2': [], 01: invalid, '1': [], true: invalid, 'true': [], '01': [], 4294967295: [], -0: [], 1.5: [], 1e-6: [], .nan: []}")?
+    assert(groups.keys_view() == ["0", "1", "2", "10", "dev", "true", "01", "4294967295", "1.5", "0.000001", "NaN"])
+    assert((try parse_jobs("jobs: {9007199254740993: []}")).is_err())
+    let repeated = "jobs: {"
+    for index in 0..101 {
+        if index != 0 { repeated.push(",") }
+        repeated.push(if index % 2 == 0 { "01: []" } else { "'1': []" })
+    }
+    repeated.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["1"])
+} }
+
+test "job YAML standard string group tags retain decoded text and tag identity" { provide { Native } {
+    for source in [
+        "jobs: {!!str 01: [], !!str true: [], !!str null: [], !!str '01': [], !!str \"tr\\u0075e\": []}",
+        "jobs: {!<tag:yaml.org,2002:str> 01: [], !!%73tr true: [], !<tag:yaml.org,2002:%73tr> null: []}",
+        "%TAG !s! tag:yaml.org,2002:\n---\njobs: {!s!str 01: [], !s!str true: [], !s!str null: []}",
+    ] { assert(parse_jobs(source)?.keys_view() == ["01", "true", "null"]) }
+    let doc = yaml.parse("!!str 01")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(tag) = doc.tag(root) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:str"))
+    assert(doc.as_str(root) == .Some("01") && doc.as_f64(root).is_none())
+    for key in ["!str 01", "!!int 01", "!!bool yes", "!!null nil", "!<tag:example.org,2002:str> 01", "!!str []", "!!str {}", "!!str ''", "!!str 'bad/group'"] {
+        assert((try parse_jobs("jobs: {$key: []}")).is_err())
+    }
+    assert((try parse_jobs("%TAG !! tag:example.org,2002:\n---\njobs: {!!str 01: []}")).is_err())
+} }
+
+test "job YAML standard string keys share duplicate replacement aliases and enumeration" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!str 10: [], !!str 2: invalid, '2': [], !!str 01: invalid, other: [], '01': [{name: kept, command: [never-executed]}], 01: []}")?
+    assert(groups.keys_view() == ["1", "2", "10", "dev", "01", "other"])
+    let .Some(jobs) = groups.lookup("01") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    let aliases = parse_jobs("jobs:\n  &key !!str 01: invalid\n  other: []\n  *key : []\n")?
+    assert(aliases.keys_view() == ["01", "other"])
+    assert(parse_jobs("jobs: {!!str true: invalid, true: [], !!str null: invalid, null: []}")?.keys_view() == ["true", "null"])
+    for source in [
+        "jobs: {!!str dev: [{name: x, command: []}]}",
+        "jobs: {!!str dev: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!str dev: [{name: x, command: [false]}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML string tags retain group size depth and alias behavior" { provide { Native } {
+    let repeated = "jobs: {"
+    let distinct = "jobs: {"
+    for index in 0..101 {
+        repeated.push("!!str dev: [],")
+        distinct.push("!!str g$index: [],")
+    }
+    repeated.push("}")
+    distinct.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["dev"])
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!str dev: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!str dev: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!str dev: []}")
+    assert((try parse_jobs(deep)).is_err())
+    let aliases = "jobs:\n  &key !!str dev: []\n"
+    for _ in 0..1001 { aliases.push("  *key : []\n") }
+    assert(parse_jobs(aliases)?.keys_view() == ["dev"])
+    assert((try parse_jobs("jobs: {!!str dev: [*missing]}")).is_err())
+} }
+
+test "job YAML plain standard boolean and null group tags use a lowercase allowlist" { provide { Native } {
+    for spelling in ["true", "false"] {
+        assert(parse_jobs("jobs: {!!bool $spelling: []}")?.keys_view() == [spelling.clone()])
+    }
+    assert(parse_jobs("jobs: {!!null null: []}")?.keys_view() == ["null"])
+    for source in [
+        "jobs: {!<tag:yaml.org,2002:bool> true: [], !!%6eull null: []}",
+        "%TAG !t! tag:yaml.org,2002:\n---\njobs: {!t!bool true: [], !t!null null: []}",
+        "%TAG !! tag:yaml.org,2002:\n---\njobs: {!!bool true: [], !!null null: []}",
+    ] { assert(parse_jobs(source)?.keys_view() == ["true", "null"]) }
+    let doc = yaml.parse("[!!bool True, !!null ~, !!bool yes, !!null nil, !!bool 'True']")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(boolean) = doc.at(root, 0) else { assert(false); return }
+    let .Some(null) = doc.at(root, 1) else { assert(false); return }
+    let .Some(bad_bool) = doc.at(root, 2) else { assert(false); return }
+    let .Some(bad_null) = doc.at(root, 3) else { assert(false); return }
+    let .Some(quoted) = doc.at(root, 4) else { assert(false); return }
+    let .Some(tag) = doc.tag(boolean) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:bool"))
+    let .Some(null_tag) = doc.tag(null) else { assert(false); return }
+    assert(std.bytes.eq(null_tag, "tag:yaml.org,2002:null"))
+    assert(doc.as_bool(boolean) == .Some(true) && doc.is_null(null))
+    assert(doc.as_bool(bad_bool).is_none() && !doc.is_null(bad_null))
+    assert(doc.as_bool(quoted) == .Some(true) && doc.scalar_style(quoted) != .Plain)
+} }
+
+test "job YAML boolean and null tags refuse nonplain malformed custom and collection keys" { provide { Native } {
+    for key in [
+        "!!bool yes", "!!bool 1", "!!bool truE", "!!bool null", "!!bool", "!!null nil", "!!null true", "!!null 0", "!!null nulL",
+        "!!bool True", "!!bool TRUE", "!!bool False", "!!bool FALSE", "!!null Null", "!!null NULL", "!!null ~", "!!null",
+        "!<tag:yaml.org,2002:bool> True", "!!%62ool TRUE", "!<tag:yaml.org,2002:null> Null", "!!%6eull ~",
+        "!!bool 'True'", "!!bool 'true'", "!!bool \"fa\\x6cse\"", "!!null 'NULL'", "!!null 'null'", "!!null '~'", "!!null ''",
+        "!bool true", "!null null", "!<tag:example.org,2002:bool> true", "!<tag:example.org,2002:null> null",
+        "!!bool []", "!!null {}", "!!int 01", "!!float 1.5",
+    ] { assert((try parse_jobs("jobs: {$key: []}")).is_err()) }
+    for source in [
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!bool true: []}",
+        "%TAG !t! tag:example.org,2002:\n---\njobs: {!t!null null: []}",
+        "jobs:\n  ? !!bool |-\n    true\n  : []\n",
+        "jobs: {!!bool true: [{name: x, command: [false]}]}",
+        "jobs: {!!null null: [{name: x, command: []}]}",
+        "jobs: {!!bool true: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML boolean and null group replacement preserves ordering aliases and guards" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!bool true: invalid, 10: [], !!null null: invalid, other: [], 2: [], 'true': [{name: kept, command: [never-executed]}], null: [], false: invalid, !!bool false: [], '01': [], 4294967295: []}")?
+    assert(groups.keys_view() == ["2", "10", "dev", "true", "null", "other", "false", "01", "4294967295"])
+    let .Some(jobs) = groups.lookup("true") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    let aliases = "jobs:\n  &boolean !!bool true: invalid\n  other: []\n  *boolean : []\n  &null !!null null: invalid\n  *null : []\n"
+    assert(parse_jobs(aliases)?.keys_view() == ["true", "other", "null"])
+    let repeated = "jobs: {"
+    for _ in 0..101 { repeated.push("!!bool true: [], !!null null: [],") }
+    repeated.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["true", "null"])
+    let distinct = "jobs: {!!bool true: [], !!null null: [],"
+    for index in 0..99 { distinct.push("g$index: [],") }
+    distinct.push("}")
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!bool true: [], !!null null: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!bool true: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!bool true: []}")
+    assert((try parse_jobs(deep)).is_err())
+    let references = "jobs:\n  &key !!bool true: []\n"
+    for _ in 0..1001 { references.push("  *key : []\n") }
+    assert(parse_jobs(references)?.keys_view() == ["true"])
+    assert((try parse_jobs("jobs: {!!null null: [*missing]}")).is_err())
+} }
+
+test "job YAML integer tags accept only canonical safe plain decimals across normalized URIs" { provide { Native } {
+    for prefix in ["", "%TAG !t! tag:yaml.org,2002:\n---\n", "%TAG !! tag:yaml.org,2002:\n---\n", "%TAG ! tag:yaml.org,2002:\n---\n"] {
+        let tags: Vec<str> = if prefix.is_empty() { ["!!int", "!<tag:yaml.org,2002:int>", "!!%69nt", "!<tag:yaml.org,2002:%69nt>"] }
+            else if prefix.starts_with("%TAG !t!") { ["!t!int"] }
+            else if prefix.starts_with("%TAG !!") { ["!!int"] } else { ["!int"] }
+        for tag in tags {
+            for key in ["0", "1", "2", "10", "4294967294", "4294967295", "9007199254740990", "9007199254740991"] {
+                assert(parse_jobs("${prefix}jobs: {$tag $key: []}")?.keys_view() == [key.clone()])
+            }
+            for key in ["00", "01", "+1", "-0", "-1", "0x10", "0o10", "0b10", "1.0", "1e2", "1_000", "1:20", "true", "null", "no", "", "١", "１２", "9007199254740992", "9007199254740993", "18446744073709551615", "18446744073709551616", "'1'", "\"1\"", "[]", "{}"] {
+                assert((try parse_jobs("${prefix}jobs: {$tag $key: []}")).is_err())
+            }
+        }
+    }
+    let doc = yaml.parse("[!!%69nt 9007199254740991, !<tag:yaml.org,2002:int> '01']")?
+    let .Some(root) = doc.root_id() else { assert(false); return }
+    let .Some(number) = doc.at(root, 0) else { assert(false); return }
+    let .Some(quoted) = doc.at(root, 1) else { assert(false); return }
+    let .Some(tag) = doc.tag(number) else { assert(false); return }
+    assert(std.bytes.eq(tag, "tag:yaml.org,2002:int"))
+    assert(doc.as_u64(number) == .Some(9_007_199_254_740_991))
+    assert(doc.as_u64(quoted) == .Some(1) && doc.scalar_style(quoted) != .Plain)
+    for source in [
+        "jobs: {!int 1: []}", "jobs: {!<tag:example.org,2002:int> 1: []}",
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!int 1: []}",
+        "%TAG !t! tag:example.org,2002:\n---\njobs: {!t!int 1: []}",
+        "jobs: {!!int \"\\x31\": []}", "jobs:\n  ? !!int |-\n    1\n  : []\n",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML integer tags preserve effective replacement enumeration validation and resource guards" { provide { Native } {
+    let groups = parse_jobs("jobs: {dev: [], !!int 10: invalid, !!int 4294967295: [], !!int 2: [], '10': [{name: kept, command: [never-executed]}], !!int 0: [], !!int 4294967294: [], !!int 9007199254740991: [], other: []}")?
+    assert(groups.keys_view() == ["0", "2", "10", "4294967294", "dev", "4294967295", "9007199254740991", "other"])
+    let .Some(jobs) = groups.lookup("10") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["never-executed"])
+    assert(parse_jobs("jobs: {'1': invalid, !!int 1: []}")?.keys_view() == ["1"])
+    let aliases = "jobs:\n  &key !!int 1: invalid\n  other: []\n"
+    for _ in 0..1001 { aliases.push("  *key : []\n") }
+    assert(parse_jobs(aliases)?.keys_view() == ["1", "other"])
+    let repeated = "jobs: {"
+    let distinct = "jobs: {"
+    for index in 0..101 {
+        repeated.push("!!int 1: [], '1': [],")
+        distinct.push("!!int $index: [],")
+    }
+    repeated.push("}")
+    distinct.push("}")
+    assert(parse_jobs(repeated)?.keys_view() == ["1"])
+    assert((try parse_jobs(distinct)).is_err())
+    let oversized = "jobs: {!!int 1: []}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+    let deep = "jobs: {!!int 1: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push(", !!int 1: []}")
+    assert((try parse_jobs(deep)).is_err())
+    for source in [
+        "jobs: {!!int 1: [*missing]}", "jobs: {!!int 1: [{name: x, command: []}]}",
+        "jobs: {!!int 1: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!int 1: [{name: x, command: [false]}]}",
+        "jobs: {!!int 1: [{name: x, command: [never-executed], timeoutMs: 0}]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML float URI normalization cannot distinguish safe decimal key spellings" { provide { Native } {
+    for prefix in ["", "%TAG !t! tag:yaml.org,2002:\n---\n", "%TAG !! tag:yaml.org,2002:\n---\n", "%TAG ! tag:yaml.org,2002:\n---\n"] {
+        let tags: Vec<str> = if prefix.is_empty() { ["!!float", "!<tag:yaml.org,2002:float>", "!!%66loat", "!<tag:yaml.org,2002:%66loat>"] }
+            else if prefix.starts_with("%TAG !t!") { ["!t!float"] }
+            else if prefix.starts_with("%TAG !!") { ["!!float"] } else { ["!float"] }
+        for tag in tags {
+            let doc = yaml.parse("${prefix}$tag 1.0")?
+            let .Some(root) = doc.root_id() else { assert(false); return }
+            let .Some(uri) = doc.tag(root) else { assert(false); return }
+            assert(std.bytes.eq(uri, "tag:yaml.org,2002:float"))
+            assert(doc.kind(root) == .Scalar && doc.scalar_style(root) == .Plain)
+            assert(doc.as_str(root) == .Some("1.0") && doc.as_f64(root) == .Some(1.0))
+            for spelling in ["0.0", "1.0", "2.0", "10.0", "4294967294.0", "4294967295.0", "9007199254740990.0", "9007199254740991.0", "9007199254740992.0", "9007199254740993.0", "18446744073709551616.0", "00.0", "01.0", "+1.0", "-1.0", "-0.0", "1.5", "0.5", ".5", "1.", "1.00", "1e2", "1.0e2", "1e-7", "1e21", ".nan", ".NaN", ".inf", "-.inf", "+.inf", "1_000.0", "0x10", "true", "null", "", "١.0", "１２.0", "[]", "{}"] {
+                for key in [spelling.clone(), "'$spelling'", "\"$spelling\""] {
+                    assert((try parse_jobs("${prefix}jobs: {$tag $key: []}")).is_err())
+                }
+            }
+        }
+    }
+} }
+
+test "job YAML float keys stay refused through duplicates aliases merges and invalid groups" { provide { Native } {
+    for source in [
+        "jobs: {!!float 1.0: invalid, '1': []}",
+        "jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, '1': []}",
+        "jobs: {'1': invalid, !!float 1.0: []}",
+        "jobs: {'1': invalid, !<tag:yaml.org,2002:float> 1.0: []}",
+        "jobs: {!!float 1.0: invalid, '1.0': []}",
+        "jobs: {!<tag:yaml.org,2002:float> 1.0: invalid, '1.0': []}",
+        "jobs:\n  &key !!float 1.0: invalid\n  *key : []\n",
+        "jobs:\n  &key !<tag:yaml.org,2002:float> 1.0: invalid\n  *key : []\n",
+        "jobs: {<<: &base {!!float 1.0: []}, '1': []}",
+        "jobs: {<<: &base {!<tag:yaml.org,2002:float> 1.0: []}, '1': []}",
+        "jobs: {!!float 1.0: [], <<: {'1': invalid}}",
+        "jobs: {!!float -1.0: invalid, '-1.0': []}",
+        "jobs: {!!float 1e21: invalid, '1e+21': []}",
+        "jobs: {!float 1.0: []}", "jobs: {!<tag:example.org,2002:float> 1.0: []}",
+        "%TAG !! tag:example.org,2002:\n---\njobs: {!!float 1.0: []}",
+        "jobs:\n  ? !!float |-\n    1.0\n  : []\n", "jobs: {!!float \"\\x31.0\": []}",
+        "jobs: {!!float 1.0: [{name: x, command: []}]}",
+        "jobs: {!!float 1.0: [{name: x, command: [false]}]}",
+        "jobs: {!!float 1.0: [{name: x, command: [never-executed]}, {name: x, command: [never-executed]}]}",
+        "jobs: {!!float 1.0: [*missing]}",
+    ] { assert((try parse_jobs(source)).is_err()) }
+} }
+
+test "job YAML single mapping merges retain overrides duplicates and literal argv" { provide { Native } {
+    for key in ["<<", "'<<'", "\"\\x3c<\"", "!!str <<", "!!merge <<", "!<tag:yaml.org,2002:merge> <<", "!!%6derge <<", "!custom <<"] {
+        for body in [
+            "$key: {name: ignored, name: x, command: [], command: [echo, 'literal; not a shell', ''], timeoutMs: 0}, timeoutMs: 12",
+            "timeoutMs: 12, $key: {name: ignored, name: x, command: [], command: [echo, 'literal; not a shell', ''], timeoutMs: 0}",
+        ] {
+            let groups = parse_jobs("jobs: {dev: [{$body}]}")?
+            let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+            assert(jobs.len() == 1 && jobs[0].name == "x")
+            assert(jobs[0].argv == ["echo", "literal; not a shell", ""] && jobs[0].timeout_ms == .Some(12))
+        }
+    }
+    let groups = parse_jobs("jobs: {dev: [&sample {name: x, command: [echo, ok], file: &file {pattern: literal, events: [create]}}], other: [{name: first, <<: *sample, name: kept, file: {events: [update], <<: *file}}]}")?
+    assert(groups.keys_view() == ["dev", "other"])
+    let .Some(jobs) = groups.lookup("other") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["echo", "ok"])
+    assert(jobs[0].events == ["update"])
+    let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+    assert(match_job_pattern(pattern, "literal")?)
+} }
+
+test "job YAML sequence and repeated merges use first source and explicit last values" { provide { Native } {
+    for body in [
+        "<<: [{name: ignored, name: x, command: [], command: [echo]}, {name: later, command: [printf]}]",
+        "<<: {name: ignored, name: x, command: [], command: [echo]}, <<: {name: later, command: [printf]}",
+        "<<: [{name: x}, {}], <<: {name: later, command: [echo]}",
+        "<<: {name: x}, <<: [null, {name: later, command: [echo]}, {}]",
+        "<<: [{name: x}], <<: [{name: later}, {command: [echo]}]",
+        "name: x, <<: [{name: later, command: [echo]}], <<: {name: last}",
+        "<<: {name: later, command: [echo]}, name: x, <<: [{name: last}]",
+        "<<: [{name: later, command: [echo]}], <<: {name: last}, name: first, name: x",
+        "name: x, command: [echo], <<: []", "name: x, command: [echo], <<: [null, ~, {}, null]",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{$body}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].name == "x" && jobs[0].argv == ["echo"])
+    }
+    for body in [
+        "<<: [{pattern: ignored, pattern: literal, events: [read], events: [create]}, {pattern: '[', events: [delete]}]",
+        "<<: {pattern: literal}, <<: [{pattern: '[', events: [create]}]",
+        "<<: [{pattern: literal}], <<: {pattern: '[', events: [create]}",
+        "events: [create], <<: [{pattern: literal, events: [read]}], <<: {events: [delete]}",
+        "<<: {pattern: literal, events: [read]}, events: [create], <<: [{events: [delete]}]",
+        "<<: [{pattern: literal, events: [read]}], <<: {events: [delete]}, events: [read], events: [create]",
+        "pattern: literal, events: [create], <<: [null, {}, ~], <<: []",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], file: {$body}}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].events == ["create"])
+        let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+        assert(match_job_pattern(pattern, "literal")?)
+    }
+    let groups = parse_jobs("jobs: {dev: [&sample {name: base, command: [echo], file: &file {pattern: literal, events: [create]}}], other: [{<<: [*sample, {name: later}], name: x, file: {<<: [*file, {events: [delete]}]}}]}")?
+    let .Some(jobs) = groups.lookup("other") else { assert(false); return }
+    assert(jobs[0].name == "x" && jobs[0].argv == ["echo"] && jobs[0].events == ["create"])
+} }
+
+test "job YAML merges preserve schema validation and refuse expanded merge shapes" { provide { Native } {
+    for body in [
+        "<<: {name: x, command: []}", "<<: {name: bad/name, command: [echo]}",
+        "<<: {name: x, command: [false]}", "<<: {name: x, command: [echo, \"\\0\"]}",
+        "<<: {name: x, command: [echo], timeoutMs: 0}",
+        "<<: {name: x, command: [echo], cron: nonsense}",
+        "<<: {name: x, command: [echo], file: {pattern: '[', events: [create]}}",
+        "<<: {name: x, command: [echo], file: {pattern: x, events: [read]}}",
+        "<<: {name: x, command: [echo], unknown: x}",
+        "<<: {name: x, command: [echo]}, command: []",
+        "<<: {name: x, command: [echo], file: {<<: {pattern: x, events: [create], unknown: x}}}",
+        "<<: *missing", "<<: null", "<<: text", "<<: []", "<<: [null]",
+        "<<: [{name: x, command: [echo]}, {unknown: x}]",
+        "name: x, command: [echo], <<: [text]", "name: x, command: [echo], <<: [[]]",
+        "name: x, command: [echo], <<: null",
+    ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
+    assert((try parse_jobs("jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}" )).is_err())
+    assert((try parse_jobs("jobs: {dev: [&sample {<<: *sample, name: x, command: [echo]}]}" )).is_err())
+    assert(parse_jobs("jobs: {<<: {dev: []}}")?.keys_view() == ["dev"])
+} }
+
+test "job YAML root merges retain explicit jobs and first effective source" { provide { Native } {
+    for body in [
+        "<<: {jobs: {kept: []}}",
+        "jobs: {kept: []}, <<: {jobs: invalid}",
+        "<<: {jobs: invalid}, jobs: {kept: []}",
+        "<<: [{jobs: {kept: []}}, {jobs: invalid}]",
+        "<<: {jobs: {kept: []}}, <<: {jobs: invalid}",
+        "<<: [{<<: {jobs: {kept: []}}}, {jobs: invalid}]",
+        "<<: {jobs: invalid, jobs: {kept: []}}",
+        "jobs: {kept: []}, <<: [null, {}, ~]",
+    ] { assert(parse_jobs("{$body}")?.keys_view() == ["kept"]) }
+    for body in [
+        "<<: {jobs: {}, unknown: private-sentinel}",
+        "jobs: {}, <<: [{jobs: {}}, {unknown: private-sentinel}]",
+        "<<: [{jobs: invalid}, {jobs: {}}]",
+        "<<: {jobs: {dev: [{name: x, command: []}]}}",
+        "<<: {jobs: {9007199254740993: []}}",
+        "<<: {jobs: {<<: {dev: invalid}}}",
+    ] { assert((try parse_jobs("{$body}")).is_err()) }
+    for merge in ["null", "private-sentinel", "[private-sentinel]", "[[]]"] {
+        let result = try { parse_jobs("{jobs: {}, <<: $merge}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "Expected a YAML mapping")
+    }
+} }
+
+test "job YAML group merges preserve encounter positions and numeric order" { provide { Native } {
+    assert(parse_jobs("jobs: {<<: {a: [], b: [], c: [], d: [], e: [], f: []}}")?.keys_view() == ["f", "e", "d", "c", "b", "a"])
+    assert(parse_jobs("jobs: {a: [], <<: {a: invalid, b: [], c: []}, d: [], b: []}")?.keys_view() == ["a", "c", "b", "d"])
+    assert(parse_jobs("jobs: {<<: [{a: [], b: []}, {c: [], d: []}], <<: {e: [], f: []}}")?.keys_view() == ["b", "a", "d", "c", "f", "e"])
+    assert(parse_jobs("jobs: {<<: {a: [], 10: [], b: [], 2: [], c: [], '01': [], 4294967295: []}}")?.keys_view() == ["2", "10", "4294967295", "01", "c", "b", "a"])
+    assert(parse_jobs("<<: {jobs: {<<: {!!str a: [], !!int 10: [], !!bool true: [], !!null null: [], !!str 01: []}}}")?.keys_view() == ["10", "01", "null", "true", "a"])
+    for body in [
+        "<<: {a: invalid, b: []}, a: [{name: final, command: [never]}]",
+        "a: [{name: final, command: [never]}], <<: {a: invalid, b: []}",
+        "<<: [{a: [{name: final, command: [never]}], b: []}, {a: invalid}]",
+    ] {
+        let groups = parse_jobs("jobs: {$body}")?
+        let .Some(jobs) = groups.lookup("a") else { assert(false); return }
+        assert(jobs[0].name == "final" && jobs[0].argv == ["never"])
+    }
+    assert(parse_jobs("jobs: {<<: &base {a: [], b: []}, <<: [null, *base, {}, ~], c: []}")?.keys_view() == ["b", "a", "c"])
+} }
+
+test "job YAML group sources refuse unproven order with fixed diagnostics" { provide { Native } {
+    for duplicate in [false, true] {
+        let expected = if duplicate { "Duplicate YAML group merge source keys are unsupported" }
+            else { "Nested YAML group merge sources are unsupported" }
+        let bodies = if duplicate { ["a: [], b: [], a: [], c: []", "1: [], 01: []", "!!str true: [], !!bool true: []"] }
+            else { ["a: [], <<: {b: [], c: []}, d: []", "<<: [{a: []}, {b: []}]", "<<: *base"] }
+        for body in bodies {
+            let result = try { parse_jobs("jobs: {<<: &base {$body}}")?; "" }
+                catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+            assert(result == expected)
+        }
+    }
+    for body in ["<<: null", "<<: private-sentinel", "<<: [private-sentinel]", "<<: [[]]"] {
+        let result = try { parse_jobs("jobs: {$body}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "Expected a YAML group merge mapping")
+    }
+    for body in [
+        "<<: {'bad/group': []}", "<<: {a: []}, a: invalid", "<<: {a: [{name: x, command: []}]}",
+        "<<: {9007199254740993: []}", "<<: {!!int 01: []}", "<<: {!!float 1.0: []}",
+        "<<: {a: [{name: x, command: [false]}]}", "<<: {a: [{name: x, command: [echo, \"\\0\"]}]}",
+    ] { assert((try parse_jobs("jobs: {$body}")).is_err()) }
+} }
+
+test "job YAML group sources enforce cardinality and shared root job file work" { provide { Native } {
+    let base = ""
+    for index in 0..100 { base.push("g$index: [],") }
+    assert(parse_jobs("jobs: {<<: {$base}}")?.len() == 100)
+    assert((try parse_jobs("jobs: {<<: {$base extra: []}}")).is_err())
+    assert((try parse_jobs("jobs: {<<: {$base}, extra: []}")).is_err())
+    for level in ["group", "root", "job", "file"] {
+        let source = "jobs: {<<: &base {$base}"
+        let within: u64 = if level == "group" { 322 } else { 321 }
+        for _ in 1..within { source.push(",<<: *base") }
+        if level == "root" {
+            let prefix = "<<: {"
+            for _ in 0..100 { prefix.push("jobs: invalid,") }
+            prefix.push("}\n$source")
+            source = prefix
+        } else if level == "job" || level == "file" {
+            let work = "<<: {"
+            let field = if level == "job" { "command: [echo]," } else { "pattern: literal," }
+            for _ in 0..100 { work.push(field) }
+            work.push("}")
+            let job = if level == "job" { "name: x, command: [echo], $work" }
+                else { "name: x, command: [echo], file: {pattern: literal, events: [create], $work}" }
+            source.push(",g0: [{$job}]")
+        }
+        assert(parse_jobs("$source}")?.len() == 100)
+        let result = try { parse_jobs("$source,<<: *base}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "YAML merge work budget exceeded")
+    }
+    for shape in ["null", "{}"] {
+        let source = "jobs: {<<: &many ["
+        for _ in 0..1000 { source.push("$shape,") }
+        source.push("]")
+        let within: u64 = if shape == "null" { 65 } else { 32 }
+        for _ in 1..within { source.push(",<<: *many") }
+        assert(parse_jobs("$source}")?.is_empty())
+        let result = try { parse_jobs("$source,<<: *many}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == "YAML merge work budget exceeded")
+    }
+} }
+
+test "job YAML root aliases retain merge depth and work bounds" { provide { Native } {
+    for branching in [false, true] {
+        let within: u64 = if branching { 12 } else { 30 }
+        let source = "{jobs: [&a0 {jobs: {}}"
+        for index in 1..=within + 1 {
+            let previous = index - 1
+            let merge = if branching { "[*a$previous, *a$previous]" } else { "*a$previous" }
+            source.push(",&a$index {<<: $merge}")
+        }
+        source.push("], jobs: {}")
+        assert(parse_jobs("$source, <<: *a$within}")?.is_empty())
+        let over = within + 1
+        let expected = if branching { "YAML merge work budget exceeded" } else { "YAML merge depth limit exceeded" }
+        let result = try { parse_jobs("$source, <<: *a$over}")?; "" }
+            catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+        assert(result == expected)
+    }
+} }
+
+test "job YAML root and job merges share one work allowance" { provide { Native } {
+    let source = "{<<: {"
+    for _ in 0..1000 { source.push("jobs: invalid,") }
+    source.push("}, jobs: {dev: [&sample {name: base,")
+    for _ in 0..1000 { source.push("command: [echo],") }
+    source.push("}")
+    for index in 0..31 { source.push(",{<<: *sample, name: j$index}") }
+    assert(parse_jobs("$source]}}")?.len() == 1)
+    let result = try { parse_jobs("$source,{<<: *sample, name: over}]}}")?; "" }
+        catch { Failure { code, message } => { assert(code == "OPERATION_FAILED"); message.clone() } }
+    assert(result == "YAML merge work budget exceeded")
+} }
+
+test "job YAML nested merges retain resolved source precedence" { provide { Native } {
+    for body in [
+        "<<: {<<: {name: x, command: [echo]}}",
+        "<<: [{<<: {name: x, command: [echo]}}, {name: later, command: [printf]}]",
+        "<<: [{name: x}, {<<: {name: deep, command: [echo]}}]",
+        "<<: {name: x, <<: {name: deep, command: [echo]}}",
+        "<<: {<<: {name: deep, command: [echo]}, name: x}",
+        "name: x, <<: {<<: {name: deep, command: [echo]}}",
+        "<<: {<<: [{name: x}, {name: later, command: [echo]}]}, <<: {name: last}",
+        "<<: {name: ignored, name: x, <<: {name: deep, command: [echo]}}",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{$body}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].name == "x" && jobs[0].argv == ["echo"])
+    }
+    for body in [
+        "<<: [{<<: {pattern: literal, events: [create]}}, {pattern: '[', events: [delete]}]",
+        "<<: {events: [create], <<: {pattern: literal, events: [read]}}",
+        "events: [create], <<: {<<: {pattern: literal, events: [delete]}}",
+    ] {
+        let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], file: {$body}}]}")?
+        let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+        assert(jobs[0].events == ["create"])
+        let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+        assert(match_job_pattern(pattern, "literal")?)
+    }
+    for body in [
+        "<<: [{name: x, command: [echo]}, {<<: {unknown: x}}]",
+        "name: x, command: [echo], <<: {<<: null}",
+        "name: x, command: [echo], <<: {<<: [private-sentinel]}",
+        "name: x, command: [echo], file: {pattern: literal, events: [create], <<: {<<: {unknown: x}}}",
+    ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
+} }
+
+test "job YAML nested alias depth and repeated expansion share hard bounds" { provide { Native } {
+    for file in [false, true] {
+        for branching in [false, true] {
+            let base = if file { "pattern: literal, events: [create]" } else { "name: x, command: [echo]" }
+            let source = "jobs: {defs: [&a0 {$base}"
+            let within: u64 = if branching { 12 } else { 31 }
+            for index in 1..=within + 1 {
+                let previous = index - 1
+                let merge = if branching { "[*a$previous, *a$previous]" } else { "*a$previous" }
+                source.push(",&a$index {<<: $merge}")
+            }
+            source.push("], defs: [], dev: [")
+            let accepted = if file { "{name: x, command: [echo], file: *a$within}" } else { "*a$within" }
+            assert(parse_jobs("$source$accepted]}")?.len() == 2)
+            let over = within + 1
+            let refused = if file { "{name: x, command: [echo], file: *a$over}" } else { "*a$over" }
+            let expected = if branching { "YAML merge work budget exceeded" } else { "YAML merge depth limit exceeded" }
+            parse_jobs("$source$refused]}") catch { Failure { code, message } => {
+                assert(code == "OPERATION_FAILED" && message == expected)
+                continue
+            } }
+            assert(false)
+        }
+    }
+} }
+
+test "job YAML repeated empty work is globally bounded across groups and file maps" { provide { Native } {
+    for file in [false, true] {
+        for shape in ["null", "{}", "keys"] {
+            let body = ""
+            if shape == "keys" {
+                for _ in 0..1000 { body.push("<<: [],") }
+            } else {
+                body.push("<<: [")
+                for _ in 0..1000 { body.push("$shape,") }
+                body.push("]")
+            }
+            let job = if file { "name: x, command: [echo], file: {pattern: literal, events: [create], $body}" }
+                else { "name: x, command: [echo], $body" }
+            let within: u64 = if shape == "keys" { 21 } else if shape == "{}" { 32 } else { 65 }
+            let source = "jobs: {base: [&sample {$job}]"
+            for index in 1..within { source.push(",g$index: [*sample]") }
+            assert(parse_jobs("$source}")?.len() == within)
+            source.push(",over: [*sample]}")
+            parse_jobs(source) catch { Failure { code, message } => {
+                assert(code == "OPERATION_FAILED" && message == "YAML merge work budget exceeded")
+                continue
+            } }
+            assert(false)
+        }
+    }
+} }
+
+test "job YAML unsupported merge diagnostics do not echo source values" { provide { Native } {
+    for body in ["<<: null", "<<: [private-sentinel]", "<<: [[]]"] {
+        parse_jobs("jobs: {dev: [{name: x, command: [echo], $body}]}") catch { Failure { code, message } => {
+            assert(code == "OPERATION_FAILED" && message == "Expected a YAML mapping")
+            continue
+        } }
+        assert(false)
+    }
+} }
+
+test "job YAML nonmerge alias reuse does not spend the merge budget" { provide { Native } {
+    let source = "jobs: {base: [&sample {name: x,"
+    for _ in 0..1000 { source.push("command: [echo],") }
+    source.push("}]")
+    for index in 0..33 { source.push(",g$index: [*sample]") }
+    source.push("}")
+    // 34 destination scans of 2,003 logical visits exceed the merge-only allowance.
+    let visits: u64 = 34 * 2003
+    assert(visits > 65_536)
+    let groups = parse_jobs(source)?
+    assert(groups.len() == 34)
+    let .Some(jobs) = groups.lookup("g32") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "x" && jobs[0].argv == ["echo"])
+} }
+
+test "job YAML merge scans share a bounded budget and retain input depth limits" { provide { Native } {
+    let source = "jobs: {dev: [&sample {name: base,"
+    for _ in 0..1000 { source.push("command: [echo],") }
+    source.push("}")
+    for index in 0..32 { source.push(",{<<: *sample, name: j$index}") }
+    assert(parse_jobs("$source]}")?.len() == 1)
+    source.push(",{<<: *sample, name: over}]}")
+    assert((try parse_jobs(source)).is_err())
+    let deep = "jobs: {dev: [{<<: {name: x, command: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push("}, command: [echo]}]}")
+    assert((try parse_jobs(deep)).is_err())
+    let oversized = "jobs: {dev: [{<<: {name: x, command: [echo]}}]}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+} }
+
+test "job identifiers and timeout boundaries are explicit" { provide { Native } {
+    for valid in ["a", "1", "dev.build-1_x"] { assert(job_name(valid)) }
+    for invalid in ["", ".hidden", "../outside", "group name", "x\n", "λ"] { assert(!job_name(invalid)) }
+    assert(!job_expired(59999, 0, .Some(60000)))
+    assert(job_expired(60000, 0, .Some(60000)))
+    assert(job_expired(60001, 0, .Some(60000)))
+    assert(!job_expired(9, 10, .Some(1)))
+    assert(!job_expired(std.u64.MAX, 0, .None))
+    for value in ["1", "2147483647"] {
+        let groups = parse_jobs("jobs: {dev: [{name: x, command: [echo], timeoutMs: $value}]}")?
+        assert(groups.len() == 1)
+    }
+} }
+
+test "job snapshots produce no startup or unchanged events" {
+    let before: Map<str, str> = Map.new()
+    before.insert("same", "1")
+    before.insert("updated", "1")
+    before.insert("deleted", "1")
+    let after: Map<str, str> = Map.new()
+    after.insert("same", "1")
+    after.insert("updated", "2")
+    after.insert("created", "1")
+    assert(file_changes(before, before).is_empty())
+    let changes = file_changes(before, after)
+    assert(changes.len() == 3)
+    assert(changes[0].path == "updated" && changes[0].event == "update")
+    assert(changes[1].path == "created" && changes[1].event == "create")
+    assert(changes[2].path == "deleted" && changes[2].event == "delete")
+}
+
+test "job protocol errors retain remote classification without leaking proxy bodies" {
+    assert(job_error_code("{\"code\":\"CONFLICT\"}") == "CONFLICT")
+    for body in ["", "<html>private proxy details</html>", "{}", "{\"code\":null}"] {
+        assert(job_error_code(body) == "ERROR")
+    }
+}
+
+test "group and job counts are bounded before approval" { provide { Native } {
+    let source = "jobs: {"
+    for index in 0..101 {
+        if index != 0 { source.push(",") }
+        source.push("g$index: []")
+    }
+    source.push("}")
+    assert((try parse_jobs(source)).is_err())
+} }

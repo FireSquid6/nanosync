@@ -1,0 +1,76 @@
+namespace nanosync_replica
+
+test "status summary projects a read-only replica snapshot without changing journal data" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("replica-status-summary")?
+        defer scratch.close_quiet()
+        let writer = open_replica(scratch.path(), VAULT, DEVICE)?
+        defer writer.close() ?? ()
+        let reader = nanosync_sqlite.Database.open_existing(scratch.join("local.sqlite")?, true)?
+        defer reader.close() ?? ()
+        assert(read_status_summary(reader)?.is_none())
+
+        let first = head(FIRST, 1)
+        record_head(writer, .Observed, first)?
+        assert(read_status_summary(reader)?.is_none())
+        record_head(writer, .Accepted, first)?
+        let pending = StatusSummary { applied_sequence: 0, accepted_sequence: 1, open_conflict_count: 0 }
+        reader.exec("BEGIN")?
+        assert(read_status_summary(reader)? == .Some(pending))
+
+        let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: FIRST, parents: [], creating_device_id: DEVICE,
+            entries: [nanosync_sync.Entry { id: SECOND, parent_id: .None, name: "", data: .Directory,
+                conflict: .Some(nanosync_sync.Conflict { source_entry_id: VAULT, source_revision_id: DEVICE }) }] }
+        prepare_apply(writer, DEVICE, first)?
+        start_apply(writer, DEVICE)?
+        finish_apply(writer, [DEVICE], first, [InventoryEntry { id: SECOND, path: "", kind: .Directory }], [], .Some(manifest))?
+        assert(read_status_summary(reader)? == .Some(pending))
+        reader.exec("COMMIT")?
+        let applied = StatusSummary { applied_sequence: 1, accepted_sequence: 1, open_conflict_count: 1 }
+        assert(read_status_summary(reader)? == .Some(applied))
+
+        record_head(writer, .Accepted, head(SECOND, 2))?
+        writer.exec("INSERT INTO conflicts VALUES('resolved','$SECOND','$FIRST','resolved')")?
+        let before = status_test_total_changes(writer)?
+        let ahead = StatusSummary { applied_sequence: 1, accepted_sequence: 2, open_conflict_count: 1 }
+        assert(read_status_summary(writer)? == .Some(ahead))
+        assert(status_test_total_changes(writer)? == before)
+        assert(read_status_summary(reader)? == .Some(ahead))
+    }
+}
+
+test "status summary rejects unreadable journals and invalid or inconsistent heads" {
+    provide { nanosync_sqlite.Native } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        assert(status_unavailable(db))
+        migrate(db)?
+        record_head(db, .Accepted, head(FIRST, 1))?
+        record_head(db, .Applied, head(FIRST, 1))?
+
+        db.exec("UPDATE heads SET sequence=2 WHERE kind='applied'")?
+        assert(status_unavailable(db))
+        db.exec("UPDATE heads SET sequence=1, revision='$SECOND' WHERE kind='applied'")?
+        assert(status_unavailable(db))
+        db.exec("UPDATE heads SET revision='not-a-uuid' WHERE kind='applied'")?
+        assert(status_unavailable(db))
+        db.exec("UPDATE heads SET sequence=9007199254740992, revision='$FIRST' WHERE kind='accepted'")?
+        db.exec("UPDATE heads SET revision='$FIRST' WHERE kind='applied'")?
+        assert(status_unavailable(db))
+        db.exec("BEGIN; UPDATE heads SET sequence=1 WHERE kind='accepted'; COMMIT")?
+        assert(read_status_summary(db)? == .Some(StatusSummary {
+            applied_sequence: 1, accepted_sequence: 1, open_conflict_count: 0 }))
+    }
+}
+
+priv fn status_unavailable(db: nanosync_sqlite.Database) -> bool needs { nanosync_sqlite.Native } {
+    { let _ = read_status_summary(db)?; false } catch { StatusSummaryError.Unavailable => true }
+}
+
+priv fn status_test_total_changes(db: nanosync_sqlite.Database) -> i64
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = db.prepare("SELECT total_changes()")?
+    defer row.finish() ?? ()
+    assert(row.next()?)
+    row.integer(0)?
+}

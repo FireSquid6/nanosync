@@ -1,0 +1,45 @@
+namespace nanosync_replica
+
+// Under the replica lock, resolve durable local work before pulling. Shared history is replayed
+// through prepared merge branches; missing objects or contention leave the original intent durable.
+pub fn prepare_sync(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    master: [u8], root: str, ignore: nanosync_sync.IgnoreMatcher, merge_id: str, created_at: str, mut counts: SyncCounts)
+    -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ProposalError, JournalError, ApplyError, ProjectionError, PreflightError, TreeScanError, InstallError,
+        FileScanError, CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        std.json.Bad, std.sys.IoError, std.os.Errno, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError,
+        nanosync_sync.ManifestWireError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError } {
+    verify_replica_vault(database, remote.vault_id)?
+    if (pending_hydration(database)?).is_some() { fail ApplyError.Conflict }
+    let _ = read_restore(database)?
+    observe_remote_history(database, remote, master)?
+    let frozen = read_proposal(database)?
+    if frozen.is_none() && (read_reconciliation(database)?).is_none() { return .None }
+    if frozen is .Some(proposal) && proposal.accepted_sequence.is_some() {
+        return replay_proposal(database, remote, master)?
+    }
+    if !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+    let caps = nanosync_http.get_capabilities(remote)?
+    if frozen.is_some() {
+        let evicted: Set<str> = Set.new()
+        let previous = read_inventory(database)?
+        for entry in previous.entries {
+            if entry.evicted { let _ = evicted.insert(entry.id.clone()) }
+        }
+        let .Some(reply) = recover_prepared_proposal(database, cache, remote, master, caps, root, ignore, evicted)? else {
+            fail ProposalError.Missing
+        }
+        if !(reply is .StaleHead { .. }) { return .Some(move reply) }
+    }
+    let .Some(inputs) = load_reconciliation(database, remote, master)? else { fail ProposalError.Missing }
+    if !(inputs.base.sequence == .Some(1) && inputs.base.manifest.parents.is_empty() && inputs.base.manifest.entries.len() == 1) {
+        return .Some(reconcile_history(database, cache, remote, inputs, master, root, ignore, merge_id, caps, created_at, mut counts)?)
+    }
+    let merged = merge_reconciliation(database, cache, remote, inputs, master, merge_id, inputs.local.revision.creating_device_id)?
+    record_reconciliation_inventory(database, root, inputs.local, ignore, .Some(merged.tree.manifest.clone()))?
+    .Some(publish_reconciliation(database, remote, inputs, merged, master, caps, created_at, mut counts)?)
+}

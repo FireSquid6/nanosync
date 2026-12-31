@@ -1,0 +1,70 @@
+namespace nanosync_daemon
+
+priv struct WorkItem { priv action: Action, priv revision: str, priv created_at: str }
+
+priv enum WorkCompletion {
+    Started(Action)
+    Head { action: Action, reply: Option<Head> }
+    Run { action: Action, reply: BoundCompletion }
+}
+
+priv linear struct WorkerInput {
+    priv client: str
+    priv cancel: i32
+    priv work: std.sync.Channel<WorkItem>
+    priv done: std.sync.Sink<WorkCompletion>
+    priv wake: std.sys.Waker
+}
+
+priv fn release_worker_input(move input: WorkerInput) {
+    let WorkerInput { client: _, cancel: _, work, done, wake } = move input
+    std.sync.Channel.release(move work)
+    std.sync.Sink.release(move done)
+    std.sys.Waker.release(move wake)
+}
+
+// No scheduler, store, journal, key or directory handle crosses the thread boundary.
+priv fn bound_worker(move input: WorkerInput)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall,
+        nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let WorkerInput { client, cancel, work, done, wake } = move input
+    defer std.sync.Channel.release(move work)
+    defer std.sync.Sink.release(move done)
+    defer std.sys.Waker.release(move wake)
+    nanosync_http.Native.cancel_fd(cancel)
+    defer nanosync_http.Native.cancel_fd(-1)
+    while (try work.recv()) is .Ok(item) {
+        let action = item.action
+        if !done.send(.Started(action.clone())).is_ok() { break }
+        wake.wake()
+        let completed = match action {
+            .Head { connection_id, .. } => {
+                let reply: Option<Head> = try {
+                    let bindings = read_bindings(client)?
+                    let .Some(binding) = bindings.find { entry => entry.connection_id == connection_id } else { fail Error.Unknown }
+                    probe_remote_head(read_bound_remote(client, binding)?)?
+                }
+                WorkCompletion.Head { action: action.clone(), reply }
+            },
+            .Run { connection_id, .. } => {
+                let reply = run_bound_io(client, BoundRunInput { id: connection_id.clone(),
+                    revision_id: item.revision.clone(), created_at: item.created_at.clone() })
+                WorkCompletion.Run { action: action.clone(), reply }
+            },
+            _ => break,
+        }
+        if !done.send(move completed).is_ok() { break }
+        wake.wake()
+    }
+}
+
+priv fn prepare_work(action: Action) -> WorkItem
+    needs { NativeForeground, std.sys.Random }
+    fails { Error, std.Malformed, std.os.Errno } {
+    let bytes: Vec<u8> = Vec.filled(25, 0)
+    if NativeForeground.timestamp(mut bytes.items.slice_mut(0, 25)) != 1 { fail Error.Invalid }
+    let timestamp = std.text.from_utf8_slice(bytes[0..24])?
+    let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let revision = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+    WorkItem { action: action.clone(), revision, created_at: timestamp }
+}

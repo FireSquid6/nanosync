@@ -1,0 +1,61 @@
+namespace nanosync_protocol
+
+pub const CHUNK_SIZE: u64 = 4_194_304
+pub const MAX_OBJECT_BYTES: u64 = 68_719_476_736
+pub const OBJECT_HEADER_BYTES: u64 = 80
+priv const TAG_BYTES: u64 = 16
+priv const SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991
+
+@derive(Copy, Eq)
+pub enum ObjectKind { Chunk, Manifest, RevisionPrivate }
+
+pub struct ObjectHeader {
+    pub kind: ObjectKind
+    pub nonce_length: u8
+    pub vault_id: str
+    pub object_id: str
+    pub plaintext_length: u64
+    pub complete_length: u64
+}
+
+pub enum FrameError {
+    Invalid { field: str },
+    UnsupportedVersion { field: str },
+    Limit { field: str },
+}
+
+pub fn parse_object_header(bytes: [u8]) -> ObjectHeader fails { FrameError } {
+    if bytes.len() != OBJECT_HEADER_BYTES { fail .Invalid { field: "objectHeader" } }
+    if bytes[0..8] != std.bytes.of_str("NSOBJ001").view_of() { fail .Invalid { field: "magic" } }
+    if std.bytes.load_u16_be(bytes, 8) != 1 { fail .UnsupportedVersion { field: "objectFormatVersion" } }
+    if std.bytes.load_u16_be(bytes, 10) != 1 { fail .UnsupportedVersion { field: "cryptoFormatVersion" } }
+    let kind: ObjectKind = match bytes[12] {
+        1 => .Chunk,
+        2 => .Manifest,
+        3 => .RevisionPrivate,
+        _ => fail .Invalid { field: "objectType" },
+    }
+    let nonce_length: u8 = if kind == .Chunk { 0 } else { 12 }
+    if bytes[13] != nonce_length { fail .Invalid { field: "nonceLength" } }
+    if std.bytes.load_u16_be(bytes, 14) != 0 { fail .Invalid { field: "flags" } }
+    let version = bytes[22] >> 4
+    if version < 1 || version > 8 || (bytes[24] & 192) != 128 { fail .Invalid { field: "vaultId" } }
+    let plaintext = std.bytes.load_u64_be(bytes, 64)
+    let encrypted = std.bytes.load_u64_be(bytes, 72)
+    if plaintext > SAFE_INTEGER_MAX || encrypted > SAFE_INTEGER_MAX { fail .Limit { field: "length" } }
+    if plaintext != encrypted { fail .Invalid { field: "encryptedPayloadLength" } }
+    if plaintext == 0 || (kind == .Chunk && plaintext > CHUNK_SIZE) { fail .Limit { field: "plaintextLength" } }
+    let complete = OBJECT_HEADER_BYTES + nonce_length.to_u64() + encrypted + TAG_BYTES
+    if complete > MAX_OBJECT_BYTES { fail .Limit { field: "completeLength" } }
+    ObjectHeader {
+        kind, nonce_length,
+        vault_id: uuid_text(bytes[16..32]),
+        object_id: std.enc.hex_str(bytes[32..64]),
+        plaintext_length: plaintext, complete_length: complete,
+    }
+}
+
+priv fn uuid_text(bytes: [u8]) -> str {
+    let hex = std.enc.hex_str(bytes)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}

@@ -1,0 +1,158 @@
+namespace nanosync_replica
+
+test "stationary apply journals new local files without adopting them or relaxing branch validation" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-additions")?
+        defer scratch.close_quiet()
+        let state = scratch.join("replica")?
+        let root = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let db = open_replica(state, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, state)?
+        let master: [u8; 32] = [0; 32]
+        let caps = nanosync_protocol.Capabilities {
+            object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+            references: 100, parents: 2, presence_batch: 100, page_size: 100,
+            metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+            web_admin_enabled: false,
+        }
+        let revision = cached_text_revision(db, cache, SECOND, FIRST, "incoming", master, caps)?
+        revision.sequence = .Some(2)
+        let target = head(SECOND, 2)
+        record_head(db, .Accepted, target)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let previous = read_inventory(db)?
+        let local = std.path.join(root, "reverse.txt")
+        std.sys.write_text(local, "new local plaintext")?
+        let early = { begin_stationary_apply(db, revision, root, previous, "")?; false } catch {
+            PreflightError.UnexpectedPath { .. } => true,
+            _ => ?,
+        }
+        assert(early && (pending_applies(db)?).is_empty())
+        std.sys.Fs.remove(local)?
+        let operation = begin_stationary_apply(db, revision, root, previous, "")?
+        let incoming = std.path.join(root, "test.txt")
+        std.sys.write_text(incoming, "incoming")?
+        std.sys.write_text(local, "new local plaintext")?
+        let strict = { finish_verified_apply(db, [operation.clone()], root, revision, ignore, Set.new())?; false } catch {
+            PreflightError.UnexpectedPath { path } => path == "reverse.txt",
+            _ => ?,
+        }
+        assert(strict && read_head(db, .Applied)?.sequence == 0)
+        let additions = capture_apply_additions(root, revision.manifest, previous, ignore)?
+        assert(additions.len() == 1 && additions[0].path == "reverse.txt")
+        let .Some(intent) = read_apply(db, operation)? else { assert(false); return }
+        let plan = decode_stationary_plan(intent)?
+        plan.children = .Some([])
+        plan.local_additions = .Some(additions.clone())
+        update_apply_plan(db, operation, std.json.encode(plan))?
+        let .Some(saved_intent) = read_apply(db, operation)? else { assert(false); return }
+        let saved_plan = decode_stationary_plan(saved_intent)?
+        let .Some(saved) = saved_plan.local_additions else { assert(false); return }
+        overwrite_test_file(local, "new LOCAL plaintext")?
+        let changed = { capture_apply_additions(root, revision.manifest, previous, ignore, saved)?; false } catch {
+            PreflightError.Identity { .. } | PreflightError.Content { .. } => true,
+            _ => ?,
+        }
+        assert(changed && read_head(db, .Applied)?.sequence == 0 && !(pending_applies(db)?).is_empty())
+        assert(std.sys.Fs.read_text(local)? == "new LOCAL plaintext")
+        overwrite_test_file(local, "new local plaintext")?
+        overwrite_test_file(incoming, "INCOMING")?
+        let corrupt = { finish_apply_with_additions(db, [operation.clone()], root, revision, ignore, Set.new(), saved)?; false } catch {
+            PreflightError.Content { .. } => true,
+            _ => ?,
+        }
+        assert(corrupt && read_head(db, .Applied)?.sequence == 0)
+        overwrite_test_file(incoming, "incoming")?
+        let forged = additions.clone()
+        forged[0].path = "test.txt"
+        let collision = { finish_apply_with_additions(db, [operation.clone()], root, revision, ignore, Set.new(), forged)?; false } catch {
+            PreflightError.UnexpectedPath { .. } => true,
+            _ => ?,
+        }
+        assert(collision && read_head(db, .Applied)?.sequence == 0)
+        finish_apply_with_additions(db, [operation.clone()], root, revision, ignore, Set.new(), saved)?
+        assert(read_head(db, .Applied)? == target && (pending_applies(db)?).is_empty())
+        let inventory = read_inventory(db)?
+        assert(inventory.entries.len() == 2 && inventory.identities.len() == 2)
+        for entry in inventory.entries { assert(entry.path != "reverse.txt") }
+        assert(std.sys.Fs.read_text(local)? == "new local plaintext" && std.sys.Fs.read_text(incoming)? == "incoming")
+    }
+}
+
+test "apply additions reject new directories and unsafe or replaced local files" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-apply-addition-safety")?
+        defer scratch.close_quiet()
+        let root = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: SECOND, parents: [FIRST],
+            creating_device_id: DEVICE, entries: [nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory }] }
+        let previous = Inventory { entries: [], identities: [] }
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let path = std.path.join(root, "local.txt")
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        let directory = { capture_apply_additions(root, manifest, previous, ignore)?; false } catch {
+            PreflightError.UnexpectedPath { .. } => true,
+            _ => ?,
+        }
+        assert(directory)
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "preserve")?
+        let saved = capture_apply_additions(root, manifest, previous, ignore)?
+        set_test_file_mode(path, 0o700)?
+        let mode = { capture_apply_additions(root, manifest, previous, ignore, saved)?; false } catch {
+            PreflightError.Content { .. } => true,
+            _ => ?,
+        }
+        assert(mode && std.sys.Fs.read_text(path)? == "preserve")
+        set_test_file_mode(path, 0o600)?
+        let backup = std.path.join(root, "original.txt")
+        std.sys.Fs.rename(path, backup)?
+        std.sys.write_text(path, "preserve")?
+        let replaced = { capture_apply_additions(root, manifest, previous, ignore, saved)?; false } catch {
+            PreflightError.Identity { .. } => true,
+            _ => ?,
+        }
+        assert(replaced && std.sys.Fs.read_text(backup)? == "preserve" && std.sys.Fs.read_text(path)? == "preserve")
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(backup, path)?
+        let unsafe: Option<Vec<ApplyAddition>> = try capture_apply_additions(root, manifest, previous, ignore)
+        assert(unsafe.is_none() && std.sys.Fs.read_text(backup)? == "preserve")
+    }
+}
+
+test "local additions cannot mask tombstones evictions or prior paths through Unicode aliases" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-addition-reserved")?
+        defer scratch.close_quiet()
+        let root = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: SECOND, parents: [FIRST],
+            creating_device_id: DEVICE, entries: [nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory }] }
+        let empty = Inventory { entries: [], identities: [] }
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        for path in ["déleted.txt", "EVICTED.txt", "old.txt"] { std.sys.write_text(std.path.join(root, path), "preserve")? }
+        let forged = capture_apply_additions(root, manifest, empty, ignore)?
+        assert(forged.len() == 3)
+        manifest.entries.push(nanosync_sync.Entry { id: DEVICE, parent_id: .Some(VAULT), name: "DÉLETED.txt",
+            data: .Tombstone { deleted_kind: .File } })
+        manifest.entries.push(nanosync_sync.Entry { id: FIRST, parent_id: .Some(VAULT), name: "evicted.txt",
+            data: .File { size: 0, sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                executable: false, chunks: [] } })
+        let previous = Inventory { entries: [InventoryEntry { id: FIRST, path: "old.txt", kind: .File, evicted: true }], identities: [] }
+        assert(capture_apply_additions(root, manifest, previous, ignore)?.is_empty())
+        let snapshot = scan_tree(root, ignore)?
+        for addition in forged {
+            let rejected = { verify_apply_additions(root, manifest, previous, snapshot, [addition.clone()])?; false } catch {
+                PreflightError.UnexpectedPath { .. } => true,
+                _ => ?,
+            }
+            assert(rejected && std.sys.Fs.read_text(std.path.join(root, addition.path))? == "preserve")
+        }
+    }
+}

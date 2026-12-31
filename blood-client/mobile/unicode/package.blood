@@ -1,0 +1,6 @@
+Package {
+    name: "nanosync_unicode_mobile"
+    caps: [.Random]
+    deps: [Dep { name: "nanosync_sync", source: .Path { path: "../../sync" }, allow_ffi: true, caps: [.Random] }]
+    ffi: Ffi { symbols: ["nanosync_unicode_name_key"] }
+}

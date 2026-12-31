@@ -1,0 +1,294 @@
+namespace nanosync_daemon
+
+@derive(Copy)
+priv enum EnrollmentError { InvalidInput }
+
+priv struct Enrollment {
+    pub url: str
+    pub token: str
+    pub device: str
+    pub name: str
+    pub alias: str
+    pub fingerprint: str
+    pub server: str
+    pub expires: u64
+    pub status: str = "pending"
+}
+
+priv fn enrollment_json(item: Enrollment) -> str {
+    "{\"url\":${std.json.encode(item.url)},\"token\":${std.json.encode(item.token)},\"deviceId\":\"${item.device}\",\"name\":${std.json.encode(item.name)},\"alias\":${std.json.encode(item.alias)},\"fingerprint\":\"${item.fingerprint}\",\"serverId\":\"${item.server}\",\"expiresAtMs\":${item.expires},\"status\":\"${item.status}\"}"
+}
+
+priv fn decode_enrollment(text: str, id: str) -> Enrollment
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto }
+    fails { Error, std.Malformed, std.json.Bad, nanosync_sync.CryptoError } {
+    let _ = connection_summary(text, id, true, 0)?
+    let value = std.json.Cursor.new(text)
+    let expires = value.field("expiresAtMs")?.as_f64()?
+    if expires < 0.0 { fail .Invalid }
+    Enrollment { url: value.field("url")?.as_str()?, token: value.field("token")?.as_str()?,
+        device: value.field("deviceId")?.as_str()?, name: value.field("name")?.as_str()?,
+        alias: value.field("alias")?.as_str()?, fingerprint: value.field("fingerprint")?.as_str()?,
+        server: value.field("serverId")?.as_str()?, expires: expires.to_u64(), status: value.str_or("status", "pending")? }
+}
+
+priv fn enrollment_identity() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn valid_enrollment_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for byte in std.bytes.of_str(name) { if byte < 32 || byte == 127 { return false } }
+    true
+}
+
+priv fn enrollment_http_error(reply: nanosync_http.Response) -> nanosync_http.HttpError {
+    let body = nanosync_protocol.parse_error_envelope(reply.bytes) ?? nanosync_protocol.ErrorEnvelope {
+        code: "ERROR", message: "Server request failed", retry_after_seconds: .None }
+    .Remote { status: reply.status, body }
+}
+
+priv fn enrollment_status(reply: nanosync_http.Response) -> str fails { Error, std.json.Bad, nanosync_http.HttpError } {
+    if reply.status == 401 { return "expired" }
+    if reply.status < 200 || reply.status >= 300 { fail enrollment_http_error(reply) }
+    if !reply.json { fail .Invalid }
+    let status = std.json.Cursor.new(reply.bytes).field("status")?.as_str()?
+    if status != "pending" && status != "approved" && status != "denied" && status != "expired" { fail .Invalid }
+    status
+}
+
+priv fn enrollment_timeout(deadline: u64, wait: bool) -> u32 needs { NativeForeground } {
+    if !wait { return 10_000 }
+    let now = NativeForeground.now()
+    if now >= deadline { 1 } else { std.num.min(10_000, deadline - now).to_u32() }
+}
+
+priv fn enrollment_transfer(item: Enrollment, path: str, payload: str, until: u64, wait: bool) -> Option<nanosync_http.Response>
+    needs { NativeForeground, nanosync_http.Native }
+    fails { Error, nanosync_http.HttpError, std.Malformed } {
+    let delay: u64 = 250
+    let url = "${item.url}$path"
+    let token = if path == "/v1/capabilities" { "" } else { item.token.clone() }
+    while true {
+        if NativeForeground.stopping() != 0 { fail .Stopped }
+        let now = NativeForeground.now()
+        if now >= item.expires || (wait && now >= until) { return .None }
+        let deadline = if wait { until } else { item.expires }
+        let timeout = std.num.min(10_000, deadline - now).to_u32()
+        let reply: Option<nanosync_http.Response> = {
+            .Some(if payload.is_empty() { nanosync_http.get(url, token, "", 65_536, timeout)? }
+                else { nanosync_http.post_json(url, item.token, payload, timeout)? })
+        } catch {
+            nanosync_http.HttpError.Transport { .. } => .None,
+            _ => ?,
+        }
+        if reply is .Some(response) {
+            if response.status < 500 && response.status != 429 { return .Some(response.clone()) }
+        }
+        if !wait { return .None }
+        let current = NativeForeground.now()
+        if current >= until { return .None }
+        if NativeForeground.pause(std.num.min(delay, until - current).to_u32()) != 0 { fail .Stopped }
+        delay = std.num.min(5000, delay * 2)
+    }
+    .None
+}
+
+priv fn enrollment_exchange(item: Enrollment, path: str, payload: str, until: u64, wait: bool) -> Option<str>
+    needs { NativeForeground, nanosync_http.Native }
+    fails { Error, nanosync_http.HttpError, std.Malformed, std.json.Bad } {
+    let response = enrollment_transfer(item, path, payload, until, wait)?
+    if response is .Some(reply) { .Some(enrollment_status(reply)?) } else { .None }
+}
+
+priv fn enrollment_result(item: Enrollment) -> str {
+    "{\"status\":\"${item.status}\",\"alias\":${std.json.encode(item.alias)},\"url\":${std.json.encode(item.url)},\"deviceId\":\"${item.device}\",\"deviceName\":${std.json.encode(item.name)}}"
+}
+
+priv fn save_enrollment(client: str, item: Enrollment, replace: bool)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, nanosync_sync.CryptoError } {
+    let path = ensure_state_directory(client, "pending")?
+    let directory = open_schedule_directory(path)?
+    defer directory.close() ?? ()
+    let name = "${std.enc.hex_str(nanosync_sync.sha256(item.url)?)}.json"
+    if !replace { create_private_record(directory, path, name, enrollment_json(item))? }
+    else { replace_private_record(directory, path, name, enrollment_json(item))? }
+}
+
+priv fn replace_private_record(directory: std.os.DirFd, path: str, name: str, text: str, worktree: bool = false)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let .Some(previous) = private_file_stamp(directory, name)? else { fail .Unsafe }
+    let staged = ".enrollment-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+    let file = directory.open_at_bytes(staged, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.os.close_quiet(move file)
+    defer directory.unlink_at(staged, 0) ?? ()
+    std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+    std.sys.Fs.write_all(file, text)?
+    std.sys.Fs.sync(file, .Stable)?
+    let stamp = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !worktree { check_schedule_directory(path, stamp)? }
+    else if std.sys.Fs.resolve(path)? != path || !same_schedule_stamp(stamp, std.os.lstat(path)?) ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail .Unsafe }
+    let .Some(current) = private_file_stamp(directory, name)? else { fail .Unsafe }
+    if !same_schedule_stamp(previous, current) { fail .Unsafe }
+    directory.rename_at_bytes(staged, directory, name)?
+    directory.sync() catch { _ => fail ScheduleFileError.CommitUnknown }
+}
+
+priv fn delete_enrollment(client: str, item: Enrollment)
+    needs { std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let path = std.path.join(client, "pending")
+    let directory = open_schedule_directory(path)?
+    defer directory.close() ?? ()
+    let name = "${std.enc.hex_str(nanosync_sync.sha256(item.url)?)}.json"
+    if (private_file_stamp(directory, name)?).is_none() { fail .Unsafe }
+    check_schedule_directory(path, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    directory.unlink_at(name, 0)?
+    directory.sync() catch { _ => fail ScheduleFileError.CommitUnknown }
+}
+
+priv fn complete_enrollment(client: str, item: Enrollment) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, nanosync_sync.CryptoError } {
+    let path = ensure_state_directory(client, "servers")?
+    let directory = open_schedule_directory(path)?
+    defer directory.close() ?? ()
+    let name = "${item.server}.json"
+    let text = "{\"version\":1,\"serverId\":\"${item.server}\",\"baseUrl\":${std.json.encode(item.url)},\"deviceId\":\"${item.device}\",\"name\":${std.json.encode(item.alias)},\"token\":\"${item.token}\"}"
+    if (read_private_state(directory, name, 2048)?) is .Some(saved) {
+        if saved != text { fail .Duplicate }
+        directory.sync()?
+    } else { create_private_record(directory, path, name, text)? }
+    // Registration is durable before removing the resumable request.
+    delete_enrollment(client, item)?
+    connection_summary(text, item.server, false, 0)?
+}
+
+priv fn enroll_connection(client: str, params: str, now: u64, peer: i32 = -1) -> str
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
+        nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
+    fails { EnrollmentError, Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad,
+        nanosync_http.HttpError, nanosync_sync.CryptoError } {
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let result = ""
+    with_daemon_owner(registry, { => result = enroll_connection_locked(client, params, now, peer)? })?
+    result
+}
+
+priv fn enroll_connection_locked(client: str, params: str, now: u64, peer: i32) -> str
+    needs { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native,
+        nanosync_sync.NativeCrypto, nanosync_replica.NativeInstall }
+    fails { EnrollmentError, Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad,
+        nanosync_http.HttpError, nanosync_sync.CryptoError } {
+    if now > MAX_SAFE { fail .Invalid }
+    let input = std.json.Cursor.new(params)
+    let wait = if (input.get_field("waitMs")?) is .Some(value) { value.as_f64()?.to_u64() } else { 0 }
+    let deadline = if wait > MAX_SAFE - now { MAX_SAFE } else { now + wait }
+    let url = nanosync_http.canonical_base(input.field("url")?.as_str()?) catch {
+        nanosync_http.HttpError.Input => fail EnrollmentError.InvalidInput,
+        _ => ?,
+    }
+    let pending = read_connection_records<Enrollment, Error>(client, true, { text, key =>
+        decode_enrollment(text, key) catch { _ => fail Error.Invalid }
+    })?
+    let registrations = read_connection_records<Registration, Error>(client, false, { text, key =>
+        decode_registration(text, key) catch { _ => fail Error.Invalid }
+    })?
+    let selected: Option<Enrollment> = .None
+    for item in pending { if item.url == url { selected = .Some(item.clone()) } }
+    for server in registrations {
+        if server.url == url {
+            if selected is .Some(item) {
+                if item.device != server.device || item.token != server.token || item.server != server.id { fail .Duplicate }
+                let directory = open_schedule_directory(std.path.join(client, "servers"))?
+                defer directory.close() ?? ()
+                directory.sync()?
+                delete_enrollment(client, item)?
+            }
+            return "{\"serverId\":\"${server.id}\",\"alias\":${std.json.encode(server.alias)},\"url\":${std.json.encode(url)},\"deviceId\":\"${server.device}\",\"status\":\"approved\"}"
+        }
+    }
+    let alias = input.str_or("alias", "")?
+    if selected is .Some(item) { if !alias.is_empty() && alias != item.alias { fail .Duplicate } }
+    let name = input.field("deviceName")?.as_str()?
+    let alias = if selected is .Some(item) { item.alias.clone() } else if alias.is_empty() { name.clone() } else { alias.clone() }
+    if !valid_enrollment_name(alias) || alias.trim().is_empty() { fail EnrollmentError.InvalidInput }
+    for server in registrations { if server.alias == alias { fail .Duplicate } }
+    for item in pending { if item.url != url && item.alias == alias { fail .Duplicate } }
+    if input.bool_or("fresh", false)? && selected is .Some(item) {
+        let status = if now >= item.expires { "expired" } else { item.status.clone() }
+        if status == "pending" {
+            let until = if wait == 0 { item.expires } else { std.num.min(item.expires, deadline) }
+            let reply = nanosync_http.get("$url/v1/auth/enrollments/status", item.token, "", 4096, enrollment_timeout(until, true))?
+            status = enrollment_status(reply)?
+        }
+        if status != "denied" && status != "expired" { fail .Duplicate }
+        delete_enrollment(client, item)?
+        selected = .None
+    }
+    if selected.is_none() {
+        if !valid_enrollment_name(name) { fail EnrollmentError.InvalidInput }
+        let password = input.str_or("password", "")?
+        if password.is_empty() { fail .Unknown }
+        if NativeForeground.stopping() != 0 { fail .Stopped }
+        let reply = nanosync_http.post_json("$url/v1/auth/password", "", "{\"protocolVersion\":1,\"password\":${std.json.encode(password)}}", enrollment_timeout(deadline, wait != 0))?
+        if reply.status != 200 { fail enrollment_http_error(reply) }
+        if !reply.json { fail .Invalid }
+        let token = std.json.Cursor.new(reply.bytes).field("sessionToken")?.as_str()?
+        if !nanosync_http.valid_registered_endpoint(url, token) || std.enc.base64_decode_vec(token, .UrlNoPad)?.len() != 32 { fail .Invalid }
+        let issued = NativeForeground.now()
+        if issued > MAX_SAFE - 86_400_000 { fail .Invalid }
+        selected = .Some(Enrollment { url: url.clone(), token, device: enrollment_identity()?, name: name.clone(), alias,
+            fingerprint: std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad), server: enrollment_identity()?, expires: issued + 86_400_000 })
+        let .Some(item) = selected else { fail .Invalid }
+        // Persist the immutable identity before the first enrollment submission.
+        save_enrollment(client, item, false)?
+    }
+    let .Some(item) = selected else { fail .Invalid }
+    let item = item.clone()
+    let until = std.num.min(item.expires, deadline)
+    if now >= item.expires { item.status = "expired" }
+    let fingerprint = std.enc.base64_decode_vec(item.fingerprint, .UrlNoPad)?
+    let code = std.text.ascii_upper_str("${item.device}-${std.enc.hex_str(fingerprint.view_of()[0..8])}")
+    enrollment_event(peer, "nanosync server devices approve --device-id ${item.device}")?
+    enrollment_event(peer, "Verification code: $code")?
+    if item.status == "pending" {
+        if (enrollment_transfer(item, "/v1/capabilities", "", until, wait != 0)?) is .Some(reply) {
+            if reply.status != 200 { fail enrollment_http_error(reply) }
+            if !reply.json { fail .Invalid }
+            let capabilities = nanosync_http.decode_capabilities(reply.bytes)?
+            let web = std.json.Cursor.new(reply.bytes).field("webAdministration")?
+            if capabilities.web_admin_enabled && (web.get_field("url")?) is .Some(link) {
+                let url = link.as_str()?
+                let valid: Option<str> = try nanosync_http.canonical_base(url)
+                if valid.is_some() { enrollment_event(peer, "Administration: $url")? }
+            }
+        }
+        let payload = "{\"protocolVersion\":1,\"deviceId\":\"${item.device}\",\"displayName\":${std.json.encode(item.name)},\"platform\":\"linux\",\"clientVersion\":\"1\",\"fingerprint\":\"${item.fingerprint}\"}"
+        item.status = enrollment_exchange(item, "/v1/auth/enrollments", payload, until, wait != 0)? ?? "pending"
+        if item.status == "pending" { enrollment_event(peer, "Waiting for approval; Ctrl-C preserves this request for resume.")? }
+        while item.status == "pending" && wait != 0 && NativeForeground.now() < until {
+            let current = NativeForeground.now()
+            if current >= until { break }
+            let remaining = std.num.min(1000, until - current)
+            if NativeForeground.pause(remaining.to_u32()) != 0 { fail .Stopped }
+            if NativeForeground.now() >= item.expires { item.status = "expired"; break }
+            item.status = enrollment_exchange(item, "/v1/auth/enrollments/status", "", until, true)? ?? "pending"
+        }
+    }
+    if item.status == "pending" && NativeForeground.now() >= item.expires { item.status = "expired" }
+    if item.status == "approved" {
+        let result = complete_enrollment(client, item)?
+        enrollment_event(peer, "Approved. Next: nanosync client vaults connect (no files transferred).")?
+        return result
+    }
+    if item.status == "denied" || item.status == "expired" {
+        save_enrollment(client, item, true)?
+        enrollment_event(peer, "Enrollment ${item.status}; review with the owner, then explicitly use --fresh for a new identity.")?
+    }
+    enrollment_result(item)
+}

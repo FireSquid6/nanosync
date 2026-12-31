@@ -1,0 +1,67 @@
+namespace nanosync_server_storage
+
+pub fn limited_reply(milliseconds: i64) -> Reply {
+    let seconds = std.num.max(1, (milliseconds + 999) / 1000)
+    json_reply("{\"protocolVersion\":1,\"code\":\"RATE_LIMITED\",\"message\":\"Authentication is temporarily unavailable\",\"retryAfterSeconds\":$seconds}", 429, "Retry-After: $seconds\r\n")
+}
+
+pub fn auth_route(database: nanosync_sqlite.Database, pepper: [u8], mut state: AuthState, request: Request, path: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if path == "/v1/auth/password" { return password_login(database, pepper, mut state, request, now()?)? }
+    if path == "/v1/auth/enrollments" { return create_enrollment(database, pepper, state, request, now()?)? }
+    if path == "/v1/auth/enrollments/status" { return enrollment_status(database, pepper, request, now()?)? }
+    if path == "/v1/recovery-wrap" {
+        method(request, "GET")?
+        let actor = credential(database, request, pepper)?
+        return recovery_wrap(database, selected_vault(actor, request)?)?
+    }
+    if path == "/v1/vaults" {
+        let _ = credential(database, request, pepper)?
+        if request.method != "GET" { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+        return json_reply("{\"protocolVersion\":1,\"vaults\":${vault_list(database)?}}")
+    }
+    if path == "/v1/admin/enrollments" || path == "/v1/admin/devices" {
+        method(request, "GET")?
+        let actor = credential(database, request, pepper)?
+        require_admin(database, actor.device)?
+        let pending = path == "/v1/admin/enrollments"
+        let key = if pending { "enrollments" } else { "devices" }
+        return json_reply("{\"protocolVersion\":1,\"$key\":${device_list(database, now()?, pending)?}}")
+    }
+    let parts = path.split("/")
+    if parts.len() == 6 && ((parts[3] == "enrollments" && parts[5] == "approve") || (parts[3] == "devices" && parts[5] == "revoke")) {
+        method(request, "POST")?
+        let actor = credential(database, request, pepper)?
+        require_admin(database, actor.device)?
+        json_body(request, 128)?
+        let root = std.json.Cursor.new(request.body)
+        exact(root, ["protocolVersion"])?
+        protocol_one(root)?
+        let target = parts[4]
+        if !nanosync_protocol.valid_uuid(target) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if parts[5] == "approve" {
+            decide_enrollment(database, target, true, now()?, actor.device)?
+            return enrollment_reply("approved", target)
+        }
+        revoke_device(database, target, now()?, actor.device)?
+        return enrollment_reply("revoked", target)
+    }
+    fail Error.Api { status: 404, code: "NOT_FOUND" }
+}
+
+pub fn bootstrap_route(database: nanosync_sqlite.Database, disk: Disk, state: AuthState, request: Request, path: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if path == "/v1/bootstrap/initialize" || path == "/v1/bootstrap/complete" {
+        method(request, "POST")?
+        bootstrap_authorize(state, request)?
+        if path == "/v1/bootstrap/initialize" { return bootstrap_initialize(database, request, now()?)? }
+        return bootstrap_complete(database, disk, request, now()?)?
+    }
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[3] != "objects" { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    method(request, "PUT")?
+    bootstrap_authorize(state, request)?
+    let identity = bootstrap_context(database)?
+    let (kind, id) = object_name(parts[4], parts[5])?
+    upload(database, disk, identity, request, kind, id)?
+}

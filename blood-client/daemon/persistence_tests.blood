@@ -1,0 +1,52 @@
+namespace nanosync_daemon
+
+test "schedule uses only legacy ID keyed paused and lastSuccess fields" {
+    let wire = "{\"point\":{\"paused\":false,\"lastSuccess\":100},\"other\":{\"paused\":true,\"lastSuccess\":null}}"
+    let saved = decode_schedule(wire)?
+    assert(saved == [Saved { connection_id: "point", paused: false, last_success: .Some(100) }, Saved { connection_id: "other", paused: true, last_success: .None }])
+    assert(encode_schedule(saved) == wire)
+    let reordered = "{\"point\":{\"lastSuccess\":1e2,\"paused\":false}}"
+    assert(decode_schedule(reordered)?[0] == saved[0])
+    assert(decode_schedule("{\"point\":{\"paused\":true,\"lastSuccess\":9007199254740991}}")?[0].last_success == .Some(9_007_199_254_740_991))
+    assert(decode_schedule("{}")?.is_empty())
+}
+
+test "schedule rejects malformed extra duplicate dangerous and unsafe numeric fields" {
+    for wire in [
+        "null", "[]", "true", "1", "\"text\"", "{} {}", "{", "{\"point\":null}",
+        "{\"point\":{\"paused\":\"false\",\"lastSuccess\":null}}",
+        "{\"point\":{\"paused\":false}}",
+        "{\"point\":{\"lastSuccess\":null}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":null,\"error\":\"token=secret\"}}",
+        "{\"point\":{\"paused\":false,\"paused\":true}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":null,\"lastSuccess\":1}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":-1}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":0.5}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":9007199254740992}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":1e999}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":\"100\"}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":false}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":[]}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":null},\"point\":{\"paused\":true,\"lastSuccess\":null}}",
+        "{\"point\":{\"paused\":false,\"lastSuccess\":null},\"\\u0070oint\":{\"paused\":true,\"lastSuccess\":null}}",
+        "{\"__proto__\":{\"paused\":false,\"lastSuccess\":null}}",
+        "{\"constructor\":{\"paused\":false,\"lastSuccess\":null}}",
+        "{\"prototype\":{\"paused\":false,\"lastSuccess\":null}}",
+        "{\"\":{\"paused\":false,\"lastSuccess\":null}}",
+    ] { assert((try decode_schedule(wire)).is_err()) }
+}
+
+test "schedule escapes connection IDs and decodes escaped schema member names" {
+    let saved: Vec<Saved> = [Saved { connection_id: "point\"\\\n雪", paused: true, last_success: .None }]
+    assert(decode_schedule(encode_schedule(saved))? == saved)
+    let escaped = "{\"\\u0070oint\":{\"\\u0070aused\":true,\"lastSuccess\":null}}"
+    assert(decode_schedule(escaped)?[0].connection_id == "point")
+    assert((try decode_schedule(escaped.replace("\"lastSuccess\":null", "\"paused\":false,\"lastSuccess\":null"))).is_err())
+}
+
+test "schedule enforces byte limit without altering input" {
+    let oversized = " "
+    while oversized.len() <= 1_000_000 { oversized.push(oversized.clone()) }
+    assert((try decode_schedule(oversized)).is_err())
+    assert(oversized.len() == 1_048_576)
+}

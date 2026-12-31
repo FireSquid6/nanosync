@@ -1,0 +1,13 @@
+namespace nanosync_unicode_mobile
+
+priv shareable extern service UnistringAbi {
+    fn name_key(name: [u8], mut output: [u8]) -> i32 = "nanosync_unicode_name_key"
+}
+
+pub bundle Unistring = { UnistringAbi, UnistringLayer }
+
+priv layer UnistringLayer: nanosync_sync.UnicodeNames needs { UnistringAbi } {
+    fn name_key(name: [u8], mut output: [u8]) -> i32 {
+        UnistringAbi.name_key(name, mut output)
+    }
+}

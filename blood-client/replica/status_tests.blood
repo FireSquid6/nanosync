@@ -1,0 +1,92 @@
+namespace nanosync_replica
+
+test "dirty checks include local content, mode, missing paths and durable work without publishing" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("replica-status")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = std.path.join(root, "file")
+        std.sys.write_text(path, "original")?
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        migrate(db)?
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let stat = std.os.lstat(path)?
+        record_scan(db, [InventoryEntry { id: FIRST, path: "file", kind: .File,
+            fingerprint: .Some(std.enc.hex_str(nanosync_sync.sha256("original")?)),
+            executable: .Some((std.sys.stat_mode(stat) & 0o100) != 0) }], [])?
+        assert(!has_unsynced_work(db, root, ignore)?)
+        std.sys.write_text(path, "changed!")?
+        assert(has_unsynced_work(db, root, ignore)?)
+        std.sys.write_text(path, "original")?
+        set_test_file_mode(path, 0o700)?
+        assert(has_unsynced_work(db, root, ignore)?)
+        set_test_file_mode(path, (std.sys.stat_mode(stat) & 0o777).to_u32())?
+        assert(!has_unsynced_work(db, root, ignore)?)
+        std.sys.write_text(std.path.join(root, "new"), "unscanned")?
+        assert(has_unsynced_work(db, root, ignore)?)
+        std.os.unlink(std.path.join(root, "new"))?
+        for table in ["operations", "transfers", "proposals", "hydration", "restores"] {
+            match table {
+                "operations" => db.exec("INSERT INTO operations VALUES('pending','scan',NULL,'blocked','{}')")?,
+                "transfers" => db.exec("INSERT INTO transfers VALUES('pending','object','upload','blocked',0)")?,
+                "proposals" => db.exec("INSERT INTO proposals VALUES(1,'revision','{}',x'00','digest','prepared',NULL)")?,
+                "hydration" => db.exec("INSERT INTO hydration VALUES('pending','entry','revision',1,'download','1','2',NULL,NULL)")?,
+                _ => db.exec("INSERT INTO restores VALUES(1,'revision','base')")?,
+            }
+            assert(has_unsynced_work(db, root, ignore)?)
+            db.exec("DELETE FROM $table")?
+        }
+        record_head(db, .Accepted, head(FIRST, 1))?
+        assert(has_unsynced_work(db, root, ignore)?)
+        record_head(db, .Applied, head(FIRST, 1))?
+        assert(!has_unsynced_work(db, root, ignore)?)
+        std.os.unlink(path)?
+        assert(has_unsynced_work(db, root, ignore)?)
+        db.exec("UPDATE entries SET hydration='evicted'")?
+        assert(!has_unsynced_work(db, root, ignore)?)
+        std.sys.write_text(path, "collision")?
+        assert(has_unsynced_work(db, root, ignore)?)
+    }
+}
+
+test "applied conflict counts commit atomically, resolve tombstones and reject changed lineage" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.Unistring } {
+        let db = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer db.close() ?? ()
+        db.exec("PRAGMA foreign_keys=ON")?
+        migrate(db)?
+        let manifest = nanosync_sync.Manifest { vault_id: VAULT, revision_id: FIRST, parents: [], creating_device_id: DEVICE,
+            entries: [nanosync_sync.Entry { id: SECOND, parent_id: .None, name: "", data: .Directory,
+                conflict: .Some(nanosync_sync.Conflict { source_entry_id: VAULT, source_revision_id: DEVICE }) }] }
+        let entries: Vec<InventoryEntry> = [InventoryEntry { id: SECOND, path: "", kind: .Directory }]
+        let accepted = head(FIRST, 1)
+        record_head(db, .Accepted, accepted)?
+        prepare_apply(db, DEVICE, accepted)?
+        start_apply(db, DEVICE)?
+        finish_apply(db, [DEVICE], accepted, entries, [], .Some(manifest.clone()))?
+        assert(open_conflict_count(db)? == 1)
+        let next = head(SECOND, 2)
+        record_head(db, .Accepted, next)?
+        prepare_apply(db, VAULT, next)?
+        start_apply(db, VAULT)?
+        manifest.revision_id = SECOND
+        manifest.entries[0].conflict = .Some(nanosync_sync.Conflict { source_entry_id: VAULT, source_revision_id: FIRST })
+        let invalid: Option<()> = try finish_apply(db, [VAULT], next, entries, [], .Some(manifest.clone()))
+        assert(invalid.is_none())
+        assert(open_conflict_count(db)? == 1 && read_head(db, .Applied)? == accepted)
+        manifest.entries[0].data = .Tombstone { deleted_kind: .Directory }
+        finish_apply(db, [VAULT], next, [InventoryEntry { id: SECOND, path: "", kind: .Tombstone }], [], .Some(manifest.clone()))?
+        assert(open_conflict_count(db)? == 0)
+        let restored = head(VAULT, 3)
+        record_head(db, .Accepted, restored)?
+        prepare_apply(db, FIRST, restored)?
+        start_apply(db, FIRST)?
+        manifest.revision_id = VAULT
+        manifest.entries[0].data = .Directory
+        manifest.entries[0].conflict = .Some(nanosync_sync.Conflict { source_entry_id: VAULT, source_revision_id: DEVICE })
+        finish_apply(db, [FIRST], restored, entries, [], .Some(manifest.clone()))?
+        assert(open_conflict_count(db)? == 1)
+    }
+}

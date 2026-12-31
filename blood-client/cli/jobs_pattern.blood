@@ -1,0 +1,83 @@
+namespace nanosync_cli
+
+priv enum JobPatternCode { Literal(str), Class(str), Range(u8, u8), Bytecode(Vec<u8>) }
+pub struct JobPattern { priv code: JobPatternCode }
+
+priv fn job_pattern_alphanumeric(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+}
+
+pub fn compile_job_pattern(source: str) -> JobPattern needs { Native } fails { Failure } {
+    if source.len() > 4096 { fail invalid_jobs("File trigger regular expression exceeds the 4096-byte budget") }
+    // Pinned std.bytes.find verifies at most 16 bytes with fixed-width operations; above that it loops over needle words.
+    if source.len() > 0 && source.len() <= 16 {
+        let literal = for i in 0..source.len() {
+            let byte = source.byte(i)
+            if !job_pattern_alphanumeric(byte) {
+                break false
+            }
+        } else { true }
+        if literal { return JobPattern { code: .Literal(source.clone()) } }
+    }
+    if source.len() >= 3 && source.len() <= 18 && source.byte(0) == '[' && source.byte(source.len() - 1) == ']' {
+        if source.len() == 5 && source.byte(2) == '-' {
+            let lower = source.byte(1)
+            let upper = source.byte(3)
+            let same_band = (lower >= '0' && upper <= '9') || (lower >= 'A' && upper <= 'Z') || (lower >= 'a' && upper <= 'z')
+            if lower <= upper && same_band { return JobPattern { code: .Range(lower, upper) } }
+        }
+        let members = for i in 1..source.len() - 1 {
+            if !job_pattern_alphanumeric(source.byte(i)) { break false }
+        } else { true }
+        if members { return JobPattern { code: .Class(source.clone()) } }
+    }
+    let output: Vec<u8> = Vec.filled(65_536, 0)
+    let count = Native.pattern_compile(job_utf16(source), mut output)
+    if count <= 0 { fail invalid_jobs("Invalid file trigger regular expression or compilation budget exhausted") }
+    JobPattern { code: .Bytecode(output.slice(0, count.to_u64())) }
+}
+
+priv fn job_utf16(text: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for scalar in text.chars() {
+        if scalar <= 0xffff { units.push(scalar.to_u16()) } else {
+            let astral = scalar - 0x10000
+            units.push((0xd800 + astral / 1024).to_u16())
+            units.push((0xdc00 + astral % 1024).to_u16())
+        }
+    }
+    units
+}
+
+priv fn match_job_pattern_with_budget(pattern: JobPattern, path: str, polls: u32) -> bool needs { Native } fails { Failure } {
+    if path.len() > 65_536 { fail invalid_jobs("File trigger input exceeds the 65536-byte budget") }
+    let bytecode = match pattern.code {
+        // ASCII bytes cannot occur inside a non-ASCII UTF-8 encoding.
+        .Literal(source) => return path.contains(source),
+        .Class(source) => {
+            // Exact ASCII membership: at most 16 comparisons per input byte, no conversion or allocation.
+            for i in 0..path.len() {
+                let byte = path.byte(i)
+                for member in 1..source.len() - 1 {
+                    if byte == source.byte(member) { return true }
+                }
+            }
+            return false
+        },
+        .Range(lower, upper) => {
+            for i in 0..path.len() {
+                let byte = path.byte(i)
+                if byte >= lower && byte <= upper { return true }
+            }
+            return false
+        },
+        .Bytecode(code) => code,
+    }
+    let result = Native.pattern_match(bytecode, job_utf16(path), polls)
+    if result < 0 { fail invalid_jobs("File trigger regular expression matching budget exhausted") }
+    result == 1
+}
+
+pub fn match_job_pattern(pattern: JobPattern, path: str) -> bool needs { Native } fails { Failure } {
+    match_job_pattern_with_budget(pattern, path, 1)?
+}

@@ -1,0 +1,65 @@
+namespace nanosync_replica
+
+// Persist the returned identity before installing the directory in the worktree.
+pub fn stage_directory(staging: std.os.DirFd, stage: str) -> InstallIdentity
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    check_install_staging(staging, stage)?
+    staging.mkdir_at_bytes(stage, 0o700)?
+    let child = staging.open_dir_at_nofollow(stage)?
+    defer child.close() ?? ()
+    let stamp = child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !private_install_directory(stamp) { fail .UnsafeStage }
+    child.sync()?
+    staging.sync()?
+    InstallIdentity { device: std.sys.stat_dev(stamp), inode: std.sys.stat_ino(stamp) }
+}
+
+// Replay uses the staged inode, never adopts a user-created directory, and never replaces a name.
+pub fn resume_directory_install(staging: std.os.DirFd, stage: str, destination: std.os.DirFd, leaf: str,
+    identity: InstallIdentity)
+    needs { NativeInstall, std.os.Libc }
+    fails { InstallError, std.os.Errno, std.Malformed } {
+    check_install_staging(staging, stage)?
+    if !nanosync_sync.valid_name(leaf) || !safe_scan_directory(destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) {
+        fail .UnsafeDestination
+    }
+    if (stat_directory_at(staging, stage)?) is .Some(stamp) {
+        if !same_private_directory(stamp, identity) { fail .UnsafeStage }
+        let child = staging.open_dir_at_nofollow(stage)?
+        defer child.close() ?? ()
+        verify_empty_directory(child, stamp)?
+        if !same_stamp(stamp, staging.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+        rename_install(staging, stage, destination, leaf, false)?
+    }
+    let installed = destination.open_dir_at_nofollow(leaf)?
+    defer installed.close() ?? ()
+    if !same_private_directory(installed.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?, identity) ||
+        !same_private_directory(destination.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?, identity) { fail .Changed }
+    installed.sync()?
+    sync_install_dirs(staging, destination)?
+}
+
+priv fn verify_empty_directory(directory: std.os.DirFd, stamp: std.sys.CStat)
+    needs { std.os.Libc } fails { InstallError, std.os.Errno } {
+    if !same_stamp(stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    if (cursor.next(directory, mut buffer, 4096)?).is_some() ||
+        !same_stamp(stamp, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Changed }
+}
+
+priv fn stat_directory_at(parent: std.os.DirFd, leaf: str) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    { .Some(parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => .None,
+        _ => ?,
+    }
+}
+
+priv fn private_install_directory(stamp: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(stamp) & 0o177777) == 0o040700 && owned(stamp)
+}
+
+priv fn same_private_directory(stamp: std.sys.CStat, identity: InstallIdentity) -> bool {
+    private_install_directory(stamp) && std.sys.stat_dev(stamp) == identity.device && std.sys.stat_ino(stamp) == identity.inode
+}

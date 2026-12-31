@@ -1,0 +1,210 @@
+namespace nanosync_server_storage
+
+priv const ADMISSION_ID: str = "1111111111111111111111111111111111111111111111111111111111111111"
+
+// Compose the buffered core only for ordinary object candidates; never cache the identity.
+priv fn admission(database: nanosync_sqlite.Database, request: Request) -> u64
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let _ = authorize(database, request, TEST_PEPPER)?
+    let (kind, _) = object_target(request.path.split("?")[0])?
+    method(request, "PUT")?
+    upload_length(request, kind)?
+}
+
+priv fn admission_status(database: nanosync_sqlite.Database, request: Request) -> str
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let length = admission(database, request) catch {
+        Error.Api { status, code } => return "$status:$code",
+        _ => ?,
+    }
+    "ok:$length"
+}
+
+priv fn admission_request(authorization: str) -> Request {
+    Request { method: "PUT", path: "/v1/objects/chunk/$ADMISSION_ID", authorization: authorization.clone(),
+        vault: VAULT_TEST_ID.clone(), protocol_version: "1", object_version: "1", content_length: "97",
+        checksum: ZERO_DIGEST.clone(), idempotency_key: "admission-fixture" }
+}
+
+priv fn admission_device(database: nanosync_sqlite.Database) -> str
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let token = auth_session(database, 1)?
+    let state = AuthState {}
+    create_enrollment(database, TEST_PEPPER, state, enrollment_request(token, TEST_DEVICE), 100)?.close()
+    decide_enrollment(database, TEST_DEVICE, true, 101)?
+    token
+}
+
+priv fn upload_state(database: nanosync_sqlite.Database) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    // Include every column, including expiry/integrity timestamps, not just counts.
+    let row = query(database, "SELECT json_object('catalog',(SELECT json_group_array(json_array(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status,integrity_checked_at_ms)) FROM (SELECT * FROM object_catalog ORDER BY vault_id,object_id)),'results',(SELECT json_group_array(json_array(principal_id,device_id,operation,idempotency_key,request_digest,outcome,result_json,created_at_ms,expires_at_ms)) FROM (SELECT * FROM idempotency_records ORDER BY principal_id,device_id,operation,idempotency_key)),'sessions',(SELECT json_group_array(json_array(vault_id,session_id,principal_id,device_id,object_id,object_type,state,created_at_ms,updated_at_ms,expires_at_ms)) FROM (SELECT * FROM upload_sessions ORDER BY vault_id,session_id)),'heads',(SELECT json_group_array(json_array(singleton,vault_id,name,current_head_revision_id,current_sequence)) FROM (SELECT * FROM server_state ORDER BY vault_id)))", [])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Storage }
+    text(row, 0)?
+}
+
+priv fn admission_unchanged(database: nanosync_sqlite.Database, request: Request, expected: str)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let before = upload_state(database)?
+    let changes = scalar(database, "SELECT total_changes()")?
+    control(database, "PRAGMA query_only=ON")?
+    defer control(database, "PRAGMA query_only=OFF") ?? ()
+    assert(admission_status(database, request)? == expected)
+    assert(upload_state(database)? == before)
+    assert(scalar(database, "SELECT total_changes()")? == changes)
+    // Admission must leave no transaction open (even a read transaction).
+    control(database, "BEGIN")?
+    control(database, "ROLLBACK")?
+}
+
+test "read-only upload admission uses real authorization and exact buffered header priority" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(vault_id,name,current_sequence) VALUES(?,'Admission',0)", [VAULT_TEST_ID.clone()])?
+        let token = admission_device(database)?
+        let request = admission_request(token)
+        assert(request.body.is_empty())
+        admission_unchanged(database, request, "ok:97")?
+        for kind in ["manifest", "revision-private"] {
+            let candidate = request.clone()
+            candidate.path = "/v1/objects/$kind/$ADMISSION_ID?ignored=1"
+            candidate.content_length = "109"
+            admission_unchanged(database, candidate, "ok:109")?
+            candidate.content_length = "$OBJECT_LIMIT"
+            admission_unchanged(database, candidate, "ok:$OBJECT_LIMIT")?
+            candidate.content_length = "${OBJECT_LIMIT + 1}"
+            admission_unchanged(database, candidate, "413:OBJECT_LIMIT_EXCEEDED")?
+            candidate.content_length = "108"
+            admission_unchanged(database, candidate, "400:LENGTH_MISMATCH")?
+        }
+        for length in ["", "0", "097", "+97", "97 ", "18446744073709551616"] {
+            let candidate = request.clone()
+            candidate.content_length = length.clone()
+            admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        }
+        for checksum in ["", "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789", "bad"] {
+            let candidate = request.clone()
+            candidate.checksum = checksum.clone()
+            admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        }
+        for key in ["", "bad key", "line\nbreak"] {
+            let candidate = request.clone()
+            candidate.idempotency_key = key.clone()
+            admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        }
+        for length in ["1", "96", "4194400", "4194401"] {
+            let candidate = request.clone()
+            candidate.content_length = length.clone()
+            let expected = if length == "4194400" { "ok:4194400" } else if length == "4194401" { "413:OBJECT_LIMIT_EXCEEDED" } else { "400:LENGTH_MISMATCH" }
+            admission_unchanged(database, candidate, expected)?
+        }
+        let candidate = request.clone()
+        candidate.protocol_version = "2"
+        candidate.object_version = "2"
+        candidate.content_length = "bad"
+        admission_unchanged(database, candidate, "400:UNSUPPORTED_PROTOCOL_VERSION")?
+        candidate.protocol_version = "1"
+        admission_unchanged(database, candidate, "400:UNSUPPORTED_FORMAT_VERSION")?
+        candidate.object_version = "1"
+        admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        candidate.content_length = "4194401"
+        candidate.checksum = "bad"
+        admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        candidate.checksum = ZERO_DIGEST.clone()
+        candidate.idempotency_key = "bad key"
+        admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        candidate.authorization = ""
+        candidate.path = "/v1/objects/bad/bad"
+        candidate.vault = "bad"
+        admission_unchanged(database, candidate, "401:UNAUTHORIZED")?
+        candidate.authorization = token.clone()
+        admission_unchanged(database, candidate, "400:MALFORMED_REQUEST")?
+        candidate.vault = OTHER_DEVICE.clone()
+        admission_unchanged(database, candidate, "403:FORBIDDEN")?
+        for path in ["/v1/objects/chunk/bad", "/v1/objects/CHUNK/$ADMISSION_ID", "/v1/objects/chunk/$ADMISSION_ID/", "/v1/objects//chunk/$ADMISSION_ID"] {
+            let malformed = request.clone()
+            malformed.path = path.clone()
+            let expected = if path.ends_with("/") || path.contains("//") { "404:NOT_FOUND" } else { "400:MALFORMED_REQUEST" }
+            admission_unchanged(database, malformed, expected)?
+        }
+        let wrong_method = request.clone()
+        wrong_method.method = "POST"
+        admission_unchanged(database, wrong_method, "405:MALFORMED_REQUEST")?
+        execute(database, "INSERT INTO vault_deletions(vault_id,deleted_at_ms,cleanup_state) VALUES(?,102,'pending')", [VAULT_TEST_ID.clone()])?
+        admission_unchanged(database, request, "410:VAULT_DELETED")?
+        candidate.vault = VAULT_TEST_ID.clone()
+        admission_unchanged(database, candidate, "410:VAULT_DELETED")?
+        revoke_device(database, TEST_DEVICE, 102)?
+        admission_unchanged(database, request, "401:UNAUTHORIZED")?
+        let denied = auth_session(database, 2)?
+        let state = AuthState {}
+        create_enrollment(database, TEST_PEPPER, state, enrollment_request(denied, OTHER_DEVICE), 103)?.close()
+        decide_enrollment(database, OTHER_DEVICE, false, 104)?
+        admission_unchanged(database, admission_request(denied), "401:UNAUTHORIZED")?
+    }
+}
+
+test "ordinary upload keeps replay before body checks and final authorization after admission" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-upload-admission")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = auth_database()?
+        defer database.close() ?? ()
+        execute(database, "INSERT INTO server_state(vault_id,name,current_sequence) VALUES(?,'Admission',0)", [VAULT_TEST_ID.clone()])?
+        let token = admission_device(database)?
+        let request = admission_request(token)
+        let state = AuthState {}
+        let empty = handle(database, disk, TEST_PEPPER, mut state, request)
+        defer empty.close()
+        assert(empty.status == 400 && std.text.from_utf8_slice(empty.body)?.contains("LENGTH_MISMATCH"))
+        assert(scalar(database, "SELECT count(*) FROM idempotency_records")? == 0)
+        request.body = final_upload_frame()?
+        let unpublished = upload_state(database)?
+        let mismatch = handle(database, disk, TEST_PEPPER, mut state, request)
+        defer mismatch.close()
+        assert(mismatch.status == 400 && std.text.from_utf8_slice(mismatch.body)?.contains("CHECKSUM_MISMATCH"))
+        assert(upload_state(database)? == unpublished)
+        assert(disk.read(object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))?.is_none())
+        request.checksum = digest(request.body)?
+        let stored = handle(database, disk, TEST_PEPPER, mut state, request)
+        assert(stored.status == 201 && stored.body == std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"stored\"}"))
+        stored.close()
+        let .Some(bytes) = disk.read(object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))? else { assert(false); return }
+        assert(bytes == request.body)
+        request.body = []
+        execute(database, "INSERT INTO upload_sessions(vault_id,session_id,principal_id,device_id,object_id,object_type,state,created_at_ms,updated_at_ms,expires_at_ms) VALUES(?,?,?,?,?,'chunk','active',1,1,999)", [VAULT_TEST_ID.clone(), OTHER_DEVICE.clone(), TEST_PRINCIPAL.clone(), TEST_DEVICE.clone(), ADMISSION_ID.clone()])?
+        admission_unchanged(database, request, "ok:97")?
+        let malformed = request.clone()
+        malformed.content_length = "097"
+        admission_unchanged(database, malformed, "400:MALFORMED_REQUEST")?
+        let before = upload_state(database)?
+        let replayed = handle(database, disk, TEST_PEPPER, mut state, request)
+        assert(replayed.status == 200 && replayed.body == std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"stored\"}"))
+        replayed.close()
+        assert(upload_state(database)? == before)
+        request.checksum = ZERO_DIGEST.clone()
+        let conflict = handle(database, disk, TEST_PEPPER, mut state, request)
+        defer conflict.close()
+        assert(conflict.status == 409 && std.text.from_utf8_slice(conflict.body)?.contains("IDEMPOTENCY_KEY_REUSE"))
+        assert(upload_state(database)? == before)
+        admission_unchanged(database, request, "ok:97")?
+        let identity = authorize(database, request, TEST_PEPPER)?
+        revoke_device(database, TEST_DEVICE, 102)?
+        let refused = handle(database, disk, TEST_PEPPER, mut state, request)
+        assert(refused.status == 401)
+        refused.close()
+        assert(upload_state(database)? == before)
+        execute(database, "INSERT INTO vault_deletions(vault_id,deleted_at_ms,cleanup_state) VALUES(?,103,'pending')", [VAULT_TEST_ID.clone()])?
+        let deleted = upload(database, disk, identity, request, .Chunk, ADMISSION_ID) catch {
+            Error.Api { status, code } => { assert(status == 410 && code == "VAULT_DELETED"); error_reply(status, code) },
+            _ => ?,
+        }
+        deleted.close()
+        assert(upload_state(database)? == before)
+    }
+}

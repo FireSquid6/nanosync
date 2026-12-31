@@ -1,0 +1,168 @@
+namespace nanosync_cli
+
+priv fn launch(directory: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.ProcSys } fails { Failure, std.sys.IoError } {
+    let cli = std.sys.Process.self_path()?
+    let parent = std.path.parent(cli) ?? "/"
+    let installed = std.path.normalize(std.path.join(parent, "../lib/nanosync-desktop/nanosync-desktop"))
+    let companion = if std.sys.Fs.exists(installed)? { installed } else { std.path.join(parent, "nanosync-desktop") }
+    let executable = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(companion) catch { _ => fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "desktop app not installed" } }
+        Native.executable(path) != 0
+    }
+    if !executable { fail Failure { code: "DESKTOP_NOT_INSTALLED", message: "desktop app not installed" } }
+    let env = std.sys.inherited_env().filter { item => !item.starts_with("NANOSYNC_CLI_PATH=") && !item.starts_with("NANOSYNC_CLIENT_DIRECTORY=") }
+    env.push("NANOSYNC_CLI_PATH=$cli")
+    env.push("NANOSYNC_CLIENT_DIRECTORY=$directory")
+    let command = std.sys.command(companion)
+    command.args.push("--client-dir")
+    command.args.push(directory.clone())
+    command.env = .Some(move env)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    match child.detach() {
+        .Ok(_) => "{\"launched\":true}",
+        .Err { error } => {
+            let std.sys.IoDetachError { child, error: _ } = move error
+            child.abort()
+            fail Failure { code: "OPERATION_FAILED", message: "Could not detach the desktop process." }
+        }
+    }
+}
+
+priv fn lifecycle(directory: str, input: Invocation) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Threads, std.sys.Poll,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { Failure, std.sys.IoError } {
+    if input.flags.contains("--make-systemd") {
+        let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if !config.starts_with("/") {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.starts_with("/") { fail Failure { code: "OPERATION_FAILED", message: "HOME must be absolute for service installation" } }
+            config = std.path.join(home, ".config")
+        }
+        let installed = nanosync_daemon.install_daemon_service(std.sys.Process.self_path()?, directory, std.path.join(config, "systemd/user"), true) catch {
+            _ => fail Failure { code: "OPERATION_FAILED", message: "Service installation refused; existing units are never overwritten" },
+        }
+        let enable = "systemctl --user enable --now nanosync.service"
+        let executable = std.sys.Process.self_path()?
+        let foreground = "'${executable.replace("'", "'\\''")}' 'client' 'daemon' '--client-dir' '${directory.replace("'", "'\\''")}'"
+        diagnostic(enable, input.machine)?
+        return "{\"unitPath\":${std.json.encode(installed.unit_path)},\"foregroundCommand\":${std.json.encode(foreground)},\"changed\":${installed.changed},\"enableCommand\":${std.json.encode(enable)}}"
+    }
+    if !std.sys.Fs.exists(directory)? {
+        let parent = std.path.parent(directory) ?? "/"
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.create_dir_mode(directory, 0o700)?
+    }
+    safe_node(directory, 0o040000) catch {
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Client directory must be real, private, and owned by you." },
+    }
+    let message = "Client daemon listening at ${std.path.join(directory, "daemon/control.sock")}"
+    let ready: nanosync_daemon.ReadyOutput = if input.machine { .Stderr(message.clone()) } else { .Stdout(message.clone()) }
+    nanosync_daemon.foreground(directory, false, ready) catch {
+        nanosync_daemon.OwnershipError.Busy => fail Failure { code: "OPERATION_FAILED", message: "Client daemon is already running for this directory" },
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Could not run client daemon; check state permissions and ownership" },
+    }
+    "{\"stopped\":true}"
+}
+
+priv fn run(input: Invocation) -> u8
+    needs { nanosync_http_curl.Curl, Native, Rpc, nanosync_server_storage.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Poll,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http.Native, nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if (input.flags.contains("--help") || input.flags.contains("-h")) && !input.error.starts_with("duplicate flag:") {
+        let path = ""
+        for word in input.words {
+            let next = if path.is_empty() { word.clone() } else { "$path $word" }
+            if command_help(next).is_none() { break }
+            path = next
+            if !command_group(path) { break }
+        }
+        if command_help(path) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+    }
+    if !input.error.is_empty() {
+        let hint = if input.machine { "" } else { "\nRun nanosync --help to see available commands and flags." }
+        fail Failure { code: "INVALID_INPUT", message: "${input.error}$hint" }
+    }
+    let words = input.words.clone()
+    let help = input.flags.contains("--help") || input.flags.contains("-h")
+    for index in 0..words.len() {
+        if words[index] == "help" && command_group(std.text.join(words.slice(0, index), " ")) {
+            let _ = words.remove(index) ?? ""
+            words = words.slice(0, std.num.min(index + 1, words.len()))
+            help = true
+            break
+        }
+    }
+    let command = std.text.join(words, " ")
+    let group = command_group(command)
+    if help || group {
+        let help_command = if words.len() >= 2 && words[0] == "job" && words[1] == "trigger" { "job trigger" } else { command.clone() }
+        if command_help(help_command) is .Some(text) { std.sys.Stdio.write_out_no_sigpipe(text)?; return 0 }
+        if help {
+            let hint = if input.machine { "" } else { "\nRun nanosync --help to see available commands and flags." }
+            fail Failure { code: "INVALID_INPUT", message: "(outputHelp)$hint" }
+        }
+    }
+    let rpc = method(input)
+    if rpc.is_empty() {
+        if command == "client vaults repair" { fail Failure { code: "INPUT_REQUIRED", message: "--mode move|copy is required for repair" } }
+        let error = unknown_command(words)
+        let hint = if !input.machine && error.starts_with("error:") { "\nRun nanosync --help to see available commands and flags." } else { "" }
+        fail Failure { code: "INVALID_INPUT", message: "$error$hint" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let raw = input.directory ?? std.path.join(home, ".nanosync")
+    let directory = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw)) }
+    let data = match rpc {
+        "server" => server_command(input)?,
+        "job" => curl_job_command(directory, input)?,
+        "desktop" => launch(directory)?,
+        "daemon" => lifecycle(directory, input)?,
+        "connections.enroll" => enroll(directory, input)?,
+        "points.connect" => connect(directory, input)?,
+        _ => exchange(directory, rpc, client_params(directory, rpc, input)?, input.machine)?,
+    }
+    let exit: u8 = 0
+    let code = "OK"
+    if rpc == "connections.enroll" {
+        match std.json.Cursor.new(data).field("status")?.as_str()? {
+            "pending" => { exit = 3; code = "PENDING_APPROVAL" },
+            "denied" => { exit = 4; code = "ENROLLMENT_DENIED" },
+            "expired" => { exit = 4; code = "ENROLLMENT_EXPIRED" },
+            _ => (),
+        }
+    }
+    std.sys.Stdio.write_out_no_sigpipe(result_text(command, data, input.machine, code)?)?
+    exit
+}
+
+pub fn main() -> u8 {
+    let outcome: Option<u8> = provide { std.sys.Threads.Live, Native, Rpc, nanosync_server_storage.Native, std.sys.Host, std.os.Libc, std.sys.ProcSys,
+        nanosync_daemon.NativeForeground, nanosync_daemon.NativeControl, nanosync_daemon.NativeRpcHttp,
+        nanosync_sqlite.Native, nanosync_http_curl.Curl, nanosync_replica.NativeInstall, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring } {
+        let args = std.os.args()
+        let input = parse(args)
+        if Native.signals() != 0 { return report(Failure { code: "OPERATION_FAILED", message: "Could not install interruption handlers" }, input.machine) }
+        defer Native.finish()
+        Native.standalone_prompts()
+        try { .Some(run(input)?) } catch {
+            Failure { code, message, exit_code } => {
+                // The prompt latched its own SIGTERM source after restoring the terminal.
+                if Native.prompt_terminated() != 0 { .None } else {
+                    .Some(report(Failure { code: move code, message: move message, exit_code }, input.machine))
+                }
+            },
+            std.sys.IoError { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Could not run the command or access the client daemon." }, input.machine)),
+            std.json.Bad { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Invalid daemon response." }, input.machine)),
+            std.Malformed { .. } => .Some(report(Failure { code: "OPERATION_FAILED", message: "Invalid UTF-8 in daemon response." }, input.machine)),
+        }
+    }
+    if outcome is .Some(status) { return status }
+    // Command buffers, providers and the signal-registration defer have unwound.
+    provide { Native } { Native.terminate_prompt() }
+    2
+}

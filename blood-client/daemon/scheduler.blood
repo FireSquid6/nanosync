@@ -1,0 +1,408 @@
+namespace nanosync_daemon
+
+priv const MAX_SAFE: u64 = 9_007_199_254_740_991
+pub const FULL_SCAN_MS: u64 = 60_000
+pub const SYNC_ERROR: str = "Synchronization failed; check the connection and retry."
+
+@derive(Copy, Eq)
+pub enum Error { Invalid, Unknown, Duplicate, Stopped, Removing, Busy, Stale, Unsynced, Persistence, PersistenceUncertain }
+
+/// Durably save before returning. Persistence leaves the prior snapshot intact;
+/// PersistenceUncertain requires the host to stop dispatching and reload or exit.
+pub service ScheduleStore {
+    fn save(text: str) fails { Error }
+}
+
+@derive(Eq)
+pub struct Head {
+    pub revision_id: Option<str>
+    pub sequence: u64
+}
+
+@derive(Eq)
+pub struct SyncResult {
+    pub revision_id: str
+    pub sequence: u64
+    pub auto_merged_files: Option<u64> = .None
+    pub conflict_copies: Option<u64> = .None
+}
+
+@derive(Eq)
+pub struct Saved {
+    pub connection_id: str
+    pub paused: bool
+    pub last_success: Option<u64>
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Idle, Head, Run }
+
+@derive(Copy)
+priv struct Request {
+    priv token: u64
+    priv manual: bool
+}
+
+priv struct Point {
+    priv saved: Saved
+    priv error: bool = false
+    priv next_poll: u64 = 0
+    priv last_full: Option<SyncResult> = .None
+    priv active: Option<Request> = .None
+    priv queued: Option<Request> = .None
+    priv phase: Phase = .Idle
+    priv removing: bool = false
+    priv cancellation: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum State { Running, Paused, Error, Idle }
+
+pub struct Status {
+    pub connection_id: str
+    pub paused: bool
+    pub last_success: Option<u64>
+    pub running: bool
+    pub queued: bool
+    pub state: State
+    pub error: Option<str>
+}
+
+@derive(Copy, Eq)
+pub enum Rejection { Failed, Paused, Removing, Stopped }
+
+/// Tokens identify both adapter operations and coalesced caller subscriptions.
+@derive(Eq)
+pub enum Action {
+    Run { connection_id: str, token: u64 }
+    Head { connection_id: str, token: u64 }
+    Resolve { token: u64, result: SyncResult }
+    Reject { token: u64, reason: Rejection }
+    Cancel { connection_id: str, token: u64 }
+    RemoveReady
+    Stopped { cancellation_failed: bool }
+}
+
+pub struct Scheduler {
+    priv points: Vec<Point> = []
+    priv saved: Vec<Saved>
+    priv actions: Vec<Action> = []
+    priv next_token: u64 = 1
+    priv poll_ms: u64
+    priv head_enabled: bool
+    priv stopped: bool = false
+    priv stop_reported: bool = false
+    priv cancellation_failed: bool = false
+    priv removal: Option<Vec<str>> = .None
+    priv removal_ready: bool = false
+}
+
+pub fn Scheduler.new(text: str, poll_ms: u64, head_enabled: bool) -> Scheduler fails { Error } {
+    if poll_ms < 100 || poll_ms > MAX_SAFE { fail .Invalid }
+    Scheduler { saved: decode_schedule(text)?, poll_ms, head_enabled }
+}
+
+pub fn Scheduler.snapshot(s: Scheduler) -> str { encode_schedule(s.saved) }
+
+pub fn Scheduler.take_actions(mut s: Scheduler) -> Vec<Action> {
+    std.mem.take(mut s.actions)
+}
+
+priv fn Scheduler.index(s: Scheduler, id: str) -> u64 fails { Error } {
+    for i in 0..s.points.len() {
+        if s.points[i].saved.connection_id == id { return i }
+    }
+    fail .Unknown
+}
+
+priv fn Scheduler.available(s: Scheduler, id: str) -> u64 fails { Error } {
+    if s.stopped { fail .Stopped }
+    let index = s.index(id)?
+    if s.points[index].removing { fail .Removing }
+    index
+}
+
+pub fn Scheduler.status(s: Scheduler, id: str) -> Status fails { Error } {
+    let point = s.points[s.index(id)?]
+    let running = point.active.is_some()
+    Status {
+        connection_id: id.clone(), paused: point.saved.paused,
+        last_success: point.saved.last_success, running, queued: point.queued.is_some(),
+        state: if running { .Running } else if point.saved.paused { .Paused } else if point.error { .Error } else { .Idle },
+        error: if point.error { .Some(SYNC_ERROR) } else { .None },
+    }
+}
+
+pub fn Scheduler.list(s: Scheduler) -> Vec<Status> fails { Error } {
+    let result: Vec<Status> = []
+    for point in s.points { result.push(s.status(point.saved.connection_id)?) }
+    result
+}
+
+priv fn Scheduler.persist(mut s: Scheduler, saved: Saved) needs { ScheduleStore } fails { Error } {
+    let next = s.saved.clone()
+    let found = false
+    for item in mut next {
+        if item.connection_id == saved.connection_id { item = saved.clone(); found = true }
+    }
+    if !found { next.push(saved.clone()) }
+    let text = encode_schedule(next)
+    if text.len() > 1_000_000 { fail .Persistence }
+    ScheduleStore.save(text)?
+    s.saved = move next
+}
+
+pub fn Scheduler.add(mut s: Scheduler, id: str, enabled: bool, now: u64) needs { ScheduleStore } fails { Error } {
+    if s.stopped { fail .Stopped }
+    if !valid_connection_id(id) || now > MAX_SAFE { fail .Invalid }
+    for point in s.points { if point.saved.connection_id == id { fail .Duplicate } }
+    let saved = Saved { connection_id: id.clone(), paused: !enabled, last_success: .None }
+    for item in s.saved { if item.connection_id == id { saved = item.clone() } }
+    s.persist(saved)?
+    s.points.push(Point { saved, next_poll: now })
+    if !s.points[s.points.len() - 1].saved.paused { let _ = s.enqueue(s.points.len() - 1, false, now)? }
+}
+
+pub fn Scheduler.pause(mut s: Scheduler, id: str) needs { ScheduleStore } fails { Error } {
+    let index = s.available(id)?
+    let saved = s.points[index].saved.clone()
+    saved.paused = true
+    s.persist(saved)?
+    s.points[index].saved.paused = true
+    if s.points[index].queued is .Some(queued) && !queued.manual { s.drop_queued(index, .Paused) }
+}
+
+pub fn Scheduler.resume(mut s: Scheduler, id: str, now: u64) needs { ScheduleStore } fails { Error } {
+    let index = s.available(id)?
+    if now > MAX_SAFE { fail .Invalid }
+    let saved = s.points[index].saved.clone()
+    saved.paused = false
+    s.persist(saved)?
+    let was_paused = s.points[index].saved.paused
+    s.points[index].saved.paused = false
+    if was_paused { let _ = s.enqueue(index, false, now)? }
+}
+
+pub fn Scheduler.sync_now(mut s: Scheduler, id: str, now: u64) -> u64 fails { Error } {
+    let index = s.available(id)?
+    s.enqueue(index, true, now)?
+}
+
+pub fn Scheduler.changed(mut s: Scheduler, id: str, now: u64) fails { Error } {
+    let index = s.available(id)?
+    if !s.points[index].saved.paused { let _ = s.enqueue(index, false, now)? }
+}
+
+priv fn Scheduler.request(mut s: Scheduler, manual: bool) -> Request fails { Error } {
+    if s.next_token == std.u64.MAX { fail .Invalid }
+    let token = s.next_token
+    s.next_token += 1
+    Request { token, manual }
+}
+
+priv fn Scheduler.enqueue(mut s: Scheduler, index: u64, manual: bool, now: u64) -> u64 fails { Error } {
+    if now > MAX_SAFE { fail .Invalid }
+    if s.points[index].active.is_some() {
+        if s.points[index].queued.is_none() { s.points[index].queued = .Some(s.request(manual)?) }
+        let .Some(queued) = s.points[index].queued else { fail .Invalid }
+        s.points[index].queued = .Some(Request { manual: manual || queued.manual, ..queued })
+        return queued.token
+    }
+    let request = s.request(manual)?
+    let token = request.token
+    s.start(index, request, false, now)
+    token
+}
+
+priv fn Scheduler.start(mut s: Scheduler, index: u64, request: Request, poll: bool, now: u64) {
+    let point = s.points[index]
+    let recent = point.saved.last_success is .Some(at) && (now < at || now - at < FULL_SCAN_MS)
+    let check_head = poll && point.last_full.is_some() && s.head_enabled && recent
+    let connection_id = point.saved.connection_id.clone()
+    let token = request.token
+    s.points[index].active = .Some(request)
+    s.points[index].phase = if check_head { .Head } else { .Run }
+    if check_head { s.actions.push(.Head { connection_id, token }) }
+    else {
+        s.points[index].last_full = .None
+        s.actions.push(.Run { connection_id, token })
+    }
+}
+
+pub fn Scheduler.tick(mut s: Scheduler, now: u64) fails { Error } {
+    if s.stopped { return }
+    if now > MAX_SAFE { fail .Invalid }
+    for index in 0..s.points.len() {
+        let point = s.points[index]
+        if !point.saved.paused && !point.removing && point.active.is_none() && now >= point.next_poll {
+            let request = s.request(false)?
+            s.start(index, request, true, now)
+        }
+    }
+}
+
+priv fn Scheduler.operation(s: Scheduler, id: str, token: u64, phase: Phase) -> u64 fails { Error } {
+    let index = s.index(id)?
+    let point = s.points[index]
+    if point.phase != phase { fail .Stale }
+    let .Some(active) = point.active else { fail .Stale }
+    if active.token != token { fail .Stale }
+    index
+}
+
+priv fn check_dispatch_token(scheduler: Scheduler, id: str, token: u64, full: bool) fails { Error } {
+    let _ = scheduler.operation(id, token, if full { .Run } else { .Head })?
+}
+
+pub fn Scheduler.head_done(mut s: Scheduler, id: str, token: u64, head: Head, now: u64) fails { Error } {
+    let index = s.operation(id, token, .Head)?
+    if now > MAX_SAFE || head.sequence > MAX_SAFE { fail .Invalid }
+    let .Some(previous) = s.points[index].last_full.clone() else { fail .Stale }
+    let unchanged = head.revision_id == .Some(previous.revision_id.clone()) && previous.sequence == head.sequence
+    if unchanged || s.stopped || s.points[index].saved.paused || s.points[index].removing {
+        if unchanged { s.points[index].error = false }
+        s.actions.push(.Resolve { token, result: previous })
+        s.finish(index, now)
+    } else {
+        s.points[index].last_full = .None
+        s.points[index].phase = .Run
+        s.actions.push(.Run { connection_id: id.clone(), token })
+    }
+}
+
+pub fn Scheduler.run_done(mut s: Scheduler, id: str, token: u64, result: SyncResult, now: u64) needs { ScheduleStore } fails { Error } {
+    let index = s.operation(id, token, .Run)?
+    if now > MAX_SAFE || result.sequence > MAX_SAFE { fail .Invalid }
+    let saved = s.points[index].saved.clone()
+    saved.last_success = .Some(now)
+    s.persist(saved) catch {
+        Error.Persistence => {
+            s.failed(index, token, now)
+            return
+        },
+        _ => ?,
+    }
+    s.points[index].saved.last_success = .Some(now)
+    s.points[index].last_full = .Some(result.clone())
+    s.points[index].error = false
+    s.actions.push(.Resolve { token, result: result.clone() })
+    s.finish(index, now)
+}
+
+/// Do not pass runner error text here: status and events intentionally contain no secrets.
+pub fn Scheduler.operation_failed(mut s: Scheduler, id: str, token: u64, now: u64) fails { Error } {
+    let index = s.index(id)?
+    let _ = s.operation(id, token, s.points[index].phase)?
+    if now > MAX_SAFE { fail .Invalid }
+    s.failed(index, token, now)
+}
+
+priv fn Scheduler.failed(mut s: Scheduler, index: u64, token: u64, now: u64) {
+    s.points[index].error = true
+    s.actions.push(.Reject { token, reason: .Failed })
+    s.finish(index, now)
+}
+
+priv fn Scheduler.finish(mut s: Scheduler, index: u64, now: u64) {
+    s.points[index].next_poll = now + s.poll_ms
+    s.points[index].active = .None
+    s.points[index].phase = .Idle
+    let queued = std.mem.take(mut s.points[index].queued)
+    if queued is .Some(request) { s.start(index, request, false, now) }
+    s.report_drained()
+}
+
+priv fn Scheduler.drop_queued(mut s: Scheduler, index: u64, reason: Rejection) {
+    if (std.mem.take(mut s.points[index].queued)) is .Some(request) {
+        s.actions.push(.Reject { token: request.token, reason })
+    }
+}
+
+/// Batch validation is atomic; duplicates are deduplicated. Removal never cancels active work.
+pub fn Scheduler.begin_remove(mut s: Scheduler, ids: Vec<str>) fails { Error } {
+    if s.stopped { fail .Stopped }
+    if s.removal.is_some() { fail .Busy }
+    let unique: Vec<str> = []
+    for id in ids {
+        let _ = s.available(id)?
+        if !unique.contains(id) { unique.push(id.clone()) }
+    }
+    s.removal = .Some(unique.clone())
+    s.removal_ready = false
+    for id in unique {
+        let index = s.index(id)?
+        s.points[index].removing = true
+        s.drop_queued(index, .Removing)
+    }
+    s.report_drained()
+}
+
+/// Call after RemoveReady and the adapter's disconnect transaction. Failure restores availability.
+pub fn Scheduler.remove_done(mut s: Scheduler, success: bool) needs { ScheduleStore } fails { Error } {
+    let .Some(ids) = s.removal.clone() else { fail .Stale }
+    if !s.removal_ready { fail .Busy }
+    for point in s.points {
+        if ids.contains(point.saved.connection_id) && point.cancellation.is_some() { fail .Busy }
+    }
+    let next: Vec<Saved> = []
+    for item in s.saved { if !ids.contains(item.connection_id) { next.push(item.clone()) } }
+    let remove = if success {
+        { ScheduleStore.save(encode_schedule(next))?; true } catch {
+            Error.Persistence => false,
+            _ => ?,
+        }
+    } else { false }
+    let remaining: Vec<Point> = []
+    for point in s.points {
+        if !remove || !ids.contains(point.saved.connection_id) {
+            let restored = point.clone()
+            restored.removing = false
+            remaining.push(restored)
+        }
+    }
+    s.points = move remaining
+    if remove { s.saved = move next }
+    s.removal = .None
+    s.removal_ready = false
+    if success && !remove { fail .Persistence }
+}
+
+pub fn Scheduler.stop(mut s: Scheduler) {
+    if s.stopped { return }
+    s.stopped = true
+    for index in 0..s.points.len() {
+        s.drop_queued(index, .Stopped)
+        if s.points[index].active is .Some(request) {
+            s.points[index].cancellation = .Some(request.token)
+            s.actions.push(.Cancel { connection_id: s.points[index].saved.connection_id.clone(), token: request.token })
+        }
+    }
+    s.report_drained()
+}
+
+/// Cancellation acknowledgment is separate from run/head completion; both must drain.
+pub fn Scheduler.cancel_done(mut s: Scheduler, id: str, token: u64, success: bool) fails { Error } {
+    let index = s.index(id)?
+    if s.points[index].cancellation != .Some(token) { fail .Stale }
+    s.points[index].cancellation = .None
+    s.cancellation_failed = s.cancellation_failed || !success
+    s.report_drained()
+}
+
+priv fn Scheduler.report_drained(mut s: Scheduler) {
+    if s.removal.is_some() && !s.removal_ready {
+        let active = false
+        for point in s.points { if point.removing && point.active.is_some() { active = true } }
+        if !active { s.removal_ready = true; s.actions.push(.RemoveReady) }
+    }
+    if s.stopped && !s.stop_reported {
+        let active = false
+        for point in s.points {
+            if point.active.is_some() || point.cancellation.is_some() { active = true }
+        }
+        if !active {
+            s.stop_reported = true
+            s.actions.push(.Stopped { cancellation_failed: s.cancellation_failed })
+        }
+    }
+}

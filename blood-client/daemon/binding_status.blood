@@ -1,0 +1,47 @@
+namespace nanosync_daemon
+
+// Status reads only private local journals, including for missing or moved worktrees.
+priv fn local_conflict_counts(client: str) -> Option<Map<str, Option<u64>>>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_sqlite.Native }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let registry_directory = open_schedule_directory(registry)?
+    defer registry_directory.close() ?? ()
+    let registry_owner = publish_owner(registry_directory, registry) catch {
+        OwnershipError.Busy => return .None,
+        _ => ?,
+    }
+    errdefer release_owner(registry_directory, registry_owner) ?? ()
+    let counts: Map<str, Option<u64>> = Map.new()
+    let bindings = read_bindings(client)?
+    let replicas = ensure_state_directory(client, "replicas")?
+    for binding in bindings {
+        let state = ensure_state_directory(replicas, binding.connection_id)?
+        let owner_directory = open_schedule_directory(state)?
+        defer owner_directory.close() ?? ()
+        let owner = publish_owner(owner_directory, state) catch {
+            OwnershipError.Busy => {
+                counts.insert(binding.connection_id.clone(), .None)
+                continue
+            },
+            _ => ?,
+        }
+        errdefer release_owner(owner_directory, owner) ?? ()
+        let directory = open_schedule_directory(state)?
+        defer directory.close() ?? ()
+        if (private_file_stamp(directory, "local.sqlite")?).is_none() {
+            counts.insert(binding.connection_id.clone(), .Some(0))
+        } else {
+            let count: Option<u64> = try {
+                let database = nanosync_replica.open_replica(state, binding.vault_id, binding.device_id)?
+                defer database.close() ?? ()
+                nanosync_replica.open_conflict_count(database)?
+            }
+            let .Some(value) = count else { fail Error.Invalid }
+            counts.insert(binding.connection_id.clone(), .Some(value))
+        }
+        release_owner(owner_directory, owner)?
+    }
+    release_owner(registry_directory, registry_owner)?
+    .Some(move counts)
+}

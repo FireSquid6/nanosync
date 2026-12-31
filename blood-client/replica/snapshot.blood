@@ -1,0 +1,147 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub enum EntryKind { File, Directory, Tombstone }
+
+pub struct InventoryEntry {
+    pub id: str
+    pub path: str
+    pub kind: EntryKind
+    pub fingerprint: Option<str> = .None
+    pub evicted: bool = false
+    pub revision: Option<str> = .None
+    pub executable: Option<bool> = .None
+}
+
+pub struct FileIdentity {
+    pub entry_id: str
+    pub device: str
+    pub inode: str
+}
+
+// The filesystem adapter must make the planned changes durable before calling this.
+pub fn finish_apply(database: nanosync_sqlite.Database, operations: Vec<str>, head: nanosync_protocol.Head,
+    entries: Vec<InventoryEntry>, identities: Vec<FileIdentity>, manifest: Option<nanosync_sync.Manifest> = .None)
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames }
+    fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    validate_head(head)?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let accepted = read_head(database, .Accepted)?
+    let applied = read_head(database, .Applied)?
+    if accepted != head || applied.sequence >= head.sequence { fail .Conflict }
+    verify_apply_batch(database, operations, head)?
+    replace_inventory(database, entries, identities, .Some(operations[0].clone()))?
+    if manifest is .Some(verified) {
+        if head.revision_id != .Some(verified.revision_id.clone()) { fail .Conflict }
+        reconcile_conflicts(database, verified)?
+    }
+    upsert_head(database, .Applied, head)?
+    for id in operations {
+        set_apply_value(database, "UPDATE operations SET state='done' WHERE id=?1 AND kind='apply'", id, .None)?
+    }
+    database.exec("COMMIT")?
+}
+
+priv fn verify_apply_batch(database: nanosync_sqlite.Database, operations: Vec<str>, head: nanosync_protocol.Head)
+    needs { nanosync_sqlite.Native } fails { ApplyError, JournalError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad } {
+    if operations.is_empty() { fail .Missing }
+    let ids: Set<str> = Set.new()
+    for id in operations {
+        if !ids.insert(id.clone()) { fail .Invalid }
+    }
+    let pending = pending_applies(database)?
+    if pending.len() != ids.len() { fail .Conflict }
+    for intent in pending {
+        if !ids.contains(intent.id) || intent.state != .Running || intent.head != head { fail .Conflict }
+    }
+}
+
+// Used only after acceptance or while replaying a durable reconciliation record.
+pub fn record_scan(database: nanosync_sqlite.Database, entries: Vec<InventoryEntry>, identities: Vec<FileIdentity>)
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames }
+    fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    replace_inventory(database, entries, identities, .None)?
+    database.exec("COMMIT")?
+}
+
+priv fn replace_inventory(database: nanosync_sqlite.Database, entries: Vec<InventoryEntry>, identities: Vec<FileIdentity>, apply_id: Option<str>)
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("CREATE TEMP TABLE incoming_entries AS SELECT * FROM main.entries LIMIT 0; CREATE UNIQUE INDEX incoming_ids ON incoming_entries(id); CREATE UNIQUE INDEX incoming_paths ON incoming_entries(path)")?
+    for entry in entries { stage_entry(database, entry)? }
+    if apply_id.is_some() {
+        database.exec("DELETE FROM main.suppression WHERE path IN (SELECT old.path FROM main.entries old WHERE NOT EXISTS(SELECT 1 FROM temp.incoming_entries new WHERE new.id=old.id AND new.path=old.path AND new.kind='file' AND new.hydration='downloaded'))")?
+    }
+    // Temporary names cannot collide with valid relative paths, even when two entries swap names.
+    database.exec("UPDATE main.entries SET path=char(0)||id; DELETE FROM main.file_identity")?
+    database.exec("DELETE FROM main.entries WHERE id NOT IN (SELECT id FROM temp.incoming_entries) AND NOT EXISTS(SELECT 1 FROM main.operations WHERE entry_id=entries.id) AND NOT EXISTS(SELECT 1 FROM main.conflicts WHERE entry_id=entries.id)")?
+    database.exec("UPDATE main.entries SET path='.retired-'||id,kind='tombstone',fingerprint=NULL,hydration='downloaded' WHERE id NOT IN (SELECT id FROM temp.incoming_entries)")?
+    database.exec("INSERT INTO main.entries SELECT * FROM temp.incoming_entries WHERE 1 ON CONFLICT(id) DO UPDATE SET path=excluded.path,kind=excluded.kind,fingerprint=excluded.fingerprint,hydration=excluded.hydration,revision=excluded.revision,executable=excluded.executable")?
+    for identity in identities { put_identity(database, identity)? }
+    if apply_id is .Some(id) {
+        let write = database.prepare("INSERT INTO main.suppression SELECT path,fingerprint,? FROM temp.incoming_entries WHERE kind='file' AND hydration='downloaded' ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,operation_id=excluded.operation_id")?
+        defer write.finish() ?? ()
+        write.bind_text(1, id)?
+        if write.next()? { fail .Invalid }
+    }
+    database.exec("DROP TABLE temp.incoming_entries")?
+}
+
+priv fn validate_inventory_entry(entry: InventoryEntry) needs { nanosync_sync.UnicodeNames } fails { ApplyError } {
+    if !nanosync_protocol.valid_uuid(entry.id) || !valid_path(entry.path) { fail .Invalid }
+    if entry.fingerprint is .Some(hash) && !nanosync_protocol.valid_hex256(hash) { fail .Invalid }
+    if entry.revision is .Some(id) && !nanosync_protocol.valid_uuid(id) { fail .Invalid }
+}
+
+priv fn stage_entry(database: nanosync_sqlite.Database, entry: InventoryEntry)
+    needs { nanosync_sqlite.Native, nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    validate_inventory_entry(entry)?
+    let kind = match entry.kind { .File => "file", .Directory => "directory", .Tombstone => "tombstone" }
+    let write = database.prepare("INSERT INTO temp.incoming_entries VALUES(?,?,?,?,?,?,?)")?
+    defer write.finish() ?? ()
+    write.bind_text(1, entry.id)?
+    write.bind_text(2, entry.path)?
+    write.bind_text(3, kind)?
+    bind_optional(mut write, 4, entry.fingerprint)?
+    write.bind_text(5, if entry.evicted { "evicted" } else { "downloaded" })?
+    bind_optional(mut write, 6, entry.revision)?
+    if entry.executable is .Some(executable) { write.bind_int(7, if executable { 1 } else { 0 })? }
+    else { write.bind_null(7)? }
+    if write.next()? { fail .Invalid }
+}
+
+priv fn bind_optional(mut statement: nanosync_sqlite.Statement, index: i32, value: Option<str>)
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError } {
+    if value is .Some(text) { statement.bind_text(index, text)? } else { statement.bind_null(index)? }
+}
+
+priv fn put_identity(database: nanosync_sqlite.Database, identity: FileIdentity)
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    if !nanosync_protocol.valid_uuid(identity.entry_id) || !decimal(identity.device) || !decimal(identity.inode) { fail .Invalid }
+    let write = database.prepare("INSERT INTO main.file_identity VALUES(?,?,?)")?
+    defer write.finish() ?? ()
+    write.bind_text(1, identity.entry_id)?
+    write.bind_text(2, identity.device)?
+    write.bind_text(3, identity.inode)?
+    if write.next()? { fail .Invalid }
+}
+
+priv fn valid_path(path: str) -> bool needs { nanosync_sync.UnicodeNames } {
+    if path.is_empty() { return true }
+    if path.len() > nanosync_sync.MAX_MATERIALIZED_PATH_BYTES { return false }
+    for part in path.split("/") {
+        if !nanosync_sync.valid_name(part) || nanosync_sync.unicode_name_key(part).is_none() { return false }
+    }
+    true
+}
+
+priv fn decimal(value: str) -> bool {
+    if value.is_empty() { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}

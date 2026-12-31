@@ -1,0 +1,32 @@
+namespace nanosync_sync
+
+test "incremental SHA-256 preserves byte order across updates" {
+    provide { nanosync_sync_native.OpenSsl } {
+        let digest = Sha256.start()?
+        defer digest.close()
+        digest.update("nano")?
+        digest.update("sync interoperability")?
+        assert(std.enc.hex_str(digest.finish()?) == "d624b662c4b076df1b1aed26641520598695574ee9ba9a25bd1734525289cd01")
+    }
+}
+
+test "native crypto matches Web Crypto on fixed public test inputs" {
+    provide { nanosync_sync_native.OpenSsl } {
+        let key: [u8; 32] = [7; 32]
+        let nonce: [u8; 12] = [0; 12]
+        let message = "nanosync interoperability"
+        let aad = "v1 header fixture"
+        assert(std.enc.hex_str(sha256(message)?) == "d624b662c4b076df1b1aed26641520598695574ee9ba9a25bd1734525289cd01")
+        assert(std.enc.hex_str(hmac_sha256(key, message)?) == "0c1fcddc4b17b86c7a99bc5533b6b032b5acb200e5268c22ac7081e3b48d99b8")
+        assert(std.enc.hex_str(hkdf_sha256(key, nonce, aad)?) == "d2566da9b8fd4700a624a537e1f6064eb9012caad6b58358150f53ebc1c51f9d")
+        let sealed = seal_aes256(key, nonce, aad, message)?
+        assert(std.enc.hex_str(sealed) == "0fb9cadd88eb658bc16ee110a10924ded89dc89b1ab0c22f6fe827e9129b360628438f7af0a4738d42")
+        assert(std.text.from_utf8(open_aes256(key, nonce, aad, sealed)?)? == message)
+        let wrong_aad = try open_aes256(key, nonce, "another header", sealed)
+        assert(wrong_aad.is_err())
+        sealed[0] = 0
+        assert((try open_aes256(key, nonce, aad, sealed)).is_err())
+        let empty = seal_aes256(key, nonce, aad, [])?
+        assert(open_aes256(key, nonce, aad, empty)?.is_empty())
+    }
+}

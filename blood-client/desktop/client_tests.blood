@@ -1,0 +1,106 @@
+namespace nanosync_desktop
+
+priv fn output(text: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 0 }, stdout: text.clone(), stderr: "" }
+}
+
+test "CLI path is explicit and arguments are never shell text" {
+    assert !config(.None, .None).error.is_empty()
+    assert !config(.Some("nanosync"), .None).error.is_empty()
+    assert !config(.Some("/tmp/cli\0bad"), .None).error.is_empty()
+    assert !config(.Some("/tmp/cli"), .Some("")).error.is_empty()
+    let cfg = config(.Some("/tmp/cli with spaces"), .Some("/tmp/client directory"))
+    assert cfg.error.is_empty()
+    let cmd = command(cfg, .Sync { root: "/tmp/folder; $(touch nope)" })
+    assert cmd.program == "/tmp/cli with spaces"
+    assert cmd.args == ["client", "sync", "--path", "/tmp/folder; $(touch nope)", "--json", "--non-interactive", "--client-dir", "/tmp/client directory"]
+    assert command(config(.Some("/cli"), .None), .Refresh).args == ["client", "status", "--json", "--non-interactive"]
+    assert command(cfg, .Pause { root: "/folder" }).args[2] == "pause"
+    assert command(cfg, .Resume { root: "/folder" }).args[2] == "resume"
+}
+
+test "v1 envelope validates exit status and JSON" {
+    assert payload(output(r#"{"ok":true,"code":"OK","data":{"points":[]}}"#))? == r#"{"points":[]}"#
+    let bad = ["", "not json", r#"{"ok":true,"code":"OK"}"#, r#"{"ok":true,"code":"OK","data":{}} trailing"#, r#"{"ok":false,"code":"DAEMON_DOWN"}"#]
+    for text in bad {
+        assert (try payload(output(text))).is_err()
+    }
+    let nonzero = std.sys.Output { status: .Code { code: 2 }, stdout: r#"{"ok":true,"code":"OK","data":{}}"#, stderr: r#"{"ok":false,"code":"DAEMON_DOWN","message":"secret"}"# }
+    let result = try payload(nonzero)
+    assert result.is_err()
+    assert !error_message("secret").contains("secret")
+    assert (try payload(std.sys.Output { timed_out: true, ..output("{}") })).is_err()
+}
+
+test "sync progress frames cannot hide a final CLI error or expose diagnostics" {
+    let out = std.sys.Output { status: .Code { code: 2 }, stdout: "",
+        stderr: "{\"event\":\"sync-progress\",\"message\":\"private diagnostic\"}\n{\"ok\":false,\"code\":\"REQUEST_TIMEOUT\"}\n" }
+    let message = payload(out) catch { ClientError { message } => message }
+    assert message == error_message("REQUEST_TIMEOUT")
+    assert !message.contains("private diagnostic")
+    let garbage = std.sys.Output { stderr: "arbitrary diagnostic\n{\"ok\":false,\"code\":\"REQUEST_TIMEOUT\"}\n", ..out }
+    let rejected = payload(garbage) catch { ClientError { message } => message }
+    assert rejected.starts_with("Invalid CLI JSON")
+}
+
+test "legacy dashboard shapes decode nullable status and ignore extra binding fields" {
+    let status = std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":true,"running":false,"error":null,"lastSuccess":null}]}"#)?
+    assert point_status(status, "id").is_some()
+    assert point_status(status, "missing").is_none()
+    assert point_label(status.points[0]) == "Paused"
+    let bindings = std.json.decode<Bindings>(r#"{"bindings":[{"connectionId":"id","serverId":"server","vaultId":"vault","root":"/folder","extra":1}]}"#)?
+    assert bindings.bindings[0].root == "/folder"
+    assert (try std.json.decode<Status>(r#"{"points":[{"connectionId":"id","paused":"yes"}]}"#)).is_err()
+}
+
+test "actions require a current selected binding and matching daemon status" {
+    let s = State { cfg: config(.Some("/cli"), .None), selected: "id" }
+    s.report.bindings = .Some(Bindings { bindings: [Binding { connectionId: "id", serverId: "server", vaultId: "vault", root: "/folder" }] })
+    s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: false }] })
+    assert valid_action(s, .Sync { root: "/folder" })
+    assert !valid_action(s, .Sync { root: "/other" })
+    assert valid_action(s, .Pause { root: "/folder" })
+    assert !valid_action(s, .Resume { root: "/folder" })
+    s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: true }] })
+    assert valid_action(s, .Sync { root: "/folder" })
+    s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: false }] })
+    s.busy = true
+    assert !valid_action(s, .Sync { root: "/folder" })
+    s.busy = false
+    s.report.status_error = "unavailable"
+    assert !valid_action(s, .Pause { root: "/folder" })
+}
+
+test "confirmation submits once and refresh cancels pending actions" {
+    let s = State { cfg: config(.Some("/cli"), .None), selected: "id" }
+    s.report.bindings = .Some(Bindings { bindings: [Binding { connectionId: "id", serverId: "server", vaultId: "vault", root: "/folder" }] })
+    s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: true, running: false }] })
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Prepare { action: .Resume { root: "/folder" } }, mut cmds)
+    assert s.request.is_none()
+    update(mut s, .Confirm, mut cmds)
+    assert s.busy
+    assert s.request == .Some(Action.Resume { root: "/folder" })
+    update(mut s, .Confirm, mut cmds)
+    assert s.pending.is_none()
+    accept(mut s, Report {})
+    assert s.selected.is_empty()
+    s.pending = .Some(.Sync { root: "/folder" })
+    update(mut s, .Refresh, mut cmds)
+    assert s.pending.is_none()
+    assert s.request == .Some(Action.Refresh)
+}
+
+test "failed or missing refresh sections remove stale mutation targets" {
+    let s = State { cfg: config(.Some("/cli"), .None), selected: "id" }
+    s.report.bindings = .Some(Bindings { bindings: [Binding { connectionId: "id", serverId: "server", vaultId: "vault", root: "/folder" }] })
+    s.report.status = .Some(Status { points: [Point { connectionId: "id", paused: false, running: false }] })
+    assert valid_action(s, .Sync { root: "/folder" })
+    let next = Report { bindings: s.report.bindings.clone(), status_error: "offline" }
+    accept(mut s, move next)
+    assert s.report.status.is_none()
+    assert !valid_action(s, .Sync { root: "/folder" })
+    accept(mut s, Report { bindings_error: "bad JSON" })
+    assert s.selected.is_empty()
+    assert !valid_action(s, .Pause { root: "/folder" })
+}

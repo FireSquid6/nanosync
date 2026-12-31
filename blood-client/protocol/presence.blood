@@ -1,0 +1,54 @@
+namespace nanosync_protocol
+
+pub const MAX_PRESENCE_QUERY: u64 = 1_000
+pub const MAX_JSON_METADATA_BYTES: u64 = 8_388_608
+
+pub struct PresenceRequest {
+    pub kind: ObjectKind
+    pub object_ids: Vec<str>
+}
+
+@derive(Copy)
+pub enum PresenceError { InvalidShape, UnsupportedVersion, InvalidObjectType, InvalidId, DuplicateId, InvalidOrder, Limit }
+
+pub fn parse_presence_request(bytes: [u8]) -> PresenceRequest fails { PresenceError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    parse_presence(bytes) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+priv fn parse_presence(bytes: [u8]) -> PresenceRequest fails { PresenceError, std.json.Bad } {
+    let fields = std.json.Cursor.new(bytes)
+    let count: u64 = 0
+    while (fields.next_field()?).is_some() {
+        count += 1
+        if count > 3 { fail .InvalidShape }
+    }
+    if count != 3 || !fields.at_end() { fail .InvalidShape }
+    // Exactly three members and three distinct required keys exclude duplicates and unknown fields.
+    let root = std.json.Cursor.new(bytes)
+    if root.field("protocolVersion")?.as_f64()? != 1.0 { fail .UnsupportedVersion }
+    let kind: ObjectKind = match root.field("objectType")?.as_str()? {
+        "chunk" => .Chunk,
+        "manifest" => .Manifest,
+        "revision-private" => .RevisionPrivate,
+        _ => fail .InvalidObjectType,
+    }
+    let elements = root.field("objectIds")?
+    let ids: Vec<str> = []
+    while (elements.next_elem()?) is .Some(element) {
+        if ids.len() == MAX_PRESENCE_QUERY { fail .Limit }
+        let id = element.as_str()?
+        if !valid_hex256(id) { fail .InvalidId }
+        if !ids.is_empty() {
+            let previous = ids[ids.len() - 1]
+            if previous == id { fail .DuplicateId }
+            if id < previous { fail .InvalidOrder }
+        }
+        ids.push(move id)
+    }
+    if ids.is_empty() { fail .Limit }
+    PresenceRequest { kind, object_ids: move ids }
+}

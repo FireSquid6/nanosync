@@ -1,0 +1,126 @@
+namespace nanosync_daemon
+
+@derive(Copy)
+pub enum ScheduleFileError { Unsafe, CommitUnknown }
+
+priv const SCHEDULE_NAME: str = "sync-schedule.json"
+priv const SCHEDULE_LIMIT: u64 = 1_000_000
+
+pub layer ScheduleStore.File(root: str): ScheduleStore needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    fn save(text: str) fails { Error } {
+        save_schedule_file(root, text) catch {
+            ScheduleFileError.CommitUnknown => fail Error.PersistenceUncertain,
+            _ => fail Error.Persistence,
+        }
+    }
+}
+
+pub fn load_schedule_file(root: str) -> str
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let text = load_private_file(root, SCHEDULE_NAME, SCHEDULE_LIMIT)? ?? "{}"
+    let _ = decode_schedule(text)?
+    text
+}
+
+pub fn load_private_file(root: str, name: str, max_bytes: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." || name.contains("\0") { fail .Unsafe }
+    let dir = open_schedule_directory(root)?
+    defer dir.close() ?? ()
+    let text = read_private_state(dir, name, max_bytes)?
+    check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    text
+}
+
+priv fn read_private_state(dir: std.os.DirFd, name: str, max_bytes: u64) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let .Some(expected) = private_file_stamp(dir, name)? else { return .None }
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    if !same_schedule_stamp(expected, fd.fstat()?) { fail .Unsafe }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= max_bytes {
+        let limit = max_bytes + 1 - bytes.len()
+        if std.sys.Fs.read_some_max(fd, mut bytes, limit)? == 0 { break }
+    }
+    if bytes.len() > max_bytes { fail Error.Invalid }
+    if !same_schedule_stamp(expected, fd.fstat()?) || !same_schedule_stamp(expected, dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) {
+        fail .Unsafe
+    }
+    .Some(bytes.to_str()?)
+}
+
+// The daemon ownership lock must span writes. CommitUnknown requires reloading or stopping, not retrying from stale memory.
+pub fn save_schedule_file(root: str, text: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let _ = decode_schedule(text)?
+    save_private_file(root, SCHEDULE_NAME, text)?
+}
+
+pub fn save_private_file(root: str, target: str, text: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if target.is_empty() || target.contains("/") || target == "." || target == ".." || target.contains("\0") { fail .Unsafe }
+    let dir = open_schedule_directory(root)?
+    defer dir.close() ?? ()
+    let previous = private_file_stamp(dir, target)?
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let name = ".sync-schedule-$suffix"
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let staged = true
+    defer { if staged { dir.unlink_at(name, 0) ?? () } }
+    std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+    check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    if previous is .Some(expected) {
+        let .Some(current) = private_file_stamp(dir, target)? else { fail .Unsafe }
+        if !same_schedule_stamp(expected, current) { fail .Unsafe }
+    } else if (private_file_stamp(dir, target)?).is_some() { fail .Unsafe }
+    dir.rename_at_bytes(name, dir, target)?
+    staged = false
+    {
+        dir.sync()?
+        check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    } catch { _ => fail ScheduleFileError.CommitUnknown }
+}
+
+priv fn open_schedule_directory(root: str) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Fs } fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if !root.starts_with("/") || root.contains("\0") { fail .Unsafe }
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    errdefer dir.close() ?? ()
+    check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    dir
+}
+
+priv fn check_schedule_directory(root: str, stamp: std.sys.CStat)
+    needs { std.os.Libc, std.sys.Fs } fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if (std.sys.stat_mode(stamp) & 0o177777) != 0o040700 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) || std.sys.Fs.resolve(root)? != root ||
+        !same_schedule_stamp(stamp, std.os.lstat(root)?) { fail .Unsafe }
+}
+
+priv fn private_file_stamp(dir: std.os.DirFd, name: str) -> Option<std.sys.CStat>
+    needs { std.os.Libc } fails { ScheduleFileError, std.os.Errno } {
+    let stamp = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        _ => ?,
+    }
+    if (std.sys.stat_mode(stamp) & 0o177777) != 0o100600 || std.sys.stat_nlink(stamp) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail .Unsafe }
+    .Some(stamp)
+}
+
+priv fn same_schedule_stamp(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let left = std.sys.stat_ctime(a)
+    let right = std.sys.stat_ctime(b)
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b) &&
+        std.sys.stat_mode(a) == std.sys.stat_mode(b) && std.sys.stat_uid(a) == std.sys.stat_uid(b) &&
+        std.sys.stat_nlink(a) == std.sys.stat_nlink(b) && left.sec == right.sec && left.nsec == right.nsec
+}

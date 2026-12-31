@@ -1,0 +1,82 @@
+namespace nanosync_interop
+
+priv fn hydration_probe(fixture: ResumeFixture, mode: str) -> bool
+    needs { nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_sqlite.Native,
+        nanosync_replica.NativeInstall, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.ManifestWireError, nanosync_sync.ManifestError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError,
+        std.Malformed, nanosync_sqlite.SqlError, nanosync_replica.OpenError, nanosync_replica.JournalError,
+        nanosync_replica.SchemaError, nanosync_replica.ApplyError, std.sys.IoError, std.os.Errno, std.json.Bad,
+        nanosync_replica.InstallError, nanosync_replica.CacheError, nanosync_sync.IgnoreError, nanosync_replica.ProjectionError,
+        nanosync_replica.PreflightError, nanosync_replica.TreeScanError, nanosync_replica.FileScanError,
+        nanosync_replica.ProposalError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError } {
+    let remote = nanosync_http.Remote { base_url: fixture.base_url.clone(), token: fixture.token.clone(), vault_id: fixture.vault_id.clone() }
+    let master = std.enc.hex_decode_vec(fixture.master_hex)?
+    defer {
+        let length = master.len()
+        let key = master.items.slice_mut(0, length)
+        std.mem.volatile_zero(mut key)
+    }
+    let journal = nanosync_replica.open_replica(fixture.journal_dir, remote.vault_id, fixture.device_id)?
+    defer journal.close() ?? ()
+    let cache = nanosync_replica.open_cache(journal, fixture.journal_dir)?
+    let ignore = nanosync_sync.IgnoreMatcher.parse("/Nested/wrong-digest.txt")?
+    let root = fixture.published_worktree
+    let before = nanosync_replica.read_head(journal, .Applied)?
+    let result = {
+        if mode.starts_with("restore-") {
+            if mode == "restore-apply-interrupted" {
+                journal.exec("CREATE TRIGGER stop_restore BEFORE UPDATE ON heads WHEN NEW.kind='applied' BEGIN SELECT raise(ABORT,'injected restore interruption'); END")?
+                defer journal.exec("DROP TRIGGER stop_restore") ?? ()
+                let staging = std.os.DirFd.open_dir_nofollow(fixture.journal_dir)?
+                defer staging.close() ?? ()
+                let _ = nanosync_replica.sync_replica(journal, cache, remote, master, root, staging,
+                    "/Nested/wrong-digest.txt", fixture.merge_id, "2026-01-05T00:00:00.000Z") catch {
+                    nanosync_sqlite.SqlError.Native { .. } => {
+                        return (nanosync_replica.read_restore(journal)?).is_some() &&
+                            !nanosync_replica.pending_applies(journal)?.is_empty() && nanosync_replica.read_head(journal, .Applied)? == before
+                    },
+                    _ => ?,
+                }
+                return false
+            }
+            if mode == "restore-stale" {
+                let counts = nanosync_replica.SyncCounts {}
+                let _ = nanosync_replica.prepare_sync(journal, cache, remote, master, root, ignore,
+                    fixture.merge_id, "2026-01-05T00:00:00.000Z", mut counts)?
+                return false
+            }
+            nanosync_replica.prepare_restore(journal, remote, master, root, ignore, fixture.historical_id,
+                if mode == "restore-tree-freeze" { .None } else { .Some(fixture.target_path.clone()) },
+                fixture.merge_id, "2026-01-05T00:00:00.000Z")?
+            return (nanosync_replica.read_restore(journal)?).is_some() && nanosync_replica.read_head(journal, .Applied)? == before
+        }
+        if mode == "hydration-recover" || mode == "hydration-refused" {
+            nanosync_replica.recover_hydration(journal, cache, remote, master, root, ignore)?
+        } else if mode == "hydration-begin-evict" || mode == "hydration-begin-download" {
+            let .Some(revision) = before.revision_id else { return false }
+            let verified = nanosync_sync.fetch_manifest(remote, revision, master)?
+            let _ = nanosync_replica.begin_file_hydration(journal, remote, verified, root, ignore, fixture.target_path,
+                if mode == "hydration-begin-evict" { "evict" } else { "download" }, fixture.merge_id)?
+            return (nanosync_replica.pending_hydration(journal)?).is_some() && nanosync_replica.read_head(journal, .Applied)? == before
+        } else {
+            nanosync_replica.hydrate_file(journal, cache, remote, master, root, ignore, fixture.target_path,
+                if mode == "hydration-evict" || mode == "hydration-evict-refused" { "evict" } else { "download" }, fixture.merge_id)?
+        }
+        true
+    } catch {
+        nanosync_replica.InstallError.Changed | nanosync_replica.InstallError.Occupied | nanosync_replica.InstallError.UnsafeStage |
+        nanosync_replica.ApplyError.Conflict | nanosync_replica.ApplyError.Invalid | nanosync_replica.ProposalError.Acceptance => {
+            if mode == "restore-stale" {
+                return (nanosync_replica.read_restore(journal)?).is_none() && (nanosync_replica.read_proposal(journal)?).is_none() &&
+                    (nanosync_replica.read_reconciliation(journal)?).is_none() && nanosync_replica.read_head(journal, .Applied)? == before
+            }
+            return (mode == "hydration-refused" || mode == "hydration-evict-refused" || mode == "hydration-download-refused") &&
+                nanosync_replica.read_head(journal, .Applied)? == before
+        },
+        _ => ?,
+    }
+    result && mode != "hydration-refused" && mode != "hydration-evict-refused" && mode != "hydration-download-refused" &&
+        (nanosync_replica.pending_hydration(journal)?).is_none() && nanosync_replica.read_head(journal, .Applied)? == before
+}

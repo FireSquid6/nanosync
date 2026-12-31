@@ -1,0 +1,49 @@
+namespace nanosync_daemon
+
+test "daemon RPC accepts the legacy parameter schemas for every method" {
+    let requests: Vec<(str, str, RpcMethod)> = [
+        ("connections.list", "{}", .ConnectionsList),
+        ("connections.enroll", "{\"url\":\"https://localhost\",\"alias\":\"home\",\"deviceName\":\"desktop\",\"password\":\"example\",\"waitMs\":1e3,\"fresh\":true}", .Enroll),
+        ("connections.remove", "{\"server\":\"home\",\"force\":false}", .Remove),
+        ("vaults.list", "{\"server\":\"home\"}", .VaultsList),
+        ("vaults.unlock", "{\"server\":\"home\",\"vault\":\"notes\",\"recoverySecret\":\"example\"}", .Unlock),
+        ("points.list", "{}", .PointsList),
+        ("points.connect", "{\"server\":\"home\",\"vault\":\"notes\",\"path\":\"/notes\",\"confirmNonempty\":true}", .Connect),
+        ("points.disconnect", "{\"path\":\"/notes\"}", .Disconnect),
+        ("points.repair", "{\"path\":\"/notes\",\"mode\":\"copy\",\"confirmNonempty\":true}", .Repair),
+        ("points.pause", "{\"connectionId\":\"point\"}", .Pause),
+        ("points.resume", "{\"connectionId\":\"point\"}", .Resume),
+        ("sync", "{\"path\":\"/notes\"}", .Sync),
+        ("status", "{}", .Status),
+    ]
+    for (method, params, expected) in requests {
+        let request = decode_rpc_request("{\"version\":1,\"method\":\"$method\",\"params\":$params}")?
+        assert(request.method == expected && request.params == params)
+    }
+}
+
+test "daemon RPC rejects malformed or ambiguous requests before dispatch" {
+    for request in [
+        "{\"version\":2,\"method\":\"status\",\"params\":{}}",
+        "{\"version\":1,\"method\":\"constructor\",\"params\":{}}",
+        "{\"version\":1,\"method\":\"status\",\"params\":[]}",
+        "{\"version\":1,\"method\":\"status\",\"params\":null}",
+        "{\"version\":1,\"method\":\"status\",\"params\":{}} []",
+        "{\"version\":1,\"method\":\"status\",\"params\":{},\"extra\":true}",
+        "{\"version\":1,\"method\":\"sync\",\"params\":{\"path\":\"/a\",\"p\\u0061th\":\"/b\"}}",
+        "{\"version\":1,\"method\":\"sync\",\"params\":{\"path\":\"/a\\u0000\"}}",
+        "{\"version\":1,\"method\":\"sync\",\"params\":{}}",
+        "{\"version\":1,\"method\":\"sync\",\"params\":{\"path\":\"\"}}",
+        "{\"version\":1,\"method\":\"points.disconnect\",\"params\":{\"path\":\"/a\",\"force\":1}}",
+        "{\"version\":1,\"method\":\"points.repair\",\"params\":{\"path\":\"/a\",\"mode\":\"copy\",\"force\":true}}",
+        "{\"version\":1,\"method\":\"points.repair\",\"params\":{\"path\":\"/a\",\"mode\":\"copy\",\"confirmNonempty\":1}}",
+        "{\"version\":1,\"method\":\"connections.enroll\",\"params\":{\"url\":\"https://localhost\",\"alias\":\"home\",\"deviceName\":\"Desktop\",\"waitMs\":-1}}",
+        "{\"version\":1,\"method\":\"connections.enroll\",\"params\":{\"url\":\"https://localhost\",\"alias\":\"home\",\"deviceName\":\"Desktop\",\"waitMs\":9007199254740992}}",
+    ] {
+        assert((try decode_rpc_request(request)).is_err())
+    }
+    let malformed: [u8; 1] = [255]
+    assert((try decode_rpc_request(malformed)).is_err())
+    let oversized: Vec<u8> = Vec.filled(RPC_BODY_LIMIT + 1, 32)
+    assert((try decode_rpc_request(oversized)).is_err())
+}

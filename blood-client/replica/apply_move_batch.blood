@@ -1,0 +1,148 @@
+namespace nanosync_replica
+
+priv struct ApplyRename {
+    pub old: u64
+    pub next: u64
+    pub path: str
+    pub edited: bool
+}
+
+// A path is stationary only when every ancestor retains its identity at that path.
+priv fn plan_apply_renames(previous: Inventory, manifest: nanosync_sync.Manifest, ignore: nanosync_sync.IgnoreMatcher) -> Vec<ApplyRename>
+    needs { nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sync.ManifestError } {
+    let paths = nanosync_sync.materialized_paths(manifest)?
+    let ordered: Vec<u64> = []
+    for index in 0..previous.entries.len() { ordered.push(index) }
+    ordered.sort_unstable_by { a, b =>
+        let left = previous.entries[a].path
+        let right = previous.entries[b].path
+        if left.len() < right.len() { .Less } else if left.len() > right.len() { .Greater } else { path_order(left, right) }
+    }
+    let stationary: Set<str> = Set.new()
+    let _ = stationary.insert("")
+    let renames: Vec<ApplyRename> = []
+    for offset in ordered {
+        let old = previous.entries[offset]
+        if old.path.is_empty() || old.kind == .Tombstone || ignore.ignores(old.path, old.kind == .Directory) { continue }
+        let .Some(index) = nanosync_sync.entry_index(manifest.entries, old.id) else { fail ApplyError.UnsupportedLayout }
+        let entry = manifest.entries[index]
+        let path = paths[index]
+        let deleted = entry.data is .Tombstone { .. }
+        if !deleted && ignore.ignores(path, old.kind == .Directory) { fail ApplyError.UnsupportedLayout }
+        if !deleted && path == old.path && stationary.contains(std.path.parent(old.path) ?? "") {
+            if old.kind == .Directory { let _ = stationary.insert(path.clone()) }
+            continue
+        }
+        // Evicted files have no inode to relocate; projection retains their logical identity and eviction.
+        if old.evicted { continue }
+        let edited = if deleted { true } else if entry.data is .File { sha256, executable, .. } {
+            if old.kind != .File || old.fingerprint.is_none() || old.executable.is_none() { fail ApplyError.Invalid }
+            old.fingerprint != .Some(sha256.clone()) || old.executable != .Some(executable)
+        } else {
+            if old.kind != .Directory { fail ApplyError.Invalid }
+            false
+        }
+        renames.push(ApplyRename { old: offset, next: index, path: path.clone(), edited })
+    }
+    // Empty each old directory before extracting it, including children whose relative names did not change.
+    renames.sort_unstable_by { a, b =>
+        let left = previous.entries[a.old].path
+        let right = previous.entries[b.old].path
+        if left.len() > right.len() { .Less } else if left.len() < right.len() { .Greater } else { path_order(left, right) }
+    }
+    renames
+}
+
+priv fn quarantine_layout(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest, root: str,
+    staging: std.os.DirFd, previous: Inventory, renames: Vec<ApplyRename>, staged: bool)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    for rename in renames {
+        let old = previous.entries[rename.old]
+        let operation = layout_stage_operation(verified, rename, old.id)?
+        if !staged {
+            let .Some(identity) = previous.identities.find { item => item.entry_id == old.id } else { fail ApplyError.Invalid }
+            quarantine_apply_entry(database, operation, verified, root, staging, old, identity, old.kind == .Directory)?
+        } else {
+            let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+            verify_install_head(database, intent, verified)?
+            let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+            let plan = std.json.decode<RemovalPlan>(wire)?
+            if intent.state != .Running || plan.entry_id != old.id || plan.path != old.path || plan.quarantined != .Some(true) {
+                fail ApplyError.Conflict
+            }
+            if rename.edited || (stat_directory_at(staging, operation)?).is_some() {
+                let .Some(identity) = previous.identities.find { item => item.entry_id == old.id } else { fail ApplyError.Invalid }
+                quarantine_apply_entry(database, operation, verified, root, staging, old, identity, old.kind == .Directory)?
+            }
+        }
+    }
+}
+
+priv fn layout_stage_operation(verified: nanosync_sync.RemoteManifest, rename: ApplyRename, id: str) -> str
+    needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    let kind = if verified.manifest.entries[rename.next].data is .Tombstone { .. } { "remove" } else { "relocate" }
+    apply_operation_id(kind, verified.manifest.revision_id, id)?
+}
+
+// No destination may be reused until every old parent has been emptied and checkpointed.
+priv fn stage_apply_layout(database: nanosync_sqlite.Database, operation: str, verified: nanosync_sync.RemoteManifest,
+    root: str, staging: std.os.DirFd, previous: Inventory, renames: Vec<ApplyRename>)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let plan = decode_stationary_plan(intent)?
+    quarantine_layout(database, verified, root, staging, previous, renames, plan.layout_staged == .Some(true))?
+    if plan.layout_staged != .Some(true) {
+        staging.sync()?
+        plan.layout_staged = .Some(true)
+        update_apply_plan(database, operation, std.json.encode(plan))?
+    }
+}
+
+priv fn check_layout_parent(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest,
+    previous: Inventory, entry: nanosync_sync.Entry, parent: std.os.DirFd)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, nanosync_sync.CryptoError } {
+    let .Some(id) = entry.parent_id else { fail ApplyError.Invalid }
+    let stamp = parent.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let recorded = previous.identities.find { item => item.entry_id == id }
+    if recorded is .Some(identity) {
+        if !install_identity_matches(stamp, identity.device, identity.inode) { fail InstallError.Changed }
+        return
+    }
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, id) else { fail ApplyError.Invalid }
+    if verified.manifest.entries[index].parent_id.is_none() { return }
+    let operation = install_operation(verified.manifest.revision_id, id)?
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    verify_install_head(database, intent, verified)?
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<FileInstallPlan>(wire)?
+    if intent.state != .Running || plan.entry_id != id || plan.format != "blood-new-directory-v1" ||
+        !install_identity_matches(stamp, plan.file_device, plan.file_inode) { fail InstallError.Changed }
+}
+
+priv fn restore_layout_entry(database: nanosync_sqlite.Database, verified: nanosync_sync.RemoteManifest, root: str,
+    staging: std.os.DirFd, previous: Inventory, rename: ApplyRename) -> str
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad,
+        std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let old = previous.entries[rename.old].clone()
+    let .Some(identity) = previous.identities.find { item => item.entry_id == old.id } else { fail ApplyError.Invalid }
+    let stage = layout_stage_operation(verified, rename, old.id)?
+    let operation = apply_operation_id("move", verified.manifest.revision_id, old.id)?
+    let next = verified.manifest.entries[rename.next]
+    with_worktree_parent(root, rename.path, { destination =>
+        check_layout_parent(database, verified, previous, next, destination)?
+        if (read_apply(database, operation)?).is_none() {
+            // The quarantine journal owns this stage; the move journal owns its authenticated destination.
+            old.path = stage.clone()
+            prepare_entry_move(database, operation, read_head(database, .Accepted)?, staging, destination, old, identity, next)?
+        }
+        resume_journaled_move(database, operation, verified, staging, destination)?
+    })?
+    operation
+}

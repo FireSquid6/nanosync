@@ -1,0 +1,74 @@
+namespace nanosync_replica
+
+priv fn projection_manifest(path: str, executable: bool) -> nanosync_sync.Manifest {
+    nanosync_sync.Manifest {
+        vault_id: VAULT, revision_id: SECOND, parents: [FIRST], creating_device_id: DEVICE,
+        entries: [
+            nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },
+            nanosync_sync.Entry {
+                id: FIRST, parent_id: .Some(VAULT), name: path.clone(),
+                data: .File { size: 3, sha256: SNAPSHOT_HASH, executable, chunks: [nanosync_sync.Chunk { object_id: SNAPSHOT_HASH, length: 3 }] },
+            },
+        ],
+    }
+}
+
+test "apply projection reuses moves, stages mode changes, and preserves eviction" {
+    provide { nanosync_sync_native.Unistring } {
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let prior = file_entry(FIRST, "before")
+        prior.executable = .Some(false)
+        let evict: Set<str> = Set.new()
+        let moved = project_apply(projection_manifest("after", false), [prior.clone()], ignore, evict)?
+        assert(moved.desired[1].path == "after" && moved.stages.is_empty())
+        let changed = project_apply(projection_manifest("after", true), [prior.clone()], ignore, evict)?
+        assert(changed.stages == [1] && changed.desired[1].executable == .Some(true))
+        let _ = evict.insert(FIRST.clone())
+        let requested = project_apply(projection_manifest("after", true), [prior.clone()], ignore, evict)?
+        assert(requested.stages.is_empty() && requested.desired[1].evicted)
+        prior.evicted = true
+        let repeated = { project_apply(projection_manifest("after", true), [prior.clone()], ignore, evict)?; false } catch {
+            ProjectionError.InvalidEviction => true,
+            _ => ?,
+        }
+        assert(repeated)
+        let _ = evict.remove(FIRST)
+        let existing = project_apply(projection_manifest("after", true), [prior.clone()], ignore, evict)?
+        assert(existing.stages.is_empty() && existing.desired[1].evicted)
+    }
+}
+
+test "apply projection refuses identity changes before producing a mutation plan" {
+    provide { nanosync_sync_native.Unistring } {
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let evict: Set<str> = Set.new()
+        let manifest = projection_manifest("included", false)
+        let wrong_root = InventoryEntry { id: DEVICE, path: "", kind: .Directory }
+        let root_rejected = { project_apply(manifest, [wrong_root], ignore, evict)?; false } catch {
+            ProjectionError.RootChanged => true,
+            _ => ?,
+        }
+        assert(root_rejected)
+        let changed_kind = InventoryEntry { id: FIRST, path: "included", kind: .Directory }
+        let kind_rejected = { project_apply(manifest, [changed_kind], ignore, evict)?; false } catch {
+            ProjectionError.KindChanged => true,
+            _ => ?,
+        }
+        assert(kind_rejected)
+    }
+}
+
+test "apply projection preserves ignored inventory and rejects a move out of it" {
+    provide { nanosync_sync_native.Unistring } {
+        let ignore = nanosync_sync.IgnoreMatcher.parse("*.local")?
+        let old = file_entry(FIRST, "private.local")
+        let evict: Set<str> = Set.new()
+        let kept = project_apply(projection_manifest("other.local", true), [old.clone()], ignore, evict)?
+        assert(kept.desired.len() == 2 && kept.desired[0].path == "private.local" && kept.stages.is_empty())
+        let rejected = { project_apply(projection_manifest("included", false), [old.clone()], ignore, evict)?; false } catch {
+            ProjectionError.IgnoredMove => true,
+            _ => ?,
+        }
+        assert(rejected)
+    }
+}

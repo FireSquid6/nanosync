@@ -1,0 +1,91 @@
+namespace nanosync_replica
+
+@derive(std.Json)
+priv struct ApplyAddition {
+    pub path: str
+    pub device: str
+    pub inode: str
+    pub size: u64
+    pub fingerprint: str
+    pub executable: bool
+}
+
+// Only new regular files beside the completed target may remain dirty across its commit.
+priv fn capture_apply_additions(root: str, manifest: nanosync_sync.Manifest, previous: Inventory,
+    ignore: nanosync_sync.IgnoreMatcher, saved: Vec<ApplyAddition> = []) -> Vec<ApplyAddition>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let reserved = reserved_apply_paths(manifest, previous)?
+    let snapshot = scan_tree(root, ignore)?
+    let _ = verify_apply_additions(root, manifest, previous, snapshot, saved)?
+    let additions: Vec<ApplyAddition> = []
+    for actual in snapshot {
+        let key = apply_path_key(actual.path)?
+        if reserved.contains(key) { continue }
+        if actual.kind != .File { fail PreflightError.UnexpectedPath { path: actual.path.clone() } }
+        let file = open_scanned_file(root, snapshot[0].stamp, actual)?
+        defer std.sys.Fs.close(move file) ?? ()
+        let size = std.sys.stat_size(actual.stamp).to_u64()
+        let fingerprint = hash_installed_file(file, size)?
+        if !same_stamp(actual.stamp, file.fstat()?) { fail PreflightError.Changed }
+        additions.push(ApplyAddition { path: actual.path.clone(), device: "${std.sys.stat_dev(actual.stamp)}",
+            inode: "${std.sys.stat_ino(actual.stamp)}", size, fingerprint: move fingerprint,
+            executable: (std.sys.stat_mode(actual.stamp) & 0o100) != 0 })
+    }
+    verify_scan_still_current(root, ignore, snapshot)?
+    additions
+}
+
+priv fn apply_path_key(path: str) -> str needs { nanosync_sync.UnicodeNames } fails { TreeScanError } {
+    if path.is_empty() { return "" }
+    let key = ""
+    for part in path.split("/") {
+        let .Some(folded) = nanosync_sync.unicode_name_key(part) else { fail TreeScanError.UnsafeEntry }
+        if !key.is_empty() { key.push("/") }
+        key.push(folded)
+    }
+    key
+}
+
+priv fn reserved_apply_paths(manifest: nanosync_sync.Manifest, previous: Inventory) -> Set<str>
+    needs { nanosync_sync.UnicodeNames } fails { nanosync_sync.ManifestError, TreeScanError } {
+    let reserved: Set<str> = Set.new()
+    for path in nanosync_sync.materialized_paths(manifest)? {
+        let key = apply_path_key(path)?
+        let _ = reserved.insert(move key)
+    }
+    for entry in previous.entries {
+        let key = apply_path_key(entry.path)?
+        let _ = reserved.insert(move key)
+    }
+    reserved
+}
+
+priv fn verify_apply_additions(root: str, manifest: nanosync_sync.Manifest, previous: Inventory,
+    snapshot: Vec<ScannedPath>, additions: Vec<ApplyAddition>) -> Set<str>
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { PreflightError, TreeScanError, InstallError, std.sys.IoError, std.os.Errno,
+        nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    if additions.is_empty() { return Set.new() }
+    let reserved = reserved_apply_paths(manifest, previous)?
+    let paths: Map<str, u64> = Map.new()
+    for index in 0..snapshot.len() { paths.insert(snapshot[index].path.clone(), index) }
+    let allowed: Set<str> = Set.new()
+    for addition in additions {
+        let key = apply_path_key(addition.path)?
+        if !valid_path(addition.path) || addition.path.is_empty() || reserved.contains(key) ||
+            !allowed.insert(addition.path.clone()) || !decimal(addition.device) || !decimal(addition.inode) ||
+            addition.size > nanosync_sync.MAX_FILE_BYTES || !nanosync_protocol.valid_hex256(addition.fingerprint) {
+            fail PreflightError.UnexpectedPath { path: addition.path.clone() }
+        }
+        let .Some(index) = paths.lookup(addition.path) else { fail PreflightError.MissingPath { path: addition.path.clone() } }
+        let actual = snapshot[index]
+        if actual.kind != .File || addition.device != "${std.sys.stat_dev(actual.stamp)}" ||
+            addition.inode != "${std.sys.stat_ino(actual.stamp)}" || addition.size != std.sys.stat_size(actual.stamp).to_u64() {
+            fail PreflightError.Identity { path: addition.path.clone() }
+        }
+        verify_preflight_file(root, snapshot[0].stamp, actual, addition.fingerprint, .Some(addition.executable))?
+    }
+    allowed
+}

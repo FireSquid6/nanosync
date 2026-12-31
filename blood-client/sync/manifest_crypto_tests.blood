@@ -1,0 +1,25 @@
+namespace nanosync_sync
+
+priv const LEGACY_VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const LEGACY_REVISION: str = "{\"protocolVersion\":1,\"revisionFormatVersion\":1,\"vaultId\":\"123e4567-e89b-42d3-a456-426614174000\",\"revisionId\":\"123e4567-e89b-42d3-a456-426614174002\",\"parents\":[],\"creatingDeviceId\":\"123e4567-e89b-42d3-a456-426614174003\",\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"encryptedManifestObjectId\":\"09acebeec65279fd0547e70252def0336949a3d005cf9a9e7768338a8c74e8f7\",\"references\":[{\"objectId\":\"09acebeec65279fd0547e70252def0336949a3d005cf9a9e7768338a8c74e8f7\",\"objectType\":\"manifest\",\"ciphertextChecksum\":\"57ac2705ae63e128b71199f508a29e68b5ab57dceaee82752b4d18bac812bcec\",\"ciphertextLength\":396,\"objectFormatVersion\":1}],\"referenceSetMac\":\"b4adf393090582b473f67c9d6dd262cd9f94e01be64164eeb3959a1df1542c7b\"}"
+priv const LEGACY_FRAME: str = "4e534f424a30303100010001020c0000123e4567e89b42d3a45642661417400009acebeec65279fd0547e70252def0336949a3d005cf9a9e7768338a8c74e8f700000000000001200000000000000120c66aec8a16a976b260530c863d636e55a153427b04b52c54b4d67b712a58625f1eb9c857d5c22723bc56e8ce67ca3516f700c3c03ef8271ca512c926f5638280a96fe06ba1e92a79498b496bf48117ee2d9ba0007228518e1e75b57ee7cff2d86e1d8c44ae346f1e4336d07ea39314d1c5e28cfb098f670ebf8998c9d86188f046af7da67a40a2dcbb00a6a8a8a1a84dffe1971fb29ace38fbf53262934bc05cd0894b69efbf0c345b1e0d212d58d39e492e1a0799b717772fc25747a9b6a66e0b3d671a960d6017920838a425806c457c91aa8d5ce087eb32490e0efcb0b6eb51ce8d5ad102f0fb37c11b1a2763f3acdc200bc5c269e63c3b38b2e10999e4cd61de09c3e54d5519efbb45d6e55d3ffbe4eb8ae59d39d52060aa8240777525c0f33b54d426101a3e6f67c695d08f5a32987bf0b0e857a3e44e55d9ee"
+
+test "Blood opens a TypeScript manifest and authenticates its revision before release" {
+    provide { nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let master: [u8; 32] = [0; 32]
+        for index in 0..32 { master[index] = index.to_u8() }
+        let frame = std.enc.hex_decode_vec(LEGACY_FRAME)?
+        let manifest = decrypt_manifest(frame, LEGACY_REVISION, master, LEGACY_VAULT)?
+        assert(manifest.entries.len() == 1)
+        assert(manifest.entries[0].id == "123e4567-e89b-42d3-a456-426614174004")
+        let repacked = encrypt_manifest(manifest, master)?
+        let plaintext = decrypt_object(repacked.frame, master, LEGACY_VAULT, repacked.reference)?
+        assert(encode_manifest(manifest)?.view_of() == plaintext.view_of())
+        let altered = LEGACY_REVISION.replace("03:04:05.006Z", "03:04:05.007Z")
+        let rejected: Option<Manifest> = try decrypt_manifest(frame, altered, master, LEGACY_VAULT)
+        assert(rejected.is_none())
+        let wrong_vault = "123e4567-e89b-42d3-a456-426614174001"
+        let foreign: Option<Manifest> = try decrypt_manifest(frame, LEGACY_REVISION, master, wrong_vault)
+        assert(foreign.is_none())
+    }
+}

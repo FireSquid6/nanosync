@@ -1,0 +1,244 @@
+--- Runtime.swift
++++ Runtime.swift
+@@ -1,7 +1,7 @@
+ import Foundation
++import OSLog
+ import SwiftUI
+ import UIKit
+-import UserNotifications
+ 
+ struct Node: Decodable {
+     let kind, key, label, value: String
+@@ -10,8 +10,14 @@
+     let style, icon, hint, keyboard: String?
+     let padding, spacing: Int?
+ 
+-    var hasSecureContent: Bool {
+-        (kind == "secure" && !value.isEmpty) || children.contains(where: \.hasSecureContent)
++    var isReadOnly: Bool {
++        guard value.isEmpty else { return false }
++        switch kind {
++        case "column": return children.allSatisfy(\.isReadOnly)
++        case "text": return children.isEmpty
++        case "button": return children.isEmpty && ["ios", "android", "sync-status", "back"].contains(key)
++        default: return false
++        }
+     }
+ }
+ 
+@@ -24,43 +30,20 @@
+     let root: Node
+     let persist: Bool
+     let effects: [Effect]
++    let state: String
+ }
+ 
+-struct HostError: Error {
+-    let code: String
+-    init(_ code: String) { self.code = code }
+-}
++struct HostError: Error {}
+ 
+ @MainActor
+ final class Model: ObservableObject {
+-    nonisolated static let selectedApp = CommandLine.arguments.dropFirst().first {
+-        ["counter", "todos", "sync", "kit"].contains($0)
+-    } ?? "todos"
+-
+     @Published private(set) var root: Node?
+     @Published private(set) var failed = false
+-    private let app: String
+-    private let native = NativeEffects()
+-    private let headless: Bool
+-    private var finish: ((Bool) -> Void)?
+-    private var closed = false
++    private let log = Logger(subsystem: "org.nanosync.blood.preview", category: "bridge")
+     private var started = false
+     private var lifecycle: ScenePhase?
+-    private var state: [UInt8]
+-    private var secureSession = false
++    private var state: [UInt8] = []
+     private var output = [UInt8](repeating: 0, count: 4096)
+-    private var pending: [UUID: Task<Void, Never>] = [:]
+-    private var named: [String: UUID] = [:]
+-
+-    init(app: String = Model.selectedApp, finish: ((Bool) -> Void)? = nil) {
+-        self.app = app
+-        self.finish = finish
+-        headless = finish != nil
+-        let saved = Self.restores(app) ? UserDefaults.standard.string(forKey: app) ?? "" : ""
+-        state = Array(saved.utf8)
+-    }
+-
+-    private static func restores(_ app: String) -> Bool { app == "counter" || app == "todos" }
+ 
+     func transition(_ phase: ScenePhase) {
+         guard phase != lifecycle, phase == .active || started else { return }
+@@ -77,143 +60,52 @@
+         }
+     }
+ 
++    // Keep the upstream renderer interface, but never accept input from secret controls.
+     func send(_ action: String, _ value: String = "", secure: Bool = false) {
+-        guard !closed else { return }
+-        if secure && !value.isEmpty { secureSession = true }
++        guard !secure else { return }
+         do {
+             let frame = try step(action, value)
+-            if frame.root.hasSecureContent { secureSession = true }
+-            if frame.persist && Self.restores(app) && !secureSession {
+-                UserDefaults.standard.set(String(decoding: state, as: UTF8.self), forKey: app)
+-            }
+-            if !headless { root = frame.root }
++            root = frame.root
+             failed = false
+-            for effect in frame.effects {
+-                guard !closed else { break }
+-                start(effect)
+-            }
++            if action.isEmpty { log.notice("Nanosync read-only frame accepted") }
+         } catch {
+             failed = true
+-            if headless { close(success: false) }
++            log.error("Nanosync preview rejected a transition")
+         }
+     }
+ 
+-    func close(success: Bool = false) {
+-        guard !closed else { return }
+-        closed = true
+-        pending.values.forEach { $0.cancel() }
+-        pending.removeAll()
+-        named.removeAll()
+-        native.close()
+-        state.removeAll()
+-        output.removeAll()
+-        root = nil
+-        let complete = finish
+-        finish = nil
+-        complete?(success)
++    private func dispatch(_ input: Data) throws -> UInt64 {
++        let size = input.withUnsafeBytes { bytes in
++            mobile_dispatch(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
++                            state, state.count, &output, output.count)
++        }
++        guard blood_last_trap_code() == 0 else { throw HostError() }
++        return size
+     }
+ 
+     private func step(_ action: String, _ value: String) throws -> Frame {
+-        let input = try JSONEncoder().encode(["app": app, "action": action, "value": value])
+-        let size = input.withUnsafeBytes { bytes in
+-            let start = bytes.bindMemory(to: UInt8.self).baseAddress
+-            var size = mobile_dispatch(start, bytes.count, state, state.count, &output, output.count)
+-            if size > output.count && size <= 8_388_608 {
+-                output = [UInt8](repeating: 0, count: Int(size))
+-                size = mobile_dispatch(start, bytes.count, state, state.count, &output, output.count)
+-            }
+-            return size
++        let input = try JSONEncoder().encode(["app": "nanosync", "action": action, "value": value])
++        var size = try dispatch(input)
++        if size > output.count && size <= 8_388_608 {
++            output = [UInt8](repeating: 0, count: Int(size))
++            size = try dispatch(input)
+         }
+-        guard size >= 5, size <= output.count else { throw HostError("frame") }
++        guard size >= 5, size <= output.count else { throw HostError() }
+         defer { _ = output.withUnsafeMutableBytes { $0[0..<Int(size)].initializeMemory(as: UInt8.self, repeating: 0) } }
+         let length = output.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+         let offset = 4 + Int(length)
+-        guard offset < size else { throw HostError("frame") }
++        guard length <= 32, offset < size else { throw HostError() }
+         let frame = try JSONDecoder().decode(Frame.self, from: Data(output[offset..<Int(size)]))
+-        state = Array(output[4..<offset])
++        let route = output[4..<offset]
++        guard ["", "ios", "android", "sync-status"].contains(where: { route.elementsEqual($0.utf8) }),
++              frame.state.isEmpty, !frame.persist, frame.effects.isEmpty,
++              frame.root.isReadOnly else { throw HostError() }
++        state = Array(route)
+         return frame
+     }
+-
+-    private func cancel(_ id: String) {
+-        guard let ticket = named.removeValue(forKey: id) else { return }
+-        pending.removeValue(forKey: ticket)?.cancel()
+-    }
+-
+-    private func start(_ effect: Effect) {
+-        if effect.op == "finish" && headless {
+-            close(success: true)
+-            return
+-        }
+-        if effect.op == "cancel", let target = effect.args["id"] { cancel(target) }
+-        if !effect.id.isEmpty { cancel(effect.id) }
+-        let ticket = UUID()
+-        let native = self.native
+-        let app = self.app
+-        let headless = self.headless
+-        pending[ticket] = Task { [weak self] in
+-            defer { self?.retire(effect.id, ticket) }
+-            do {
+-                try Task.checkCancellation()
+-                if effect.op == "network.subscribe" {
+-                    guard !effect.id.isEmpty else { return }
+-                    for await _ in native.networkChanges() {
+-                        try Task.checkCancellation()
+-                        let status = try await native.run("network.status", [:], app: app, headless: headless)
+-                        self?.reply(effect.id, status, ticket: ticket, terminal: false)
+-                    }
+-                    return
+-                }
+-                let result = try await native.run(effect.op, effect.args, app: app, headless: headless) { [weak self] update in
+-                    Task { @MainActor [weak self] in
+-                        guard let self, self.named[effect.id] == ticket else { return }
+-                        self.send(effect.id + ":progress", update)
+-                    }
+-                }
+-                if effect.op == "secure.get", !result.isEmpty { self?.secureSession = true }
+-                self?.reply(effect.id, result, ticket: ticket)
+-            } catch is CancellationError {
+-                return
+-            } catch {
+-                let code = (error as? HostError)?.code ?? (error as? LocalizedError)?.errorDescription ?? "failed"
+-                let safe = code.range(of: "^[a-z0-9_-]{1,32}$", options: .regularExpression) != nil
+-                self?.reply(effect.id, safe ? code : "failed", ticket: ticket, error: true)
+-            }
+-        }
+-        if !effect.id.isEmpty { named[effect.id] = ticket }
+-    }
+-
+-    private func retire(_ id: String, _ ticket: UUID) {
+-        pending.removeValue(forKey: ticket)
+-        if named[id] == ticket { named.removeValue(forKey: id) }
+-    }
+-
+-    private func reply(_ id: String, _ value: String, ticket: UUID, error: Bool = false, terminal: Bool = true) {
+-        guard !id.isEmpty, named[id] == ticket, !Task.isCancelled else { return }
+-        if terminal { retire(id, ticket) }
+-        send(error ? id + ":error" : id, value)
+-    }
+ }
+ 
+ @MainActor
+ final class MobileDelegate: NSObject, UIApplicationDelegate {
+     let model = Model()
+-
+-    func application(_ application: UIApplication, didFinishLaunchingWithOptions options:
+-                     [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+-        BackgroundWork.shared.register()
+-        UNUserNotificationCenter.current().delegate = NotificationPresentation.shared
+-        return true
+-    }
+-
+-    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+-        model.send("lifecycle", "unlocked")
+-    }
+-
+-    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+-        model.send("lifecycle", "memoryWarning")
+-    }
+-
+-    func applicationWillTerminate(_ application: UIApplication) {
+-        model.close()
+-    }
+ }

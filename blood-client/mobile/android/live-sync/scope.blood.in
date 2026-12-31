@@ -1,0 +1,27 @@
+namespace nanosync_android_live_sync
+
+priv extern service CheckpointScope {
+    fn set(fd: i32) = "nanosync_android_live_set_checkpoint_stage"
+}
+
+@export("nanosync_android_live_checkpoint_scope")
+pub fn checkpoint_scope(fd: i32) {
+    provide { CheckpointScope } { CheckpointScope.set(fd) }
+}
+
+@export("nanosync_android_http_proof_bind")
+pub fn bind_http(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { nanosync_http_android.AndroidRegistration } {
+        nanosync_http_android.AndroidRegistration.register(env, type)
+    }
+}
+
+@export("nanosync_android_live_crypto_enter")
+pub fn enter_crypto(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 {
+    provide { nanosync_sync_android.JniScope } { nanosync_sync_android.JniScope.enter(env, type) }
+}
+
+@export("nanosync_android_live_crypto_leave")
+pub fn leave_crypto() -> i32 {
+    provide { nanosync_sync_android.JniScope } { nanosync_sync_android.JniScope.leave() }
+}

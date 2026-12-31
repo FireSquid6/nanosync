@@ -1,0 +1,58 @@
+namespace nanosync_daemon
+
+priv fn bindings_json(client: str) -> str
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bindings = read_bindings(client)?
+    let parent = open_schedule_directory(client)?
+    defer parent.close() ?? ()
+    let records: Vec<str> = []
+    let servers = parent.open_dir_at_nofollow("servers") catch {
+        std.os.Errno { code } if code == std.os.ENOENT => {
+            for binding in bindings { records.push(binding_json(binding, "null")) }
+            return "{\"bindings\":[${std.text.join(records, ",") }]}"
+        },
+        _ => ?,
+    }
+    defer servers.close() ?? ()
+    let path = std.path.join(client, "servers")
+    let stamp = servers.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_schedule_directory(path, stamp)?
+    let aliases: Map<str, str> = Map.new()
+    for binding in bindings {
+        let id = binding.server_id
+        let alias = if aliases.lookup(id) is .Some(saved) { saved.clone() } else {
+            let value = read_server_alias(servers, id)?
+            aliases.insert(id.clone(), value.clone())
+            value
+        }
+        records.push(binding_json(binding, alias))
+    }
+    if !same_schedule_stamp(stamp, servers.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
+    check_schedule_directory(path, stamp)?
+    "{\"bindings\":[${std.text.join(records, ",") }]}"
+}
+
+priv fn read_server_alias(servers: std.os.DirFd, id: str) -> str
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(text) = read_private_state(servers, "$id.json", 2048)? else { return "null" }
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) {
+        if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !fields.at_end() { fail .Invalid }
+    let record = std.json.Cursor.new(text)
+    if record.field("version")?.as_f64()? != 1.0 || record.field("serverId")?.as_str()? != id { fail .Invalid }
+    std.json.encode(record.field("name")?.as_str()?)
+}
+
+priv fn binding_json(binding: Binding, alias: str) -> str {
+    let body = binding_record_json(binding)
+    "${body[0..body.len() - 1]},\"serverAlias\":$alias}"
+}
+
+priv fn binding_record_json(binding: Binding) -> str {
+    "{\"version\":1,\"connectionId\":${std.json.encode(binding.connection_id)},\"root\":${std.json.encode(binding.root)},\"serverId\":${std.json.encode(binding.server_id)},\"vaultId\":${std.json.encode(binding.vault_id)},\"deviceId\":${std.json.encode(binding.device_id)}}"
+}

@@ -1,0 +1,97 @@
+namespace nanosync_replica
+
+@derive(Copy, Eq)
+pub struct StatusSummary {
+    pub applied_sequence: u64
+    pub accepted_sequence: u64
+    pub open_conflict_count: u64
+}
+
+@derive(Copy)
+pub enum StatusSummaryError { Unavailable }
+
+// The caller owns and has validated the journal. None means all three values are zero.
+pub fn read_status_summary(database: nanosync_sqlite.Database) -> Option<StatusSummary>
+    needs { nanosync_sqlite.Native } fails { StatusSummaryError } {
+    {
+        // Nest safely if the caller already owns a transaction; all three reads share its snapshot.
+        database.exec("SAVEPOINT nanosync_status_summary")?
+        errdefer database.exec("RELEASE nanosync_status_summary") ?? ()
+        let applied = read_head(database, .Applied)?
+        let accepted = read_head(database, .Accepted)?
+        if precedes(accepted, applied) { fail JournalError.HeadOrder }
+        let conflicts = open_conflict_count(database)?
+        database.exec("RELEASE nanosync_status_summary")?
+        if accepted.sequence == 0 && conflicts == 0 { .None } else {
+            .Some(StatusSummary { applied_sequence: applied.sequence,
+                accepted_sequence: accepted.sequence, open_conflict_count: conflicts })
+        }
+    } catch { _ => fail .Unavailable }
+}
+
+// Read-only dirty check under the replica lock; never publish or recover pending work here.
+pub fn has_unsynced_work(database: nanosync_sqlite.Database, root: str, ignore: nanosync_sync.IgnoreMatcher) -> bool
+    needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc, nanosync_sync.UnicodeNames, nanosync_sync.NativeCrypto }
+    fails { ApplyError, JournalError, PreflightError, TreeScanError, InstallError, nanosync_sqlite.SqlError,
+        std.Malformed, std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError } {
+    let pending = database.prepare("SELECT 1 FROM proposals UNION ALL SELECT 1 FROM hydration UNION ALL SELECT 1 FROM restores UNION ALL SELECT 1 FROM operations WHERE state<>'done' UNION ALL SELECT 1 FROM transfers WHERE state<>'done' LIMIT 1")?
+    defer pending.finish() ?? ()
+    if pending.next()? || read_head(database, .Accepted)? != read_head(database, .Applied)? { return true }
+    let inventory = read_inventory(database)?
+    let snapshot = scan_tree(root, ignore)?
+    let previous: Map<str, InventoryEntry> = Map.new()
+    for entry in inventory.entries {
+        if entry.kind != .Tombstone && !ignore.ignores(entry.path, entry.kind == .Directory) {
+            previous.insert(entry.path.clone(), entry.clone())
+        }
+    }
+    let found: Set<str> = Set.new()
+    for actual in snapshot {
+        if actual.path.is_empty() { continue }
+        let _ = found.insert(actual.path.clone())
+        let .Some(expected) = previous.lookup(actual.path) else { return true }
+        if expected.evicted || actual.kind != expected.kind { return true }
+        if actual.kind == .File {
+            let .Some(hash) = expected.fingerprint else { return true }
+            if expected.executable.is_none() { return true }
+            verify_preflight_file(root, snapshot[0].stamp, actual, hash, expected.executable) catch {
+                PreflightError.Content { .. } => return true,
+                _ => ?,
+            }
+        }
+    }
+    for entry in inventory.entries {
+        if !entry.path.is_empty() && entry.kind != .Tombstone && !entry.evicted &&
+            !ignore.ignores(entry.path, entry.kind == .Directory) && !found.contains(entry.path) { return true }
+    }
+    verify_scan_still_current(root, ignore, snapshot)?
+    false
+}
+
+pub fn open_conflict_count(database: nanosync_sqlite.Database) -> u64
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = database.prepare("SELECT count(*) FROM conflicts WHERE state='open'")?
+    defer row.finish() ?? ()
+    if !row.next()? { fail nanosync_sqlite.SqlError.Type }
+    row.integer(0)?.to_u64()
+}
+
+// Called inside the applied-inventory transaction, using only the authenticated manifest.
+priv fn reconcile_conflicts(database: nanosync_sqlite.Database, manifest: nanosync_sync.Manifest)
+    needs { nanosync_sqlite.Native } fails { ApplyError, nanosync_sqlite.SqlError, std.Malformed } {
+    database.exec("UPDATE conflicts SET state='resolved' WHERE state='open'")?
+    for entry in manifest.entries {
+        if entry.data is .Tombstone { .. } { continue }
+        let .Some(lineage) = entry.conflict else { continue }
+        let write = database.prepare("INSERT INTO conflicts VALUES(?1,?1,?2,'open') ON CONFLICT(id) DO UPDATE SET state='open' WHERE entry_id=excluded.entry_id AND source_revision=excluded.source_revision")?
+        defer write.finish() ?? ()
+        write.bind_text(1, entry.id)?
+        write.bind_text(2, lineage.source_revision_id)?
+        if write.next()? { fail .Invalid }
+        let row = database.prepare("SELECT entry_id,source_revision,state FROM conflicts WHERE id=?")?
+        defer row.finish() ?? ()
+        row.bind_text(1, entry.id)?
+        if !row.next()? || row.text(0, 36)? != entry.id || row.text(1, 36)? != lineage.source_revision_id ||
+            row.text(2, 8)? != "open" { fail .Conflict }
+    }
+}

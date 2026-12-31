@@ -1,0 +1,94 @@
+namespace nanosync_daemon
+
+@derive(Copy, Eq)
+pub enum RpcMethod { ConnectionsList, Enroll, Remove, VaultsList, Unlock, PointsList, Connect, Repair, Disconnect, Pause, Resume, Sync, Status, SchedulerStep }
+
+pub struct RpcRequest {
+    pub method: RpcMethod
+    pub params: str
+}
+
+pub const RPC_BODY_LIMIT: u64 = 32_768
+
+pub fn decode_rpc_request(body: [u8]) -> RpcRequest fails { Error } {
+    if body.len() > RPC_BODY_LIMIT { fail .Invalid }
+    decode_rpc_json(std.text.from_utf8_slice(body) catch { _ => fail Error.Invalid }) catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail Error.Invalid,
+        _ => ?,
+    }
+}
+
+priv fn decode_rpc_json(body: str) -> RpcRequest fails { Error, std.json.Bad, std.Malformed } {
+    let envelope = std.json.Cursor.new(body)
+    let seen: Set<str> = Set.new()
+    while (envelope.next_field()?) is .Some(field) {
+        let name = rpc_field_name(field.key_raw)?
+        if !seen.insert(name.clone()) || (name != "method" && name != "version" && name != "params") { fail .Invalid }
+    }
+    if seen.len() != 3 || !envelope.at_end() { fail .Invalid }
+    let root = std.json.Cursor.new(body)
+    if root.field("version")?.as_f64()? != 1.0 { fail .Invalid }
+    let method: RpcMethod = match root.field("method")?.as_str()? {
+        "connections.list" => .ConnectionsList,
+        "connections.enroll" => .Enroll,
+        "connections.remove" => .Remove,
+        "vaults.list" => .VaultsList,
+        "vaults.unlock" => .Unlock,
+        "points.list" => .PointsList,
+        "points.connect" => .Connect,
+        "points.disconnect" => .Disconnect,
+        "points.repair" => .Repair,
+        "points.pause" => .Pause,
+        "points.resume" => .Resume,
+        "sync" => .Sync,
+        "status" => .Status,
+        "test.scheduler.step" => .SchedulerStep,
+        _ => fail Error.Invalid,
+    }
+    let params = std.text.from_utf8_slice(root.field("params")?.raw()?)?
+    validate_rpc_params(method, params)?
+    RpcRequest { method, params: move params }
+}
+
+priv fn rpc_field_name(raw: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let name = std.text.from_utf8_slice(raw)?
+    std.json.decode<str>("\"$name\"")?
+}
+
+priv fn required_rpc_fields(method: RpcMethod) -> Vec<str> {
+    match method {
+        .ConnectionsList | .PointsList | .Status => [],
+        .SchedulerStep => ["now"],
+        .Enroll => ["url", "alias", "deviceName"],
+        .Remove | .VaultsList => ["server"],
+        .Unlock => ["server", "vault", "recoverySecret"],
+        .Connect => ["server", "vault", "path"],
+        .Repair => ["path", "mode"],
+        .Disconnect | .Sync => ["path"],
+        .Pause | .Resume => ["connectionId"],
+    }
+}
+
+priv fn validate_rpc_params(method: RpcMethod, params: str) fails { Error, std.json.Bad, std.Malformed } {
+    let cursor = std.json.Cursor.new(params)
+    let required = required_rpc_fields(method)
+    let seen: Set<str> = Set.new()
+    while (cursor.next_field()?) is .Some(field) {
+        let name = rpc_field_name(field.key_raw)?
+        if !seen.insert(name.clone()) { fail .Invalid }
+        if method == .SchedulerStep && name == "now" {
+            let value = field.value.as_f64()?
+            if value < 0.0 || value > 9_007_199_254_740_991.0 || value.floor() != value { fail .Invalid }
+        } else if required.contains(name) || (method == .Enroll && name == "password") {
+            let value = field.value.as_str()?
+            if value.is_empty() || value.len() > 8192 || value.contains("\0") { fail .Invalid }
+        } else if method == .Enroll && name == "waitMs" {
+            let value = field.value.as_f64()?
+            if value < 0.0 || value > 9_007_199_254_740_991.0 || value.floor() != value { fail .Invalid }
+        } else if (method == .Enroll && name == "fresh") || ((method == .Connect || method == .Repair) && name == "confirmNonempty") ||
+            ((method == .Remove || method == .Disconnect) && name == "force") {
+            let _ = field.value.as_bool()?
+        } else { fail .Invalid }
+    }
+    if !cursor.at_end() || !(required.all { name => seen.contains(name) }) { fail .Invalid }
+}

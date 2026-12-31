@@ -1,0 +1,17 @@
+namespace nanosync_sync
+
+priv layer FixtureNames: UnicodeNames {
+    fn name_key(name: [u8], mut output: [u8]) -> i32 {
+        assert(output.len() == 1024)
+        if name.len() != 1 { return 1025 }
+        output[0] = name[0]
+        1
+    }
+}
+
+test "shared Unicode key dispatch preserves output bounds" {
+    provide { FixtureNames } {
+        assert(unicode_name_key("x") == .Some("x"))
+        assert(unicode_name_key("oversize").is_none())
+    }
+}

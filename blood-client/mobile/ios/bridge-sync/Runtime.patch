@@ -1,0 +1,150 @@
+--- Runtime.swift
++++ Runtime.swift
+@@ -1,5 +1,5 @@
++import Darwin
+ import Foundation
+-import OSLog
+ import SwiftUI
+ import UIKit
+
+@@ -15,7 +15,7 @@
+         switch kind {
+         case "column": return children.allSatisfy(\.isReadOnly)
+         case "text": return children.isEmpty
+-        case "button": return children.isEmpty && ["ios", "android", "sync-status", "back"].contains(key)
++        case "button": return children.isEmpty && ["run-fixture", "sync-status", "back"].contains(key)
+         default: return false
+         }
+     }
+@@ -39,41 +39,83 @@
+ final class Model: ObservableObject {
+     @Published private(set) var root: Node?
+     @Published private(set) var failed = false
+-    private let log = Logger(subsystem: "org.nanosync.blood.preview", category: "bridge")
+     private var started = false
+     private var lifecycle: ScenePhase?
+     private var state: [UInt8] = []
+     private var output = [UInt8](repeating: 0, count: 4096)
++    private var readingStatus = false
++    private var route: String { String(decoding: state, as: UTF8.self) }
+
+     func transition(_ phase: ScenePhase) {
+         guard phase != lifecycle, phase == .active || started else { return }
+         lifecycle = phase
+         if !started {
+             started = true
+-            send("")
+-        }
+-        switch phase {
+-        case .active: send("lifecycle", "active")
+-        case .inactive: send("lifecycle", "inactive")
+-        case .background: send("lifecycle", "background")
+-        @unknown default: break
++            if BridgeFixture.statusOnly {
++                update("status-only", expected: "offline")
++            } else {
++                update("")
++                if BridgeFixture.harnessEvent { send("run-fixture") }
++            }
++        } else if !route.hasSuffix("-status") {
++            update("lifecycle")
+         }
+     }
+
+-    // Keep the upstream renderer interface, but never accept input from secret controls.
++    // The upstream renderer cannot dispatch a native completion or any input value.
+     func send(_ action: String, _ value: String = "", secure: Bool = false) {
+-        guard !secure else { return }
++        guard !secure, value.isEmpty else { return }
++        switch (action, route) {
++        case ("run-fixture", "ready"):
++            guard !BridgeFixture.statusOnly else { return }
++            update(action)
++        case ("sync-status", "offline"), ("sync-status", "published-status-ready"):
++            guard !readingStatus else { return }
++            readingStatus = true
++            let expected = route == "offline" ? "offline-status" : "published-status"
++            Task {
++                defer { readingStatus = false }
++                let summary = await BridgeFixture.readStatus()
++                update("status:result", value: summary, expected: expected)
++            }
++        case ("back", "offline-status"):
++            update(action, expected: "offline")
++        case ("back", "published-status"):
++            update(action, expected: "published-status-ready")
++        default:
++            return
++        }
++    }
++
++    private func update(_ action: String, value: String = "", expected: String? = nil) {
+         do {
+-            let frame = try step(action, value)
++            let frame = try step(action, value: value, expected: expected)
+             root = frame.root
+             failed = false
+-            if action.isEmpty { log.notice("Nanosync read-only frame accepted") }
++            if !frame.effects.isEmpty {
++                Task { await finishFixture() }
++            }
+         } catch {
+             failed = true
+-            log.error("Nanosync preview rejected a transition")
+         }
+     }
+
++    private func finishFixture() async {
++        let result = await BridgeFixture.run()
++        do {
++            let withStatus = result == .published && BridgeFixture.statusAfterPublish
++            let frame = try step(withStatus ? "fixture:published-status" : result.action,
++                                 expected: withStatus ? "published-status-ready" : result.rawValue)
++            root = frame.root
++            failed = false
++            print("BRIDGE committed \(result.rawValue)")
++        } catch {
++            failed = true
++            print("BRIDGE rejected completion")
++        }
++        fflush(nil)
++    }
++
+     private func dispatch(_ input: Data) throws -> UInt64 {
+         let size = input.withUnsafeBytes { bytes in
+             mobile_dispatch(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+@@ -83,7 +125,7 @@
+         return size
+     }
+
+-    private func step(_ action: String, _ value: String) throws -> Frame {
++    private func step(_ action: String, value: String = "", expected: String? = nil) throws -> Frame {
+         let input = try JSONEncoder().encode(["app": "nanosync", "action": action, "value": value])
+         var size = try dispatch(input)
+         if size > output.count && size <= 8_388_608 {
+@@ -96,11 +138,20 @@
+         let offset = 4 + Int(length)
+         guard length <= 32, offset < size else { throw HostError() }
+         let frame = try JSONDecoder().decode(Frame.self, from: Data(output[offset..<Int(size)]))
+-        let route = output[4..<offset]
+-        guard ["", "ios", "android", "sync-status"].contains(where: { route.elementsEqual($0.utf8) }),
+-              frame.state.isEmpty, !frame.persist, frame.effects.isEmpty,
+-              frame.root.isReadOnly else { throw HostError() }
+-        state = Array(route)
++        let route = String(decoding: output[4..<offset], as: UTF8.self)
++        let phases = ["ready", "working", "offline", "offline-status", "published-status", "published-status-ready"]
++            + BridgeFixture.Result.allCases.map(\.rawValue)
++        guard phases.contains(route), expected == nil || route == expected,
++              frame.state.isEmpty, !frame.persist, frame.root.isReadOnly else { throw HostError() }
++        if action == "run-fixture" {
++            guard route == "working", frame.effects.count == 1, let effect = frame.effects.first,
++                  effect.id == "fixture", effect.op == "nanosync.ios.fixture", effect.args.isEmpty else {
++                throw HostError()
++            }
++        } else if !frame.effects.isEmpty {
++            throw HostError()
++        }
++        state = Array(route.utf8)
+         return frame
+     }
+ }

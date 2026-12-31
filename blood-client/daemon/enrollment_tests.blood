@@ -1,0 +1,93 @@
+namespace nanosync_daemon
+
+priv fn enrollment_fixture() -> Enrollment {
+    Enrollment { url: "http://127.0.0.1:1", token: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        device: "123e4567-e89b-42d3-a456-426614174001", name: "Original device", alias: "Home",
+        fingerprint: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        server: "123e4567-e89b-42d3-a456-426614174002", expires: 1000 }
+}
+
+test "enrollment accepts legacy 202 pending and recognizes terminal status responses" {
+    let cases: Vec<(i32, str)> = [(202, "pending"), (200, "approved"), (202, "denied"), (200, "expired")]
+    for (http, status) in cases {
+        let reply = nanosync_http.Response { status: http, json: true,
+            bytes: std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"$status\"}") }
+        assert(enrollment_status(reply)? == status)
+    }
+    assert(enrollment_status(nanosync_http.Response { status: 401, json: false, bytes: [] })? == "expired")
+    assert(try { enrollment_status(nanosync_http.Response { status: 200, json: true,
+        bytes: std.bytes.of_str("{\"status\":\"unknown\"}") })?; false } catch { Error.Invalid => true, _ => ? })
+}
+
+test "enrollment HTTP failures preserve validated protocol codes and classify malformed proxy bodies" {
+    let reply = nanosync_http.Response { status: 403, json: true,
+        bytes: std.bytes.of_str("{\"protocolVersion\":1,\"code\":\"FORBIDDEN\",\"message\":\"private server diagnostics\"}") }
+    let .Remote { status, body } = enrollment_http_error(reply) else { assert(false); return }
+    assert(status == 403 && body.code == "FORBIDDEN")
+    let malformed = nanosync_http.Response { status: 503, json: false, bytes: std.bytes.of_str("private proxy text") }
+    let .Remote { status: unavailable, body: safe } = enrollment_http_error(malformed) else { assert(false); return }
+    assert(unavailable == 503 && safe.code == "ERROR")
+}
+
+priv fn enrollment_params(fresh: bool = false) -> str {
+    "{\"url\":\"http://127.0.0.1:1/\",\"deviceName\":\"Changed ignored on resume\",\"alias\":\"Home\",\"fresh\":$fresh}"
+}
+
+test "enrollment expiry is exact and terminal resume keeps private identity without network" {
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_replica.NativeInstall } {
+        let scratch = std.r#test.TempDir.with_prefix("enrollment-expiry")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let item = enrollment_fixture()
+        save_enrollment(root, item, false)?
+        let id = std.enc.hex_str(nanosync_sync.sha256(item.url)?)
+        let before = connection_summary(enrollment_json(item), id, true, 999)?
+        let boundary = connection_summary(enrollment_json(item), id, true, 1000)?
+        assert(before.contains("\"status\":\"pending\""))
+        assert(boundary.contains("\"status\":\"expired\""))
+        let result = enroll_connection(root, enrollment_params(), 1000)?
+        assert(result.contains("\"status\":\"expired\""))
+        assert(!result.contains(item.token) && !result.contains(item.fingerprint))
+        let saved = read_connection_records<Enrollment, Error>(root, true, { text, key => decode_enrollment(text, key) catch { _ => fail Error.Invalid } })?
+        assert(saved.len() == 1 && saved[0].device == item.device && saved[0].name == item.name && saved[0].status == "expired")
+        assert(try { enroll_connection(root, enrollment_params(true), 1000)?; false } catch { Error.Unknown => true, _ => ? })
+    }
+}
+
+test "approval publication resumes after a crash between durable registration and pending deletion" {
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_replica.NativeInstall } {
+        let scratch = std.r#test.TempDir.with_prefix("enrollment-publish")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let item = enrollment_fixture()
+        save_enrollment(root, item, false)?
+        let approved = complete_enrollment(root, item)?
+        let original = std.sys.Fs.read_text(std.path.join(std.path.join(root, "servers"), "${item.server}.json"))?
+        save_enrollment(root, item, false)?
+        assert(enroll_connection(root, enrollment_params(), 999)? == approved)
+        assert(read_connection_records<str, Error>(root, true, { text, _ => text.clone() })?.is_empty())
+        assert(std.sys.Fs.read_text(std.path.join(std.path.join(root, "servers"), "${item.server}.json"))? == original)
+        let conflict = item.clone()
+        conflict.device = "123e4567-e89b-42d3-a456-426614174003"
+        save_enrollment(root, conflict, false)?
+        assert(try { enroll_connection(root, enrollment_params(), 999)?; false } catch { Error.Duplicate => true, _ => ? })
+        assert(std.sys.Fs.read_text(std.path.join(std.path.join(root, "servers"), "${item.server}.json"))? == original)
+    }
+}
+
+test "denied enrollment stays terminal and alias mismatch cannot rewrite a request" {
+    provide { NativeForeground, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live,
+        nanosync_http_curl.Curl, nanosync_sync_native.OpenSsl, nanosync_replica.NativeInstall } {
+        let scratch = std.r#test.TempDir.with_prefix("enrollment-denied")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let item = enrollment_fixture()
+        item.status = "denied"
+        save_enrollment(root, item, false)?
+        assert(try { enroll_connection(root, enrollment_params().replace("Home", "Different"), 999)?; false } catch { Error.Duplicate => true, _ => ? })
+        assert(enroll_connection(root, enrollment_params(), 999)?.contains("\"status\":\"denied\""))
+        assert(!valid_enrollment_name("bad\nname") && !valid_enrollment_name(""))
+    }
+}

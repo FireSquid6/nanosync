@@ -1,0 +1,55 @@
+namespace nanosync_daemon
+
+// Read local controls before running a bound replica. Never adopt a copied marker or follow a symlink.
+pub fn read_bound_ignore_rules(client: str, binding: Binding) -> str
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = binding.root
+    if !nanosync_protocol.valid_uuid(binding.connection_id) || !root.starts_with("/") || root.contains("\0") ||
+        !client.starts_with("/") || client.contains("\0") || std.sys.Fs.resolve(client)? != client ||
+        root == "/" || client == "/" || root == client || root.starts_with("$client/") || client.starts_with("$root/") ||
+        std.sys.Fs.resolve(root)? != root { fail ScheduleFileError.Unsafe }
+    let directory = std.os.DirFd.open_dir_nofollow(root)?
+    defer directory.close() ?? ()
+    let before = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(before) & 0o170000) != 0o040000 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(before)) { fail ScheduleFileError.Unsafe }
+    let .Some(marker) = read_private_state(directory, ".nanosync", 512)? else { fail Error.Unknown }
+    let decoded = std.json.Cursor.new(marker)
+    let keys: Set<str> = Set.new()
+    while (decoded.next_field()?) is .Some(field) {
+        if !keys.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !decoded.at_end() || keys.len() != 2 { fail .Invalid }
+    let fields = std.json.Cursor.new(marker)
+    if fields.field("version")?.as_f64()? != 1.0 ||
+        fields.field("connectionId")?.as_str()? != binding.connection_id { fail .Invalid }
+    let text = read_ignore_control(directory)?
+    let _ = nanosync_sync.IgnoreMatcher.parse(text) catch { nanosync_sync.IgnoreError.InvalidPattern => fail Error.Invalid }
+    if !same_schedule_stamp(before, std.os.lstat(root)?) || std.sys.Fs.resolve(root)? != root { fail ScheduleFileError.Unsafe }
+    text
+}
+
+priv fn read_ignore_control(directory: std.os.DirFd) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let name = nanosync_sync.IGNORE_FILE
+    let before = directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return "",
+        _ => ?,
+    }
+    let limit: u64 = 65_536
+    if (std.sys.stat_mode(before) & 0o170022) != 0o100000 || std.sys.stat_nlink(before) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(before)) || std.sys.stat_size(before) > limit.to_i64() {
+        fail .Unsafe
+    }
+    let file = directory.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.os.close_quiet(move file)
+    if !same_schedule_stamp(before, file.fstat()?) { fail .Unsafe }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        if std.sys.Fs.read_some_max(file, mut bytes, limit + 1 - bytes.len())? == 0 { break }
+    }
+    if bytes.len() > limit || !same_schedule_stamp(before, file.fstat()?) ||
+        !same_schedule_stamp(before, directory.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail .Unsafe }
+    bytes.to_str()?
+}

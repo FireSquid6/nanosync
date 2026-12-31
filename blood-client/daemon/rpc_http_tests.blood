@@ -1,0 +1,51 @@
+namespace nanosync_daemon
+
+test "control HTTP decoder accepts legacy fixed-length and chunked RPC frames" {
+    provide { NativeRpcHttp } {
+        let json = "{\"version\":1,\"method\":\"status\",\"params\":{}}"
+        let fixed = "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\n\r\n$json"
+        assert(decode_rpc_http(fixed)?.method == .Status)
+        let chunked = "POST /rpc HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2b\r\n$json\r\n0\r\n\r\n"
+        assert(decode_rpc_http(chunked)?.method == .Status)
+    }
+}
+
+test "control peer reads a request across socket read boundaries without waiting for EOF" {
+    provide { NativeControl, NativeRpcHttp, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.new_in("/tmp", "nanosync-rpc")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = std.path.join(root, "control.sock")
+        let json = "{\"version\":1,\"method\":\"status\",\"params\":{}}"
+        let prefix = "POST /rpc HTTP/1.1\r\nHost: localhost\r\nX-Padding: "
+        let padding = std.text.from_utf8(Vec.filled(4087 - prefix.len(), 97))?
+        let request = "$prefix$padding\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\n\r\n$json"
+        with_control_listener(root, { listener =>
+            let client = std.os.unix_connect(path)?
+            defer std.os.close_quiet(move client)
+            std.sys.Fs.write_all(client, request)?
+            let peer = accept_control_peer(listener)?
+            defer std.os.close_quiet(move peer)
+            assert(read_control_request(peer)?.method == .Status)
+        })?
+    }
+}
+
+test "control HTTP decoder refuses invalid or incomplete framing" {
+    provide { NativeRpcHttp } {
+        let json = "{\"version\":1,\"method\":\"status\",\"params\":{}}"
+        let start = "POST /rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        let length = "Content-Length: ${json.len()}\r\n"
+        let valid = "$start$length\r\n$json"
+        for frame in [
+            valid.replace("POST /rpc", "GET /rpc"),
+            valid.replace("POST /rpc", "POST /other"),
+            valid.replace("application/json", "text/plain"),
+            "$start${length}Content-Type: application/json\r\n\r\n$json",
+            "$start$length\r\n",
+            "$valid$valid",
+        ] {
+            assert((try decode_rpc_http(frame)).is_err())
+        }
+    }
+}

@@ -1,0 +1,54 @@
+namespace nanosync_replica
+
+test "finalizing apply leaves the head untouched until the entire worktree matches" {
+    provide { nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-verified-apply")?
+        defer scratch.close_quiet()
+        let db_path = scratch.join("replica")?
+        let worktree = scratch.join("worktree")?
+        std.sys.Fs.create_dir_mode(worktree, 0o700)?
+        let db = open_replica(db_path, VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, db_path)?
+        let master: [u8; 32] = [0; 32]
+        let limits = nanosync_protocol.Capabilities {
+            object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+            references: 100, parents: 2, presence_batch: 100, page_size: 100,
+            metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+            web_admin_enabled: false,
+        }
+        let revision = cached_text_revision(db, cache, SECOND, FIRST, "expected text", master, limits)?
+        revision.sequence = .Some(2)
+        let target = head(SECOND, 2)
+        record_head(db, .Accepted, target)?
+        prepare_apply(db, FIRST, target)?
+        start_apply(db, FIRST)?
+        prepare_apply(db, DEVICE, target)?
+        let batch: Vec<str> = [FIRST, DEVICE]
+        let ignore = nanosync_sync.IgnoreMatcher.parse("")?
+        let evict: Set<str> = Set.new()
+        let pending: Option<()> = try finish_verified_apply(db, batch, worktree, revision, ignore, evict)
+        assert(pending.is_none() && read_head(db, .Applied)?.sequence == 0)
+        start_apply(db, DEVICE)?
+        let refused = { finish_verified_apply(db, batch, worktree, revision, ignore, evict)?; false } catch {
+            PreflightError.MissingPath { path } => path == "test.txt",
+            _ => ?,
+        }
+        assert(refused && read_head(db, .Applied)?.sequence == 0 && pending_applies(db)?.len() == 2)
+        let path = std.path.join(worktree, "test.txt")
+        std.sys.write_text(path, "expected text")?
+        let subset: Option<()> = try finish_verified_apply(db, [FIRST], worktree, revision, ignore, evict)
+        assert(subset.is_none() && pending_applies(db)?.len() == 2)
+        db.exec("CREATE TRIGGER reject_finish BEFORE UPDATE OF state ON operations WHEN NEW.id = '$DEVICE' BEGIN SELECT raise(ABORT,'injected'); END")?
+        let interrupted: Option<()> = try finish_verified_apply(db, batch, worktree, revision, ignore, evict)
+        assert(interrupted.is_none() && read_head(db, .Applied)?.sequence == 0 && pending_applies(db)?.len() == 2)
+        assert(read_inventory(db)?.entries.is_empty())
+        db.exec("DROP TRIGGER reject_finish")?
+        finish_verified_apply(db, batch, worktree, revision, ignore, evict)?
+        assert(read_head(db, .Applied)? == target && pending_applies(db)?.is_empty())
+        let inventory = read_inventory(db)?
+        assert(inventory.entries.len() == 2 && inventory.identities.len() == 2)
+        assert(inventory.entries[1].revision == .Some(SECOND) && std.sys.Fs.read_text(path)? == "expected text")
+    }
+}

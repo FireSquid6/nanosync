@@ -1,0 +1,31 @@
+namespace nanosync_daemon
+
+test "schedule file preserves the legacy shape and refuses unsafe replacements" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-schedule")?
+        defer scratch.close_quiet()
+        let root = scratch.join("daemon")?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        assert(load_schedule_file(root)? == "{}")
+        let saved = "{\"point\":{\"paused\":true,\"lastSuccess\":null}}"
+        let updated = "{\"point\":{\"paused\":false,\"lastSuccess\":123}}"
+        save_schedule_file(root, saved)?
+        assert(load_schedule_file(root)? == saved)
+        save_schedule_file(root, updated)?
+        assert(load_schedule_file(root)? == updated)
+        let invalid = { save_schedule_file(root, "{\"point\":{}}")?; false } catch {
+            Error.Invalid => true,
+            _ => ?,
+        }
+        assert(invalid)
+        assert(load_schedule_file(root)? == updated)
+        let path = std.path.join(root, "sync-schedule.json")
+        let other = scratch.join("other")?
+        std.sys.Fs.rename(path, other)?
+        std.sys.Fs.symlink(other, path)?
+        let refused_read: Option<str> = try load_schedule_file(root)
+        let refused_write: Option<()> = try save_schedule_file(root, saved)
+        assert(refused_read.is_none() && refused_write.is_none())
+        assert(std.sys.Fs.read_text(other)? == updated)
+    }
+}

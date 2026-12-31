@@ -1,0 +1,47 @@
+--- Binary.kt
++++ Binary.kt
+@@ -125,19 +125,32 @@
+-    private fun hkdf(input: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
++    internal fun hkdf(input: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+         // Android has no public standalone HKDF API. RFC 5869 extract/expand uses provider HMAC.
+-        val expand = hmac(hmac(salt).doFinal(input))
++        val prk = hmac(salt).doFinal(input)
++        val expand = try {
++            hmac(prk)
++        } finally {
++            prk.fill(0)
++        }
+         val output = ByteArray(length)
+         var block = ByteArray(0)
+         var offset = 0
+         var counter = 1
+-        while (offset < length) {
+-            expand.update(block)
+-            expand.update(info)
+-            expand.update(counter.toByte())
+-            block = expand.doFinal()
+-            val count = minOf(block.size, length - offset)
+-            block.copyInto(output, offset, endIndex = count)
+-            offset += count
+-            counter++
++        var completed = false
++        try {
++            while (offset < length) {
++                expand.update(block)
++                expand.update(info)
++                expand.update(counter.toByte())
++                block.fill(0)
++                block = expand.doFinal()
++                val count = minOf(block.size, length - offset)
++                block.copyInto(output, offset, endIndex = count)
++                offset += count
++                counter++
++            }
++            completed = true
++            return output
++        } finally {
++            block.fill(0)
++            if (!completed) output.fill(0)
+         }
+-        return output
+     }

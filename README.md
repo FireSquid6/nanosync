@@ -29,7 +29,7 @@ bun install
 bun packages/cli/src/main.ts --help
 ```
 
-To run the Linux CLI and server from source, see [packages/cli/README.md](packages/cli/README.md).
+To run the Linux CLI and server from source, see [packages/cli/README.md](packages/cli/README.md). For the opt-in Linux port, see the [Blood CLI and native desktop preview](blood-client/README.md).
 
 ## Android
 

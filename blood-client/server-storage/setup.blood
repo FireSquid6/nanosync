@@ -1,0 +1,103 @@
+namespace nanosync_server_storage
+
+pub fn read_bootstrap_proof(root: str) -> Vec<u8> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        let name = std.ffi.CStr.from_str("bootstrap.hex") catch { _ => fail Error.Unsafe }
+        let bytes: Vec<u8> = Vec.filled(64, 0)
+        let result = Native.secret(path, name, mut bytes.items.slice_mut(0, 64))
+        if result == -2 { return [] }
+        if result != 0 { fail Error.Unsafe }
+        let encoded = std.text.from_utf8_slice(bytes) catch { _ => fail Error.Unsafe }
+        if !nanosync_protocol.valid_hex256(encoded) { fail Error.Unsafe }
+        bytes
+    }
+}
+
+pub fn upgrade_metadata(database: nanosync_sqlite.Database)
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let version = scalar(database, "PRAGMA user_version")?
+    if version < 0 || version > 6 { fail Error.Unsafe }
+    validate_metadata(database, version.to_u64())?
+    for index in version.to_u64()..6 {
+        let (name, checksum, _, sql) = SCHEMA_MIGRATIONS[index]
+        let number = index + 1
+        if number == 5 { control(database, "PRAGMA foreign_keys=OFF")? }
+        defer { if number == 5 { control(database, "PRAGMA foreign_keys=ON") ?? () } }
+        control(database, "BEGIN IMMEDIATE")?
+        defer control(database, "ROLLBACK") ?? ()
+        control(database, sql)?
+        execute(database, "INSERT INTO metadata_migrations(version,name,checksum,applied_at_ms) VALUES(?,?,?,?)", ["$number", name.clone(), checksum.clone(), "${now()?}"])?
+        control(database, "PRAGMA user_version=$number")?
+        let foreign = query(database, "PRAGMA foreign_key_check")?
+        defer foreign.finish() ?? ()
+        if step(mut foreign)? { fail Error.Unsafe }
+        control(database, "COMMIT")?
+    }
+    validate_metadata(database)?
+}
+
+pub fn initialize_directory(root: str, bootstrap: bool = true) needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        let status = if bootstrap { Native.initialize(path) } else { Native.initialize_owner(path) }
+        if status != 0 { fail Error.Unsafe }
+    }
+}
+
+pub fn offline(root: str, command: str, input: [u8])
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if command == "--disposable-init" { initialize_directory(root)? }
+    if command == "--disposable-owner" {
+        std.sys.Stdio.write_out("${owner_request(root, input)?}\n")?
+        return
+    }
+    nanosync_daemon.with_daemon_owner(root, { =>
+        let database = open_metadata(root, command == "--disposable-init" || command == "--disposable-upgrade")?
+        defer database.close() ?? ()
+    })?
+    std.sys.Stdio.write_out("{\"protocolVersion\":1,\"status\":\"ready\"}\n")?
+}
+
+pub fn owner_request(root: str, input: [u8]) -> str
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let operation = string_field(std.json.Cursor.new(input), "operation")?
+    let report = one_of(operation, ["storage", "retention-dry-run", "gc-dry-run", "scan", "diagnostics"])
+    if operation != "setup" && operation != "createVault" && !report {
+        let database = open_metadata(root)?
+        defer database.close() ?? ()
+        return owner_operation(database, input)?
+    }
+    nanosync_daemon.with_daemon_owner(root, { => owned_request(root, operation, input)? })?
+}
+
+pub fn owned_request(root: str, operation: str, input: [u8]) -> str
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { Error } {
+        let database = open_metadata(root)?
+        defer database.close() ?? ()
+        if report_operation(operation) {
+            let envelope = std.json.Cursor.new(input)
+            exact(envelope, ["operation", "input"])?
+            let field = envelope.field("input") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            exact(std.json.Cursor.new(bytes), [])?
+            let disk = Disk.open(root)?
+            defer disk.close()
+            maintenance_report(database, disk, operation, now()?)?
+        } else if operation == "createVault" {
+            let disk = Disk.open(root)?
+            defer disk.close()
+            let envelope = std.json.Cursor.new(input)
+            exact(envelope, ["operation", "input"])?
+            let field = envelope.field("input") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            create_vault(database, disk, std.json.Cursor.new(bytes), now()?)?
+        } else { owner_operation(database, input)? }
+}
+
+pub fn report_operation(operation: str) -> bool {
+    one_of(operation, ["storage", "retention-dry-run", "gc-dry-run", "scan", "diagnostics"])
+}

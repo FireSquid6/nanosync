@@ -1,0 +1,26 @@
+namespace nanosync_sync
+
+test "parent recovery rebuilds missing directory ancestors and shares the rescue among siblings" {
+    provide { nanosync_sync_native.OpenSsl, std.sys.Random.Live } {
+        let base = fixture([root(), directory(FIRST, ROOT, "outer"), directory(SECOND, FIRST, "inner")])
+        let first = file(ABSENT, "first.txt", 4, 4)
+        first.parent_id = .Some(SECOND)
+        let sibling = first.clone()
+        sibling.id = "123e4567-e89b-42d3-a456-426614174004"
+        sibling.name = "second.txt"
+        let candidates: Vec<MergeCandidate> = [MergeCandidate { entry: root(), remote_origin: true },
+            MergeCandidate { entry: move first, remote_origin: true }, MergeCandidate { entry: move sibling, remote_origin: true }]
+        let dirs = DirectoryMerge { required: std.SecureMap.new()?, copies: std.SecureMap.new()? }
+        let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+        let identity = MergeIdentity { vault: ROOT, base: FIRST, local: SECOND, remote: ABSENT }
+        let notices: Vec<MergeNotice> = []
+        resolve_directory_parents(base, identity, mut dirs, mut reserved, mut candidates, mut notices)?
+        assert(candidates.len() == 7 && notices.len() == 2)
+        let .Some(inner) = dirs.copies.get_cloned(SECOND) else { assert(false); return }
+        let .Some(outer) = dirs.copies.get_cloned(FIRST) else { assert(false); return }
+        assert(candidates[1].entry.parent_id == .Some(inner.clone()) && candidates[2].entry.parent_id == .Some(inner.clone()))
+        assert(candidates[3].entry.id == SECOND && candidates[3].entry.data is .Tombstone { deleted_kind: .Directory })
+        assert(candidates[4].entry.id == inner && candidates[4].entry.parent_id == .Some(outer.clone()))
+        assert(candidates[6].entry.id == outer && candidates[6].entry.parent_id == .Some(ROOT))
+    }
+}

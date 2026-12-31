@@ -1,0 +1,52 @@
+namespace nanosync_sqlite_proof
+
+priv const VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const DEVICE: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const REVISION: str = "123e4567-e89b-42d3-a456-426614174002"
+
+@export("journal_proof")
+pub fn journal(phase: u8) -> u8 {
+    provide { std.sys.Host, std.os.Libc, nanosync_sqlite.Native } {
+        let result: Option<()> = try open_journal(phase)
+        if result.is_some() { 0 } else { 1 }
+    }
+}
+
+priv fn open_journal(phase: u8) needs { std.sys.Fs, std.os.Libc, nanosync_sqlite.Native }
+    fails { nanosync_replica.OpenError, nanosync_replica.JournalError, nanosync_replica.SchemaError,
+            std.sys.IoError, std.os.Errno, nanosync_sqlite.SqlError, std.Malformed } {
+    if phase == 2 {
+        let wrong_device = {
+            let wrong = nanosync_replica.open_replica("replica", VAULT, REVISION)?
+            wrong.close()?
+            false
+        } catch { nanosync_replica.JournalError.Identity => true, _ => ? }
+        assert(wrong_device)
+    }
+    let db = nanosync_replica.open_replica("replica", VAULT, DEVICE)?
+    defer { assert((try db.close()).is_ok()) }
+    let head = nanosync_protocol.Head { sequence: 1, revision_id: .Some(REVISION.clone()) }
+    if phase == 1 {
+        assert(nanosync_replica.read_head(db, .Applied)?.sequence == 0)
+        nanosync_replica.record_head(db, .Observed, head)?
+        nanosync_replica.record_head(db, .Accepted, head)?
+        nanosync_replica.record_head(db, .Applied, head)?
+    }
+    {
+        let version = db.prepare("PRAGMA user_version")?
+        defer version.finish() ?? ()
+        assert(version.next()?)
+        assert(version.integer(0)? == 7)
+    }
+    for kind in [nanosync_replica.HeadKind.Observed, .Accepted, .Applied] {
+        let stored = nanosync_replica.read_head(db, kind)?
+        assert(stored.sequence == head.sequence && stored.revision_id == head.revision_id)
+    }
+    let empty = nanosync_protocol.Head { sequence: 0, revision_id: .None }
+    let refused = { nanosync_replica.record_head(db, .Accepted, empty)?; false } catch {
+        nanosync_replica.JournalError.RollbackOrFork => true,
+        _ => ?,
+    }
+    assert(refused)
+    nanosync_replica.record_head(db, .Accepted, head)?
+}

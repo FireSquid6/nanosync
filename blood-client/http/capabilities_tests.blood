@@ -1,0 +1,6 @@
+namespace nanosync_http
+
+test "HTTP capability decoding preserves semantic and JSON error categories" {
+    assert(try { decode_capabilities("{}")?; false } catch { HttpError.UnexpectedResponse => true, _ => ? })
+    assert(try { decode_capabilities("{")?; false } catch { std.json.Bad { .. } => true, _ => ? })
+}

@@ -1,0 +1,133 @@
+namespace nanosync_sync
+
+pub const IGNORE_FILE: str = ".nanosyncignore"
+
+pub struct IgnoreMatcher { priv rules: Vec<IgnoreRule> }
+priv struct IgnoreRule { tokens: Vec<GlobToken>, directory_only: bool }
+
+@derive(Copy)
+priv enum GlobToken { Literal { unit: u16 }, Single, Star, GlobStar, Prefix }
+
+@derive(Copy)
+pub enum IgnoreError { InvalidPattern }
+
+pub fn IgnoreMatcher.parse(source: str) -> IgnoreMatcher fails { IgnoreError } {
+    let rules: Vec<IgnoreRule> = []
+    for raw in source.split("\n") {
+        let line = trim_pattern(std.utf16.utf8_to_utf16(raw))
+        if line.len() == 0 || line[0] == '#' { continue }
+        let directory_only = line[line.len() - 1] == '/'
+        let leading_slash = line[0] == '/'
+        let start: u64 = if leading_slash { 1 } else { 0 }
+        let end = line.len() - (if directory_only { 1 } else { 0 })
+        if line[0] == '!' || start >= end { fail .InvalidPattern }
+        let pattern = line[start..end]
+        let anchored = validate_pattern(pattern)? || leading_slash
+        rules.push(IgnoreRule { tokens: compile_pattern(pattern, anchored), directory_only })
+    }
+    IgnoreMatcher { rules: move rules }
+}
+
+pub fn IgnoreMatcher.ignores(matcher: IgnoreMatcher, path: str, directory: bool = false) -> bool {
+    if path.is_empty() { return false }
+    if path == IGNORE_FILE || path == ".nanosync" { return true }
+    if matcher.rules.is_empty() { return false }
+    // JavaScript's non-Unicode regex treats '?' as one UTF-16 code unit.
+    let units = std.utf16.utf8_to_utf16(path)
+    let before = Vec.filled(units.len() + 1, false)
+    let after = Vec.filled(units.len() + 1, false)
+    for rule in matcher.rules {
+        if matches(rule, units, directory, mut before, mut after) { return true }
+    }
+    false
+}
+
+priv fn validate_pattern(pattern: [u16]) -> bool fails { IgnoreError } {
+    let has_slash = false
+    let start: u64 = 0
+    let stars: u64 = 0
+    for i in 0..pattern.len() {
+        let unit = pattern[i]
+        if unit == '\\' || unit == '[' { fail .InvalidPattern }
+        if unit == '*' { stars += 1 } else { stars = 0 }
+        if stars == 3 { fail .InvalidPattern }
+        if unit == '/' {
+            validate_segment(pattern[start..i])?
+            start = i + 1
+            has_slash = true
+        }
+    }
+    validate_segment(pattern[start..pattern.len()])?
+    has_slash
+}
+
+priv fn validate_segment(segment: [u16]) fails { IgnoreError } {
+    if segment.len() == 0 || segment == [46, 46] || segment == [46] { fail .InvalidPattern }
+}
+
+priv fn compile_pattern(pattern: [u16], anchored: bool) -> Vec<GlobToken> {
+    let tokens: Vec<GlobToken> = []
+    if !anchored { tokens.push(.Prefix) }
+    let i: u64 = 0
+    while i < pattern.len() {
+        let unit = pattern[i]
+        i += 1
+        if unit == '*' {
+            if i < pattern.len() && pattern[i] == '*' {
+                i += 1
+                if i < pattern.len() && pattern[i] == '/' {
+                    i += 1
+                    tokens.push(.Prefix)
+                } else { tokens.push(.GlobStar) }
+            } else { tokens.push(.Star) }
+        } else if unit == '?' { tokens.push(.Single) }
+        // The legacy regex compiler also expands literal NUL and SOH as glob placeholders.
+        else if unit == 0 { tokens.push(.GlobStar) }
+        else if unit == 1 { tokens.push(.Prefix) }
+        else { tokens.push(.Literal { unit }) }
+    }
+    tokens
+}
+
+priv fn matches(rule: IgnoreRule, path: [u16], directory: bool, mut before: Vec<bool>, mut after: Vec<bool>) -> bool {
+    before[0] = true
+    for j in 1..before.len() { before[j] = false }
+    // Each row marks reachable path offsets; '**' never needs recursive backtracking.
+    for token in rule.tokens {
+        after[0] = match token { .Star | .GlobStar | .Prefix => before[0], _ => false }
+        let prefix_run = false
+        for i in 0..path.len() {
+            let unit = path[i]
+            let dot = unit != 0x0a && unit != 0x0d && unit != 0x2028 && unit != 0x2029
+            after[i + 1] = match token {
+                .Literal { unit: expected } => before[i] && unit == expected,
+                .Single => before[i] && unit != '/',
+                .Star => before[i + 1] || (unit != '/' && after[i]),
+                .GlobStar => before[i + 1] || (dot && after[i]),
+                .Prefix => {
+                    prefix_run = dot && (prefix_run || before[i])
+                    before[i + 1] || (unit == '/' && prefix_run)
+                }
+            }
+        }
+        std.mem.swap(mut before, mut after)
+    }
+    for i in 0..path.len() {
+        if path[i] == '/' && before[i] { return true }
+    }
+    before[path.len()] && (!rule.directory_only || directory)
+}
+
+priv fn trim_pattern(units: [u16]) -> [u16] from { units } {
+    let start: u64 = 0
+    let end = units.len()
+    while start < end && whitespace(units[start]) { start += 1 }
+    while end > start && whitespace(units[end - 1]) { end -= 1 }
+    units[start..end]
+}
+
+priv fn whitespace(unit: u16) -> bool {
+    (unit >= 9 && unit <= 13) || unit == 0x20 || unit == 0xa0 || unit == 0x1680 ||
+        (unit >= 0x2000 && unit <= 0x200a) || unit == 0x2028 || unit == 0x2029 ||
+        unit == 0x202f || unit == 0x205f || unit == 0x3000 || unit == 0xfeff
+}

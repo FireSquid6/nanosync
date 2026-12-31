@@ -1,0 +1,147 @@
+namespace nanosync_daemon
+
+pub extern service NativeForeground {
+    fn signals() -> i32 = "nanosync_foreground_signals"
+    fn request_stop() = "nanosync_foreground_request_stop"
+    fn closed(fd: i32) -> i32 = "nanosync_foreground_closed"
+    fn finish() = "nanosync_foreground_finish"
+    fn cancel_fd() -> i32 = "nanosync_foreground_cancel_fd"
+    fn wait(listener: i32) -> i32 = "nanosync_foreground_wait"
+    fn stopping() -> i32 = "nanosync_foreground_stopping"
+    fn peer(fd: i32) = "nanosync_foreground_peer"
+    fn now() -> u64 = "nanosync_foreground_now"
+    fn pause(ms: u32) -> i32 = "nanosync_foreground_pause"
+    fn timestamp(mut output: [u8]) -> i32 = "nanosync_foreground_timestamp"
+}
+
+priv struct ForegroundState {
+    priv controlled: bool
+    priv clock: u64 = 0
+    priv full_passes: u64 = 0
+    priv head_checks: u64 = 0
+    priv remote_error: Option<RemoteFailure> = .None
+}
+
+priv fn foreground_now(state: ForegroundState) -> u64 needs { NativeForeground } {
+    if state.controlled { state.clock } else { NativeForeground.now() }
+}
+
+pub enum ReadyOutput { Stdout(str), Stderr(str) }
+
+// One synchronous worker: local mutations drain; only HTTP transfers are cancellable.
+// Controlled stepping is used only by the interop entry, never by the preview executable.
+priv fn foreground_inline(client: str, controlled: bool, ready: ReadyOutput)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { OwnershipError, ScheduleFileError, Error, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let signals = NativeForeground.signals()
+    if signals != 0 { fail std.os.Errno { code: signals } }
+    defer NativeForeground.finish()
+    nanosync_http.Native.cancel_fd(NativeForeground.cancel_fd())
+    defer nanosync_http.Native.cancel_fd(-1)
+    let root = ensure_state_directory(client, "daemon")?
+    provide { ScheduleStore.File(client) } {
+        with_owned_control_listener(root, { listener =>
+            let state = ForegroundState { controlled }
+            let scheduler = load_bound_scheduler(client, 5000, foreground_now(state))?
+            let observer = watch.Watch.open(observation_config())?
+            defer watch.Watch.close(move observer)
+            let roots: Vec<ObservedRoot> = []
+            refresh_observation(mut observer, mut roots, client)?
+            match ready {
+                .Stderr(message) => std.sys.Stdio.eprintln(message),
+                .Stdout(message) => std.sys.Stdio.write_out("$message\n")?,
+            }
+            while NativeForeground.stopping() == 0 {
+                if !controlled {
+                    observe_changes(mut observer, roots, mut scheduler, foreground_now(state))?
+                    scheduler.tick(foreground_now(state))?
+                    let _ = drive_foreground_actions(mut scheduler, client, .None, mut state)?
+                }
+                let availability = NativeForeground.wait(listener.borrow().raw_fd())
+                if availability == 2 { break }
+                if availability < 0 { fail std.os.Errno { code: -availability } }
+                if availability == 1 {
+                    serve_foreground_peer(listener, mut scheduler, client, mut state, mut observer, mut roots)?
+                    refresh_observation(mut observer, mut roots, client)?
+                }
+            }
+            scheduler.stop()
+            let _ = drive_foreground_actions(mut scheduler, client, .None, mut state)?
+        })?
+    }
+}
+
+priv fn drive_foreground_actions(mut scheduler: Scheduler, client: str, waiting: Option<u64>, mut state: ForegroundState) -> Option<SyncResult>
+    needs { NativeForeground, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, std.os.Errno, std.Malformed } {
+    let result: Option<SyncResult> = .None
+    loop {
+        if NativeForeground.stopping() != 0 { scheduler.stop() }
+        let actions = scheduler.take_actions()
+        if actions.is_empty() { break }
+        for action in actions {
+            let controlled = state.controlled
+            let clock = state.clock
+            let stopping = NativeForeground.stopping() != 0
+            match action {
+                .Head { connection_id, token } | .Run { connection_id, token } if stopping => {
+                    scheduler.stop()
+                    scheduler.operation_failed(connection_id, token, foreground_now(state))?
+                },
+                .Head { .. } => {
+                    state.head_checks += 1
+                    dispatch_bound_head(mut scheduler, action, client, { => if controlled { clock } else { NativeForeground.now() } })?
+                },
+                .Run { token, .. } => {
+                    let bytes: Vec<u8> = Vec.filled(25, 0)
+                    if NativeForeground.timestamp(mut bytes.items.slice_mut(0, 25)) != 1 { fail Error.Invalid }
+                    let timestamp = std.text.from_utf8_slice(bytes[0..24])?
+                    let hex = std.enc.hex_str(std.sys.Random.bytes(16)?)
+                    let revision = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+                    let result = dispatch_bound_run(mut scheduler, action, client, revision, timestamp,
+                        { => if controlled { clock } else { NativeForeground.now() } })?
+                    if result.entered { state.full_passes += 1 }
+                    if waiting == .Some(token) { state.remote_error = result.remote_error.clone() }
+                },
+                .Resolve { token, result: synced } if waiting == .Some(token) => { result = .Some(synced.clone()) },
+                .Cancel { connection_id, token } => scheduler.cancel_done(connection_id, token, true)?,
+                _ => (),
+            }
+        }
+    }
+    result
+}
+
+priv fn serve_foreground_peer(listener: std.os.Fd, mut scheduler: Scheduler, client: str, mut state: ForegroundState,
+    mut observer: watch.Watch, mut roots: Vec<ObservedRoot>)
+    needs { NativeForeground, NativeControl, NativeRpcHttp, ScheduleStore, nanosync_sqlite.Native, nanosync_http.Native,
+        nanosync_replica.NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let peer = accept_control_peer(listener) catch {
+        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EACCES || code == std.os.ECONNABORTED => return,
+        _ => ?,
+    }
+    defer std.os.close_quiet(move peer)
+    {
+        let .Some(request) = receive_scheduler_request(peer)? else { return }
+        if request.method == .SchedulerStep && state.controlled {
+            let now = std.json.Cursor.new(request.params).field("now")?.as_u64()?
+            if now < state.clock { fail Error.Invalid }
+            state.clock = now
+            refresh_observation(mut observer, mut roots, client)?
+            observe_changes(mut observer, roots, mut scheduler, now)?
+            scheduler.tick(now)?
+            let _ = drive_foreground_actions(mut scheduler, client, .None, mut state)?
+            write_control_reply(peer, "{\"ok\":true,\"result\":{\"fullPasses\":${state.full_passes},\"headChecks\":${state.head_checks}}}\n")?
+        } else if request.method == .Sync { run_foreground_sync(peer, mut scheduler, client, request.params, mut state)? }
+        else { dispatch_scheduler_request(peer, mut scheduler, foreground_now(state), client, request)? }
+    } catch {
+        std.os.Errno { code } if code == std.os.EPIPE || code == std.os.ECONNRESET || code == std.os.ETIMEDOUT => return,
+        _ => ?,
+    }
+}

@@ -1,0 +1,118 @@
+namespace nanosync_replica
+
+@derive(std.Json)
+priv struct MovePlan {
+    pub format: str
+    pub entry_id: str
+    @std.Json(omit_empty)
+    pub old_path: Option<str> = .None
+    pub old_name: str
+    pub new_name: str
+    pub source_device: str
+    pub source_inode: str
+    pub target_device: str
+    pub target_inode: str
+    pub device: str
+    pub inode: str
+    pub fingerprint: Option<str>
+    @std.Json(omit_empty)
+    pub executable: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub empty_directory: Option<bool> = .None
+}
+
+// The executor supplies the verified inventory identity and anchored parent directories under the replica lock.
+pub fn prepare_entry_move(database: nanosync_sqlite.Database, operation: str, head: nanosync_protocol.Head,
+    source: std.os.DirFd, destination: std.os.DirFd, old: InventoryEntry, identity: FileIdentity, next: nanosync_sync.Entry,
+    empty_directory: bool = false)
+    needs { nanosync_sqlite.Native, std.os.Libc }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if old.path.is_empty() || old.evicted || old.id != next.id || old.id != identity.entry_id ||
+        (old.kind != .File && old.kind != .Directory) || inventory_kind(next.data) != old.kind {
+        fail ApplyError.Invalid
+    }
+    let old_name = std.path.file_name(old.path) catch { NotFound { .. } => fail ApplyError.Invalid }
+    if !nanosync_sync.valid_name(old_name) || !nanosync_sync.valid_name(next.name) { fail ApplyError.Invalid }
+    validate_move_content(next, old.fingerprint)?
+    if empty_directory && old.kind != .Directory { fail ApplyError.Invalid }
+    let stamp = source.fstatat(old_name, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !install_identity_matches(stamp, identity.device, identity.inode) { fail InstallError.Changed }
+    let from = source.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let to = destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(from) || !safe_scan_directory(to) { fail InstallError.UnsafeDestination }
+    let plan = MovePlan {
+        format: "blood-move-v1", entry_id: next.id.clone(), old_path: .Some(old.path.clone()),
+        old_name: old_name.clone(), new_name: next.name.clone(),
+        source_device: "${std.sys.stat_dev(from)}", source_inode: "${std.sys.stat_ino(from)}",
+        target_device: "${std.sys.stat_dev(to)}", target_inode: "${std.sys.stat_ino(to)}",
+        device: identity.device.clone(), inode: identity.inode.clone(), fingerprint: old.fingerprint.clone(), executable: old.executable,
+        empty_directory: if empty_directory { .Some(true) } else { .None },
+    }
+    prepare_apply(database, operation, head, .Some(std.json.encode(plan)))?
+}
+
+pub fn resume_journaled_move(database: nanosync_sqlite.Database, operation: str, verified: nanosync_sync.RemoteManifest,
+    source: std.os.DirFd, destination: std.os.DirFd, source_reused: bool = false)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<MovePlan>(wire)?
+    if std.json.encode(plan) != wire || plan.format != "blood-move-v1" { fail ApplyError.Invalid }
+    verify_install_head(database, intent, verified)?
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, plan.entry_id) else { fail ApplyError.Invalid }
+    let entry = verified.manifest.entries[index]
+    if entry.name != plan.new_name || !nanosync_sync.valid_name(plan.old_name) || !nanosync_sync.valid_name(plan.new_name) {
+        fail ApplyError.Invalid
+    }
+    validate_move_content(entry, plan.fingerprint)?
+    if plan.executable is .Some(mode) {
+        let .File { executable, .. } = entry.data else { fail ApplyError.Invalid }
+        if mode != executable { fail ApplyError.Invalid }
+    }
+    let from = source.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let to = destination.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !install_identity_matches(from, plan.source_device, plan.source_inode) ||
+        !install_identity_matches(to, plan.target_device, plan.target_inode) { fail InstallError.Changed }
+    let identity = decode_install_identity(plan.device, plan.inode)?
+    if source_reused {
+        // A later journaled install owns the vacated source; never move that new entry on replay.
+        if intent.state != .Running { fail ApplyError.Transition }
+        let installed = destination.fstatat(plan.new_name, std.os.AT_SYMLINK_NOFOLLOW)?
+        verify_movable_entry(destination, plan.new_name, installed, identity, plan.fingerprint, plan.executable, false)?
+        sync_install_dirs(source, destination)?
+        return
+    }
+    if intent.state != .Running && (stat_directory_at(source, plan.old_name)?).is_none() { fail ApplyError.Transition }
+    start_apply(database, operation)?
+    resume_entry_move(source, plan.old_name, destination, plan.new_name, identity, plan.fingerprint, plan.executable,
+        plan.empty_directory == .Some(true))?
+}
+
+// Resolve the old path from the journal and the new path from the authenticated manifest.
+pub fn resume_worktree_move(database: nanosync_sqlite.Database, operation: str,
+    verified: nanosync_sync.RemoteManifest, root: str)
+    needs { nanosync_sqlite.Native, NativeInstall, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, std.Malformed, std.json.Bad, std.os.Errno,
+        std.sys.IoError, nanosync_sync.CryptoError, nanosync_sync.ManifestError } {
+    let .Some(intent) = read_apply(database, operation)? else { fail ApplyError.Missing }
+    let .Some(wire) = intent.plan else { fail ApplyError.Invalid }
+    let plan = std.json.decode<MovePlan>(wire)?
+    let .Some(old_path) = plan.old_path else { fail ApplyError.Invalid }
+    let leaf = std.path.file_name(old_path) catch { NotFound { .. } => fail ApplyError.Invalid }
+    if leaf != plan.old_name { fail ApplyError.Invalid }
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, plan.entry_id) else { fail ApplyError.Invalid }
+    let paths = nanosync_sync.materialized_paths(verified.manifest)?
+    with_worktree_parent(root, old_path, { source =>
+        with_worktree_parent(root, paths[index], { destination =>
+            resume_journaled_move(database, operation, verified, source, destination)?
+        })?
+    })?
+}
+
+priv fn validate_move_content(entry: nanosync_sync.Entry, fingerprint: Option<str>) fails { ApplyError } {
+    if entry.data is .Directory && fingerprint.is_none() { return }
+    if entry.data is .File { sha256, .. } && fingerprint == .Some(sha256.clone()) && nanosync_protocol.valid_hex256(sha256) { return }
+    fail .Invalid
+}

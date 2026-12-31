@@ -1,0 +1,28 @@
+namespace nanosync_replica
+
+// The reference must come from an authenticated revision. Hold the replica lock throughout.
+pub fn read_chunk_cached(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    reference: nanosync_protocol.ObjectReference, master: [u8]) -> Vec<u8>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.sys.IoError,
+        std.os.Errno, std.Malformed, nanosync_protocol.FrameError, nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError } {
+    if (cache_get(database, cache, remote.vault_id, reference)?) is .Some(cached) {
+        errdefer wipe_chunk(mut cached)
+        let recomputed = nanosync_sync.encrypt_chunk(cached, master, remote.vault_id)?
+        if recomputed.reference.object_id == reference.object_id && recomputed.reference.checksum == reference.checksum &&
+            recomputed.reference.ciphertext_length == reference.ciphertext_length { return cached }
+        wipe_chunk(mut cached)
+    }
+    let frame = nanosync_http.download_frame(remote, reference)?
+    let plaintext = nanosync_sync.decrypt_object(frame, master, remote.vault_id, reference)?
+    errdefer wipe_chunk(mut plaintext)
+    cache_put(database, cache, remote.vault_id, reference, plaintext)?
+    plaintext
+}
+
+priv fn wipe_chunk(mut plaintext: Vec<u8>) {
+    let length = plaintext.len()
+    let bytes = plaintext.items.slice_mut(0, length)
+    std.mem.volatile_zero(mut bytes)
+}

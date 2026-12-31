@@ -1,0 +1,1418 @@
+namespace nanosync_cli
+
+priv const RUNNER_YAML: str = "# exact approved bytes\njobs:\n  dev:\n    - name: tick\n      command: [never-execute, 'literal; not a shell', '']\n      cron: '* * * * * *'\n    - name: file\n      command: [never-execute, 'literal; not a shell', '']\n      file: {pattern: '\\.ts$', events: [create]}\n  other:\n    - name: alien\n      command: [never-execute]\n      cron: '* * * * * *'\n"
+
+priv struct RunnerStep {
+    priv label: str
+    priv text: str = "{}"
+    priv status: i32 = 0
+    priv advance_ns: i64 = 0
+    priv failed: bool = false
+    priv failure: Option<Failure> = .None
+    priv malformed: bool = false
+    priv at_ns: Option<u64> = .None
+    priv machine: i32 = 1
+    priv during_wait: bool = false
+}
+
+@derive(Copy)
+priv struct RunnerScriptState { priv index: u64 = 0 }
+priv shareable service RunnerScript {
+    fn take(label: str) -> RunnerStep
+    fn done()
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration)
+}
+
+priv layer RunnerScript.Trace(steps: Vec<RunnerStep>): RunnerScript needs { std.sys.Clock.TestControl } {
+    let state: Shared<std.sync.Mutex<RunnerScriptState>> = Shared.new_mutex(RunnerScriptState {})
+    fn take(label: str) -> RunnerStep {
+        let step = Shared.with_mutex(state) { mut cursor =>
+            assert(cursor.index < steps.len())
+            let step = steps[cursor.index].clone()
+            assert(step.label == label)
+            cursor.index += 1
+            step
+        }
+        if step.at_ns is .Some(at) { assert(std.sys.Clock.Test.reading() == at) }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step.advance_ns })
+        step
+    }
+    fn done() {
+        Shared.with_mutex(state) { mut cursor => assert(cursor.index == steps.len()) }
+    }
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
+        let _ = thread; let _ = duration; assert(false)
+    }
+}
+
+priv fn runner_binding() -> nanosync_daemon.Binding {
+    nanosync_daemon.Binding { connection_id: "connection", root: "/fake-root", server_id: "server", vault_id: "vault", device_id: "device" }
+}
+priv fn runner_remote() -> nanosync_http.Remote {
+    nanosync_http.Remote { base_url: "not-a-network-endpoint", token: "", vault_id: "" }
+}
+
+priv fn runner_read(label: str) -> RunnerStep needs { RunnerScript } fails { Failure } {
+    let step = RunnerScript.take(label)
+    if step.failed { fail invalid_jobs("scripted $label") }
+    step
+}
+
+priv layer JobRunnerIo.Scripted: JobRunnerIo needs { RunnerScript } {
+    fn approval(directory: str, binding: nanosync_daemon.Binding, approved: str) fails { Failure } {
+        assert(directory == "/fake-client" && binding.root == "/fake-root" && binding.connection_id == "connection")
+        assert(binding.server_id == "server" && binding.vault_id == "vault" && binding.device_id == "device")
+        assert(approved == RUNNER_YAML || approved == ADMISSION_FILE_YAML)
+        let _ = runner_read("approval")?
+    }
+    fn snapshot(root: str) -> Map<str, str> fails { Failure } {
+        assert(root == "/fake-root")
+        let step = runner_read("snapshot")?
+        let files: Map<str, str> = Map.new()
+        if step.text == "changed" { files.insert("source.ts", "stamp") }
+        if step.text == "two" || step.text == "later" {
+            files.insert("first.ts", if step.text == "later" { "new" } else { "stamp" })
+            files.insert("second.ts", "stamp")
+        }
+        files
+    }
+    fn request(remote: nanosync_http.Remote, group: str, action: str, fields: str) -> str fails { Failure, std.Malformed } {
+        assert(remote.base_url == "not-a-network-endpoint" && remote.token.is_empty() && remote.vault_id.is_empty())
+        assert(group == "dev")
+        if action == "claim" { assert(fields == ",\"jobs\":[\"tick\",\"file\"]") }
+        else { assert(fields == ",\"lease\":\"lease\"") }
+        let step = runner_read(action)?
+        if step.failure is .Some(error) { fail error.clone() }
+        if step.malformed { fail std.Malformed { at: 0 } }
+        step.text
+    }
+    fn interrupted() -> i32 { RunnerScript.take("interrupted").status }
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
+        RunnerScript.snapshot_wait(thread, duration)
+    }
+    fn start(root: std.ffi.CStr, name: std.ffi.CStr, event: std.ffi.CStr, path: std.ffi.CStr, arguments: [u8], machine: i32, timeout_ms: u64) -> i32 {
+        assert((try root.to_str()) == .Ok("/fake-root"))
+        assert(arguments == std.bytes.of_str("never-execute\0literal; not a shell\0\0"))
+        assert(timeout_ms == 0)
+        let label = "start:${name.to_str() ?? "invalid"}:${event.to_str() ?? "invalid"}:${path.to_str() ?? "invalid"}"
+        let step = RunnerScript.take(label)
+        assert(machine == step.machine)
+        step.status
+    }
+    fn kill(pid: i32) -> i32 { RunnerScript.take("kill:$pid").status }
+    fn reap(pid: i32, wait: i32) -> i32 { RunnerScript.take("reap:$pid:$wait").status }
+}
+
+// Preserve the synchronous traces; worker transitions are tested with the live adapter separately.
+priv layer JobRunnerSnapshot.Serial: JobRunnerSnapshot needs { JobRunnerIo } {
+    fn read(root: str, mut schedules: Vec<JobCronTimer>, mut backlogs: Vec<JobCronBacklog>,
+        mut children: Vec<RunningJob>, timer: std.time.Timer, machine: bool) -> Option<Map<str, str>> fails { Failure } {
+        let _ = schedules; let _ = backlogs; let _ = children; let _ = timer; let _ = machine
+        .Some(JobRunnerIo.snapshot(root)?)
+    }
+}
+
+priv fn runner_script(steps: Vec<RunnerStep>, failure: str = "", group: str = "dev", source: str = RUNNER_YAML, machine: bool = true)
+    needs { Native, std.sys.Clock.TestControl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts } {
+    provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+        let result = try {
+            run_jobs_owner("/fake-client", runner_binding(), runner_remote(), group, source, machine)?
+            ""
+        } catch {
+            Failure { message, .. } => message.clone(),
+            std.json.Bad { .. } => "json",
+            std.sys.IoError { .. } => "io",
+            std.Malformed { .. } => "malformed",
+        }
+        std.r#test.assert_eq("runner failure", result, failure)
+        RunnerScript.done()
+    }
+}
+
+priv fn runner_start(event: str, pid: i32) -> Vec<RunnerStep> {
+    [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" },
+     RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "start:tick:$event:", status: pid }]
+}
+
+priv fn runner_startup() -> Vec<RunnerStep> {
+    [RunnerStep { label: "approval" }, RunnerStep { label: "snapshot" }, RunnerStep { label: "claim", text: "{\"lease\":\"lease\"}" }]
+}
+
+priv fn runner_append(mut steps: Vec<RunnerStep>, tail: Vec<RunnerStep>) {
+    for step in tail { steps.push(step.clone()) }
+}
+
+test "serial runner services cron after synchronous poll and snapshot then kills reaps releases" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat", advance_ns: 2_000_000_000 },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"alien\"},{\"name\":\"tick\"}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot", text: "changed", advance_ns: 3_500_000_000 },
+            RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "start:file:create:source.ts", status: 12 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }])
+        runner_append(mut steps, runner_start("cron", 13))
+        // Stop only at the next loop head: the current iteration still takes its capped idle wait.
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "kill:12" }, RunnerStep { label: "kill:13" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "reap:12:1" }, RunnerStep { label: "reap:13:1" },
+            RunnerStep { label: "release" }])
+        runner_script(steps)
+        assert(std.sys.Clock.Test.reading() == 5_525_000_000)
+    }
+}
+
+test "serial runner polling waits one second after work and consumes no missed cron replay" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat", advance_ns: 500_000_000 },
+            RunnerStep { label: "poll", text: "{\"triggers\":[]}", advance_ns: 750_000_000 },
+            RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", at_ns: .Some(1_250_000_000) }])
+        runner_append(mut steps, runner_start("cron", -1))
+        // Fixed observations, not a second scheduler: 39 capped waits, one new tick at 2000ms.
+        for index in 0..39 {
+            steps.push(RunnerStep { label: "interrupted", at_ns: .Some(1_275_000_000 + index * 25_000_000) })
+            if index == 29 { runner_append(mut steps, runner_start("cron", -1)) }
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(2_250_000_000) },
+            RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[]}" }, RunnerStep { label: "snapshot" },
+            RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        runner_script(steps)
+        assert(std.sys.Clock.Test.reading() == 2_250_000_000)
+    }
+}
+
+test "serial runner startup failures preserve claim and lease parse cleanup boundaries" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        runner_script([], "Unknown job group: absent", "absent")
+        runner_script([], "Missing job field: jobs", "dev", "{}")
+        for boundary in 0..3 {
+            let steps = runner_startup().slice(0, boundary + 1)
+            steps[boundary].failed = true
+            runner_script(steps, "scripted ${steps[boundary].label}")
+        }
+        runner_script([RunnerStep { label: "approval" }, RunnerStep { label: "snapshot" },
+            RunnerStep { label: "claim", text: "{}" }], "json")
+    }
+}
+
+test "serial runner fails closed at each manual admission boundary and releases once" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [0, 2, 3]
+        for boundary in boundaries {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11).slice(0, boundary + 1)
+            admission[boundary].failed = true
+            let failure = "scripted ${admission[boundary].label}"
+            runner_append(mut steps, admission)
+            steps.push(RunnerStep { label: "release" })
+            runner_script(steps, failure)
+        }
+    }
+}
+
+test "serial runner main read failures stop without retry and release failure stays best effort" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 1..5 {
+            let steps = runner_startup()
+            let boundaries: Vec<RunnerStep> = [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[]}" },
+                RunnerStep { label: "snapshot" }]
+            let work = boundaries.slice(0, boundary + 1)
+            work[boundary].failed = true
+            let failure = "scripted ${work[boundary].label}"
+            runner_append(mut steps, work)
+            steps.push(RunnerStep { label: "release", failed: true })
+            runner_script(steps, failure)
+        }
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release", failed: true }])
+        runner_script(steps)
+    }
+}
+
+test "runner release warning matches only normalized conflict and preserves primary failure" {
+    let releases: Vec<RunnerStep> = [
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "secret-code", message: "server 409: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT\nsecret-body", exit_code: 5 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 2 }) },
+        RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 500: CONFLICT", exit_code: 5 }) },
+        RunnerStep { label: "release", failed: true },
+        RunnerStep { label: "release", malformed: true }]
+    for machine in [true, false] {
+        for index in 0..releases.len() {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11)
+            admission[5].machine = if machine { 1 } else { 0 }
+            runner_append(mut steps, admission)
+            runner_append(mut steps, [RunnerStep { label: "snapshot", failed: true }, RunnerStep { label: "kill:11" },
+                RunnerStep { label: "reap:11:1" }, releases[index].clone()])
+            provide { Native, std.sys.Clock.Test, std.sys.Stdio.Capture,
+                RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+                let exit = try {
+                    run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, machine)?
+                    0
+                } catch {
+                    Failure { code, message, exit_code } => {
+                        assert(code == "OPERATION_FAILED" && message == "scripted snapshot" && exit_code == 2)
+                        report(Failure { code: code.clone(), message: message.clone(), exit_code }, machine)
+                    },
+                    _ => ?,
+                }
+                assert(exit == 2)
+                RunnerScript.done()
+                let warning = if index == 0 {
+                    "Runner release failed (lease will expire): RemoteError: server 409: CONFLICT\n"
+                } else { "Runner release failed (lease will expire)\n" }
+                let diagnostics = "Started job tick (manual)\n$warning"
+                assert(std.sys.Stdio.Capture.stdout_text()? == if machine { "" } else { "${diagnostics}Error [OPERATION_FAILED]: scripted snapshot\n" })
+                assert(std.sys.Stdio.Capture.stderr_text()? == if machine {
+                    "${diagnostics}{\"ok\":false,\"code\":\"OPERATION_FAILED\",\"message\":\"scripted snapshot\",\"exitCode\":2}\n"
+                } else { "" })
+            }
+            provide { Native, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+                let stopped = runner_startup()
+                runner_append(mut stopped, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval", failed: true }, releases[index].clone()])
+                runner_script(stopped, "scripted approval", "dev", RUNNER_YAML, machine)
+            }
+        }
+    }
+}
+
+test "serial runner reap failure cleans accepted children before release" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "reap:11:0", status: -1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "Could not reap local job process")
+    }
+}
+
+test "serial runner output failure after accepted start still owns and stops the child" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+        let admission = runner_start("manual", 11)
+        admission[5].machine = 0
+        runner_append(mut steps, admission)
+        runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "io", "dev", RUNNER_YAML, false)
+    }
+}
+
+// Local completion barriers only: no worker, production wiring or asynchronous I/O.
+priv struct HeldRunnerSnapshot {
+    priv ticket: u64 = 1
+    priv held: bool = true
+    priv stopped: bool = false
+    priv pending: bool = false
+    priv ready: Option<Map<str, str>> = .None
+}
+
+priv fn stop_held_snapshot(mut state: HeldRunnerSnapshot) {
+    state.stopped = true
+    state.pending = false
+    state.ready = .None
+}
+
+priv fn hold_runner_callback(mut state: HeldRunnerSnapshot) fails { Failure } {
+    if state.stopped { fail invalid_jobs("Overlap model stopped") }
+    if state.pending {
+        stop_held_snapshot(mut state)
+        fail invalid_jobs("Overlap model callback capacity exceeded")
+    }
+    state.pending = true
+}
+
+priv fn complete_runner_snapshot(mut state: HeldRunnerSnapshot, ticket: u64, files: Map<str, str>) -> bool {
+    if ticket != state.ticket || !state.held { return false }
+    state.held = false
+    if !state.stopped { state.ready = .Some(files.clone()) }
+    true
+}
+
+priv fn take_runner_snapshot(mut state: HeldRunnerSnapshot) -> Option<Map<str, str>> {
+    std.mem.replace(mut state.ready, .None)
+}
+
+priv fn take_held_callback(mut state: HeldRunnerSnapshot) -> bool {
+    if state.held || state.stopped || state.ready.is_some() { return false }
+    std.mem.replace(mut state.pending, false)
+}
+
+priv fn release_held_runner(state: HeldRunnerSnapshot, children: Vec<RunningJob>)
+    needs { JobRunnerIo } fails { Failure, std.Malformed } {
+    assert(state.stopped && !state.held && state.ready.is_none() && !state.pending)
+    let owned = children.clone()
+    stop_jobs(mut owned)
+    let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+}
+
+test "local held snapshot services timers then owner alone admits and consumes completion once" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "reap:17:0", status: 1 },
+            RunnerStep { label: "snapshot", text: "changed" }]
+        runner_append(mut steps, runner_start("cron", 11))
+        runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+            let state = HeldRunnerSnapshot {}
+            let children: Vec<RunningJob> = [RunningJob { pid: 17, name: "owned", started_ms: 0, timeout_ms: .None }]
+            let timer = std.time.Timer.start()
+            let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+            // Forward wall observation alone cannot expire the monotonic timeout.
+            assert(!take_job_cron(mut cron, 5_000_000_000, 0)?)
+            assert(job_wait([cron.clone()], 5_000_000_000, 0, 1000)?.ns == 25_000_000)
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+            assert(take_job_cron(mut cron, 6_000_000_000, timer.elapsed_ns())?)
+            hold_runner_callback(mut state)?
+            reap_jobs(mut children, timer.elapsed_ms(), true)?
+            assert(state.held && state.pending && children.is_empty())
+            assert(!take_held_callback(mut state))
+            assert(!take_job_cron(mut cron, 6_000_000_000, timer.elapsed_ns())?)
+            assert(cron.next == .Some(7_000_000_000))
+            // Wrong-generation delivery cannot free the only slot or publish a diff.
+            assert(!complete_runner_snapshot(mut state, 0, Map.new()))
+            assert(state.held && state.ready.is_none())
+            assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+            assert(!complete_runner_snapshot(mut state, 1, Map.new()))
+            assert(!take_held_callback(mut state))
+            let .Some(files) = take_runner_snapshot(mut state) else { assert(false); return }
+            let changes = file_changes(Map.new(), files)
+            assert(changes.len() == 1 && changes[0].path == "source.ts" && changes[0].event == "create")
+            assert(take_runner_snapshot(mut state).is_none())
+            assert(take_held_callback(mut state))
+            assert(!take_held_callback(mut state))
+            let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+            start_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML,
+                jobs[0], "cron", "", mut children, timer, true)?
+            assert(children.len() == 1 && children[0].pid == 11)
+            // Post-work polling remains relative to completion, not the read's start.
+            let next_poll = timer.elapsed_ms() + 1000
+            assert(next_poll == 2000)
+            assert(job_wait([cron], 6_000_000_000, timer.elapsed_ns(), next_poll)?.ns == 25_000_000)
+            stop_held_snapshot(mut state)
+            release_held_runner(state, children)?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "local held completion drains after stop and cannot publish or admit stale work" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for stopped_before_completion in [true, false] {
+            provide { RunnerScript.Trace([RunnerStep { label: "snapshot", text: "changed" },
+                RunnerStep { label: "kill:17" }, RunnerStep { label: "reap:17:1" }, RunnerStep { label: "release" }]), JobRunnerIo.Scripted } {
+                let state = HeldRunnerSnapshot {}
+                hold_runner_callback(mut state)?
+                if stopped_before_completion { stop_held_snapshot(mut state) }
+                assert(state.held)
+                // Barrier completion is drained even on stop; no second read/retry.
+                assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+                stop_held_snapshot(mut state)
+                assert(!complete_runner_snapshot(mut state, 1, Map.new()))
+                assert(take_runner_snapshot(mut state).is_none() && !state.pending)
+                assert(!take_held_callback(mut state))
+                release_held_runner(state, [RunningJob { pid: 17, name: "owned", started_ms: 0, timeout_ms: .None }])?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "local held read failure is drained once and remains a failure not an empty snapshot" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { RunnerScript.Trace([RunnerStep { label: "snapshot", failed: true }, RunnerStep { label: "release" }]), JobRunnerIo.Scripted } {
+            let state = HeldRunnerSnapshot {}
+            hold_runner_callback(mut state)?
+            let failure = try { let _ = JobRunnerIo.snapshot("/fake-root")?; "" }
+                catch { Failure { message, .. } => message.clone() }
+            assert(failure == "scripted snapshot")
+            stop_held_snapshot(mut state)
+            assert(state.held)
+            assert(complete_runner_snapshot(mut state, 1, Map.new()))
+            assert(take_runner_snapshot(mut state).is_none() && !take_held_callback(mut state))
+            release_held_runner(state, [])?
+            RunnerScript.done()
+        }
+    }
+}
+
+// Historical fixture capacity guard; approved policy is tested separately below.
+test "local callback capacity fails closed rather than coalescing replaying or growing a queue" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HeldRunnerSnapshot {}
+        let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+        assert(take_job_cron(mut cron, 1_000_000_000, 1_000_000_000)?)
+        hold_runner_callback(mut state)?
+        assert(take_job_cron(mut cron, 2_000_000_000, 2_000_000_000)?)
+        let failure = try { hold_runner_callback(mut state)?; "" } catch { Failure { message, .. } => message.clone() }
+        assert(failure == "Overlap model callback capacity exceeded")
+        assert(state.stopped && state.held && !state.pending)
+        assert(complete_runner_snapshot(mut state, 1, Map.new()))
+        assert(take_runner_snapshot(mut state).is_none())
+        assert(!take_job_cron(mut cron, 2_000_000_000, 2_000_000_000)?)
+    }
+}
+
+test "actual admission heartbeat still blocks sole owner and checks approval again before start" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [2, 3, 4, 5]
+        for boundary in boundaries {
+            let steps = runner_start("cron", 11).slice(0, boundary + 1)
+            steps[2].advance_ns = 3_500_000_000
+            if boundary == 2 || boundary == 3 { steps[boundary].failed = true }
+            if boundary == 4 { steps[boundary].status = 1 }
+            if boundary == 5 {
+                runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+                let timer = std.time.Timer.start()
+                let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+                let children: Vec<RunningJob> = []
+                let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+                let failure = try {
+                    start_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML,
+                        jobs[0], "cron", "", mut children, timer, true)?
+                    ""
+                } catch {
+                    Failure { message, .. } => message.clone(),
+                    std.sys.IoError { .. } => "io",
+                    std.Malformed { .. } => "malformed",
+                }
+                if boundary == 2 { assert(failure == "scripted heartbeat") }
+                else if boundary == 3 { assert(failure == "scripted approval") }
+                else { assert(failure.is_empty()) }
+                assert(children.len() == if boundary == 5 { 1 } else { 0 })
+                // No owner service occurred inside start_job: the old deadline is still armed.
+                assert(timer.elapsed_ns() == 3_500_000_000 && cron.deadline == .Some(1_000_000_000))
+                assert(take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
+                assert(!take_job_cron(mut cron, 3_500_000_000, timer.elapsed_ns())?)
+                assert(cron.next == .Some(4_000_000_000))
+                stop_jobs(mut children)
+                let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "approved cron backlog reports after held result and retains every checked admission boundary" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 0..6 {
+            let steps: Vec<RunnerStep> = [RunnerStep { label: "snapshot", text: "changed" }]
+            let admission = runner_start("cron", 11).slice(0, boundary + 1)
+            if boundary == 0 || boundary == 2 || boundary == 3 { admission[boundary].failed = true }
+            if boundary == 1 || boundary == 4 { admission[boundary].status = 1 }
+            runner_append(mut steps, admission)
+            if boundary == 5 {
+                runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+                let state = HeldRunnerSnapshot {}
+                let backlog = JobCronBacklog {}
+                let timer = std.time.Timer.start()
+                let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, timer.elapsed_ns())?
+                for second in 1..=3 {
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+                    assert(take_job_cron(mut cron, second.to_i64() * 1_000_000_000, timer.elapsed_ns())?)
+                    queue_job_cron(mut backlog)
+                }
+                assert(state.held && state.ready.is_none())
+                assert(backlog.pending && backlog.skipped == 2)
+                assert(!complete_runner_snapshot(mut state, 0, Map.new()))
+                assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+                let .Some(files) = take_runner_snapshot(mut state) else { assert(false); return }
+                assert(file_changes(Map.new(), files).len() == 1)
+                let batch = take_job_cron_batch(mut backlog)
+                assert(batch.pending && batch.skipped == 2 && !batch.saturated)
+                let children: Vec<RunningJob> = []
+                let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+                let failure = try {
+                    start_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML,
+                        jobs[0], "cron", "", mut children, timer, true)?
+                    ""
+                } catch {
+                    Failure { message, .. } => message.clone(),
+                    std.sys.IoError { .. } => "io",
+                    std.Malformed { .. } => "malformed",
+                }
+                if boundary == 0 || boundary == 3 { assert(failure == "scripted approval") }
+                else if boundary == 2 { assert(failure == "scripted heartbeat") }
+                else { assert(failure.is_empty()) }
+                assert(children.len() == if boundary == 5 { 1 } else { 0 })
+                assert(!take_job_cron_batch(mut backlog).pending)
+                stop_job_cron_backlog(mut backlog)
+                stop_held_snapshot(mut state)
+                release_held_runner(state, children)?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "approved cron backlog stop drains held completion before final skipped report and release" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for stopped_before_completion in [true, false] {
+            provide { RunnerScript.Trace([RunnerStep { label: "snapshot", text: "changed" },
+                RunnerStep { label: "kill:17" }, RunnerStep { label: "reap:17:1" }, RunnerStep { label: "release" }]), JobRunnerIo.Scripted } {
+                let state = HeldRunnerSnapshot {}
+                let backlog = JobCronBacklog {}
+                let cron = job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?
+                for second in 1..=3 {
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+                    assert(take_job_cron(mut cron, second.to_i64() * 1_000_000_000, second * 1_000_000_000)?)
+                    queue_job_cron(mut backlog)
+                }
+                if stopped_before_completion {
+                    stop_job_cron_backlog(mut backlog)
+                    stop_held_snapshot(mut state)
+                }
+                assert(complete_runner_snapshot(mut state, 1, JobRunnerIo.snapshot("/fake-root")?))
+                stop_job_cron_backlog(mut backlog)
+                stop_held_snapshot(mut state)
+                assert(!complete_runner_snapshot(mut state, 1, Map.new()))
+                assert(take_runner_snapshot(mut state).is_none())
+                queue_job_cron(mut backlog)
+                let final_batch = take_job_cron_batch(mut backlog)
+                assert(!final_batch.pending && final_batch.skipped == 3 && !final_batch.saturated)
+                release_held_runner(state, [RunningJob { pid: 17, name: "owned", started_ms: 0, timeout_ms: .None }])?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "serial runner interruption at either admission check suppresses start without skipping snapshot" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let boundaries: Vec<u64> = [1, 4]
+        for boundary in boundaries {
+            let steps = runner_startup()
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let admission = runner_start("manual", 11).slice(0, boundary + 1)
+            admission[boundary].status = 1
+            runner_append(mut steps, admission)
+            runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+            runner_script(steps)
+        }
+    }
+}
+
+test "serial runner stop in consumed poll still parses malformed tail and cleans earlier child" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"},{\"name\":7}]}" }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        runner_script(steps, "json")
+        assert(std.sys.Clock.Test.reading() == 0)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HeartbeatReply { Success, Stale, Transport, Malformed }
+
+priv layer HeartbeatHttp(reply: HeartbeatReply): nanosync_http.Native {
+    fn cancel_fd(fd: i32) { let _ = fd; assert(false) }
+    fn peer_fd(fd: i32) { let _ = fd; assert(false) }
+    fn valid_base(url: nanosync_http.Endpoint) -> bool { let _ = url; assert(false); false }
+    fn canonical_base(url: nanosync_http.Endpoint) -> str { let _ = url; assert(false); "" }
+    fn request(input: nanosync_http.Request, payload: [u8]) -> nanosync_http.Response fails { nanosync_http.HttpError } {
+        assert(input.url() == "not-a-network-endpoint/v1/jobs/heartbeat")
+        assert(input.token().is_empty() && input.vault().is_empty())
+        assert(input.timeout_ms() == 5000 && input.response_limit() == 65_536)
+        assert(input.idempotency_key().is_empty() && input.object_kind().is_empty())
+        assert(payload == std.bytes.of_str("{\"group\":\"dev\",\"lease\":\"lease\"}"))
+        match reply {
+            .Success => nanosync_http.Response { status: 200, json: true, bytes: std.bytes.of_str("{}") },
+            .Stale => nanosync_http.Response { status: 409, json: true, bytes: std.bytes.of_str("{\"code\":\"STALE_LEASE\"}") },
+            .Transport => fail nanosync_http.HttpError.Transport { code: 28 },
+            .Malformed => nanosync_http.Response { status: 200, json: true, bytes: [255] },
+        }
+    }
+}
+
+priv linear struct HeldHeartbeatRequest {
+    priv work: CurlHeartbeatRequest
+    priv completed: Shared<std.sync.Mutex<SnapshotCompletion>>
+    priv reply: HeartbeatReply
+}
+
+priv fn held_heartbeat(move request: HeldHeartbeatRequest) -> CurlHeartbeatResult {
+    let HeldHeartbeatRequest { work, completed, reply } = move request
+    defer Shared.release_mutex(move completed)
+    Shared.with_mutex(completed) { mut state => state.started = true }
+    while !(Shared.with_mutex(completed) { mut state => state.released }) { let _ = std.u64.black_box(0) }
+    let result = provide { HeartbeatHttp(reply) } { request_job_heartbeat(work) }
+    Shared.with_mutex(completed) { mut state => state.finished = true }
+    result
+}
+
+priv fn start_held_heartbeat(move work: CurlHeartbeatRequest, completed: Shared<std.sync.Mutex<SnapshotCompletion>>, reply: HeartbeatReply)
+    -> std.sys.Thread<CurlHeartbeatResult> needs { std.sys.Threads, RunnerScript } fails { Failure } {
+    let step = RunnerScript.take("heartbeat-start")
+    let selected = match step.text {
+        "stale" => HeartbeatReply.Stale,
+        "transport" => HeartbeatReply.Transport,
+        "malformed" => HeartbeatReply.Malformed,
+        _ => reply,
+    }
+    Shared.with_mutex(completed) { mut state =>
+        assert(!state.started || state.finished)
+        state.started = false
+        state.released = false
+        state.finished = false
+    }
+    let request = HeldHeartbeatRequest { work: move work, completed: completed.share(), reply: selected }
+    match move std.sys.Thread.spawn(move request, { move input => held_heartbeat(move input) }) {
+        .Ok(thread) => move thread,
+        .Err(error) => {
+            let HeldHeartbeatRequest { completed: abandoned, .. } = move error.arg
+            Shared.release_mutex(move abandoned)
+            fail invalid_jobs("Could not start held heartbeat worker")
+        },
+    }
+}
+
+priv fn wait_held_heartbeat(thread: std.sys.Thread<CurlHeartbeatResult>, duration: std.time.Duration,
+    completed: Shared<std.sync.Mutex<SnapshotCompletion>>) needs { RunnerScript } {
+    assert(duration.ns > 0 && duration.ns <= 25_000_000)
+    while !(Shared.with_mutex(completed) { mut state => state.started }) { let _ = std.u64.black_box(0) }
+    let step = RunnerScript.take("heartbeat-wait")
+    if step.status == 1 {
+        Shared.with_mutex(completed) { mut state => state.released = true }
+        while !std.sys.Thread.is_finished(thread) { let _ = std.u64.black_box(0) }
+    }
+}
+
+priv fn heartbeat_runner(steps: Vec<RunnerStep>, failure: str = "", reply: HeartbeatReply = .Success, exit: u8 = 2,
+    admission: bool = false, source: str = RUNNER_YAML, machine: bool = true)
+    needs { Native, nanosync_http_curl.Curl, std.sys.Threads, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio, std.r#test.Asserts } {
+    let completed = Shared.new_mutex(SnapshotCompletion {})
+    defer Shared.release_mutex(move completed)
+    provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+        let result = try {
+            run_jobs_with_heartbeat("/fake-client", runner_binding(), runner_remote(), "dev", source, machine,
+                { target, selected, lease, mut schedules, mut backlogs, mut children, timer, machine =>
+                    let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                        context: nanosync_http_curl.CancellationContext.capture() }
+                    curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, machine,
+                        { move input => start_held_heartbeat(move input, completed, reply)? },
+                        { held, duration => wait_held_heartbeat(held, duration, completed) })?
+                }, admission)?
+            ""
+        } catch {
+            Failure { code, message, exit_code } => {
+                assert(exit_code == exit)
+                if message == "server 409: STALE_LEASE" { assert(code == "STALE_LEASE") }
+                if message == "Job coordinator request failed" { assert(code == "OPERATION_FAILED") }
+                message.clone()
+            },
+            std.json.Bad { .. } => "json",
+            std.sys.IoError { .. } => "io",
+            std.Malformed { at } => "malformed:$at",
+        }
+        std.r#test.assert_eq("heartbeat runner failure", result, failure)
+        RunnerScript.done()
+        Shared.with_mutex(completed) { mut state => assert(state.finished) }
+    }
+}
+
+priv fn verify_admission_binding(client: str, binding: nanosync_daemon.Binding, changed_binding: bool,
+    change: () -> ())
+    needs { Native, nanosync_http_curl.Curl, std.sys.Threads, std.sys.Clock.TestControl, std.sys.Clock,
+        std.sys.Stdio, std.os.Libc, std.sys.Fs } fails { Failure, std.Malformed } {
+    let completed = Shared.new_mutex(SnapshotCompletion {})
+    defer Shared.release_mutex(move completed)
+    let steps: Vec<RunnerStep> = [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+        RunnerStep { label: "heartbeat-start" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat-wait", status: 1 },
+        RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "release" }]
+    provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted, CheckedAdmissionApproval } {
+        let children: Vec<RunningJob> = []
+        let schedules: Vec<JobCronTimer> = []
+        let backlogs: Vec<JobCronBacklog> = []
+        let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+        let result = try {
+            admit_job(client, binding, runner_remote(), "dev", "lease", RUNNER_YAML, jobs[0], "manual", "",
+                mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                { target, selected, lease, mut timers, mut pending, mut running, timer, machine =>
+                    let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                        context: nanosync_http_curl.CancellationContext.capture() }
+                    curl_job_heartbeat(move work, mut timers, mut pending, mut running, timer, machine,
+                        { move input => start_held_heartbeat(move input, completed, .Success)? },
+                        { held, duration => wait_held_heartbeat(held, duration, completed); change() })?
+                })?
+            ""
+        } catch { Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "malformed" }
+        assert(result == if changed_binding { "Job binding identity changed; runner stopped" }
+            else { "Job configuration changed; review it and run nanosync job approve again" })
+        assert(children.is_empty())
+        let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+        RunnerScript.done()
+    }
+}
+
+priv fn heartbeat_startup() -> Vec<RunnerStep> {
+    let steps = runner_startup()
+    runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" }])
+    steps
+}
+
+priv fn hold_heartbeat_callbacks(mut steps: Vec<RunnerStep>, complete: bool) {
+    for index in 0..4 {
+        steps.push(RunnerStep { label: "interrupted" })
+        steps.push(RunnerStep { label: "heartbeat-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 },
+            status: if complete && index == 3 { 1 } else { 0 } })
+    }
+}
+
+test "production heartbeat callback joins before poll manual file cron and preserves post work cadence" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let steps = heartbeat_startup()
+        hold_heartbeat_callbacks(mut steps, true)
+        runner_append(mut steps, [RunnerStep { label: "interrupted" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}", at_ns: .Some(3_000_000_000) }])
+        runner_append(mut steps, runner_start("manual", 11))
+        runner_append(mut steps, [RunnerStep { label: "snapshot", text: "changed" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "start:file:create:source.ts", status: 12 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }])
+        runner_append(mut steps, runner_start("cron", 13))
+        for index in 1..=40 {
+            runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(3_000_000_000 + index * 25_000_000) },
+                RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }, RunnerStep { label: "reap:13:0" }])
+        }
+        runner_append(mut steps, runner_start("cron", 14))
+        runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat-start" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" },
+            RunnerStep { label: "reap:13:0" }, RunnerStep { label: "reap:14:0" }, RunnerStep { label: "heartbeat-wait", status: 1 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "poll", text: "{\"triggers\":[]}", at_ns: .Some(4_000_000_000) },
+            RunnerStep { label: "snapshot", text: "changed" }, RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "kill:12" }, RunnerStep { label: "kill:13" }, RunnerStep { label: "kill:14" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "reap:12:1" }, RunnerStep { label: "reap:13:1" }, RunnerStep { label: "reap:14:1" },
+            RunnerStep { label: "release" }])
+        heartbeat_runner(steps)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nStarted job file (create)\nJob tick skipped 2 observed scheduled callbacks\nStarted job tick (cron)\nStarted job tick (cron)\n")
+    }
+}
+
+test "production heartbeat stop before or after completion discards result without delayed poll" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for complete in [false, true] {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, complete)
+            runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+            heartbeat_runner(steps)
+        }
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Job tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\nJob tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\n")
+    }
+}
+
+test "production heartbeat stale lease transport and malformed replies fail before poll" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for reply in [HeartbeatReply.Stale, HeartbeatReply.Transport, HeartbeatReply.Malformed] {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, true)
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "release" }])
+            let message = match reply { .Stale => "server 409: STALE_LEASE", .Transport => "Job coordinator request failed", .Malformed => "malformed:0", .Success => "" }
+            heartbeat_runner(steps, message, reply, if reply == .Stale { 5 } else { 2 })
+        }
+    }
+}
+
+test "production held heartbeat retains every fresh manual admission boundary" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 0..5 {
+            let steps = heartbeat_startup()
+            hold_heartbeat_callbacks(mut steps, true)
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+            let checks = runner_start("manual", 11).slice(0, boundary + 1)
+            let canceled = boundary == 1 || boundary == 4
+            if canceled { checks[boundary].status = 1 } else { checks[boundary].failed = true }
+            let failure = if canceled { "" } else { "scripted ${checks[boundary].label}" }
+            runner_append(mut steps, checks)
+            if canceled {
+                runner_append(mut steps, [RunnerStep { label: "snapshot" }, RunnerStep { label: "interrupted", status: 1 }])
+            }
+            steps.push(RunnerStep { label: "release" })
+            heartbeat_runner(steps, failure)
+        }
+    }
+}
+
+test "production stopped heartbeat reporting failure cannot prevent release" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let steps = heartbeat_startup()
+        hold_heartbeat_callbacks(mut steps, false)
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "release" }])
+        heartbeat_runner(steps)
+    }
+}
+
+test "production heartbeat owner reap failure drains before child cleanup and release" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let completed = Shared.new_mutex(SnapshotCompletion {})
+        defer Shared.release_mutex(move completed)
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "heartbeat-start" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "reap:11:0", failed: true, status: -1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }]
+        provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted } {
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "tick", started_ms: 0, timeout_ms: .None }]
+            let schedules: Vec<JobCronTimer> = []
+            let backlogs: Vec<JobCronBacklog> = []
+            let work = CurlHeartbeatRequest { remote: runner_remote(), group: "dev", lease: "lease", context: nanosync_http_curl.CancellationContext.capture() }
+            let result = try {
+                curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                    { move input => start_held_heartbeat(move input, completed, .Success)? },
+                    { held, duration => wait_held_heartbeat(held, duration, completed) })?
+                ""
+            } catch { Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "malformed" }
+            assert(result == "Could not reap local job process")
+            stop_jobs(mut children)
+            let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "production concrete heartbeat spawn denial fails closed with no poll or serial fallback" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Denied, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "release" }])
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial } {
+            let result = try {
+                run_jobs_with_heartbeat("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true,
+                    { target, selected, lease, mut schedules, mut backlogs, mut children, timer, machine =>
+                        let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                            context: nanosync_http_curl.CancellationContext.capture() }
+                        curl_job_heartbeat(move work, mut schedules, mut backlogs, mut children, timer, machine,
+                            { move input => spawn_curl_heartbeat(move input)? },
+                            { held, duration => let _ = held; let _ = duration; assert(false) })?
+                    })?
+                ""
+            } catch {
+                Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io",
+                std.json.Bad { .. } => "json", std.Malformed { .. } => "malformed",
+            }
+            assert(result == "Could not start job heartbeat worker")
+            RunnerScript.done()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SnapshotCompletion { priv started: bool = false, priv released: bool = false, priv finished: bool = false }
+
+priv linear struct HeldSnapshotRequest {
+    priv root: str
+    priv completed: Shared<std.sync.Mutex<SnapshotCompletion>>
+    priv failed: bool
+}
+
+priv fn held_snapshot(move request: HeldSnapshotRequest) -> Result<Map<str, str>, Failure> {
+    let HeldSnapshotRequest { root, completed, failed } = move request
+    defer Shared.release_mutex(move completed)
+    assert(root == "/fake-root")
+    Shared.with_mutex(completed) { mut state => state.started = true }
+    while !(Shared.with_mutex(completed) { mut state => state.released }) { let _ = std.u64.black_box(0) }
+    Shared.with_mutex(completed) { mut state => state.finished = true }
+    if failed { return .Err(invalid_jobs("held snapshot failed")) }
+    let files: Map<str, str> = Map.new()
+    files.insert("source.ts", "fresh")
+    .Ok(move files)
+}
+
+priv layer JobSnapshotWorker.Held(completed: Shared<std.sync.Mutex<SnapshotCompletion>>, failed: bool): JobSnapshotWorker
+    needs { std.sys.Threads } {
+    fn start(root: str) -> std.sys.Thread<Result<Map<str, str>, Failure>> fails { Failure } {
+        Shared.with_mutex(completed) { mut state =>
+            assert(!state.started || state.finished)
+            state.started = false
+            state.released = false
+            state.finished = false
+        }
+        let request = HeldSnapshotRequest { root: root.clone(), completed: completed.share(), failed }
+        match std.sys.Thread.spawn(move request, { move input => held_snapshot(move input) }) {
+            .Ok(thread) => move thread,
+            .Err(error) => {
+                let HeldSnapshotRequest { completed, .. } = move error.arg
+                Shared.release_mutex(move completed)
+                fail invalid_jobs("Could not start held snapshot worker")
+            },
+        }
+    }
+}
+
+priv layer RunnerScript.Held(completed: Shared<std.sync.Mutex<SnapshotCompletion>>): RunnerScript needs { RunnerScript } {
+    fn take(label: str) -> RunnerStep {
+        let step = RunnerScript.take(label)
+        if (label == "interrupted" && step.status != 0) || step.failed {
+            Shared.with_mutex(completed) { mut state => state.released = true }
+        }
+        if label == "release" || label.starts_with("kill:") {
+            Shared.with_mutex(completed) { mut state => assert(state.finished != step.during_wait) }
+        }
+        step
+    }
+    fn done() { RunnerScript.done() }
+    fn snapshot_wait(thread: std.sys.Thread<Result<Map<str, str>, Failure>>, duration: std.time.Duration) {
+        assert(duration.ns > 0 && duration.ns <= 25_000_000)
+        while !(Shared.with_mutex(completed) { mut state => state.started }) { let _ = std.u64.black_box(0) }
+        let step = RunnerScript.take("snapshot-wait")
+        if step.status == 1 {
+            Shared.with_mutex(completed) { mut state => state.released = true }
+            // Explicit completion synchronization, no elapsed-time assertion or clock sleep.
+            while !std.sys.Thread.is_finished(thread) { let _ = std.u64.black_box(0) }
+        }
+    }
+}
+
+priv fn threaded_runner(steps: Vec<RunnerStep>, failure: str = "", read_failed: bool = false)
+    needs { Native, std.sys.Threads, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio, std.r#test.Asserts } {
+    let completed = Shared.new_mutex(SnapshotCompletion {})
+    defer Shared.release_mutex(move completed)
+    provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted,
+        JobSnapshotWorker.Held(completed, read_failed), LiveJobRunnerSnapshot } {
+        let result = try {
+            run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true)?
+            ""
+        } catch {
+            Failure { message, .. } => message.clone(),
+            std.json.Bad { .. } => "json",
+            std.sys.IoError { .. } => "io",
+            std.Malformed { .. } => "malformed",
+        }
+        std.r#test.assert_eq("threaded runner failure", result, failure)
+        RunnerScript.done()
+        Shared.with_mutex(completed) { mut state => assert(state.finished) }
+    }
+}
+
+priv fn held_poll() -> Vec<RunnerStep> {
+    let steps = runner_startup()
+    runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+        RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"}]}" }])
+    runner_append(mut steps, runner_start("manual", 11))
+    steps
+}
+
+priv fn hold_three_callbacks(mut steps: Vec<RunnerStep>) {
+    // The worker remains held throughout three distinct actual timer observations.
+    for index in 0..4 {
+        steps.push(RunnerStep { label: "interrupted" })
+        steps.push(RunnerStep { label: "reap:11:0" })
+        steps.push(RunnerStep { label: "snapshot-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 },
+            status: if index == 3 { 1 } else { 0 } })
+    }
+}
+
+test "production snapshot thread holds callbacks and preserves manual file cron order and post-work poll" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let steps = held_poll()
+        hold_three_callbacks(mut steps)
+        // Exact result consumption precedes fresh file admission and then one cron admission.
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "start:file:create:source.ts", status: 12 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }])
+        runner_append(mut steps, runner_start("cron", 13))
+        for index in 1..=40 {
+            runner_append(mut steps, [RunnerStep { label: "interrupted", at_ns: .Some(3_000_000_000 + index * 25_000_000) },
+                RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" }, RunnerStep { label: "reap:13:0" }])
+        }
+        runner_append(mut steps, runner_start("cron", 14))
+        runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "heartbeat" },
+            RunnerStep { label: "poll", text: "{\"triggers\":[]}", at_ns: .Some(4_000_000_000) },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" }, RunnerStep { label: "reap:12:0" },
+            RunnerStep { label: "reap:13:0" }, RunnerStep { label: "reap:14:0" }, RunnerStep { label: "snapshot-wait", status: 1 },
+            RunnerStep { label: "interrupted" }, RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "kill:12" }, RunnerStep { label: "kill:13" }, RunnerStep { label: "kill:14" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "reap:12:1" }, RunnerStep { label: "reap:13:1" }, RunnerStep { label: "reap:14:1" },
+            RunnerStep { label: "release" }])
+        threaded_runner(steps)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nStarted job file (create)\nJob tick skipped 2 observed scheduled callbacks\nStarted job tick (cron)\nStarted job tick (cron)\n")
+    }
+}
+
+test "production snapshot stop discards joined result and never admits queued callbacks" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let steps = held_poll()
+        for index in 0..3 {
+            steps.push(RunnerStep { label: "interrupted" })
+            steps.push(RunnerStep { label: "reap:11:0" })
+            steps.push(RunnerStep { label: "snapshot-wait", advance_ns: 1_000_000_000 })
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        threaded_runner(steps)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nJob tick skipped 2 observed scheduled callbacks (including 1 canceled pending callback)\n")
+    }
+}
+
+test "production snapshot read or owner failure joins before child cleanup and release" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = held_poll()
+        hold_three_callbacks(mut steps)
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        threaded_runner(steps, "held snapshot failed", true)
+        let owner_failure = held_poll()
+        runner_append(mut owner_failure, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0", failed: true, status: -1 },
+            RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        threaded_runner(owner_failure, "Could not reap local job process")
+    }
+}
+
+test "production held snapshot retains every fresh file admission check" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for boundary in 0..5 {
+            let steps = held_poll()
+            hold_three_callbacks(mut steps)
+            steps.push(RunnerStep { label: "interrupted" })
+            let admission: Vec<RunnerStep> = [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                RunnerStep { label: "heartbeat" }, RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }]
+            let checks = admission.slice(0, boundary + 1)
+            let canceled = boundary == 1 || boundary == 4
+            if canceled { checks[boundary].status = 1 } else { checks[boundary].failed = true }
+            let failure = if canceled { "" } else { "scripted ${checks[boundary].label}" }
+            runner_append(mut steps, checks)
+            if canceled { steps.push(RunnerStep { label: "interrupted", status: 1 }) }
+            runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+            threaded_runner(steps, failure)
+        }
+    }
+}
+
+test "production stop after snapshot completion consumes no file admission or queued cron" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let steps = held_poll()
+        hold_three_callbacks(mut steps)
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        threaded_runner(steps)
+        assert(std.sys.Stdio.Capture.stderr_text()? == "Started job tick (manual)\nJob tick skipped 3 observed scheduled callbacks (including 1 canceled pending callback)\n")
+    }
+}
+
+test "production thread spawn denial fails closed without serial snapshot fallback" {
+    provide { Native, std.os.Libc, std.sys.Threads.Denied, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps = held_poll()
+        runner_append(mut steps, [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }])
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted, LiveJobSnapshotWorker, LiveJobRunnerSnapshot } {
+            let result = try {
+                run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true)?
+                ""
+            } catch {
+                Failure { message, .. } => message.clone(),
+                std.sys.IoError { .. } => "io",
+                std.json.Bad { .. } => "json",
+                std.Malformed { .. } => "malformed",
+            }
+            assert(result == "Could not start job snapshot worker")
+            RunnerScript.done()
+        }
+    }
+}
+
+test "production snapshot worker independently retains recurring and one shot callbacks across exact results" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let completed = Shared.new_mutex(SnapshotCompletion {})
+        defer Shared.release_mutex(move completed)
+        let steps: Vec<RunnerStep> = []
+        for index in 0..4 {
+            steps.push(RunnerStep { label: "interrupted" })
+            steps.push(RunnerStep { label: "snapshot-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 },
+                status: if index == 3 { 1 } else { 0 } })
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "interrupted" },
+            RunnerStep { label: "snapshot-wait", status: 1 }, RunnerStep { label: "interrupted" }])
+        provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted,
+            JobSnapshotWorker.Held(completed, false), LiveJobRunnerSnapshot } {
+            let timer = std.time.Timer.start()
+            let schedules: Vec<JobCronTimer> = [job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?,
+                job_cron_timer(1, parse_job_cron("1970-01-01T00:00:02.000Z")?, 0, 0)?]
+            let backlogs: Vec<JobCronBacklog> = [JobCronBacklog {}, JobCronBacklog {}]
+            let children: Vec<RunningJob> = []
+            let .Some(first) = JobRunnerSnapshot.read("/fake-root", mut schedules, mut backlogs, mut children, timer, true)? else { assert(false); return }
+            assert(first.lookup("source.ts") == .Some("fresh"))
+            let recurring = take_job_cron_batch(mut backlogs[0])
+            let once = take_job_cron_batch(mut backlogs[1])
+            assert(recurring.pending && recurring.skipped == 2 && !recurring.saturated)
+            assert(once.pending && once.skipped == 0 && schedules[1].next.is_none())
+            let .Some(second) = JobRunnerSnapshot.read("/fake-root", mut schedules, mut backlogs, mut children, timer, true)? else { assert(false); return }
+            assert(file_changes(first, second).is_empty())
+            assert(!take_job_cron_batch(mut backlogs[0]).pending && !take_job_cron_batch(mut backlogs[1]).pending)
+            RunnerScript.done()
+        }
+    }
+}
+
+test "cancellation diagnostic output failure cannot prevent owned child stop reap release" {
+    provide { Native, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe } {
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "kill:11" }, RunnerStep { label: "reap:11:1" }, RunnerStep { label: "release" }]
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+            let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+            let backlogs: Vec<JobCronBacklog> = [JobCronBacklog { pending: true, skipped: 2 }, JobCronBacklog {}]
+            cancel_job_backlogs(jobs, mut backlogs, false)
+            assert(backlogs[0].stopped && !backlogs[0].pending && backlogs[0].skipped == 0)
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "tick", started_ms: 0, timeout_ms: .None }]
+            stop_jobs(mut children)
+            let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+            RunnerScript.done()
+        }
+    }
+}
+
+test "admission actual wait observes independent one shot recurring and live exited or timed out children before allowing overlap" {
+    for same_name in [false, true] {
+      for outcome in 0..3 {
+        provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let completed = Shared.new_mutex(SnapshotCompletion {})
+            defer Shared.release_mutex(move completed)
+            let steps: Vec<RunnerStep> = [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "heartbeat-start" }]
+            for index in 0..4 {
+                steps.push(RunnerStep { label: "interrupted" })
+                if outcome == 0 || index == 0 || (outcome == 2 && index == 1) {
+                    if outcome == 2 && index == 1 { steps.push(RunnerStep { label: "kill:11", during_wait: true }) }
+                    steps.push(RunnerStep { label: "reap:11:0", status: if outcome == 1 { 1 } else if outcome == 2 && index == 1 { 513 } else { 0 } })
+                }
+                steps.push(RunnerStep { label: "heartbeat-wait", advance_ns: if index < 3 { 1_000_000_000 } else { 0 }, status: if index == 3 { 1 } else { 0 } })
+            }
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                RunnerStep { label: "start:tick:manual:", status: 22 }])
+            if outcome == 0 { steps.push(RunnerStep { label: "kill:11" }) }
+            steps.push(RunnerStep { label: "kill:22" })
+            if outcome == 0 { steps.push(RunnerStep { label: "reap:11:1" }) }
+            runner_append(mut steps, [RunnerStep { label: "reap:22:1" }, RunnerStep { label: "release" }])
+            provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted } {
+                let children: Vec<RunningJob> = [RunningJob { pid: 11, name: if same_name { "tick" } else { "file" },
+                    started_ms: 0, timeout_ms: if outcome == 2 { .Some(1000) } else { .None } }]
+                let schedules: Vec<JobCronTimer> = [job_cron_timer(0, parse_job_cron("* * * * * *")?, 0, 0)?,
+                    job_cron_timer(1, parse_job_cron("1970-01-01T00:00:02Z")?, 0, 0)?]
+                let backlogs: Vec<JobCronBacklog> = [JobCronBacklog {}, JobCronBacklog {}]
+                let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+                assert(admit_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML, jobs[0], "manual", "",
+                    mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                    { target, selected, lease, mut timers, mut pending, mut running, timer, machine =>
+                        let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                            context: nanosync_http_curl.CancellationContext.capture() }
+                        curl_job_heartbeat(move work, mut timers, mut pending, mut running, timer, machine,
+                            { move input => start_held_heartbeat(move input, completed, .Success)? },
+                            { held, duration => wait_held_heartbeat(held, duration, completed) })?
+                    })?)
+                let recurring = take_job_cron_batch(mut backlogs[0])
+                let once = take_job_cron_batch(mut backlogs[1])
+                assert(recurring.pending && recurring.skipped == 2 && !recurring.saturated)
+                assert(once.pending && once.skipped == 0 && schedules[1].next.is_none())
+                assert(!take_job_cron_batch(mut backlogs[0]).pending && !take_job_cron_batch(mut backlogs[1]).pending)
+                assert(children.len() == if outcome == 0 { 2 } else { 1 })
+                assert(children[children.len() - 1].pid == 22 && children[children.len() - 1].started_ms == 3000)
+                stop_jobs(mut children)
+                let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+                RunnerScript.done()
+            }
+        }
+      }
+    }
+}
+
+test "admission already finished worker still checks stop after join without wait or permission" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        for stopped in [false, true] {
+            let completed = Shared.new_mutex(SnapshotCompletion {})
+            defer Shared.release_mutex(move completed)
+            let steps: Vec<RunnerStep> = [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                RunnerStep { label: "heartbeat-start" }, RunnerStep { label: "interrupted", status: if stopped { 1 } else { 0 } }]
+            if !stopped { runner_append(mut steps, [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" },
+                RunnerStep { label: "start:tick:manual:", status: -1 }]) }
+            steps.push(RunnerStep { label: "release" })
+            provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted } {
+                let children: Vec<RunningJob> = []
+                let schedules: Vec<JobCronTimer> = []
+                let backlogs: Vec<JobCronBacklog> = []
+                let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+                let active = admit_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML, jobs[0], "manual", "",
+                    mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                    { target, selected, lease, mut timers, mut pending, mut running, timer, machine =>
+                        let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                            context: nanosync_http_curl.CancellationContext.capture() }
+                        curl_job_heartbeat(move work, mut timers, mut pending, mut running, timer, machine,
+                            { move input =>
+                                let thread = start_held_heartbeat(move input, completed, .Success)?
+                                Shared.with_mutex(completed) { mut state => state.released = true }
+                                while !std.sys.Thread.is_finished(thread) { let _ = std.u64.black_box(0) }
+                                move thread
+                            }, { held, duration => let _ = held; let _ = duration; assert(false) })?
+                    })?
+                assert(active == !stopped && children.is_empty())
+                let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+                RunnerScript.done()
+            }
+        }
+    }
+}
+
+test "admission concrete spawn denial stays owner serial and cannot admit or fall back" {
+    provide { Native, nanosync_http_curl.Curl, std.sys.Threads.Denied, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let steps: Vec<RunnerStep> = [RunnerStep { label: "approval" }, RunnerStep { label: "interrupted" }, RunnerStep { label: "release" }]
+        provide { RunnerScript.Trace(steps), JobRunnerIo.Scripted } {
+            let children: Vec<RunningJob> = []
+            let schedules: Vec<JobCronTimer> = []
+            let backlogs: Vec<JobCronBacklog> = []
+            let jobs = parse_jobs(RUNNER_YAML)?.lookup("dev") ?? []
+            let failure = try {
+                admit_job("/fake-client", runner_binding(), runner_remote(), "dev", "lease", RUNNER_YAML, jobs[0], "manual", "",
+                    mut schedules, mut backlogs, mut children, std.time.Timer.start(), true,
+                    { target, selected, lease, mut timers, mut pending, mut running, timer, machine =>
+                        let work = CurlHeartbeatRequest { remote: target.clone(), group: selected.clone(), lease: lease.clone(),
+                            context: nanosync_http_curl.CancellationContext.capture() }
+                        curl_job_heartbeat(move work, mut timers, mut pending, mut running, timer, machine,
+                            { move input => spawn_curl_heartbeat(move input)? },
+                            { held, duration => let _ = held; let _ = duration; assert(false) })?
+                    })?
+                ""
+            } catch { Failure { message, .. } => message.clone(), std.sys.IoError { .. } => "io", std.Malformed { .. } => "malformed" }
+            assert(failure == "Could not start job heartbeat worker" && children.is_empty())
+            let _ = JobRunnerIo.request(runner_remote(), "dev", "release", ",\"lease\":\"lease\"")?
+            RunnerScript.done()
+        }
+    }
+}
+
+priv fn cleanup_output(bytes: [u8]) needs { RunnerScript } fails { std.sys.IoError } {
+    let step = RunnerScript.take("output")
+    assert(bytes == std.bytes.of_str(step.text))
+    if step.failed { fail std.sys.io_of(32, "<closed-pipe>") }
+}
+
+priv layer CleanupOutput: std.sys.Stdio needs { RunnerScript } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { let _ = into; assert(false); 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes; assert(false) }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes; assert(false) }
+    fn eprintln(message: str) { cleanup_output("$message\n") ?? () }
+    fn is_tty(fd: i32) -> bool { let _ = fd; false }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { cleanup_output(bytes)? }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { cleanup_output(bytes)? }
+}
+
+test "owner cleanup attempts all kills reaps release before EOF safe diagnostics and preserves primary outcome" {
+    for machine in [false, true] {
+      for broken in [false, true] {
+       for failed in [false, true] {
+        let statuses: Vec<i32> = [144, 0, -1]
+        for status in statuses {
+        let steps = runner_startup()
+        runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "approval" },
+            RunnerStep { label: "heartbeat" }, RunnerStep { label: "poll", text: "{\"triggers\":[{\"name\":\"tick\"},{\"name\":\"tick\"}]}" }])
+        let pids: Vec<i32> = [11, 12]
+        for pid in pids {
+            let admission = runner_start("manual", pid)
+            admission[5].machine = if machine { 1 } else { 0 }
+            runner_append(mut steps, admission)
+            steps.push(RunnerStep { label: "output", text: "Started job tick (manual)\n" })
+        }
+        steps.push(RunnerStep { label: "snapshot", failed })
+        if !failed { steps.push(RunnerStep { label: "interrupted", status: 1 }) }
+        runner_append(mut steps, [RunnerStep { label: "kill:11", status: -1 }, RunnerStep { label: "kill:12" },
+            RunnerStep { label: "reap:11:1", status }, RunnerStep { label: "reap:12:1", status: 778 },
+            RunnerStep { label: "release", failure: .Some(Failure { code: "CONFLICT", message: "server 409: CONFLICT", exit_code: 5 }) }])
+        if status > 0 { steps.push(RunnerStep { label: "output", text: "Job tick exited with code 143\n", failed: broken }) }
+        runner_append(mut steps, [RunnerStep { label: "output", text: "Job tick exited with code null\n", failed: broken },
+            RunnerStep { label: "output", text: "Runner release failed (lease will expire): RemoteError: server 409: CONFLICT\n", failed: broken }])
+        provide { Native, std.sys.Clock.Test, RunnerScript.Trace(steps), JobRunnerIo.Scripted, JobRunnerSnapshot.Serial, CleanupOutput } {
+            let result = try { run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, machine)?; "" }
+                catch { Failure { code, message, exit_code } => {
+                    assert(code == "OPERATION_FAILED" && exit_code == 2)
+                    message.clone()
+                }, _ => ? }
+            assert(result == if failed { "scripted snapshot" } else { "" })
+            RunnerScript.done()
+        }
+        }
+       }
+      }
+    }
+}
+
+test "actual joined snapshot cancellation reports only after group cleanup and release" {
+    provide { Native, std.sys.Threads.Live, std.sys.Clock.Test } {
+        let completed = Shared.new_mutex(SnapshotCompletion {})
+        defer Shared.release_mutex(move completed)
+        let steps = held_poll()
+        steps.push(RunnerStep { label: "output", text: "Started job tick (manual)\n" })
+        for _ in 0..3 {
+            runner_append(mut steps, [RunnerStep { label: "interrupted" }, RunnerStep { label: "reap:11:0" },
+                RunnerStep { label: "snapshot-wait", advance_ns: 1_000_000_000 }])
+        }
+        runner_append(mut steps, [RunnerStep { label: "interrupted", status: 1 }, RunnerStep { label: "kill:11" },
+            RunnerStep { label: "reap:11:1", status: 266 }, RunnerStep { label: "release", malformed: true },
+            RunnerStep { label: "output", text: "Job tick skipped 2 observed scheduled callbacks (including 1 canceled pending callback)\n", failed: true },
+            RunnerStep { label: "output", text: "Job tick exited with code null\n", failed: true },
+            RunnerStep { label: "output", text: "Runner release failed (lease will expire)\n", failed: true }])
+        provide { RunnerScript.Trace(steps), RunnerScript.Held(completed), JobRunnerIo.Scripted,
+            JobSnapshotWorker.Held(completed, false), LiveJobRunnerSnapshot, CleanupOutput } {
+            run_jobs_owner("/fake-client", runner_binding(), runner_remote(), "dev", RUNNER_YAML, true)?
+            RunnerScript.done()
+            Shared.with_mutex(completed) { mut state => assert(state.finished) }
+        }
+    }
+}
+
+test "cleanup ignores nonpositive and invalid reap results without retry mutation or fabricated diagnostics" {
+    let statuses: Vec<i32> = [-32, -1, 0, 257, 385, 512, 769, 897]
+    for status in statuses {
+        provide { Native, std.sys.Clock.Test, RunnerScript.Trace([
+            RunnerStep { label: "kill:11", status: -1 }, RunnerStep { label: "reap:11:1", status }]), JobRunnerIo.Scripted, CleanupOutput } {
+            let children: Vec<RunningJob> = [RunningJob { pid: 11, name: "owned", started_ms: 0, timeout_ms: .Some(1) }]
+            let before = children[0].clone()
+            stop_jobs(mut children)
+            assert(children.len() == 1 && children[0].pid == before.pid && children[0].name == before.name)
+            assert(children[0].started_ms == before.started_ms && children[0].timeout_ms == before.timeout_ms)
+            assert(children[0].timed_out == before.timed_out && children[0].cleanup_exit == before.cleanup_exit)
+            report_job_cleanup(children, 0, true)
+            RunnerScript.done()
+        }
+    }
+}
+
+test "cleanup decodes exact normal versus signal statuses with and without native deadline flag" {
+    let flags: Vec<i32> = [0, 512]
+    for flag in flags {
+        assert(job_reap_exit(flag + 1) == .Some(0))
+        assert(job_reap_exit(flag + 144) == .Some(143))
+        assert(job_reap_exit(flag + 256) == .Some(255))
+        assert(job_reap_exit(flag + 258) == .Some(-1))
+        assert(job_reap_exit(flag + 266) == .Some(-1))
+        assert(job_reap_exit(flag + 272) == .Some(-1))
+        assert(job_reap_exit(flag + 384) == .Some(-1))
+    }
+}
+
+test "scheduled diagnostics distinguish exact skips saturation and stop cancellation" {
+    assert(job_cron_report("tick", JobCronBatch { pending: true, skipped: 2, saturated: false }, false)
+        == "Job tick skipped 2 observed scheduled callbacks")
+    assert(job_cron_report("once", JobCronBatch { pending: false, skipped: 1, saturated: false }, true)
+        == "Job once skipped 1 observed scheduled callbacks (including 1 canceled pending callback)")
+    assert(job_cron_report("tick", JobCronBatch { pending: false, skipped: std.u64.MAX, saturated: true }, true)
+        == "Job tick skipped at least 18446744073709551615 observed scheduled callbacks (including 1 canceled pending callback)")
+}

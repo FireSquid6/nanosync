@@ -1,0 +1,189 @@
+namespace nanosync_server_storage
+
+pub struct BrowserSession { pub id: str, pub csrf: str, pub created: i64, pub touched: i64 }
+pub struct BrowserState { pub origin: str = "", pub advertised: bool = false, pub trusted_proxy: str = "", pub sessions: Vec<BrowserSession> = [], pub attempts: Vec<i64> = [] }
+
+pub const BROWSER_HEADERS: str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n"
+
+pub fn browser_expire(mut browser: BrowserState, time: i64) {
+    let kept: Vec<BrowserSession> = []
+    for session in browser.sessions {
+        if time - session.touched < 1_800_000 && time - session.created < 43_200_000 { kept.push(session.clone()) }
+    }
+    browser.sessions = move kept
+}
+
+pub fn browser_session(browser: BrowserState, cookie: str, csrf: str, mutation: bool) -> u64 fails { Error } {
+    let count: u64 = 0
+    let id = ""
+    for part in cookie.split(";") {
+        let value = part.trim()
+        if value.starts_with("nanosync_admin=") { count += 1; id = value[15..value.len()].clone() }
+    }
+    if count != 1 { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    for index in 0..browser.sessions.len() {
+        if browser.sessions[index].id == id {
+            if mutation && browser.sessions[index].csrf != csrf { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+            return index
+        }
+    }
+    fail Error.Api { status: 401, code: "UNAUTHORIZED" }
+}
+
+pub fn browser_password(database: nanosync_sqlite.Database, mut state: AuthState, root: std.json.Cursor, time: i64)
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let password = std.bytes.of_str(string_field(root, "password")?)
+    defer { let bytes = password.items.slice_mut(0, password.len()); std.mem.volatile_zero(mut bytes) }
+    if password.is_empty() || password.len() > 1024 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let kept: Vec<i64> = []
+    for attempted in state.browser.attempts { if time - attempted < 60_000 { kept.push(attempted) } }
+    state.browser.attempts = move kept
+    if state.browser.attempts.len() >= 5 { fail Error.Limited { milliseconds: 60_000 } }
+    state.browser.attempts.push(time)
+    let locked = lockout_remaining(database, time)?
+    if locked > 0 { fail Error.Limited { milliseconds: locked } }
+    admit_password(mut state, time)?
+    let prior = verifier(database) catch { Error.Storage => .None, _ => ? }
+    let accepted = if prior is .Some(value) { verify_password(password, value) } else { false }
+    if !accepted {
+        let remaining = login_failed(database, time)?
+        if remaining > 0 { fail Error.Limited { milliseconds: remaining } }
+        fail Error.Api { status: 401, code: "UNAUTHORIZED" }
+    }
+    let remaining = lockout_remaining(database, time)?
+    if remaining > 0 { fail Error.Limited { milliseconds: remaining } }
+}
+
+pub fn browser_body(request: Request, fields: Vec<str>) -> std.json.Cursor fails { Error } {
+    json_body(request, 4096)?
+    let root = std.json.Cursor.new(request.body)
+    exact(root, fields)?
+    root
+}
+
+pub fn recent_activity(database: nanosync_sqlite.Database, limit: u64) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    let rows = query(database, "SELECT sequence,event_type,occurred_at_ms,origin,actor_id,target_id FROM audit_events WHERE event_type IN ('enrollment.approved','enrollment.denied','device.revoked','vault.created','vault.renamed','vault.deleted') ORDER BY sequence DESC LIMIT ?", ["$limit"])?
+    defer rows.finish() ?? ()
+    let activity: Vec<str> = []
+    while step(mut rows)? {
+        activity.push("{\"sequence\":${integer(rows, 0)?},\"action\":${std.json.encode(text(rows, 1)?)},\"occurredAtMs\":${integer(rows, 2)?},\"origin\":${std.json.encode(text(rows, 3)?)},\"actorId\":${std.json.encode(nullable(rows, 4)?)},\"targetId\":${std.json.encode(nullable(rows, 5)?)}}")
+    }
+    "[${std.text.join(activity, ",")}]"
+}
+
+pub fn activity_limit(search: str) -> u64 fails { Error } {
+    let offset: u64 = 0
+    let limit: u64 = 100
+    let seen = false
+    loop {
+        let parameter = std.url.next_param(search, mut offset) catch {
+            NotFound {} => break,
+            std.Malformed {} => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+        }
+        if seen || parameter.key != "limit" { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        seen = true
+        limit = std.num.parse_u64(parameter.value) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if limit < 1 || limit > 100 || "$limit" != parameter.value { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    }
+    limit
+}
+
+priv fn browser_result(value: str, headers: str = "") -> Reply { json_reply("{\"protocolVersion\":1,$value}", 200, headers) }
+
+pub fn browser_route(database: nanosync_sqlite.Database, disk: Disk, mut state: AuthState, request: Request, path: str, time: i64) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if state.browser.origin.is_empty() { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    let mutation = request.method != "GET" && request.method != "HEAD"
+    let trusted = !state.browser.trusted_proxy.is_empty() && request.peer == state.browser.trusted_proxy
+    if !trusted && "http://${request.host}" != state.browser.origin { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    let secure = if state.browser.origin.starts_with("https:") { "; Secure" } else { "" }
+    browser_expire(mut state.browser, time)
+    if !request.authorization.is_empty() { fail Error.Api { status: 401, code: "UNAUTHORIZED" } }
+    if (!request.origin.is_empty() && request.origin != state.browser.origin) ||
+        (mutation && (request.origin != state.browser.origin || request.csrf.is_empty())) { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    if !path.starts_with("/admin/api/") {
+        method(request, "GET")?
+        return browser_asset(path)?
+    }
+    let search = if request.path.len() > path.len() { request.path[(path.len() + 1)..request.path.len()].clone() } else { "" }
+    if !search.is_empty() && path != "/admin/api/activity" { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if path == "/admin/api/session" && request.method == "POST" {
+        let root = browser_body(request, ["password"])?
+        browser_password(database, mut state, root, time)?
+        if state.browser.sessions.len() >= 1000 { fail Error.Api { status: 429, code: "RATE_LIMITED" } }
+        let id = std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
+        let csrf = std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
+        state.browser.sessions.push(BrowserSession { id: id.clone(), csrf: csrf.clone(), created: time, touched: time })
+        return browser_result("\"authenticated\":true,\"csrfToken\":\"$csrf\"", "Set-Cookie: nanosync_admin=$id; HttpOnly; SameSite=Strict; Path=/admin$secure\r\n")
+    }
+    let index = browser_session(state.browser, request.cookie, request.csrf, mutation)?
+    state.browser.sessions[index].touched = time
+    if path == "/admin/api/session" && request.method == "GET" { return browser_result("\"authenticated\":true,\"csrfToken\":\"${state.browser.sessions[index].csrf}\"") }
+    if path == "/admin/api/session" && request.method == "DELETE" {
+        let kept: Vec<BrowserSession> = []
+        for offset in 0..state.browser.sessions.len() { if offset != index { kept.push(state.browser.sessions[offset].clone()) } }
+        state.browser.sessions = move kept
+        return browser_result("\"authenticated\":false", "Set-Cookie: nanosync_admin=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0$secure\r\n")
+    }
+    if path == "/admin/api/devices" && request.method == "GET" {
+        return browser_result("\"devices\":${device_list(database, time)?},\"enrollments\":${device_list(database, time, true, true)?}")
+    }
+    if path == "/admin/api/vaults" {
+        if request.method == "GET" { return browser_result("\"vaults\":${vault_list(database)?}") }
+        if request.method == "POST" {
+            json_body(request, 16_384)?
+            let result = create_vault(database, disk, std.json.Cursor.new(request.body), time, "browser")?
+            return json_reply("{\"protocolVersion\":1,${result[1..result.len()]}")
+        }
+    }
+    let parts = path.split("/")
+    if parts.len() == 6 && parts[3] == "devices" && one_of(parts[5], ["approve", "deny", "revoke"]) && request.method == "POST" {
+        let _ = browser_body(request, [])?
+        let target = parts[4]
+        if parts[5] == "revoke" { revoke_device(database, target, time, "", "browser")? } else {
+            decide_enrollment(database, target, parts[5] == "approve", time, "", "browser")?
+        }
+        return browser_result("\"status\":${std.json.encode(parts[5])}")
+    }
+    if parts.len() == 6 && parts[3] == "vaults" && one_of(parts[5], ["rename", "delete"]) && request.method == "POST" {
+        let vault = parts[4]
+        if !nanosync_protocol.valid_uuid(vault) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+        if parts[5] == "rename" {
+            let root = browser_body(request, ["name"])?
+            let name = string_field(root, "name")?
+            let input = "{\"vaultId\":\"$vault\",\"name\":${std.json.encode(name)}}"
+            rename_vault(database, std.json.Cursor.new(input), time, "browser")?
+        } else {
+            let root = browser_body(request, ["confirmName", "password"])?
+            browser_password(database, mut state, root, time)?
+            let name = string_field(root, "confirmName")?
+            let current = query(database, "SELECT name FROM server_state WHERE vault_id=? AND name IS NOT NULL AND current_sequence>0 AND NOT EXISTS(SELECT 1 FROM vault_deletions WHERE vault_id=server_state.vault_id)", [vault.clone()])?
+            defer current.finish() ?? ()
+            if !step(mut current)? { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+            if text(current, 0)? != name { return json_reply("{\"protocolVersion\":1,\"code\":\"CONFLICT\",\"message\":\"Exact vault name confirmation required\"}", 409) }
+            let input = "{\"vaultId\":\"$vault\",\"confirmDelete\":\"$vault\"}"
+            delete_vault(database, std.json.Cursor.new(input), time, "browser", name)?
+        }
+        return browser_result("\"vaultId\":\"$vault\"")
+    }
+    if path == "/admin/api/activity" && request.method == "GET" {
+        return browser_result("\"activity\":${recent_activity(database, activity_limit(search)?)?}")
+    }
+    fail Error.Api { status: 404, code: "NOT_FOUND" }
+}
+
+priv fn browser_asset(path: str) -> Reply needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => fail Error.Api { status: 404, code: "NOT_FOUND" } }
+        let kind = Native.asset_type(name)
+        if kind == 0 { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+        let empty: Vec<u8> = []
+        let size = Native.asset(name, mut empty.items.slice_mut(0, 0))
+        if size < 0 || size > 8_388_608 { fail Error.Storage }
+        let body: Vec<u8> = Vec.filled(size.to_u64(), 0)
+        if Native.asset(name, mut body.items.slice_mut(0, body.len())) != size { fail Error.Storage }
+        let content_type = match kind { 1 => "text/html", 2 => "text/javascript", 3 => "text/css", _ => fail Error.Storage }
+        let cache = if kind == 1 { "" } else { "Cache-Control: public, max-age=31536000, immutable\r\n" }
+        Reply { headers: "Content-Type: $content_type; charset=utf-8\r\n$cache", body }
+    }
+}

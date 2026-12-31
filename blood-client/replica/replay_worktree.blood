@@ -1,0 +1,53 @@
+namespace nanosync_replica
+
+// The caller holds the replica lock. Never replay an advance after detecting a changed worktree.
+pub fn replay_worktree_proposal(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
+    master: [u8], caps: nanosync_protocol.Capabilities, root: str, ignore: nanosync_sync.IgnoreMatcher,
+    evicted: Set<str>) -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        PreflightError, TreeScanError, InstallError, FileScanError, std.sys.IoError, std.os.Errno } {
+    let .Some(result) = replay_proposal(database, remote, master)? else { return .None }
+    let .MissingObjects { object_ids } = result else { return .Some(result) }
+    let .Some(proposal) = read_proposal(database)? else { fail ProposalError.Missing }
+    let revision = proposal.request.proposed_revision
+    let manifest = nanosync_sync.decrypt_manifest(proposal.manifest_frame, nanosync_protocol.encode_revision(revision)?, master, remote.vault_id)?
+    let snapshot = verify_local_branch(root, manifest, ignore, evicted)?
+    let paths = nanosync_sync.materialized_paths(manifest)?
+    let by_path: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..snapshot.len() { by_path.insert(snapshot[index].path.clone(), index) }
+    let missing: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let outstanding: u64 = 0
+    for id in object_ids {
+        if id == revision.manifest_id || missing.get_cloned(id).is_some() { continue }
+        missing.insert(id.clone(), chunk_reference_index(revision.references, id)? + 1)
+        outstanding += 1
+    }
+    for index in 0..manifest.entries.len() {
+        if outstanding == 0 { break }
+        let entry = manifest.entries[index]
+        let .File { chunks, .. } = entry.data else { continue }
+        let .Some(scanned) = by_path.get_cloned(paths[index]) else { continue }
+        if !(chunks.any { part => (missing.get_cloned(part.object_id) ?? 0) > 0 }) { continue }
+        let content = scan_inventory_file<nanosync_http.HttpError>(root, snapshot[0].stamp, snapshot[scanned], master, remote.vault_id, { object =>
+            let id = object.reference.object_id
+            let slot = missing.get_cloned(id) ?? 0
+            if slot == 0 { return }
+            let expected = revision.references[slot - 1]
+            if expected.checksum != object.reference.checksum || expected.ciphertext_length != object.reference.ciphertext_length {
+                fail nanosync_http.HttpError.Input
+            }
+            let length = std.num.min(id.len(), caps.idempotency_key_length)
+            let _ = nanosync_http.upload_frame(remote, expected, object.frame, id[0..length])?
+            missing.insert(id.clone(), 0)
+            outstanding -= 1
+        })?
+        if content != entry.data { fail PreflightError.Content { path: paths[index].clone() } }
+    }
+    if outstanding != 0 { return .Some(result) }
+    verify_scan_still_current(root, ignore, snapshot)?
+    replay_proposal(database, remote, master)?
+}

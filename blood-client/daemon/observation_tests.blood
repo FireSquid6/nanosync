@@ -1,0 +1,47 @@
+namespace nanosync_daemon
+
+priv layer ScheduleStore.ObserveTest: ScheduleStore {
+    fn save(text: str) fails { Error } { let _ = decode_schedule(text)? }
+}
+
+test "recursive observation coalesces local changes and overflow but respects pause" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Clock.Live, ScheduleStore.ObserveTest } {
+        let temp = std.r#test.TempDir.with_prefix("nanosync-observe-")?
+        defer temp.close()?
+        let root = temp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "nested"))?
+        let observer = watch.Watch.open(observation_config())?
+        defer watch.Watch.close(move observer)
+        let watch_id = observer.attach(root)
+        assert(watch_id.is_some())
+        let roots: Vec<ObservedRoot> = [ObservedRoot { connection_id: "point", path: root.clone(), watch_id }]
+        let scheduler = fixture(true, true)?
+        let _ = scheduler.take_actions()
+        complete(mut scheduler, 1, 1, 100)?
+        let _ = scheduler.take_actions()
+        std.sys.write_text(std.path.join(root, "nested/note"), "local")?
+        observe_changes(mut observer, roots, mut scheduler, 101)?
+        assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 2 }])
+        complete(mut scheduler, 2, 1, 101)?
+        let _ = scheduler.take_actions()
+        observer.overflow()
+        observe_changes(mut observer, roots, mut scheduler, 102)?
+        assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 3 }])
+        complete(mut scheduler, 3, 1, 102)?
+        let _ = scheduler.take_actions()
+        scheduler.pause("point")?
+        std.sys.write_text(std.path.join(root, "nested/note"), "paused")?
+        observe_changes(mut observer, roots, mut scheduler, 103)?
+        assert(scheduler.take_actions().is_empty())
+        scheduler.resume("point", 104)?
+        assert(scheduler.take_actions() == [.Run { connection_id: "point", token: 4 }])
+    }
+}
+
+test "controlled scheduler RPC validates its explicit clock" {
+    let request = decode_rpc_request("{\"version\":1,\"method\":\"test.scheduler.step\",\"params\":{\"now\":60000}}")?
+    assert(request.method == .SchedulerStep)
+    for params in ["{}", "{\"now\":-1}", "{\"now\":1.5}", "{\"now\":\"1\"}", "{\"now\":9007199254740992}"] {
+        assert((try decode_rpc_request("{\"version\":1,\"method\":\"test.scheduler.step\",\"params\":$params}")).is_err())
+    }
+}

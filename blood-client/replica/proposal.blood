@@ -1,0 +1,128 @@
+namespace nanosync_replica
+
+@derive(Copy)
+pub enum ProposalError { Identity, Frame, Corrupt, AlreadyFrozen, Missing, Acceptance }
+
+pub struct Proposal {
+    pub request: nanosync_protocol.AdvanceRequest
+    pub request_json: str
+    pub manifest_frame: Vec<u8>
+    pub accepted_sequence: Option<u64>
+}
+
+pub fn freeze_proposal(database: nanosync_sqlite.Database, wire: [u8], frame: [u8], restore_base: Option<str> = .None)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    let request = nanosync_protocol.parse_advance_request(wire)?
+    let normalized = nanosync_protocol.encode_advance_request(request)?
+    let checksum = verified_frame_hash(request, frame)?
+    let digest = proposal_digest(normalized, checksum)?
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    validate_proposal_identity(database, request)?
+    if restore_base is .Some(base) {
+        let applied = read_head(database, .Applied)?
+        if !nanosync_protocol.valid_uuid(base) || applied.revision_id != .Some(base.clone()) ||
+            request.expected_revision_id != .Some(base.clone()) || read_head(database, .Accepted)? != applied { fail ProposalError.Acceptance }
+        let busy = database.prepare("SELECT 1 FROM proposals UNION ALL SELECT 1 FROM restores UNION ALL SELECT 1 FROM hydration UNION ALL SELECT 1 FROM operations WHERE (kind='apply' OR kind='merge') AND state<>'done'")?
+        defer busy.finish() ?? ()
+        if busy.next()? { fail ProposalError.AlreadyFrozen }
+    }
+    if (read_proposal(database)?) is .Some(existing) {
+        if existing.request_json != normalized || existing.manifest_frame.view_of() != frame { fail .AlreadyFrozen }
+    } else {
+        let row = database.prepare("INSERT INTO proposals VALUES(1,?,?,?,?,'prepared',NULL)")?
+        defer row.finish() ?? ()
+        row.bind_text(1, request.proposed_revision.revision_id)?
+        row.bind_text(2, normalized)?
+        row.bind_blob(3, frame)?
+        row.bind_text(4, digest)?
+        if row.next()? { fail .Corrupt }
+    }
+    if restore_base is .Some(base) {
+        let marker = database.prepare("INSERT INTO restores VALUES(1,?,?)")?
+        defer marker.finish() ?? ()
+        marker.bind_text(1, request.proposed_revision.revision_id)?
+        marker.bind_text(2, base)?
+        if marker.next()? { fail ProposalError.Corrupt }
+    }
+    database.exec("COMMIT")?
+}
+
+pub fn read_proposal(database: nanosync_sqlite.Database) -> Option<Proposal>
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    let row = database.prepare("SELECT revision,request_json,manifest,digest,state,accepted_sequence FROM proposals WHERE id=1")?
+    defer row.finish() ?? ()
+    if !row.next()? { return .None }
+    let request_json = row.text(1, nanosync_protocol.MAX_JSON_METADATA_BYTES)?
+    let request = nanosync_protocol.parse_advance_request(request_json)?
+    let normalized = nanosync_protocol.encode_advance_request(request)?
+    if request_json != normalized || row.text(0, 36)? != request.proposed_revision.revision_id { fail .Corrupt }
+    validate_proposal_identity(database, request)?
+    let manifest_frame = row.blob(2, nanosync_protocol.CHUNK_SIZE + 108)?
+    let checksum = verified_frame_hash(request, manifest_frame)?
+    if proposal_digest(request_json, checksum)? != row.text(3, 64)? { fail .Corrupt }
+    let state = row.text(4, 8)?
+    let accepted_sequence: Option<u64> = if row.is_null(5)? {
+        if state != "prepared" { fail .Corrupt }
+        .None
+    } else {
+        let raw = row.integer(5)?
+        if state != "accepted" || raw < 1 || raw > 9_007_199_254_740_991 { fail .Corrupt }
+        .Some(raw.to_u64())
+    }
+    .Some(Proposal { request: move request, request_json: move request_json, manifest_frame: move manifest_frame, accepted_sequence })
+}
+
+pub fn accept_proposal(database: nanosync_sqlite.Database, sequence: u64)
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, std.Malformed, nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    if sequence == 0 || sequence > 9_007_199_254_740_991 { fail .Acceptance }
+    database.exec("BEGIN IMMEDIATE")?
+    errdefer database.exec("ROLLBACK") ?? ()
+    let .Some(proposal) = read_proposal(database)? else { fail .Missing }
+    if proposal.accepted_sequence is .Some(previous) && previous != sequence { fail .Acceptance }
+    let result = nanosync_protocol.Head { revision_id: .Some(proposal.request.proposed_revision.revision_id.clone()), sequence }
+    let prior = read_head(database, .Accepted)?
+    if precedes(result, prior) || precedes(result, read_head(database, .Applied)?) { fail .Acceptance }
+    if result.sequence > prior.sequence { upsert_head(database, .Accepted, result)? }
+    {
+        let update = database.prepare("UPDATE proposals SET state='accepted',accepted_sequence=? WHERE id=1")?
+        defer update.finish() ?? ()
+        update.bind_int(1, sequence.to_i64())?
+        if update.next()? { fail .Acceptance }
+    }
+    database.exec("COMMIT")?
+}
+
+priv fn validate_proposal_identity(database: nanosync_sqlite.Database, request: nanosync_protocol.AdvanceRequest)
+    needs { nanosync_sqlite.Native } fails { ProposalError, nanosync_sqlite.SqlError, std.Malformed } {
+    let identity = database.prepare("SELECT vault,device FROM identity WHERE singleton=1")?
+    defer identity.finish() ?? ()
+    if !identity.next()? || identity.text(0, 36)? != request.vault_id ||
+        identity.text(1, 36)? != request.proposed_revision.creating_device_id { fail .Identity }
+}
+
+priv fn verified_frame_hash(request: nanosync_protocol.AdvanceRequest, frame: [u8]) -> str
+    needs { nanosync_sync.NativeCrypto } fails { ProposalError, nanosync_protocol.FrameError, nanosync_sync.CryptoError } {
+    if frame.len() < nanosync_protocol.OBJECT_HEADER_BYTES || frame.len() > nanosync_protocol.CHUNK_SIZE + 108 { fail .Frame }
+    let header = nanosync_protocol.parse_object_header(frame[0..nanosync_protocol.OBJECT_HEADER_BYTES])?
+    if header.vault_id != request.vault_id || header.kind != .Manifest || header.object_id != request.proposed_revision.manifest_id ||
+        header.complete_length != frame.len() { fail .Frame }
+    let checksum = std.enc.hex_str(nanosync_sync.sha256(frame)?)
+    for reference in request.proposed_revision.references {
+        if reference.object_id == header.object_id && reference.ciphertext_length == frame.len() && reference.checksum == checksum {
+            return checksum
+        }
+    }
+    fail .Frame
+}
+
+priv fn proposal_digest(wire: str, frame_hash: str) -> str needs { nanosync_sync.NativeCrypto } fails { nanosync_sync.CryptoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(wire)
+    bytes.push_byte(0)
+    bytes.push_str(frame_hash)
+    std.enc.hex_str(nanosync_sync.sha256(bytes)?)
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "nanosync_sync_ios_proof"
+    caps: [.Random]
+    deps: [
+        Dep { name: "nanosync_protocol", source: .Path { path: "../../../../protocol" }, caps: [] }
+        Dep { name: "nanosync_sync", source: .Path { path: "../../../../sync" }, caps: [.Random] }
+        Dep { name: "nanosync_sync_ios", source: .Path { path: ".." }, caps: [.Random], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["nanosync_ios_sync_proof"] }
+}

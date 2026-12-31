@@ -1,0 +1,121 @@
+namespace nanosync_server_storage
+
+// Available only in the disposable source overlay, not the shipping Native allowlist.
+pub extern service PreviewStage {
+    fn open(listener: i32) -> Option<std.ffi.Ptr<u8>> = "ns_preview_open"
+    fn ingress(owner: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "ns_preview_ingress"
+    fn next(owner: std.ffi.Ptr<u8>, mut result: [i64]) -> Option<std.ffi.Ptr<u8>> = "ns_preview_next"
+    fn field(owner: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "ns_preview_field"
+    fn fd(owner: std.ffi.Ptr<u8>) -> i32 = "ns_preview_fd"
+    fn stage(owner: std.ffi.Ptr<u8>, disk: std.ffi.Ptr<u8>, length: u64) -> i32 = "ns_preview_stage"
+    fn step(owner: std.ffi.Ptr<u8>, mut out: [i64]) -> Option<std.ffi.Ptr<u8>> = "ns_preview_step"
+    fn reply(owner: std.ffi.Ptr<u8>, bytes: [u8]) -> i32 = "ns_preview_reply"
+    fn defer_request(owner: std.ffi.Ptr<u8>) = "ns_preview_defer"
+    fn evidence(owner: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "ns_preview_evidence"
+    fn length(owner: std.ffi.Ptr<u8>) -> u64 = "ns_preview_length"
+    fn publish(owner: std.ffi.Ptr<u8>, key: std.ffi.CStr, digest: [u8]) -> i32 = "ns_preview_publish"
+    fn release(owner: std.ffi.Ptr<u8>) = "ns_preview_release"
+    fn close(owner: std.ffi.Ptr<u8>) = "ns_preview_close"
+}
+
+priv fn preview_field(owner: std.ffi.Ptr<u8>, index: u32) -> str needs { PreviewStage } fails { Error } {
+    let bytes: [u8; 1024] = [0; 1024]
+    let count = PreviewStage.field(owner, index, mut bytes)
+    if count < 0 || count > 1024 { fail Error.Storage }
+    std.text.from_utf8_slice(bytes[0..count.to_u64()]) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+priv fn preview_request(owner: std.ffi.Ptr<u8>) -> Request needs { PreviewStage } fails { Error } {
+    Request { method: preview_field(owner, 0)?, path: preview_field(owner, 1)?,
+        authorization: preview_field(owner, 2)?, vault: preview_field(owner, 3)?,
+        content_type: preview_field(owner, 4)?, content_length: preview_field(owner, 5)?,
+        protocol_version: preview_field(owner, 6)?, object_version: preview_field(owner, 7)?,
+        checksum: preview_field(owner, 8)?, idempotency_key: preview_field(owner, 9)?,
+        range: preview_field(owner, 10)?, bootstrap_proof: preview_field(owner, 13)?,
+        host: preview_field(owner, 14)?, origin: preview_field(owner, 15)?, cookie: preview_field(owner, 16)?,
+        csrf: preview_field(owner, 17)?, peer: preview_field(owner, 18)?, range_empty: preview_field(owner, 19)? == "1" }
+}
+
+priv fn preview_evidence(owner: std.ffi.Ptr<u8>) -> (Vec<u8>, u64, str) needs { PreviewStage } fails { Error } {
+    let evidence: [u8; 112] = [0; 112]
+    if PreviewStage.evidence(owner, mut evidence) != 0 { fail Error.Storage }
+    let prefix: Vec<u8> = []
+    for byte in evidence[0..80] { prefix.push(byte) }
+    (move prefix, PreviewStage.length(owner), std.enc.hex_str(evidence[80..112]))
+}
+
+priv fn preview_publish(owner: std.ffi.Ptr<u8>, key: str, request_digest: str) -> bool needs { PreviewStage } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Unsafe }
+        let checksum = std.enc.hex_decode_vec(request_digest) catch { _ => fail Error.Storage }
+        let result = PreviewStage.publish(owner, name, checksum)
+        if result == 2 { fail Error.Api { status: 409, code: "CONFLICT" } }
+        if result != 0 && result != 1 { fail Error.Storage }
+        result == 0
+    }
+}
+
+priv fn preview_ordinary_upload(database: nanosync_sqlite.Database, pepper: [u8], request: Request) -> bool
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    if request.method != "PUT" { return false }
+    let (kind, id) = object_target(request.path.split("?")[0])?
+    let length = upload_length(request, kind)?
+    let identity = authorize(database, request, pepper)?
+    validate_upload_frame(request.body[0..std.num.min(80, request.body.len())], request.body.len(), identity, kind, id, length)?
+    digest(request.body)? == request.checksum
+}
+
+priv fn preview_read(owner: std.ffi.Ptr<u8>, connection: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database,
+    disk: Disk, pepper: [u8], mut state: AuthState)
+    needs { Native, PreviewStage, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let request = decode_request(connection) catch { Error.Api { .. } | Error.Storage | Error.Unsafe | Error.Limited { .. } => {
+        PreviewStage.defer_request(owner)
+        return ()
+    } }
+    defer { let bytes = request.body.items.slice_mut(0, request.body.len()); std.mem.volatile_zero(mut bytes) }
+    let plain_read = request.method == "GET" && request.body.is_empty() && request.authorization.is_empty() &&
+        request.vault.is_empty() && (request.path == "/v1/health" || request.path == "/v1/capabilities")
+    if !plain_read && !(preview_ordinary_upload(database, pepper, request) ?? false) {
+        PreviewStage.defer_request(owner)
+        return ()
+    }
+    let reply = handle(database, disk, pepper, mut state, request)
+    defer reply.close()
+    if reply.file >= 0 { fail Error.Storage }
+    let cache = if std.text.ascii_lower_str(reply.headers).contains("cache-control:") { "" } else { "Cache-Control: no-store\r\n" }
+    let header = "HTTP/1.1 ${reply.status} Response\r\n${reply.headers}Content-Length: ${reply.body.len()}\r\nConnection: close\r\n$cache\r\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(header)
+    bytes.push_bytes(reply.body)
+    if PreviewStage.reply(owner, bytes.view_of()) != 0 { fail Error.Storage }
+}
+
+priv fn preview_upload(owner: std.ffi.Ptr<u8>, database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState) -> Reply
+    needs { Native, PreviewStage, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let request = preview_request(owner)?
+    // This identity is discarded: the finalizer freshly authorizes the same actual request.
+    let _ = authorize(database, request, pepper)?
+    let (kind, _) = object_target(request.path.split("?")[0])?
+    method(request, "PUT")?
+    let length = upload_length(request, kind)?
+    // Disposable proof checks: admission/receipt never retain a SQLite transaction.
+    control(database, "BEGIN IMMEDIATE")?
+    control(database, "ROLLBACK")?
+    if PreviewStage.stage(owner, disk.handle, length) != 0 { fail Error.Storage }
+    loop {
+        let result: [i64; 1] = [-5]
+        let read = PreviewStage.step(owner, mut result)
+        if read is .Some(connection) {
+            if result[0] != 1 { fail Error.Storage }
+            preview_read(owner, connection, database, disk, pepper, mut state)?
+        } else {
+            if result[0] == 0 { break }
+            if result[0] == 2 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+            if result[0] != -11 { fail Error.Storage }
+        }
+    }
+    control(database, "BEGIN IMMEDIATE")?
+    control(database, "ROLLBACK")?
+    finalize_staged_upload(database, pepper, request,
+        { => preview_evidence(owner)? }, { key, checksum => preview_publish(owner, key, checksum)? })?
+}

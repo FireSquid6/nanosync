@@ -1,0 +1,52 @@
+namespace nanosync_sync_android
+
+// Enter and leave from the host's JNI entry on the same thread as the Blood call.
+pub extern service JniScope {
+    fn enter(env: std.ffi.Ptr<u8>, type: std.ffi.Ptr<u8>) -> i32 = "nanosync_android_sync_crypto_enter"
+    fn leave() -> i32 = "nanosync_android_sync_crypto_leave"
+}
+
+// Sha256 owns each handle until close, including after any update or finish failure.
+priv shareable extern service JcaAbi {
+    fn digest(input: [u8], mut out: [u8]) -> i32 = "nanosync_android_sync_crypto_digest"
+    fn digest_begin() -> Option<std.ffi.Ptr<u8>> = "nanosync_android_sync_crypto_digest_begin"
+    fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32 = "nanosync_android_sync_crypto_digest_update"
+    fn digest_final(context: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "nanosync_android_sync_crypto_digest_final"
+    fn digest_free(context: std.ffi.Ptr<u8>) = "nanosync_android_sync_crypto_digest_free"
+    fn hmac(key: [u8], input: [u8], mut out: [u8]) -> i32 = "nanosync_android_sync_crypto_hmac"
+    fn hkdf(key: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 = "nanosync_android_sync_crypto_hkdf"
+    fn compare(left: [u8], right: [u8], length: std.ffi.CSize) -> i32 = "nanosync_android_sync_crypto_compare"
+    fn aes_gcm(encrypt: i32, key: [u8], nonce: [u8], aad: [u8], input: [u8], mut out: [u8]) -> i32 = "nanosync_android_sync_crypto_aes_gcm"
+}
+
+pub bundle Android = { JcaAbi, JcaLayer }
+
+priv layer JcaLayer: nanosync_sync.NativeCrypto needs { JcaAbi } {
+    fn digest(input: [u8], mut out: [u8]) -> i32 {
+        JcaAbi.digest(input, mut out)
+    }
+    fn digest_begin() -> Option<std.ffi.Ptr<u8>> {
+        JcaAbi.digest_begin()
+    }
+    fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32 {
+        JcaAbi.digest_update(context, input)
+    }
+    fn digest_final(context: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 {
+        JcaAbi.digest_final(context, mut out)
+    }
+    fn digest_free(context: std.ffi.Ptr<u8>) {
+        JcaAbi.digest_free(context)
+    }
+    fn hmac(key: [u8], input: [u8], mut out: [u8]) -> i32 {
+        JcaAbi.hmac(key, input, mut out)
+    }
+    fn hkdf(key: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 {
+        JcaAbi.hkdf(key, salt, info, mut out)
+    }
+    fn compare(left: [u8], right: [u8], length: std.ffi.CSize) -> i32 {
+        JcaAbi.compare(left, right, length)
+    }
+    fn aes_gcm(encrypt: i32, key: [u8], nonce: [u8], aad: [u8], input: [u8], mut out: [u8]) -> i32 {
+        JcaAbi.aes_gcm(encrypt, key, nonce, aad, input, mut out)
+    }
+}

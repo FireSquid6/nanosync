@@ -1,0 +1,56 @@
+namespace nanosync_ios_folder_proof
+
+priv const VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const CONTENT: str = "portable chunk vector"
+priv const DIGEST: str = "da1c79a7d07629ae57dd97b5dfab62b162c57ac147338a5bb27b205b920e7025"
+priv const OBJECT: str = "824e2c4eee04e4ee77686fc05498fed2449dd653d893247df97e45d267bed17d"
+@derive(Copy)
+priv enum FixtureError { WrongContent }
+
+// Native-only ABI: borrow a fresh FD for this call; the native worker always owns it.
+@export("nanosync_ios_folder_scan")
+pub fn scan(fd: i32) -> i32 {
+    if fd < 0 { return 3 }
+    provide { std.sys.Host, std.os.Libc, nanosync_sync_ios.IOS, nanosync_unicode_mobile.Unistring } {
+        let root = std.os.DirFd.from_raw(fd)
+        defer { let _ = root.into_raw() }
+        let checked: Option<i32> = try check(root)
+        checked ?? 3
+    }
+}
+
+priv fn check(root: std.os.DirFd) -> i32
+    needs { std.sys.Fs, std.os.Libc, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames }
+    fails { nanosync_replica.TreeScanError, nanosync_replica.FileScanError, nanosync_sync.IgnoreError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, FixtureError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    let before = root.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let ignore = nanosync_sync.IgnoreMatcher.parse("/ignored.txt")?
+    let paths = nanosync_replica.scan_tree_at(root, before, ignore) catch {
+        nanosync_replica.TreeScanError.UnsafeEntry => return 1,
+        _ => ?,
+    }
+    if paths.len() != 3 || paths[0].path != "" || paths[0].kind != .Directory ||
+        paths[1].path != "docs" || paths[1].kind != .Directory ||
+        paths[2].path != "docs/Étage.txt" || paths[2].kind != .File { return 2 }
+    let file = paths[2]
+    let source = nanosync_replica.open_scanned_file_at(root, before, file)?
+    defer std.sys.Fs.close(move source) ?? ()
+    let master = fixture_key()
+    let content = nanosync_replica.scan_file<FixtureError>(source, file.stamp, master, VAULT, verify_chunk)?
+    let reopened = nanosync_replica.open_scanned_file_at(root, before, file)?
+    std.sys.Fs.close(move reopened)?
+    let .File { size, sha256, executable, chunks } = content else { return 2 }
+    if size == CONTENT.len() && sha256 == DIGEST && !executable &&
+        chunks.len() == 1 && chunks[0].length == CONTENT.len() && chunks[0].object_id == OBJECT { 4 } else { 2 }
+}
+
+priv fn fixture_key() -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    for index in 0..32 { key[index] = index.to_u8() }
+    key
+}
+
+priv fn verify_chunk(chunk: nanosync_sync.EncryptedObject) needs { nanosync_sync.NativeCrypto } fails { FixtureError } {
+    let plain: Option<Vec<u8>> = try nanosync_sync.decrypt_object(chunk.frame, fixture_key(), VAULT, chunk.reference)
+    if plain != .Some(std.bytes.of_str(CONTENT)) { fail .WrongContent }
+}

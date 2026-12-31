@@ -1,0 +1,77 @@
+namespace nanosync_sync
+
+pub struct RemoteManifest {
+    pub manifest: Manifest
+    pub revision: nanosync_protocol.Revision
+    pub sequence: Option<u64>
+}
+
+@derive(Copy)
+pub enum HistoryReadError { Transport { code: i32 }, Remote { status: i32 }, InvalidRevision }
+
+// Parent links are MAC-authenticated; intermediate manifests need not be downloaded.
+pub fn verify_remote_path(remote: nanosync_http.Remote, base: RemoteManifest, head: RemoteManifest,
+    master: [u8], accepted_only: bool) -> Vec<HistoryNode>
+    needs { nanosync_http.Native, NativeCrypto, std.sys.Random }
+    fails { AncestryError, std.sys.IoError, HistoryReadError } {
+    if base.revision.vault_id != remote.vault_id || head.revision.vault_id != remote.vault_id { fail .InvalidRevision }
+    remote_path(history_node(base.revision, base.sequence), history_node(head.revision, head.sequence),
+        accepted_only, { id => fetch_history_node(remote, id, master)? })?
+}
+
+pub fn verify_prepared_path(remote: nanosync_http.Remote, base: RemoteManifest, head: RemoteManifest,
+    master: [u8]) -> Vec<HistoryNode>
+    needs { nanosync_http.Native, NativeCrypto, std.sys.Random }
+    fails { AncestryError, std.sys.IoError, HistoryReadError } {
+    if base.revision.vault_id != remote.vault_id || head.revision.vault_id != remote.vault_id { fail .InvalidRevision }
+    prepared_path(history_node(base.revision, base.sequence), history_node(head.revision, head.sequence),
+        { id => fetch_history_node(remote, id, master)? })?
+}
+
+// Authenticate the empty bootstrap manifest and an accepted ascending path back to the observed head.
+pub fn fetch_empty_genesis(remote: nanosync_http.Remote, head: RemoteManifest, master: [u8]) -> RemoteManifest
+    needs { nanosync_http.Native, NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { AncestryError, HistoryReadError, std.sys.IoError, nanosync_http.HttpError,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, ManifestWireError, ManifestError,
+        CryptoError, ObjectCryptoError, std.Malformed } {
+    let node = genesis_node(history_node(head.revision, head.sequence), { id => fetch_history_node(remote, id, master)? })?
+    let genesis = fetch_manifest(remote, node.revision_id, master)?
+    if genesis.sequence != .Some(1) || !genesis.manifest.parents.is_empty() || genesis.manifest.entries.len() != 1 {
+        fail HistoryReadError.InvalidRevision
+    }
+    if genesis.revision.revision_id != head.revision.revision_id {
+        let _ = verify_remote_path(remote, genesis, head, master, true)?
+    }
+    genesis
+}
+
+priv fn fetch_history_node(remote: nanosync_http.Remote, id: str, master: [u8]) -> HistoryNode
+    needs { nanosync_http.Native, NativeCrypto } fails { HistoryReadError } {
+    {
+        let reply = nanosync_http.get_revision(remote, id)?
+        let revision = authenticate_revision(reply.envelope, master, remote.vault_id)?
+        history_node(revision, reply.sequence)
+    } catch {
+        nanosync_http.HttpError.Transport { code } => fail .Transport { code },
+        nanosync_http.HttpError.Remote { status, .. } => fail .Remote { status },
+        _ => fail .InvalidRevision,
+    }
+}
+
+priv fn history_node(revision: nanosync_protocol.Revision, sequence: Option<u64>) -> HistoryNode {
+    HistoryNode { revision_id: revision.revision_id.clone(), parents: revision.parents.clone(), sequence }
+}
+
+pub fn fetch_manifest(remote: nanosync_http.Remote, id: str, master: [u8]) -> RemoteManifest
+    needs { nanosync_http.Native, NativeCrypto, UnicodeNames }
+    fails { nanosync_http.HttpError, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed } {
+    let reply = nanosync_http.get_revision(remote, id)?
+    let revision = authenticate_revision(reply.envelope, master, remote.vault_id)?
+    if revision.revision_id != id { fail nanosync_protocol.RevisionError.InvalidValue }
+    let index = manifest_reference_index(revision)?
+    let reference = revision.references[index]
+    let frame = nanosync_http.download_frame(remote, reference)?
+    let manifest = decode_verified_manifest(frame, revision, reference, master)?
+    RemoteManifest { manifest: move manifest, revision: move revision, sequence: reply.sequence }
+}

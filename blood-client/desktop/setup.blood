@@ -1,0 +1,322 @@
+namespace nanosync_desktop
+
+@derive(Eq, Copy)
+pub enum Panel { None, Setup, Enroll, Link, Remove, Disconnect }
+
+@derive(Eq)
+pub enum SetupAction {
+    Service
+    Enroll { url: str, alias: str, name: str, fresh: bool, resume: bool }
+    Vaults { server: str }
+    PickFolder
+    Link { server: str, vault: str, root: str, unlocked: bool, nonempty: bool }
+    Remove { server: str, force: bool }
+    Disconnect { root: str, force: bool }
+    OpenAdmin { base: str, url: str }
+    OpenFolder { root: str }
+}
+
+@derive(std.Json)
+pub struct EnrollmentStatus { status: str }
+
+pub fn enrollment_notice(status: str) -> str {
+    match status {
+        "pending" => "Pending approval. Compare the verification code with the owner, then Resume enrollment."
+        "denied" => "Enrollment denied. Start a new enrollment deliberately to replace this device identity."
+        "expired" => "Enrollment expired. Start a new enrollment deliberately to replace this device identity."
+        "approved" => "Device registered. Choose Link folder to select and unlock a vault."
+        _ => "Enrollment checked. Refresh and inspect the saved request before retrying."
+    }
+}
+
+pub fn setup_error(method: str, code: str) -> str {
+    if code != "OPERATION_FAILED" { return error_message(code) }
+    match method {
+        "vaults.unlock" => "Vault unlock failed. Check the recovery key (not owner password), device approval and connectivity."
+        "points.connect" => "Link failed. Choose a writable, nonoverlapping folder; Refresh before retrying. Cached keys and files remain."
+        "points.disconnect" => "Disconnect refused. Pending work or changed folder identity may remain. Sync first, or explicitly confirm force."
+        _ => error_message(code)
+    }
+}
+
+pub fn dialog_value(text: str) -> str {
+    if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+}
+
+@derive(std.Json)
+pub struct Vault { vaultId: str, name: str, unlocked: bool }
+@derive(std.Json)
+pub struct Vaults { vaults: Vec<Vault> }
+
+pub struct SetupForm {
+    panel: Panel = .None
+    url: str = ""
+    alias: str = ""
+    name: str = "Linux desktop"
+    fresh: bool = false
+    server: str = ""
+    vault: str = ""
+    root: str = ""
+    force: bool = false
+    nonempty: bool = false
+    vaults: Option<Vaults> = .None
+}
+
+pub struct SetupOutcome {
+    vaults: Option<Vaults> = .None
+    picked: Option<str> = .None
+    close: bool = false
+}
+
+pub fn setup_rpc(cfg: Config, method: str, params: str, timeout: u64 = 30_000) -> str
+    needs { nanosync_cli.Rpc, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { ClientError } {
+    let .Some(directory) = cfg.directory else { fail ClientError { message: "Setup requires an explicit absolute client directory. Restart with NANOSYNC_CLIENT_DIRECTORY set." } }
+    try { nanosync_cli.exchange(directory, method, params, true, timeout, .Silent)? }
+    catch {
+        nanosync_cli.Failure { code, .. } => fail ClientError { message: setup_error(method, code) }
+        _ => fail ClientError { message: "Daemon request did not complete. Refresh before retrying; saved state and files are preserved." }
+    }
+}
+
+priv fn native_command(program: str, args: Vec<str>, deadline: u64 = 0) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if deadline > 0 { std.sys.timeout(mut cmd, deadline) }
+    cmd
+}
+
+priv fn native_run(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { ClientError } {
+    std.sys.Process.run_status(cmd) catch {
+        _ => fail ClientError { message: "Native helper unavailable. Install the desktop development/runtime dependencies, then retry." }
+    }
+}
+
+priv fn secret_dialog(title: str) -> Option<str> needs { std.sys.Process } fails { ClientError } {
+    let out = native_run(native_command("zenity", ["--password", "--title", title.clone()]))?
+    if out.status is .Code { code: 1 } { return .None }
+    if !(out.status is .Code { code: 0 }) || out.timed_out { fail ClientError { message: "Secret dialog failed. No secret was submitted." } }
+    // Remove only the dialog's record separator, never meaningful password spaces.
+    let text = dialog_value(out.stdout)
+    if text.is_empty() || text.len() > 65_536 { fail ClientError { message: "Enter a nonempty secret of at most 64 KiB." } }
+    .Some(move text)
+}
+
+pub fn eligible_admin(base: str, link: str) -> bool needs { nanosync_http.Native } {
+    let _ = nanosync_http.canonical_base(base) catch {
+        nanosync_http.HttpError.Input | nanosync_http.HttpError.Limit | nanosync_http.HttpError.Transport { .. } | nanosync_http.HttpError.UnexpectedResponse | nanosync_http.HttpError.Remote { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    if link.contains("?") || link.contains("#") { return false }
+    let canonical: Option<str> = try nanosync_http.canonical_base(link)
+    canonical == .Some(link.clone()) && link.ends_with("/admin")
+}
+
+// The Blood daemon emits this as a progress event, not a connections-list field.
+// Discover only public capability metadata; never forward an enrollment token to a browser.
+priv fn advertised_admin(base: str) -> str needs { nanosync_http.Native }
+    fails { ClientError, nanosync_http.HttpError, std.Malformed, std.json.Bad } {
+    let response = nanosync_http.get("$base/v1/capabilities", "", "", 65_536, 1_000)?
+    if response.status != 200 || !response.json { fail ClientError { message: "Administration is not advertised." } }
+    let caps = nanosync_http.decode_capabilities(response.bytes)?
+    if !caps.web_admin_enabled { fail ClientError { message: "Administration is disabled." } }
+    let link = std.json.Cursor.new(response.bytes).field("webAdministration")?.field("url")?.as_str()?
+    if !eligible_admin(base, link) { fail ClientError { message: "Administration link is ineligible." } }
+    link
+}
+
+pub fn discover_admin(base: str) -> Option<str> needs { nanosync_http.Native } {
+    let result: Option<str> = try advertised_admin(base)
+    result
+}
+
+priv fn install_service(cfg: Config) needs { std.sys.Process, std.sys.Clock, nanosync_cli.Rpc, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { ClientError } {
+    let .Some(directory) = cfg.directory else { fail ClientError { message: "Select an explicit client directory before Quick Setup." } }
+    if !absolute(directory) { fail ClientError { message: "Quick Setup requires an absolute client directory." } }
+    let install = native_command(cfg.cli, ["client", "daemon", "--make-systemd", "--client-dir", directory.clone(), "--json", "--non-interactive"], 10_000_000_000)
+    let _ = payload(native_run(install)?)?
+    let commands: Vec<Vec<str>> = [["--user", "daemon-reload"], ["--user", "enable", "--now", "nanosync.service"]]
+    for args in commands {
+        let result = native_run(native_command("systemctl", args, 15_000_000_000))?
+        if result.timed_out || !(result.status is .Code { code: 0 }) {
+            fail ClientError { message: "User service manager unavailable or start failed. Unit may be installed/enabled; no rollback or stop was attempted. Run the foreground command below, then Retry connection." }
+        }
+    }
+    // A successful systemctl process is not daemon readiness.
+    for attempt in 0..50 {
+        let valid: Option<Status> = try {
+            let data = setup_rpc(cfg, "status", "{}", 500)?
+            std.json.decode<Status>(data)?
+        }
+        if valid.is_some() { return }
+        if attempt < 49 { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    fail ClientError { message: "Service start requested but valid daemon status was not received. Retry connection; no readiness was assumed." }
+}
+
+pub fn folder_command(root: str) -> std.sys.Command needs { std.sys.Fs } fails { ClientError, std.sys.IoError } {
+    if !absolute(root) || std.sys.Fs.lstat(root)?.kind != .Dir { fail ClientError { message: "Choose an existing absolute folder, not a file or symbolic link. Refresh if it moved." } }
+    native_command("gio", ["open", root.clone()], 10_000_000_000)
+}
+
+pub fn folder_notice(out: std.sys.Output) -> str fails { ClientError } {
+    if out.timed_out || !(out.status is .Code { code: 0 }) { fail ClientError { message: "Could not open the folder. Check that a file manager is installed; files and sync settings are unchanged." } }
+    "File manager launch requested. Files and sync settings are unchanged."
+}
+
+pub fn perform_setup(cfg: Config, action: SetupAction) -> Report
+    needs { std.sys.Process, std.sys.Clock, nanosync_cli.Rpc, nanosync_http.Native, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let outcome = SetupOutcome {}
+    let notice = ""
+    try {
+        match action {
+            .Service => {
+                install_service(cfg)?
+                notice = "Daemon status is valid. Automatic startup requested; closing this window does not stop it."
+                outcome.close = true
+            }
+            .Enroll { url, alias, name, fresh, resume } => {
+                let password = if resume { "" } else {
+                    let .Some(value) = secret_dialog("Owner password - enrollment only")? else { fail ClientError { message: "Enrollment cancelled. No enrollment request was issued." } }
+                    ",\"password\":${std.json.encode(value)}"
+                }
+                let data = setup_rpc(cfg, "connections.enroll", "{\"url\":${std.json.encode(url)},\"alias\":${std.json.encode(alias)},\"deviceName\":${std.json.encode(name)},\"waitMs\":0,\"fresh\":$fresh$password}")?
+                let result = std.json.decode<EnrollmentStatus>(data) catch { std.json.Bad { .. } => fail ClientError { message: "Invalid enrollment result. Refresh before retrying; pending identity is preserved." } }
+                notice = enrollment_notice(result.status)
+                outcome.close = true
+            }
+            .Vaults { server } => {
+                let data = setup_rpc(cfg, "vaults.list", "{\"server\":${std.json.encode(server)}}")?
+                outcome.vaults = .Some(std.json.decode<Vaults>(data) catch { _ => fail ClientError { message: "Invalid remote vault list. Refresh and retry." } })
+                notice = "Choose a vault and folder. Linking enables automatic synchronization."
+            }
+            .PickFolder => {
+                let out = native_run(native_command("zenity", ["--file-selection", "--directory", "--title", "Choose local folder"]))?
+                if out.status is .Code { code: 1 } { notice = "Folder selection cancelled. Previous path preserved." }
+                else if out.status is .Code { code: 0 } && absolute(dialog_value(out.stdout)) { outcome.picked = .Some(dialog_value(out.stdout)) }
+                else { fail ClientError { message: "Folder picker failed. Enter an existing absolute path instead." } }
+            }
+            .Link { server, vault, root, unlocked, nonempty } => {
+                if !absolute(root) { fail ClientError { message: "Choose an existing absolute folder." } }
+                if !nonempty && !std.sys.Fs.list(root)?.is_empty() { fail ClientError { message: error_message("NONEMPTY") } }
+                if !unlocked {
+                    let .Some(secret) = secret_dialog("Vault recovery key - not owner password")? else { fail ClientError { message: "Recovery cancelled. No unlock or folder link was issued." } }
+                    let _ = setup_rpc(cfg, "vaults.unlock", "{\"server\":${std.json.encode(server)},\"vault\":${std.json.encode(vault)},\"recoverySecret\":${std.json.encode(secret)}}")?
+                }
+                let _ = setup_rpc(cfg, "points.connect", "{\"server\":${std.json.encode(server)},\"vault\":${std.json.encode(vault)},\"path\":${std.json.encode(root)},\"confirmNonempty\":$nonempty}")?
+                notice = "Folder linked and enabled. Existing files participate in sync. Keep independent backups."
+                outcome.close = true
+            }
+            .Remove { server, force } => {
+                let _ = setup_rpc(cfg, "connections.remove", "{\"server\":${std.json.encode(server)},\"force\":$force}")?
+                notice = "Server removed locally. Local files and remote data remain; remote device access is NOT revoked."
+                outcome.close = true
+            }
+            .Disconnect { root, force } => {
+                let _ = setup_rpc(cfg, "points.disconnect", "{\"path\":${std.json.encode(root)},\"force\":$force}")?
+                notice = "Folder disconnected. Local files and remote data remain."
+                outcome.close = true
+            }
+            .OpenFolder { root } => {
+                notice = folder_notice(native_run(folder_command(root)?)?)?
+            }
+            .OpenAdmin { base, url } => {
+                if !eligible_admin(base, url) { fail ClientError { message: "Advertised administration link is not an eligible HTTP(S) /admin URL. Use the server CLI instead." } }
+                let out = native_run(native_command("xdg-open", [url.clone()], 10_000_000_000))?
+                if out.timed_out || !(out.status is .Code { code: 0 }) { fail ClientError { message: "Could not open the external browser. Approve via the server CLI instead." } }
+                notice = "External browser launch requested. This app never loads a server page."
+            }
+        }
+    } catch {
+        ClientError { message } => notice = message
+        std.sys.IoError { .. } => notice = "Cannot read this folder. Check that it exists and is readable. Files and saved state are preserved."
+    }
+    let report = perform(Work { cfg: cfg.clone(), action: .Refresh })
+    report.notice = notice
+    report.setup = .Some(move outcome)
+    report
+}
+
+pub fn submit_setup(s: State) -> Option<SetupAction> {
+    let f = s.form
+    match f.panel {
+        .Setup => .Some(.Service)
+        .Enroll => if f.url.trim().is_empty() || f.alias.trim().is_empty() || f.name.trim().is_empty() { .None }
+            else { .Some(.Enroll { url: f.url.trim(), alias: f.alias.trim(), name: f.name.trim(), fresh: f.fresh, resume: false }) }
+        .Link => {
+            let .Some(data) = f.vaults else { return .None }
+            for vault in data.vaults {
+                if vault.vaultId == f.vault && absolute(f.root) { return .Some(.Link { server: f.server.clone(), vault: f.vault.clone(), root: f.root.clone(), unlocked: vault.unlocked, nonempty: f.nonempty }) }
+            }
+            .None
+        }
+        .Remove => .Some(.Remove { server: f.server.clone(), force: f.force })
+        .Disconnect => .Some(.Disconnect { root: f.root.clone(), force: f.force })
+        .None => .None
+    }
+}
+
+pub fn draw_setup(s: State, mut v: ui.View<Msg>) {
+    let f = s.form
+    let field_style = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface), radius: 4.0, pad: ui.Insets.all(8.0) })
+    v.scroll("setup", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        match f.panel {
+            .Setup => {
+                v.label("Quick Setup - enable automatic sync?")
+                v.label("Installs a per-user unit using this CLI and client directory.")
+                v.label("Then runs systemctl --user daemon-reload and enable --now nanosync.service.")
+                v.label("Starts sync now and on future logins. No lingering or system services are changed.")
+                v.label("Existing customized units are never overwritten. Cancel makes no changes.")
+            }
+            .Enroll => {
+                v.label(if f.fresh { "Start new enrollment - replaces denied/expired device identity" } else { "Add server - request owner approval" })
+                v.label("Owner password is requested in a separate hidden native dialog on confirmation.")
+                v.label("Approve this device outside the app. No server page is loaded here.")
+                if f.fresh { v.label("Server: ${f.url} / Alias: ${f.alias}") }
+                else {
+                    v.label("Server URL")
+                    v.field("url", "Server URL",  f.url, ui.FieldSpec { style: field_style }, { move value => .Url { value } })
+                    v.label("Server alias")
+                    v.field("alias", "Server alias",  f.alias, ui.FieldSpec { style: field_style }, { move value => .Alias { value } })
+                }
+                v.label("Device display name")
+                v.field("name", "Device display name",  f.name, ui.FieldSpec { style: field_style }, { move value => .Name { value } })
+            }
+            .Link => {
+                v.label("Link a local folder - automatic sync starts after confirmation")
+                if f.vaults is .Some(data) {
+                    if data.vaults.is_empty() { v.label("No vaults available. Ask the owner to create one, then cancel and retry.") }
+                    for vault in data.vaults {
+                        v.button(vault.vaultId, "${if f.vault == vault.vaultId { "> " } else { "" }}${vault.name} / ${if vault.unlocked { "unlocked" } else { "recovery key required" }}", .Vault { id: vault.vaultId.clone() })
+                    }
+                }
+                v.label("Locked vaults request the recovery key in a hidden native dialog, not the owner password.")
+                v.label("Existing local folder (absolute path)")
+                v.field("root", "Existing local folder (absolute path)",  f.root, ui.FieldSpec { style: field_style }, { move value => .Root { value } })
+                if !s.busy { v.button("pick", "Choose folder...", .PickFolder) }
+                v.button("nonempty", "[${if f.nonempty { "x" } else { " " }}] Existing files may participate in synchronization", .Nonempty)
+                v.label("Folders may not overlap. Multiple nonoverlapping replicas of one vault are supported.")
+                v.label("Sync is not backup. Changes and deletions can propagate between local and remote data.")
+            }
+            .Remove => {
+                v.label("Remove server ${f.alias}? This forgets the local registration, not remote access.")
+                v.label("Local files and remote data remain. Ask the owner to revoke the remote device separately.")
+                v.button("force", "[${if f.force { "x" } else { " " }}] FORCE: disconnect linked folders and discard pending sync state", .Force)
+            }
+            .Disconnect => {
+                v.label("Disconnect ${f.root}?")
+                v.label("Local files and remote data remain. Unsynced work blocks ordinary disconnect.")
+                v.button("force", "[${if f.force { "x" } else { " " }}] FORCE: discard pending synchronization state", .Force)
+            }
+            .None => {}
+        }
+        if !s.busy {
+            v.row("buttons", ui.Box { gap: 12.0 }) { mut v =>
+                v.button("cancel", "Cancel", .Cancel)
+                if submit_setup(s).is_some() { v.button("submit", "Confirm", .SubmitSetup) }
+            }
+        } else { v.label("Finish or Cancel the native dialog. Submitted daemon work cannot be rolled back.") }
+        v.label("Foreground alternative (keep the terminal open, then Retry connection):")
+        v.label("'${s.cfg.cli.replace("'", "'\\''")}' client daemon --client-dir '${(s.cfg.directory ?? "").replace("'", "'\\''")}'")
+    }
+}

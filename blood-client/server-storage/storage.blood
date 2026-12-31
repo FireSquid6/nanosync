@@ -1,0 +1,163 @@
+namespace nanosync_server_storage
+
+pub enum Error { Api { status: u64, code: str }, Limited { milliseconds: i64 }, Storage, Unsafe }
+
+pub const OBJECT_LIMIT: u64 = 8_388_608
+// shortcut: serial preverification blocks serving, revisit before raising this read-only ceiling.
+pub const EXISTING_READ_LIMIT: u64 = 67_108_864
+
+pub extern service Native {
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn disk_open(path: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_disk_open"
+    fn disk_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_disk_close"
+    fn reclaim_staging(path: std.ffi.CStr) -> i32 = "nanosync_server_reclaim_staging"
+    fn pepper(root: std.ffi.CStr, mut out: [u8]) -> i32 = "nanosync_server_pepper"
+    fn private_file(root: std.ffi.CStr, name: std.ffi.CStr, optional: i32) -> i32 = "nanosync_server_private_file"
+    fn size(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> i64 = "nanosync_server_size"
+    fn read(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, mut out: [u8]) -> i64 = "nanosync_server_read"
+    fn put(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, data: [u8]) -> i32 = "nanosync_server_put"
+    fn listen(port: u16) -> i64 = "nanosync_server_listen"
+    fn listen_at(host: std.ffi.CStr, port: u16) -> i64 = "nanosync_server_listen_at"
+    fn ip(host: std.ffi.CStr) -> i32 = "nanosync_server_ip"
+    fn ingress_open(listener: i32) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_ingress_open"
+    fn ingress_next(handle: std.ffi.Ptr<u8>, mut result: [i64]) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_ingress_next"
+    fn ingress_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_ingress_close"
+    fn ingress_writing(handle: std.ffi.Ptr<u8>) -> i32 = "nanosync_server_ingress_writing"
+    fn ingress_file(handle: std.ffi.Ptr<u8>, fd: i32, file: i32, length: u64, start: u64, end: u64, header: [u8]) -> i32 = "nanosync_server_ingress_file"
+    fn accept(listener: i32) -> i32 = "nanosync_server_accept"
+    fn request(fd: i32, mut error: [u32]) -> Option<std.ffi.Ptr<u8>> = "nanosync_server_request"
+    fn field(handle: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "nanosync_server_field"
+    fn body_length(handle: std.ffi.Ptr<u8>) -> i64 = "nanosync_server_body_length"
+    fn body(handle: std.ffi.Ptr<u8>, mut out: [u8]) -> i64 = "nanosync_server_body"
+    fn reply(fd: i32, data: [u8]) -> i32 = "nanosync_server_reply"
+    fn file_reply(fd: i32, file: i32, length: u64, start: u64, end: u64, header: [u8]) -> i32 = "nanosync_server_file_reply"
+    fn read_open(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, expected: u64, mut out: [u8]) -> i64 = "nanosync_server_read_open"
+    fn connection_close(handle: std.ffi.Ptr<u8>) = "nanosync_server_connection_close"
+    fn now() -> i64 = "nanosync_server_now"
+    fn random(mut out: [u8]) -> i32 = "nanosync_server_random"
+    fn argon2(password: [u8], salt: [u8], memory: u32, iterations: u32, lanes: u32, mut out: [u8]) -> i32 = "nanosync_server_argon2"
+    fn secret(root: std.ffi.CStr, name: std.ffi.CStr, mut out: [u8]) -> i32 = "nanosync_server_secret"
+    fn initialize(root: std.ffi.CStr) -> i32 = "nanosync_server_initialize"
+    fn initialize_owner(root: std.ffi.CStr) -> i32 = "nanosync_server_initialize_owner"
+    fn provision_bootstrap(root: std.ffi.CStr) -> i32 = "nanosync_server_provision_bootstrap"
+    fn inspect(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, expected: u64, mut out: [u8]) -> i64 = "nanosync_server_inspect"
+    fn cleanup(handle: std.ffi.Ptr<u8>, vault: std.ffi.CStr, legacy: i32) -> i32 = "nanosync_server_cleanup"
+    fn asset_type(path: std.ffi.CStr) -> u32 = "nanosync_server_asset_type"
+    fn asset(path: std.ffi.CStr, mut out: [u8]) -> i64 = "nanosync_server_asset"
+}
+
+pub linear struct Disk { priv handle: std.ffi.Ptr<u8> }
+
+pub fn Disk.open(root: str) -> Disk needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        let .Some(handle) = Native.disk_open(path) else { fail Error.Unsafe }
+        Disk { handle }
+    }
+}
+
+pub fn Disk.close(move disk: Disk) needs { Native } {
+    let Disk { handle } = move disk
+    Native.disk_close(handle)
+}
+
+pub fn Disk.read(disk: Disk, key: str) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Unsafe }
+        let bytes: Vec<u8> = Vec.filled(OBJECT_LIMIT, 0)
+        let size = Native.read(disk.handle, name, mut bytes.items.slice_mut(0, OBJECT_LIMIT))
+        if size == -2 { return .None }
+        if size < 0 || size.to_u64() > OBJECT_LIMIT { fail Error.Storage }
+        .Some(bytes.slice(0, size.to_u64()))
+    }
+}
+
+pub fn Disk.size(disk: Disk, key: str) -> Option<u64> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Unsafe }
+        let size = Native.size(disk.handle, name)
+        if size == -2 { return .None }
+        if size < 0 { fail Error.Storage }
+        .Some(size.to_u64())
+    }
+}
+
+pub fn Disk.put(disk: Disk, key: str, bytes: [u8]) -> bool needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Unsafe }
+        let result = Native.put(disk.handle, name, bytes)
+        if result == 0 { return true }
+        if result != -17 { fail Error.Storage }
+        let .Some(existing) = disk.read(key)? else { fail Error.Storage }
+        if existing.view_of() != bytes { fail Error.Api { status: 409, code: "CONFLICT" } }
+        false
+    }
+}
+
+pub fn query(database: nanosync_sqlite.Database, sql: str, values: Vec<str> = []) -> nanosync_sqlite.Statement
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let statement = database.prepare(sql) catch { _ => fail Error.Storage }
+    errdefer statement.finish() ?? ()
+    for index in 0..values.len() {
+        statement.bind_text((index + 1).to_i32(), values[index]) catch { _ => fail Error.Storage }
+    }
+    statement
+}
+
+pub fn step(mut statement: nanosync_sqlite.Statement) -> bool needs { nanosync_sqlite.Native } fails { Error } {
+    statement.next() catch { _ => fail Error.Storage }
+}
+
+pub fn text(statement: nanosync_sqlite.Statement, index: i32) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    statement.text(index, nanosync_protocol.MAX_JSON_METADATA_BYTES) catch { _ => fail Error.Storage }
+}
+
+pub fn integer(statement: nanosync_sqlite.Statement, index: i32) -> i64 needs { nanosync_sqlite.Native } fails { Error } {
+    statement.integer(index) catch { _ => fail Error.Storage }
+}
+
+pub fn nullable(statement: nanosync_sqlite.Statement, index: i32) -> Option<str> needs { nanosync_sqlite.Native } fails { Error } {
+    let empty = statement.is_null(index) catch { _ => fail Error.Storage }
+    if empty { .None } else { .Some(text(statement, index)?) }
+}
+
+pub fn execute(database: nanosync_sqlite.Database, sql: str, values: Vec<str> = [])
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let statement = query(database, sql, values)?
+    defer statement.finish() ?? ()
+    if step(mut statement)? { fail Error.Storage }
+}
+
+pub fn control(database: nanosync_sqlite.Database, sql: str) needs { nanosync_sqlite.Native } fails { Error } {
+    database.exec(sql) catch { _ => fail Error.Storage }
+}
+
+pub fn digest(bytes: [u8]) -> str needs { nanosync_sync.NativeCrypto } fails { Error } {
+    std.enc.hex_str(nanosync_sync.sha256(bytes) catch { _ => fail Error.Storage })
+}
+
+pub fn kind_text(kind: nanosync_protocol.ObjectKind) -> str {
+    match kind { .Chunk => "chunk", .Manifest => "manifest", .RevisionPrivate => "revision-private" }
+}
+
+pub fn require_vault(database: nanosync_sqlite.Database, vault: str) -> bool needs { nanosync_sqlite.Native } fails { Error } {
+    let deleted = query(database, "SELECT 1 FROM vault_deletions WHERE vault_id=?", [vault.clone()])?
+    defer deleted.finish() ?? ()
+    if step(mut deleted)? { fail Error.Api { status: 410, code: "VAULT_DELETED" } }
+    let state = query(database, "SELECT singleton FROM server_state WHERE vault_id=?", [vault.clone()])?
+    defer state.finish() ?? ()
+    if !step(mut state)? { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    let singleton = state.is_null(0) catch { _ => fail Error.Storage }
+    !singleton
+}
+
+pub fn object_key(legacy: bool, vault: str, kind: nanosync_protocol.ObjectKind, id: str) -> str {
+    let prefix = if legacy { "objects/v1" } else { "objects/v1/$vault" }
+    "$prefix/${kind_text(kind)}/${id[0..2]}/$id"
+}
+
+pub fn now() -> i64 needs { Native } fails { Error } {
+    let value = Native.now()
+    if value < 0 || value > 9_007_199_254_740_991 { fail Error.Storage }
+    value
+}

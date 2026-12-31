@@ -1,0 +1,107 @@
+namespace nanosync_replica
+
+// Caller holds the replica lock. Never advance the server until the verified proposal is frozen.
+pub fn publish_local_changes(database: nanosync_sqlite.Database, remote: nanosync_http.Remote, master: [u8],
+    root: str, ignore: nanosync_sync.IgnoreMatcher, revision_id: str, created_at: str) -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ApplyError, JournalError, ProposalError, PreflightError, TreeScanError, FileScanError,
+        nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad, std.sys.IoError, std.os.Errno,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    verify_replica_vault(database, remote.vault_id)?
+    let applied = read_head(database, .Applied)?
+    let .Some(base_id) = applied.revision_id else { fail ApplyError.Conflict }
+    if (pending_hydration(database)?).is_some() || read_head(database, .Accepted)? != applied || (read_proposal(database)?).is_some() ||
+        (read_reconciliation(database)?).is_some() || !(pending_applies(database)?).is_empty() { fail ApplyError.Conflict }
+    let device = {
+        let creator = database.prepare("SELECT device FROM identity WHERE singleton=1")?
+        defer creator.finish() ?? ()
+        if !creator.next()? { fail JournalError.Identity }
+        creator.text(0, 36)?
+    }
+    let base = fetch_pull_head(remote, applied, master)?
+    let caps = nanosync_http.get_capabilities(remote)?
+    let paths = nanosync_sync.materialized_paths(base.manifest)?
+    let known: std.SecureMap<str, nanosync_protocol.ObjectReference> = std.SecureMap.new()?
+    for reference in base.revision.references {
+        if reference.kind == .Chunk { known.insert(reference.object_id.clone(), reference.clone()) }
+    }
+    let evicted: Set<str> = Set.new()
+    let previous = read_inventory(database)?
+    for entry in previous.entries {
+        if entry.evicted { let _ = evicted.insert(entry.id.clone()) }
+    }
+    let expected: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let reserved: Set<str> = Set.new()
+    for index in 0..paths.len() {
+        let entry = base.manifest.entries[index]
+        if entry.data is .Tombstone { .. } { continue }
+        let _ = reserved.insert(paths[index].clone())
+        if !evicted.contains(entry.id) && !ignore.ignores(paths[index], entry.data is .Directory) {
+            expected.insert(paths[index].clone(), index)
+        }
+    }
+    let snapshot = scan_tree(root, ignore)?
+    let layout = plan_local_moves(base.manifest, paths, previous, snapshot, reserved, expected)?
+    if base.manifest.entries.len() + (snapshot.len() - layout.matched) > nanosync_sync.MAX_MANIFEST_ENTRIES {
+        fail ApplyError.UnsupportedLayout
+    }
+    let manifest = base.manifest.clone()
+    mark_local_deletions(mut manifest, paths, previous, layout.missing, snapshot, layout.expected)?
+    let assigned = layout.expected.clone()
+    let changed = !layout.missing.is_empty() || !layout.moved.is_empty()
+    for scanned in snapshot {
+        let index = if assigned.get_cloned(scanned.path) is .Some(found) { found } else {
+            let parent_path = std.path.parent(scanned.path) ?? ""
+            let .Some(parent) = assigned.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
+            let name = std.path.file_name(scanned.path) catch { NotFound { .. } => fail ApplyError.Invalid }
+            let id = apply_operation_id("local-entry", revision_id, scanned.path)?
+            let slot = manifest.entries.len()
+            manifest.entries.push(nanosync_sync.Entry { id: move id, name: move name,
+                parent_id: .Some(manifest.entries[parent].id.clone()), data: .Directory })
+            assigned.insert(scanned.path.clone(), slot)
+            changed = true
+            slot
+        }
+        if !scanned.path.is_empty() {
+            let parent_path = std.path.parent(scanned.path) ?? ""
+            let .Some(parent) = assigned.get_cloned(parent_path) else { fail ApplyError.UnsupportedLayout }
+            manifest.entries[index].parent_id = .Some(manifest.entries[parent].id.clone())
+            manifest.entries[index].name = std.path.file_name(scanned.path) catch { NotFound { .. } => fail ApplyError.Invalid }
+        }
+        if scanned.kind != .File { continue }
+        let data = scan_inventory_file<nanosync_http.HttpError>(root, snapshot[0].stamp, scanned, master, remote.vault_id, { object =>
+            let id = object.reference.object_id
+            if known.get_view(id).is_some() { return }
+            let length = std.num.min(id.len(), caps.idempotency_key_length)
+            let _ = nanosync_http.upload_frame(remote, object.reference, object.frame, id[0..length])?
+            known.insert(id.clone(), object.reference.clone())
+        })?
+        if data != manifest.entries[index].data {
+            manifest.entries[index].data = move data
+            changed = true
+        }
+    }
+    verify_scan_still_current(root, ignore, snapshot)?
+    if !changed { return .None }
+    let used: Set<str> = Set.new()
+    let references: Vec<nanosync_protocol.ObjectReference> = []
+    for entry in manifest.entries {
+        if entry.data is .File { chunks, .. } {
+            for part in chunks {
+                if !used.insert(part.object_id.clone()) { continue }
+                let .Some(reference) = known.get_cloned(part.object_id) else { fail nanosync_sync.ManifestError.References }
+                references.push(move reference)
+            }
+        }
+    }
+    manifest.revision_id = revision_id.clone()
+    manifest.parents = [base_id.clone()]
+    manifest.creating_device_id = move device
+    manifest.entries.sort_unstable_by { a, b => path_order(a.id, b.id) }
+    nanosync_sync.archive_tombstones(mut manifest.entries)?
+    let proposal = nanosync_sync.build_proposal(manifest, references, master, base_id, created_at, caps)?
+    freeze_proposal(database, proposal.wire, proposal.manifest_object.frame)?
+    replay_proposal(database, remote, master)?
+}

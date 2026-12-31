@@ -1,0 +1,55 @@
+namespace nanosync_http
+
+pub struct RevisionReply {
+    pub envelope: Vec<u8>
+    pub sequence: Option<u64>
+}
+
+// The caller must authenticate the returned envelope before trusting any of its metadata.
+pub fn get_revision(remote: Remote, id: str) -> RevisionReply
+    needs { Native } fails { HttpError, std.Malformed, nanosync_protocol.RevisionError } {
+    if !nanosync_protocol.valid_uuid(id) { fail .Input }
+    let url = remote_url(remote, "/v1/revisions/$id")?
+    let reply = check_json(get(url, remote.token, remote.vault_id, nanosync_protocol.MAX_JSON_METADATA_BYTES)?)?
+    decode_revision_reply(reply.bytes, remote.vault_id, id) catch {
+        std.json.Bad { .. } => fail .UnexpectedResponse,
+        _ => ?,
+    }
+}
+
+// `wire` must be the journaled request; retries must reuse its idempotency key and bytes.
+pub fn advance_head(remote: Remote, wire: [u8]) -> nanosync_protocol.AdvanceResult
+    needs { Native } fails { HttpError, std.Malformed, nanosync_protocol.RevisionError } {
+    let request = nanosync_protocol.parse_advance_request(wire)?
+    if request.vault_id != remote.vault_id { fail .Input }
+    let url = remote_url(remote, "/v1/head/advance")?
+    let response = transfer(url, remote.token, remote.vault_id, nanosync_protocol.MAX_JSON_METADATA_BYTES, 30_000, wire)?
+    let reply = check_json(move response)?
+    let result = nanosync_protocol.parse_advance_result(reply.bytes)?
+    if result is .Accepted { revision_id, .. } && revision_id != request.proposed_revision.revision_id {
+        fail .UnexpectedResponse
+    }
+    result
+}
+
+priv fn decode_revision_reply(bytes: [u8], vault: str, id: str) -> RevisionReply
+    fails { HttpError, std.json.Bad, nanosync_protocol.RevisionError } {
+    let root = std.json.Cursor.new(bytes)
+    require_members(root, 3)?
+    if root.field("protocolVersion")?.as_f64()? != 1.0 { fail .UnexpectedResponse }
+    let revision_value = root.field("revision")?
+    let raw = revision_value.raw()?
+    let revision = nanosync_protocol.parse_persisted_revision(raw)?
+    if revision.vault_id != vault || revision.revision_id != id { fail .UnexpectedResponse }
+    let sequence_value = root.field("sequence")?
+    let sequence: Option<u64> = if (sequence_value.kind()?) is .Null { .None } else {
+        let number = sequence_value.as_f64()?
+        if number < 1.0 || number > 9_007_199_254_740_991.0 { fail .UnexpectedResponse }
+        let whole = number.to_u64()
+        if whole.to_f64() != number { fail .UnexpectedResponse }
+        .Some(whole)
+    }
+    let envelope: Vec<u8> = Vec.with_capacity(raw.len())
+    for byte in raw { envelope.push(byte) }
+    RevisionReply { envelope: move envelope, sequence }
+}

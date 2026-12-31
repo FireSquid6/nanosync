@@ -1,0 +1,13 @@
+namespace nanosync_sync
+
+pub shareable service UnicodeNames {
+    fn name_key(name: [u8], mut output: [u8]) -> i32
+}
+
+pub fn unicode_name_key(name: str) -> Option<str> needs { UnicodeNames } {
+    let result: [u8; 1024] = [0; 1024]
+    let written = UnicodeNames.name_key(name, mut result)
+    if written <= 0 || written.to_u64() > result.len() { return .None }
+    let key: Option<str> = try std.text.from_utf8_slice(result[0..written.to_u64()])
+    key
+}

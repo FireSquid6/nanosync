@@ -1,0 +1,60 @@
+namespace nanosync_sync
+
+pub fn revision_mac(revision: nanosync_protocol.Revision, master: [u8]) -> [u8; 32]
+    needs { NativeCrypto } fails { CryptoError, ObjectCryptoError, std.Malformed } {
+    let key = derive_key(master, revision.vault_id, "revision-authentication-key")?
+    defer std.mem.volatile_zero(mut key)
+    hmac_sha256(key, nanosync_protocol.revision_mac_input(revision))?
+}
+
+pub fn authenticate_revision(bytes: [u8], master: [u8], vault: str) -> nanosync_protocol.Revision
+    needs { NativeCrypto } fails { CryptoError, ObjectCryptoError, std.Malformed, nanosync_protocol.RevisionError } {
+    let revision = nanosync_protocol.parse_persisted_revision(bytes)?
+    if revision.vault_id != vault { fail .Mismatch }
+    let claimed = std.enc.hex_decode_vec(revision.reference_set_mac)?
+    let computed = revision_mac(revision, master)?
+    if NativeCrypto.compare(claimed, computed, std.ffi.CSize.from_u64(32)) != 0 { fail .Authentication }
+    revision
+}
+
+pub fn encrypt_manifest(manifest: Manifest, master: [u8]) -> EncryptedObject
+    needs { NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed, std.os.Errno } {
+    let plaintext = encode_manifest(manifest)?
+    defer wipe_manifest_bytes(mut plaintext)
+    encrypt_randomized(.Manifest, plaintext, master, manifest.vault_id)?
+}
+
+pub fn decrypt_manifest(frame: [u8], revision_bytes: [u8], master: [u8], vault: str) -> Manifest
+    needs { NativeCrypto, UnicodeNames }
+    fails { ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed,
+        nanosync_protocol.FrameError, nanosync_protocol.RevisionError } {
+    let revision = authenticate_revision(revision_bytes, master, vault)?
+    let index = manifest_reference_index(revision)?
+    decode_verified_manifest(frame, revision, revision.references[index], master)?
+}
+
+priv fn manifest_reference_index(revision: nanosync_protocol.Revision) -> u64 fails { ManifestError } {
+    for index in 0..revision.references.len() {
+        let item = revision.references[index]
+        if item.kind == .Manifest && item.object_id == revision.manifest_id { return index }
+    }
+    fail .References
+}
+
+priv fn decode_verified_manifest(frame: [u8], revision: nanosync_protocol.Revision,
+    reference: nanosync_protocol.ObjectReference, master: [u8]) -> Manifest
+    needs { NativeCrypto, UnicodeNames }
+    fails { ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed, nanosync_protocol.FrameError } {
+    let plaintext = decrypt_object(frame, master, revision.vault_id, reference)?
+    defer wipe_plaintext(mut plaintext)
+    let manifest = decode_manifest(plaintext)?
+    validate_manifest_references(manifest, revision)?
+    manifest
+}
+
+priv fn wipe_manifest_bytes(mut plaintext: std.bytes.Bytes) {
+    let size = plaintext.len()
+    let content = plaintext.slice_mut(0, size)
+    std.mem.volatile_zero(mut content)
+}

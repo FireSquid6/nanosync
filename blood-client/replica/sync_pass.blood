@@ -1,0 +1,68 @@
+namespace nanosync_replica
+
+@derive(Copy)
+pub struct SyncCounts {
+    pub auto_merged_files: u64 = 0
+    pub conflict_copies: u64 = 0
+}
+
+pub enum SyncPassResult {
+    Unchanged { head: nanosync_protocol.Head, counts: SyncCounts },
+    Applied { head: nanosync_protocol.Head, counts: SyncCounts },
+    Deferred { reply: nanosync_protocol.AdvanceResult },
+}
+
+// One full pass, under the caller's replica lock. A scheduler can skip this pass when
+// neither side changed. An interrupted apply always takes priority over a new scan.
+pub fn sync_replica(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    master: [u8], root: str, staging: std.os.DirFd, ignore_rules: str, revision_id: str, created_at: str) -> SyncPassResult
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ProposalError, JournalError, ApplyError, ProjectionError, PreflightError, TreeScanError, InstallError,
+        FileScanError, CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        std.json.Bad, std.sys.IoError, std.os.Errno, nanosync_protocol.RevisionError, nanosync_protocol.FrameError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError,
+        nanosync_sync.ManifestWireError, nanosync_sync.AncestryError, nanosync_sync.HistoryReadError,
+        nanosync_sync.TreeMergeError, nanosync_sync.ConflictAllocationError, nanosync_sync.IgnoreError } {
+    verify_replica_vault(database, remote.vault_id)?
+    if !nanosync_protocol.valid_uuid(revision_id) || !nanosync_protocol.valid_timestamp(created_at) { fail ApplyError.Invalid }
+    let ignore = nanosync_sync.IgnoreMatcher.parse(ignore_rules)?
+    let accepted = read_head(database, .Accepted)?
+    let applied = read_head(database, .Applied)?
+    let observed = read_head(database, .Observed)?
+    let current = nanosync_http.get_head(remote)?
+    if precedes(current, accepted) || precedes(current, observed) || precedes(accepted, applied) { fail JournalError.RollbackOrFork }
+    recover_hydration(database, cache, remote, master, root, ignore)?
+    let merge_id = apply_operation_id("merge-revision", revision_id, remote.vault_id)?
+    let counts = SyncCounts {}
+    let prepared = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at, mut counts)?
+    if prepared is .Some(reply) {
+        if !(reply is .Accepted { .. }) { return .Deferred { reply: reply.clone() } }
+    } else {
+        anchor_initial_import(database, remote, master, root, ignore)?
+        let accepted = read_head(database, .Accepted)?
+        let applied = read_head(database, .Applied)?
+        if accepted == applied && applied.revision_id.is_some() &&
+            (publish_local_changes(database, remote, master, root, ignore, revision_id, created_at)?) is .Some(published) {
+            if published is .StaleHead { .. } {
+                let .Some(merged) = prepare_sync(database, cache, remote, master, root, ignore, merge_id, created_at, mut counts)? else {
+                    fail ProposalError.Missing
+                }
+                if !(merged is .Accepted { .. }) { return .Deferred { reply: merged.clone() } }
+            } else if !(published is .Accepted { .. }) { return .Deferred { reply: published.clone() } }
+        }
+    }
+    match pull_remote_revision(database, cache, remote, master, root, staging, ignore_rules)? {
+        .Unchanged { head } => {
+            if head.revision_id.is_some() {
+                let verified = fetch_pull_head(remote, head, master)?
+                database.exec("BEGIN IMMEDIATE")?
+                errdefer database.exec("ROLLBACK") ?? ()
+                reconcile_conflicts(database, verified.manifest)?
+                database.exec("COMMIT")?
+            }
+            .Unchanged { head: head.clone(), counts: move counts }
+        },
+        .Applied { head } => .Applied { head: head.clone(), counts: move counts },
+    }
+}

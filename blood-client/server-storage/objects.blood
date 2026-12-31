@@ -1,0 +1,262 @@
+namespace nanosync_server_storage
+
+pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request, kind: nanosync_protocol.ObjectKind, id: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let length = upload_length(request, kind)?
+    upload_transaction(database, identity, request, kind, id, length, { =>
+        validate_upload_frame(request.body[0..std.num.min(80, request.body.len())], request.body.len(), identity, kind, id, length)?
+        if digest(request.body)? != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
+        disk.put(object_key(identity.legacy, identity.vault, kind, id), request.body)?
+    })?
+}
+
+// Scoped callback runs once, only after the current-vault/replay gate; never retained.
+priv fn upload_transaction(database: nanosync_sqlite.Database, identity: Identity, request: Request,
+    kind: nanosync_protocol.ObjectKind, id: str, length: u64, publish: () -> bool fails E) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error, E } {
+    let request_digest = digest(std.text.join(["put-object-v1", identity.vault.clone(), kind_text(kind), id.clone(), "$length", request.checksum.clone(), "1"], "\0"))?
+    let operation = operation(identity, "put-object-v1")
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    let _ = require_vault(database, identity.vault)?
+    if replay(database, identity, operation, request.idempotency_key, request_digest)? is .Some(result) {
+        validate_upload_result(result)?
+        control(database, "COMMIT")?
+        return json_reply(result)
+    }
+    let stored = publish()?
+    let reference = nanosync_protocol.ObjectReference { object_id: id.clone(), kind, checksum: request.checksum.clone(), ciphertext_length: length }
+    let existing = query(database, "SELECT object_id FROM object_catalog WHERE vault_id=? AND object_id=?", [identity.vault.clone(), id.clone()])?
+    defer existing.finish() ?? ()
+    if step(mut existing)? {
+        if !catalog_matches(database, identity.vault, reference, false)? { fail Error.Api { status: 409, code: "CONFLICT" } }
+        execute(database, "UPDATE object_catalog SET integrity_status='unchecked',integrity_checked_at_ms=NULL WHERE vault_id=? AND object_id=?", [identity.vault.clone(), id.clone()])?
+    } else {
+        execute(database,
+            "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms) VALUES(?,?,?,?,?,1,?)",
+            [identity.vault.clone(), id.clone(), kind_text(kind), request.checksum.clone(), "$length", "${now()?}"])?
+    }
+    let status = if stored { "stored" } else { "alreadyPresent" }
+    let result = "{\"protocolVersion\":1,\"status\":\"$status\"}"
+    persist_result(database, identity, TerminalRecord { operation, key: request.idempotency_key.clone(), digest: request_digest, result: result.clone(), outcome: "success" })?
+    control(database, "COMMIT")?
+    json_reply(result, if stored { 201 } else { 200 })
+}
+
+// Private composition only: lazily inspect the same exclusively owned stage after auth/replay.
+// Caller defer-disposes that owner on EVERY exit; evidence is verified, not authorization.
+// Publish borrows it only here, binds only the supplied key, and preserves Disk.put's contract.
+priv fn finalize_staged_upload(database: nanosync_sqlite.Database, pepper: [u8], request: Request,
+    evidence: () -> (Vec<u8>, u64, str) fails E, publish: (str, str) -> bool fails E) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error, E } {
+    let identity = authorize(database, request, pepper)?
+    let (kind, id) = object_target(request.path.split("?")[0])?
+    method(request, "PUT")?
+    let length = upload_length(request, kind)?
+    upload_transaction(database, identity, request, kind, id, length, { =>
+        let (prefix, actual_length, actual_digest) = evidence()?
+        validate_upload_frame(prefix, actual_length, identity, kind, id, length)?
+        if actual_digest != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
+        publish(object_key(identity.legacy, identity.vault, kind, id), request.checksum)?
+    })?
+}
+
+priv fn object_target(path: str) -> (nanosync_protocol.ObjectKind, str) fails { Error } {
+    let parts = path.split("/")
+    if parts.len() != 5 || parts[0] != "" || parts[1] != "v1" || parts[2] != "objects" {
+        fail Error.Api { status: 404, code: "NOT_FOUND" }
+    }
+    object_name(parts[3], parts[4])?
+}
+
+priv fn object_name(name: str, id: str) -> (nanosync_protocol.ObjectKind, str) fails { Error } {
+    let kind: nanosync_protocol.ObjectKind = match name {
+        "chunk" => .Chunk, "manifest" => .Manifest, "revision-private" => .RevisionPrivate,
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    if !nanosync_protocol.valid_hex256(id) { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    (kind, id.clone())
+}
+
+// Header-only and read-only; a successful decision is not publication authority.
+priv fn upload_length(request: Request, kind: nanosync_protocol.ObjectKind) -> u64 fails { Error } {
+    if request.protocol_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_PROTOCOL_VERSION" } }
+    if request.object_version != "1" { fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" } }
+    let length = std.num.parse_u64(request.content_length) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if "$length" != request.content_length || length == 0 || !nanosync_protocol.valid_hex256(request.checksum) ||
+        !nanosync_protocol.valid_idempotency_key(request.idempotency_key) {
+        fail Error.Api { status: 400, code: "MALFORMED_REQUEST" }
+    }
+    let maximum = if kind == .Chunk { nanosync_protocol.CHUNK_SIZE + 96 } else { OBJECT_LIMIT }
+    let minimum: u64 = if kind == .Chunk { 97 } else { 109 }
+    if length > maximum { fail Error.Api { status: 413, code: "OBJECT_LIMIT_EXCEEDED" } }
+    if length < minimum { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+    length
+}
+
+priv fn validate_upload_result(result: str) fails { Error } {
+    if result != "{\"protocolVersion\":1,\"status\":\"stored\"}" && result != "{\"protocolVersion\":1,\"status\":\"alreadyPresent\"}" {
+        fail Error.Storage
+    }
+}
+
+priv fn validate_upload_frame(prefix: [u8], actual_length: u64, identity: Identity, kind: nanosync_protocol.ObjectKind, id: str, length: u64) fails { Error } {
+    if actual_length != length { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+    let header = nanosync_protocol.parse_object_header(prefix) catch {
+        nanosync_protocol.FrameError.UnsupportedVersion { .. } => fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" },
+        nanosync_protocol.FrameError.Limit { .. } => fail Error.Api { status: 413, code: "OBJECT_LIMIT_EXCEEDED" },
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    if header.kind != kind || header.object_id != id || header.vault_id != identity.vault { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    if header.complete_length != length { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+}
+
+pub fn catalog_matches(database: nanosync_sqlite.Database, vault: str, reference: nanosync_protocol.ObjectReference, require_healthy: bool = true) -> bool
+    needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database,
+        "SELECT object_type,ciphertext_checksum,ciphertext_length,object_format_version,integrity_status FROM object_catalog WHERE vault_id=? AND object_id=?",
+        [vault.clone(), reference.object_id.clone()])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { return false }
+    let integrity = text(row, 4)?
+    text(row, 0)? == kind_text(reference.kind) && text(row, 1)? == reference.checksum &&
+        integer(row, 2)? == reference.ciphertext_length.to_i64() && integer(row, 3)? == 1 &&
+        (!require_healthy || (integrity != "missing" && integrity != "corrupt"))
+}
+
+pub fn presence(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    method(request, "POST")?
+    json_body(request, 131_072)?
+    let parsed = nanosync_protocol.parse_presence_request(request.body) catch {
+        nanosync_protocol.PresenceError.UnsupportedVersion => fail Error.Api { status: 400, code: "UNSUPPORTED_PROTOCOL_VERSION" },
+        nanosync_protocol.PresenceError.Limit => fail Error.Api { status: 413, code: "BODY_LIMIT_EXCEEDED" },
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    let objects = std.bytes.Bytes.new()
+    objects.push_str("{\"protocolVersion\":1,\"objectType\":${std.json.encode(kind_text(parsed.kind))},\"objects\":[")
+    for index in 0..parsed.object_ids.len() {
+        let id = parsed.object_ids[index]
+        let catalog = query(database, "SELECT 1 FROM object_catalog WHERE vault_id=? AND object_id=? AND object_type=?", [identity.vault.clone(), id.clone(), kind_text(parsed.kind)])?
+        defer catalog.finish() ?? ()
+        let present = false
+        if step(mut catalog)? {
+            present = disk.size(object_key(identity.legacy, identity.vault, parsed.kind, id))?.is_some()
+            if !present {
+                execute(database, "UPDATE object_catalog SET integrity_status='missing',integrity_checked_at_ms=? WHERE vault_id=? AND object_id=?", ["${now()?}", identity.vault.clone(), id.clone()])?
+            }
+        }
+        if index != 0 { objects.push_byte(',') }
+        objects.push_str("{\"objectId\":\"$id\",\"present\":$present}")
+    }
+    objects.push_str("]}")
+    json_reply(objects.to_str() catch { _ => fail Error.Storage })
+}
+
+pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request, kind: nanosync_protocol.ObjectKind, id: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let row = query(database, "SELECT ciphertext_checksum,ciphertext_length,object_format_version FROM object_catalog WHERE vault_id=? AND object_id=? AND object_type=?",
+        [identity.vault.clone(), id.clone(), kind_text(kind)])?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Api { status: 404, code: "NOT_FOUND" } }
+    let checksum = text(row, 0)?
+    let length = integer(row, 1)?
+    let version = integer(row, 2)?
+    if length > EXISTING_READ_LIMIT.to_i64() { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
+    // Only positive, supported catalog lengths may reject a range before touching disk.
+    let range: (u64, u64) = if length > 0 {
+        byte_range(request.range, length.to_u64(), request.range_empty) catch {
+            Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */$length\r\n"),
+            _ => ?,
+        }
+    } else { (0, 0) }
+    // Keep tiny and out-of-ordinary-cap chunk catalogs on their existing path.
+    if length > OBJECT_LIMIT.to_i64() ||
+        (kind == .Chunk && length >= 97 && length <= (nanosync_protocol.CHUNK_SIZE + 96).to_i64()) {
+        return download_existing(database, disk, identity, request, kind, id, checksum, length.to_u64(), version, range)?
+    }
+    let bytes = disk.read(object_key(identity.legacy, identity.vault, kind, id))?
+    let .Some(body) = bytes else {
+        mark_unavailable(database, identity, id, "missing")?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    if length < 0 || body.len() != length.to_u64() || digest(body)? != checksum {
+        mark_unavailable(database, identity, id, "corrupt")?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    let (start, end) = if length > 0 { range } else {
+        byte_range(request.range, body.len(), request.range_empty) catch {
+            Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */${body.len()}\r\n"),
+            _ => ?,
+        }
+    }
+    let partial = !request.range.is_empty()
+    let range_header = if partial { "Content-Range: bytes $start-${end - 1}/${body.len()}\r\n" } else { "" }
+    Reply { status: if partial { 206 } else { 200 }, body: body.slice(start, end),
+        headers: "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nX-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: $version\r\nX-Nanosync-Object-Type: ${kind_text(kind)}\r\nX-Nanosync-Ciphertext-Sha256: $checksum\r\n$range_header" }
+}
+
+priv fn download_existing(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request,
+    kind: nanosync_protocol.ObjectKind, id: str, checksum: str, length: u64, version: i64, range: (u64, u64)) -> Reply
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let out: [u8; 112] = [0; 112]
+    let file = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(object_key(identity.legacy, identity.vault, kind, id)) catch { _ => fail Error.Unsafe }
+        Native.read_open(disk.handle, name, length, mut out)
+    }
+    if file < 0 {
+        // Ordinary buffered reads treated unsafe opens and over-buffer files as storage errors.
+        if length <= OBJECT_LIMIT && file != -2 && file != -74 { fail Error.Storage }
+        let state = if file == -2 { "missing" } else { "corrupt" }
+        if file != -2 && file != -1 && file != -20 && file != -22 && file != -40 && file != -74 { fail Error.Storage }
+        mark_unavailable(database, identity, id, state)?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    let reply = Reply { file: file.to_i32(), file_length: length, body: [] }
+    errdefer reply.close()
+    if std.enc.hex_str(out[80..112]) != checksum {
+        mark_unavailable(database, identity, id, "corrupt")?
+        fail Error.Api { status: 503, code: "UNAVAILABLE" }
+    }
+    let (start, end) = range
+    reply.start = start
+    reply.end = end
+    let partial = !request.range.is_empty()
+    reply.status = if partial { 206 } else { 200 }
+    let range_header = if partial { "Content-Range: bytes $start-${end - 1}/$length\r\n" } else { "" }
+    reply.headers = "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nX-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: $version\r\nX-Nanosync-Object-Type: ${kind_text(kind)}\r\nX-Nanosync-Ciphertext-Sha256: $checksum\r\n$range_header"
+    reply
+}
+
+priv fn mark_unavailable(database: nanosync_sqlite.Database, identity: Identity, id: str, state: str)
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    execute(database, "UPDATE object_catalog SET integrity_status=?,integrity_checked_at_ms=? WHERE vault_id=? AND object_id=?", [state.clone(), "${now()?}", identity.vault.clone(), id.clone()])?
+}
+
+pub fn byte_range(range: str, length: u64, explicitly_empty: bool = false) -> (u64, u64) fails { Error } {
+    if explicitly_empty { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    if range.is_empty() { return (0, length) }
+    if !range.starts_with("bytes=") { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    let value = range[6..range.len()].clone()
+    let parts = value.split("-")
+    if parts.len() != 2 { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    if parts[0].is_empty() {
+        let suffix = range_number(parts[1])?
+        if suffix == 0 { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+        return (if suffix >= length { 0 } else { length - suffix }, length)
+    }
+    let start = range_number(parts[0])?
+    let end = if parts[1].is_empty() { length - 1 } else { range_number(parts[1])? }
+    if start >= length || end < start { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    (start, std.num.min(length, end + 1))
+}
+
+priv fn range_number(value: str) -> u64 fails { Error } {
+    if value.is_empty() { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    for index in 0..value.len() {
+        if value.byte(index) < '0' || value.byte(index) > '9' { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    }
+    let number = std.num.parse_u64(value) catch { _ => fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    if number > 9_007_199_254_740_991 { fail Error.Api { status: 416, code: "MALFORMED_REQUEST" } }
+    number
+}

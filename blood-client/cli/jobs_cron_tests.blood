@@ -1,0 +1,504 @@
+namespace nanosync_cli
+
+priv layer JobClock(transition: i64, before: i64, after: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(at: std.time.Timestamp) -> i64 { if at.ns < transition { before } else { after } }
+}
+
+priv layer JobClockUnavailable: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(_at: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "test timezone" }
+    }
+}
+
+priv fn cron_ns(text: str) -> i64 fails { std.Malformed } { std.time.parse_rfc3339(text)?.ns }
+
+test "job cron normalizes Croner syntax and refuses invalid grammar" {
+    provide { std.sys.Clock.Fixed } {
+        for text in ["0 9 * * *", "0 0 9 ? * ?", "0 0 9 ? * ? *"] {
+            let cron = parse_job_cron(text)?
+            assert(cron.fixed_time)
+            assert(next_job_cron(cron, 0)? == .Some(32_400_000_000_000))
+        }
+        for text in ["*/5 * * * *", "30 1,2 * * *", "30 0-23/2 * * *"] {
+            assert(!parse_job_cron(text)?.fixed_time)
+        }
+        for text in ["30-30 2,2 * * *", "@DAILY"] { assert(parse_job_cron(text)?.fixed_time) }
+        for text in ["5/10 * * * *", "*/61 * * * *", "0 9 LW,L * *", "0 9 1W-5W * *", "0 9 * * MON#6"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+}
+
+test "job cron spring gap shifts fixed time and skips interval time" {
+    let transition = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(transition, -18000, -14400) } {
+        let fixed = parse_job_cron("30 2 * * *")?
+        let interval = parse_job_cron("30 2,14 * * *")?
+        assert(next_job_cron(fixed, cron_ns("2026-03-08T06:59:59Z")?)? == .Some(transition))
+        assert(job_cron_due(fixed, transition + 999_000_000)?)
+        assert(!job_cron_due(fixed, transition + 60_000_000_000)?)
+        assert(!job_cron_due(interval, transition)?)
+        assert(next_job_cron(interval, cron_ns("2026-03-08T06:59:59Z")?)? == .Some(cron_ns("2026-03-08T18:30:00Z")?))
+    }
+}
+
+test "job cron fall fold runs fixed time once and intervals twice" {
+    let transition = cron_ns("2026-11-01T06:00:00Z")?
+    provide { JobClock(transition, -14400, -18000) } {
+        let fixed = parse_job_cron("30 1 * * *")?
+        let interval = parse_job_cron("30 1,2 * * *")?
+        let first = cron_ns("2026-11-01T05:30:00Z")?
+        let second = cron_ns("2026-11-01T06:30:00Z")?
+        assert(job_cron_due(fixed, first)?)
+        assert(!job_cron_due(fixed, second)?)
+        assert(job_cron_due(interval, first)? && job_cron_due(interval, second)?)
+        assert(next_job_cron(interval, first)? == .Some(second))
+    }
+}
+
+test "job cron failures never substitute UTC or replay missed minutes" {
+    provide { JobClockUnavailable } {
+        assert((try job_cron_due(parse_job_cron("0 9 * * *")?, 0)).is_err())
+    }
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("0 9 * * *")?
+        assert(!job_cron_due(cron, cron_ns("2026-01-01T09:01:00Z")?)?)
+        assert((try job_cron_due(cron, -1)).is_err())
+    }
+}
+
+test "job cron skips shifted gaps crossing calendar days" {
+    let transition = cron_ns("2011-12-30T10:00:00Z")?
+    provide { JobClock(transition, -36000, 50400) } {
+        assert(next_job_cron(parse_job_cron("30 12 30 DEC *")?, transition - 1)? == .Some(cron_ns("2012-12-29T22:30:00Z")?))
+    }
+}
+
+test "job cron seconds years and calendar modifiers remain current-second only" {
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("7,37 * * * * *")?
+        let now = cron_ns("2026-02-01T09:00:07Z")?
+        assert(job_cron_due(cron, now + 999_000_000)?)
+        assert(!job_cron_due(cron, now + 1_000_000_000)?)
+        assert(next_job_cron(cron, now)? == .Some(now + 30_000_000_000))
+        assert(next_job_cron(parse_job_cron("0 0 9 * * * 2027")?, now)? == .Some(cron_ns("2027-01-01T09:00:00Z")?))
+        for text in ["0 9 L FEB *", "0 9 LW FEB *", "0 9 28W FEB *", "0 9 * FEB SAT#L"] {
+            assert(next_job_cron(parse_job_cron(text)?, now)?.is_some())
+        }
+        assert(next_job_cron(parse_job_cron("0 0 9 1 JAN * */2")?, now)? == .Some(cron_ns("2028-01-01T09:00:00Z")?))
+        assert(next_job_cron(parse_job_cron("0 0 9 * * * */10000")?, now)?.is_none())
+        assert(next_job_cron(parse_job_cron("0 0 30 FEB *")?, now)?.is_none())
+        assert(next_job_cron(parse_job_cron("0 0 1 JAN *")?, std.i64.MAX)?.is_none())
+        assert((try parse_job_cron(":" )).is_err())
+    }
+}
+
+test "job cron probe exhaustion and offset limits fail without partial answers" {
+    provide { std.sys.Clock.Fixed } {
+        let schedule = schedule.CronSchedule.parse("0 9 * * *")?
+        let probes: u64 = 8192
+        assert((try cron_resolve(schedule, 0, 0, .Skip, .Both, mut probes)).is_err())
+        probes = 0
+        assert(cron_resolve(schedule, 0, 0, .Skip, .Both, mut probes)? == .Some(32_400_000_000_000))
+        assert(probes <= 8192)
+    }
+    provide { JobClock(0, -64800, -64800) } {
+        assert((try next_job_cron(parse_job_cron("59 * * * * *")?, 0)).is_err())
+    }
+}
+
+test "job one shots preserve milliseconds and local Date parse gap and fold rules" {
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("2026-06-01T09:00:00.123456789Z")?
+        let at = cron_ns("2026-06-01T09:00:00.123Z")?
+        assert(next_job_cron(cron, at - 1)? == .Some(at))
+        assert(next_job_cron(cron, at)?.is_none())
+        assert(!job_cron_due(cron, at - 1)?)
+        assert(job_cron_due(cron, at)?)
+        assert(!job_cron_due(cron, at + 1_000_000_000)?)
+    }
+    let gap = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(gap, -18000, -14400) } {
+        let once = parse_job_cron("2026-03-08T02:30:15.125")?
+        assert(next_job_cron(once, gap - 1)? == .Some(cron_ns("2026-03-08T07:30:15.125Z")?))
+        let fixed = parse_job_cron("15 30 2 * * *")?
+        assert(next_job_cron(fixed, gap - 1)? == .Some(gap))
+    }
+    let fold = cron_ns("2026-11-01T06:00:00Z")?
+    provide { JobClock(fold, -14400, -18000) } {
+        let once = parse_job_cron("2026-11-01T01:30:15")?
+        let first = cron_ns("2026-11-01T05:30:15Z")?
+        assert(next_job_cron(once, first - 1)? == .Some(first))
+        assert(next_job_cron(once, first)?.is_none())
+    }
+}
+
+test "job minute only ISO expands seconds through the strict parser without normalizing invalid dates" {
+    provide { std.sys.Clock.Fixed } {
+        for text in ["2026-06-01T09:00", "2026-06-01T09:00Z", "2026-06-01T09:00+05:45", "2026-06-01T09:00-04:00"] {
+            let cron = parse_job_cron(text)?
+            assert(next_job_cron(cron, 0)?.is_some())
+        }
+        assert(next_job_cron(parse_job_cron("2026-06-01T09:00Z")?, 0)? == .Some(cron_ns("2026-06-01T09:00:00Z")?))
+        for text in ["2026-02-30T09:00", "2026-06-01T09:00.123Z", "2026-06-01T09:0Z", "2026-06-01T09:00+99:99", "3000-06-01T09:00Z", "💡💡💡💡:"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+    let gap = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(gap, -18000, -14400) } {
+        assert(next_job_cron(parse_job_cron("2026-03-08T02:30")?, gap - 1)? == .Some(cron_ns("2026-03-08T07:30:00Z")?))
+    }
+}
+
+test "job one shots accept compact offsets and exact end of day without relaxing validation" {
+    provide { std.sys.Clock.Fixed } {
+        for pair in [
+            ["2026-06-01T09:00+0545", "2026-06-01T03:15:00Z"],
+            ["2026-06-01T09:00:00-0400", "2026-06-01T13:00:00Z"],
+            ["2026-06-01T09:00:00.123456789+0545", "2026-06-01T03:15:00.123Z"],
+            ["2026-06-01T24:00", "2026-06-02T00:00:00Z"],
+            ["2026-12-31T24:00Z", "2027-01-01T00:00:00Z"],
+            ["2024-02-29T24:00:00.0000000000+0545", "2024-02-29T18:15:00Z"],
+        ] {
+            let cron = parse_job_cron(pair[0])?
+            let at = cron_ns(pair[1])?
+            assert(next_job_cron(cron, at - 1)? == .Some(at))
+            assert(next_job_cron(cron, at)?.is_none())
+            assert(!job_cron_due(cron, at - 1)?)
+            assert(job_cron_due(cron, at)?)
+        }
+        for text in ["2026-06-01T24:01Z", "2026-06-01T24:00:01Z", "2026-06-01T24:00:00.0000000001Z",
+            "2026-02-30T24:00Z", "2026-06-01T09:00+2400", "2026-06-01T09:00+2360",
+            "2026-06-01T09:00+545", "2026-06-01T09:00+05", "2026-06-01T09:00+05x5",
+            "2026-06-01T24:00:00.Z", "2026-06-01T24:00.000Z", "2262-04-11T24:00Z",
+            "2026-06-01T24:00:💡Z", "2026-06-01T09:00+💡", "3000-06-01T24:00Z"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+    let gap = cron_ns("2011-12-30T10:00:00Z")?
+    provide { JobClock(gap, -36000, 50400) } {
+        let cron = parse_job_cron("2011-12-29T24:00")?
+        assert(next_job_cron(cron, gap - 1)? == .Some(gap))
+        assert(next_job_cron(cron, gap)?.is_none())
+    }
+}
+
+test "job ISO space separator preserves strict civil validation and timezone meaning" {
+    provide { std.sys.Clock.Fixed } {
+        for pair in [
+            ["2026-06-01 09:00", "2026-06-01T09:00:00Z"],
+            ["2026-06-01 09:00z", "2026-06-01T09:00:00Z"],
+            ["2026-06-01 09:00:00.123456789+0545", "2026-06-01T03:15:00.123Z"],
+            ["2026-06-01 09:00-04:00", "2026-06-01T13:00:00Z"],
+            [" \t2026-06-01  24:00Z\r\n", "2026-06-02T00:00:00Z"],
+        ] {
+            let cron = parse_job_cron(pair[0])?
+            let at = cron_ns(pair[1])?
+            assert(next_job_cron(cron, at - 1)? == .Some(at))
+            assert(next_job_cron(cron, at)?.is_none())
+        }
+        assert(parse_job_cron("2026-06-01 09:00")?.local_once.is_some())
+        assert(parse_job_cron("2026-06-01 09:00z")?.once.is_some())
+        for space in ["\u{000b}", "\u{2028}", "\u{2029}"] {
+            for text in ["${space}2026-06-01 09:00:00", "2026-06-01 09:00:00${space}", "${space}2026-06-01 09:00:00${space}"] {
+                assert((try parse_job_cron(text)).is_err())
+            }
+            assert(parse_job_cron("${space}2026-06-01T09:00:00${space}")?.local_once.is_some())
+        }
+        for text in ["2026-02-30 09:00Z", "2026-02-29 24:00", "2026-04-31 09:00:00+0545",
+            "2026-06-01 24:01Z", "2026-06-01 09:00+2400", "2026-06-01 09:00+05",
+            "2026-06-01 09:00 UTC+0545", "3000-06-01 09:00Z"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+    }
+    let gap = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(gap, -18000, -14400) } {
+        assert(next_job_cron(parse_job_cron("2026-03-08 02:30")?, gap - 1)? == .Some(cron_ns("2026-03-08T07:30:00Z")?))
+    }
+}
+
+test "job nonpadded dates only pad literal space spellings through strict ISO validation" {
+    provide { std.sys.Clock.Fixed } {
+        for date in ["2026-6-1", "2026-6-01", "2026-06-1"] {
+            for time in ["09:00", "09:00Z", "09:00z", "09:00+05:45", "09:00-04:00", "09:00+0545",
+                "09:00-0400", "09:00+2359", "09:00-2359", "09:00:15.123456789Z", "24:00",
+                "24:00:00.0000000000+0545"] {
+                let cron = parse_job_cron("  ${date}  ${time} ")?
+                let padded = parse_job_cron("2026-06-01 ${time}")?
+                assert(cron.once == padded.once && cron.local_once == padded.local_once)
+                let .Some(at) = next_job_cron(padded, 0)? else { assert(false); return }
+                assert(next_job_cron(cron, at - 1)? == .Some(at))
+                assert(next_job_cron(cron, at)?.is_none())
+            }
+        }
+        for pair in [["1969-6-1 09:00:00.123456789Z", "1969-06-01T09:00:00.123Z"],
+            ["2024-2-29 24:00Z", "2024-03-01T00:00:00Z"],
+            ["2262-4-11 23:47:16.854Z", "2262-04-11T23:47:16.854Z"]] {
+            assert(parse_job_cron(pair[0])?.once == .Some(cron_ns(pair[1])?))
+        }
+        for text in ["2026-2-29 09:00Z", "2026-2-30 24:00Z", "2026-4-31 09:00Z", "1900-2-29 09:00Z",
+            "2026-0-1 09:00Z", "2026-13-1 09:00Z", "2026-1-0 09:00Z", "2026-1-32 09:00Z",
+            "2026-6-1T09:00Z", "2026-6-01t09:00Z", "2026-06-1T09:00Z", "2026-6-1", "2026-6-1 0900Z",
+            "2026-6-1 9:00Z", "2026-6-1 09:0Z", "2026-6-1 09:00 EST", "2026/6/1 09:00Z",
+            "2026-6-1 09:00+05", "2026-6-1 09:00+545", "2026-6-1 09:00+2400", "2026-6-1 09:00+2360",
+            "2026-6-1 24:01Z", "2026-6-1 24:00:01Z", "2026-6-1 24:00:00.0000000001Z",
+            "2026-6-1 09:00.123Z", "2026-6-1 09:00:00.Z", "026-6-1 09:00Z", "+2026-6-1 09:00Z",
+            "2026-006-1 09:00Z", "2026-6-001 09:00Z", "3000-6-1 09:00Z", "1677-9-21 00:00Z",
+            "2262-4-11 24:00Z", "2262-4-11 23:47:16.855Z", "0000-6-1 09:00Z"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+        for space in ["\t", "\r", "\n", "\u{000c}", "\u{000b}", "\u{00a0}", "\u{2028}", "\u{2029}"] {
+            for text in ["2026-6-1${space}09:00Z", "${space}2026-6-1 09:00Z", "2026-6-1 09:00Z${space}"] {
+                assert((try parse_job_cron(text)).is_err())
+            }
+        }
+    }
+    let gap = cron_ns("2026-03-08T07:00:00Z")?
+    provide { JobClock(gap, -18000, -14400) } {
+        assert(next_job_cron(parse_job_cron("2026-3-8 02:30:15.125")?, gap - 1)? == .Some(cron_ns("2026-03-08T07:30:15.125Z")?))
+    }
+    let fold = cron_ns("2026-11-01T06:00:00Z")?
+    provide { JobClock(fold, -14400, -18000) } {
+        let cron = parse_job_cron("2026-11-1 01:30:15.125")?
+        let first = cron_ns("2026-11-01T05:30:15.125Z")?
+        assert(next_job_cron(cron, first - 1)? == .Some(first))
+        assert(next_job_cron(cron, first)?.is_none())
+    }
+}
+
+test "job UTC and GMT literal space suffixes reuse strict Z validation" {
+    provide { std.sys.Clock.Fixed } {
+        for zone in ["UTC", "GMT", "utc", "gmt", "UtC", "gMt"] {
+            for date in ["2026-06-01", "2026-6-1", "2026-6-01", "2026-06-1"] {
+                for clock in ["09:00", "09:00:15", "09:00:15.123456789", "24:00", "24:00:00.0000000000"] {
+                    let cron = parse_job_cron("  ${date}  ${clock}  ${zone} ")?
+                    let expected = parse_job_cron("${date} ${clock}Z")?
+                    assert(cron.once == expected.once && cron.local_once.is_none())
+                    let .Some(at) = cron.once else { assert(false); return }
+                    assert(next_job_cron(cron, at - 1)? == .Some(at))
+                    assert(next_job_cron(cron, at)?.is_none())
+                }
+            }
+            for pair in [["1969-06-01 09:00:00.123456789", "1969-06-01T09:00:00.123Z"],
+                ["2024-2-29 24:00", "2024-03-01T00:00:00Z"],
+                ["1677-9-22 00:00", "1677-09-22T00:00:00Z"],
+                ["2262-4-11 23:47:16.854", "2262-04-11T23:47:16.854Z"]] {
+                assert(parse_job_cron("${pair[0]} ${zone}")?.once == .Some(cron_ns(pair[1])?))
+            }
+            for core in ["2026-02-30 09:00", "2026-2-29 24:00", "2026-04-31 09:00", "2026-0-1 09:00",
+                "2026-13-1 09:00", "2026-1-0 09:00", "2026-1-32 09:00", "2026-006-1 09:00",
+                "2026/06/01 09:00", "2026-06-01T09:00", "2026-6-1t09:00", "2026-06-01 9:00",
+                "2026-06-01 09:0", "2026-06-01 09:00:1", "2026-06-01 09:00.123", "2026-06-01 09:00:00.",
+                "2026-06-01 24:01", "2026-06-01 24:00:01", "2026-06-01 24:00:00.0000000001",
+                "2026-06-01 09:00Z", "2026-06-01 09:00+0545", "3000-06-01 09:00", "1677-9-21 00:00",
+                "2262-04-11 23:47:16.855", "2262-04-11 24:00", "0000-06-01 09:00"] {
+                assert((try parse_job_cron("${core} ${zone}")).is_err())
+            }
+            for space in ["\t", "\r", "\n", "\u{000c}", "\u{000b}", "\u{00a0}", "\u{2028}", "\u{2029}"] {
+                for text in ["2026-06-01${space}09:00 ${zone}", "2026-06-01 09:00${space}${zone}",
+                    "${space}2026-06-01 09:00 ${zone}", "2026-06-01 09:00 ${zone}${space}"] {
+                    assert((try parse_job_cron(text)).is_err())
+                }
+            }
+        }
+        for zone in ["UT", "Z", "EST", "EDT", "PST", "CET", "Etc/UTC", "Europe/London", "UTCx", "GMTx",
+            "ＵＴＣ", "UTC GMT", "UTC UTC", "UTC+0545", "UTC+2400", "GMT-2360"] {
+            assert((try parse_job_cron("2026-06-01 09:00 ${zone}")).is_err())
+        }
+        assert((try parse_job_cron("2026-06-01 09:00UTC")).is_err())
+    }
+    for transition in [cron_ns("2026-03-08T07:00:00Z")?, cron_ns("2026-11-01T06:00:00Z")?] {
+        provide { JobClock(transition, -18000, -14400) } {
+            for core in ["2026-03-08 02:30:15.125", "2026-11-1 01:30:15.125", "2011-12-30 12:30:15.125"] {
+                let expected = parse_job_cron("${core}Z")?
+                for zone in ["UTC", "GMT"] {
+                    let cron = parse_job_cron("${core} ${zone}")?
+                    assert(cron.once == expected.once && cron.local_once.is_none())
+                    assert(next_job_cron(cron, 0)? == expected.once)
+                }
+            }
+        }
+    }
+}
+
+test "job GMT numeric suffixes reuse strict offsets without legacy date normalization" {
+    provide { std.sys.Clock.Fixed } {
+        for zone in ["GMT+0545", "GMT-0400", "GMT+0000", "GMT-0000", "GMT+0015", "GMT-0030", "GMT+2359", "GMT-2359", "gmt+0545", "gMt-0345",
+            "GMT+05:45", "GMT-04:00", "GMT+00:00", "GMT-00:00", "GMT+00:15", "GMT-00:30", "GMT+23:59", "GMT-23:59",
+            "gmt+05:45", "gMt-03:45", "GmT+05:45", "gmT-03:45", "Gmt+05:45", "gMT-03:45", "GMt+05:45"] {
+            for date in ["2026-06-01", "2026-6-1", "2026-6-01", "2026-06-1"] {
+                for clock in ["09:00", "09:00:15", "09:00:15.123456789", "24:00", "24:00:00.0000000000"] {
+                    let cron = parse_job_cron("  ${date}  ${clock}  ${zone} ")?
+                    let expected = parse_job_cron("${date} ${clock}${zone[3..zone.len()]}")?
+                    assert(cron.once == expected.once && cron.local_once.is_none())
+                    let .Some(at) = cron.once else { assert(false); return }
+                    assert(next_job_cron(cron, at - 1)? == .Some(at))
+                    assert(next_job_cron(cron, at)?.is_none())
+                }
+            }
+        }
+        for pair in [["2026-06-01 09:00 GMT+0545", "2026-06-01T03:15:00Z"],
+            ["2026-06-01 09:00 GMT-0400", "2026-06-01T13:00:00Z"],
+            ["2024-2-29 24:00 GMT+0545", "2024-02-29T18:15:00Z"],
+            ["1969-6-1 09:00:00.123456789 GMT-0400", "1969-06-01T13:00:00.123Z"],
+            ["1677-9-22 00:00 GMT+0545", "1677-09-21T18:15:00Z"],
+            ["2262-4-11 23:47:16.854 GMT+0545", "2262-04-11T18:02:16.854Z"],
+            ["2262-04-11 23:47:16.854 GMT+0000", "2262-04-11T23:47:16.854Z"],
+            ["1677-09-21 00:12:43.146 GMT+0000", "1677-09-21T00:12:43.146Z"]] {
+            assert(parse_job_cron(pair[0])?.once == .Some(cron_ns(pair[1])?))
+        }
+        for core in ["2026-02-30 09:00", "2026-2-29 24:00", "1900-02-29 09:00", "2026-04-31 09:00",
+            "2026-0-1 09:00", "2026-13-1 09:00", "2026-1-0 09:00", "2026-1-32 09:00",
+            "2026-006-1 09:00", "2026/06/01 09:00", "2026-06-01T09:00", "2026-6-1t09:00",
+            "2026-06-01 9:00", "2026-06-01 09:0", "2026-06-01 09:00:1", "2026-06-01 09:00.123",
+            "2026-06-01 09:00:00.", "2026-06-01 24:01", "2026-06-01 24:00:01",
+            "2026-06-01 24:00:00.0000000001", "2026-06-01 09:00Z", "2026-06-01 09:00+0545",
+            "3000-06-01 09:00", "1677-9-20 00:00", "2262-04-12 24:00", "0000-06-01 09:00"] {
+            assert((try parse_job_cron("${core} GMT+0545")).is_err())
+        }
+        assert((try parse_job_cron("2262-04-11 23:47:16.854 GMT-0400")).is_err())
+        assert((try parse_job_cron("2262-04-11 23:47:16.855 GMT+0000")).is_err())
+        assert((try parse_job_cron("1677-09-21 00:12:43.145 GMT+0000")).is_err())
+        for zone in ["GMT+2400", "GMT-2360", "GMT+5", "GMT+545", "GMT+05450", "GMT+05:4",
+            "GMT+０５４５", "GMT＋0545", "GMT+05a5", "GMT++0545", "GMT+0545x", "GMT+0545 UTC",
+            "UTC+0545", "UTC-0400", "UT+0545", "EST+0545", "GMT +0545", "GMT+0545 GMT"] {
+            assert((try parse_job_cron("2026-06-01 09:00 ${zone}")).is_err())
+        }
+        assert((try parse_job_cron("2026-06-01 09:00GMT+0545")).is_err())
+        assert((try parse_job_cron("${std.text.repeat(" ", 240)}2026-06-01 09:00 GMT+0545")).is_err())
+        for space in ["\t", "\r", "\n", "\u{000c}", "\u{000b}", "\u{00a0}", "\u{2028}", "\u{2029}"] {
+            for text in ["2026-06-01${space}09:00 GMT+0545", "2026-06-01 09:00${space}GMT+0545",
+                "${space}2026-06-01 09:00 GMT+0545", "2026-06-01 09:00 GMT+0545${space}"] {
+                assert((try parse_job_cron(text)).is_err())
+            }
+        }
+    }
+    provide { JobClock(cron_ns("2026-03-08T07:00:00Z")?, -18000, -14400) } {
+        for core in ["2026-03-08 02:30:15.125", "2026-11-01 01:30:15.125", "2011-12-30 12:30:15.125"] {
+            for offset in ["+0545", "-0400", "+05:45", "-04:00", "+00:00"] {
+                let cron = parse_job_cron("${core} GMT${offset}")?
+                assert(cron.once == parse_job_cron("${core}${offset}")?.once && cron.local_once.is_none())
+                assert(next_job_cron(cron, 0)? == cron.once)
+            }
+        }
+    }
+}
+
+test "job GMT colon offsets preserve strict guards and signed bounds" {
+    provide { std.sys.Clock.Fixed } {
+        for pair in [["2026-06-01 09:00 GMT+05:45", "2026-06-01T03:15:00Z"],
+            ["2026-06-01 09:00 GMT-04:00", "2026-06-01T13:00:00Z"],
+            ["2024-2-29 24:00 GMT+05:45", "2024-02-29T18:15:00Z"],
+            ["1969-6-1 09:00:00.123456789 GMT-04:00", "1969-06-01T13:00:00.123Z"],
+            ["2262-04-11 23:47:16.854 GMT+00:00", "2262-04-11T23:47:16.854Z"],
+            ["1677-09-21 00:12:43.146 GMT+00:00", "1677-09-21T00:12:43.146Z"]] {
+            assert(parse_job_cron(pair[0])?.once == .Some(cron_ns(pair[1])?))
+        }
+        for zone in ["GMT+05:45", "GMT-04:00", "GMT+00:00"] {
+            for core in ["2026-02-30 09:00", "2026-2-29 24:00", "1900-02-29 09:00", "2026-04-31 09:00",
+                "2026-0-1 09:00", "2026-13-1 09:00", "2026-1-0 09:00", "2026-1-32 09:00",
+                "2026-006-1 09:00", "2026/06/01 09:00", "2026-06-01T09:00", "2026-6-1t09:00",
+                "2026-06-01 9:00", "2026-06-01 09:0", "2026-06-01 09:00:1", "2026-06-01 09:00.123",
+                "2026-06-01 09:00:00.", "2026-06-01 24:01", "2026-06-01 24:00:01",
+                "2026-06-01 24:00:00.0000000001", "2026-06-01 09:00Z", "2026-06-01 09:00+0545",
+                "0000-06-01 09:00", "3000-06-01 09:00", "1677-9-20 00:00", "2262-04-12 24:00"] {
+                assert((try parse_job_cron("${core} ${zone}")).is_err())
+            }
+            assert((try parse_job_cron("2026-06-01 09:00${zone}")).is_err())
+            assert((try parse_job_cron("${std.text.repeat(" ", 240)}2026-06-01 09:00 ${zone}")).is_err())
+            for space in ["\t", "\r", "\n", "\u{000c}", "\u{000b}", "\u{00a0}", "\u{2028}", "\u{2029}"] {
+                for text in ["2026-06-01${space}09:00 ${zone}", "2026-06-01 09:00${space}${zone}",
+                    "${space}2026-06-01 09:00 ${zone}", "2026-06-01 09:00 ${zone}${space}",
+                    "2026-06-01 09:00 ${zone[0..4]}${space}${zone[4..zone.len()]}"] {
+                    assert((try parse_job_cron(text)).is_err())
+                }
+            }
+        }
+        for text in ["2262-04-11 23:47:16.854 GMT-04:00", "2262-04-11 23:47:16.855 GMT+00:00",
+            "1677-09-21 00:12:43.145 GMT+00:00", "2262-04-11 24:00 GMT+00:00"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+        for zone in ["GMT+24:00", "GMT-24:00", "GMT+23:60", "GMT-23:60", "GMT-4", "GMT+5:45",
+            "GMT+05:4", "GMT+005:45", "GMT+05:450", "GMT+05::45", "GMT+０５:４５", "GMT＋05:45", "GMT+é:45", "GMT+05:é", "GMT+१4",
+            "GMT+05:a5", "GMT++05:45", "GMT+05:45x", "UTC+05:45", "UTC-04:00", "UT+05:45",
+            "EST+05:45", "GMT +05:45", "GMT+05:45 UTC", "GMT+05:45 GMT", "GMT+05:45+00:00",
+            "GMT+05:45Z", "GMT+05:45-0400"] {
+            assert((try parse_job_cron("2026-06-01 09:00 ${zone}")).is_err())
+        }
+    }
+}
+
+test "job two digit GMT hours reuse strict offsets and preserve near refusals" {
+    provide { std.sys.Clock.Fixed } {
+        for name in ["GMT", "gmt", "gMt", "GmT", "gmT", "Gmt", "gMT", "GMt"] {
+            for sign in ["+", "-"] {
+                for hour in 0..24 {
+                    let digits = if hour < 10 { "0${hour}" } else { std.text.show(hour) }
+                    for core in ["2026-06-01 09:00", "2026-6-1 09:00:15.123456789", "2024-2-29 24:00:00.0000000000"] {
+                        let cron = parse_job_cron("  ${core}  ${name}${sign}${digits} ")?
+                        assert(cron.once == parse_job_cron("${core}${sign}${digits}:00")?.once && cron.local_once.is_none())
+                        let .Some(at) = cron.once else { assert(false); return }
+                        assert(next_job_cron(cron, at - 1)? == .Some(at))
+                        assert(next_job_cron(cron, at)?.is_none())
+                    }
+                }
+            }
+        }
+        for pair in [["2026-06-01 09:00 GMT+05", "2026-06-01T04:00:00Z"],
+            ["2026-06-01 09:00 GMT-04", "2026-06-01T13:00:00Z"],
+            ["2024-2-29 24:00 GMT+05", "2024-02-29T19:00:00Z"],
+            ["1969-6-1 09:00:00.123456789 GMT-04", "1969-06-01T13:00:00.123Z"],
+            ["1677-09-21 00:12:43.146 GMT-00", "1677-09-21T00:12:43.146Z"],
+            ["2262-04-11 23:47:16.854 GMT+00", "2262-04-11T23:47:16.854Z"]] {
+            assert(parse_job_cron(pair[0])?.once == .Some(cron_ns(pair[1])?))
+        }
+        for core in ["2026-02-30 09:00", "2026-2-29 24:00", "1900-02-29 09:00", "2026-04-31 09:00",
+            "0000-06-01 09:00", "2026-006-1 09:00", "2026/06/01 09:00", "2026-06-01T09:00",
+            "2026-06-01 9:00", "2026-06-01 09:0", "2026-06-01 09:00:1", "2026-06-01 09:00.123",
+            "2026-06-01 24:01", "2026-06-01 24:00:01", "2026-06-01 24:00:00.0000000001",
+            "2026-06-01 09:00Z", "2026-06-01 09:00+05:00"] {
+            assert((try parse_job_cron("${core} GMT+05")).is_err())
+        }
+        for zone in ["GMT+24", "GMT-24", "GMT+99", "GMT-99", "GMT+5", "GMT-4", "GMT+005", "GMT-004",
+            "GMT+545", "GMT+05 UTC", "GMT+05 GMT", "GMT+05+00:00", "GMT+05Z", "GMT+05-0400",
+            "GMT +05", "GMT++05", "GMT+-05", "GMT05", "GMT+0a", "GMT+０５", "GMT＋05", "GMT+é", "GMT+१4",
+            "UTC+05", "UT+05", "EST+05"] {
+            assert((try parse_job_cron("2026-06-01 09:00 ${zone}")).is_err())
+        }
+        for text in ["1677-09-21 00:12:43.145 GMT+00", "2262-04-11 23:47:16.855 GMT-00",
+            "1677-09-21 00:12:43.146 GMT+01", "2262-04-11 23:47:16.854 GMT-01",
+            "2262-04-11 24:00 GMT+00", "2026-06-01 09:00GMT+05",
+            "${std.text.repeat(" ", 240)}2026-06-01 09:00 GMT+05"] {
+            assert((try parse_job_cron(text)).is_err())
+        }
+        for space in ["\t", "\r", "\n", "\u{000c}", "\u{000b}", "\u{00a0}", "\u{2028}", "\u{2029}"] {
+            for text in ["2026-06-01${space}09:00 GMT+05", "2026-06-01 09:00${space}GMT+05",
+                "${space}2026-06-01 09:00 GMT+05", "2026-06-01 09:00 GMT+05${space}"] {
+                assert((try parse_job_cron(text)).is_err())
+            }
+        }
+        for space in [" ", "\t", "\u{00a0}"] { assert((try parse_job_cron("2026-06-01 09:00 GMT+${space}05")).is_err()) }
+    }
+    provide { JobClock(cron_ns("2026-03-08T07:00:00Z")?, -18000, -14400) } {
+        for core in ["2026-03-08 02:30:15.125", "2026-11-01 01:30:15.125", "2011-12-30 12:30:15.125"] {
+            let cron = parse_job_cron("${core} GMT+05")?
+            assert(cron.once == parse_job_cron("${core}+05:00")?.once && cron.local_once.is_none())
+            assert(next_job_cron(cron, 0)? == cron.once)
+        }
+    }
+}
+
+test "job cron day steps use Croner OR rather than POSIX star-prefix logic" {
+    provide { std.sys.Clock.Fixed } {
+        let cron = parse_job_cron("0 0 */2 * MON")?
+        assert(job_cron_due(cron, cron_ns("2026-02-02T00:00:00Z")?)?)
+        assert(job_cron_due(cron, cron_ns("2026-02-03T00:00:00Z")?)?)
+        assert(!job_cron_due(cron, cron_ns("2026-02-04T00:00:00Z")?)?)
+    }
+}

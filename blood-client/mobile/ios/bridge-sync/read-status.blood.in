@@ -1,0 +1,32 @@
+namespace nanosync_ios_live_sync
+
+// The native caller holds the namespace lease and has verified there is no WAL or rollback data.
+@export("nanosync_ios_read_status")
+pub fn read_status(uri_bytes: [u8], vault_bytes: [u8], device_bytes: [u8], mut output: [u8]) -> u8 {
+    if output.len() != 24 || uri_bytes.len() > 4096 { return 1 }
+    let uri = std.text.from_utf8_slice(uri_bytes) ?? return 1
+    let vault = std.text.from_utf8_slice(vault_bytes) ?? return 1
+    let device = std.text.from_utf8_slice(device_bytes) ?? return 1
+    if !uri.starts_with("file:///") || !uri.ends_with("?immutable=1") ||
+        !nanosync_protocol.valid_uuid(vault) || !nanosync_protocol.valid_uuid(device) { return 1 }
+    provide { nanosync_sqlite.Native } {
+        let db = nanosync_sqlite.Database.open_existing(uri, true) ?? return 1
+        defer db.close() ?? ()
+        db.exec("PRAGMA trusted_schema=OFF") ?? return 1
+        if !(matches_identity(db, vault, device) ?? false) { return 1 }
+        let .Some(summary) = (nanosync_replica.read_status_summary(db) ?? return 1) else { return 1 }
+        let report = std.bytes.Bytes.with_capacity(24)
+        report.push_u64_le(summary.applied_sequence)
+        report.push_u64_le(summary.accepted_sequence)
+        report.push_u64_le(summary.open_conflict_count)
+        for index in 0..24 { output[index] = report.view_of()[index] }
+        0
+    }
+}
+
+priv fn matches_identity(db: nanosync_sqlite.Database, vault: str, device: str) -> bool
+    needs { nanosync_sqlite.Native } fails { nanosync_sqlite.SqlError, std.Malformed } {
+    let row = db.prepare("SELECT vault, device FROM identity WHERE singleton=1")?
+    defer row.finish() ?? ()
+    row.next()? && row.text(0, 36)? == vault && row.text(1, 36)? == device && !row.next()?
+}

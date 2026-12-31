@@ -1,0 +1,46 @@
+namespace nanosync_sync_native
+
+// OpenSSL contexts are caller-owned, never shared concurrently; one-shot calls use local contexts.
+priv shareable extern service OpenSslAbi {
+    fn digest(input: [u8], mut out: [u8]) -> i32 = "nanosync_sha256"
+    fn digest_begin() -> Option<std.ffi.Ptr<u8>> = "nanosync_sha256_begin"
+    fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32 = "nanosync_sha256_update"
+    fn digest_final(context: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "nanosync_sha256_final"
+    fn digest_free(context: std.ffi.Ptr<u8>) = "EVP_MD_CTX_free"
+    fn hmac(key: [u8], input: [u8], mut out: [u8]) -> i32 = "nanosync_hmac_sha256"
+    fn hkdf(key: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 = "nanosync_hkdf_sha256"
+    fn compare(@ptr left: [u8], @ptr right: [u8], length: std.ffi.CSize) -> i32 = "CRYPTO_memcmp"
+    fn aes_gcm(encrypt: i32, key: [u8], nonce: [u8], aad: [u8], input: [u8], mut out: [u8]) -> i32 = "nanosync_aes256_gcm"
+}
+
+pub bundle OpenSsl = { OpenSslAbi, OpenSslLayer }
+
+priv layer OpenSslLayer: nanosync_sync.NativeCrypto needs { OpenSslAbi } {
+    fn digest(input: [u8], mut out: [u8]) -> i32 {
+        OpenSslAbi.digest(input, mut out)
+    }
+    fn digest_begin() -> Option<std.ffi.Ptr<u8>> {
+        OpenSslAbi.digest_begin()
+    }
+    fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32 {
+        OpenSslAbi.digest_update(context, input)
+    }
+    fn digest_final(context: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 {
+        OpenSslAbi.digest_final(context, mut out)
+    }
+    fn digest_free(context: std.ffi.Ptr<u8>) {
+        OpenSslAbi.digest_free(context)
+    }
+    fn hmac(key: [u8], input: [u8], mut out: [u8]) -> i32 {
+        OpenSslAbi.hmac(key, input, mut out)
+    }
+    fn hkdf(key: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32 {
+        OpenSslAbi.hkdf(key, salt, info, mut out)
+    }
+    fn compare(left: [u8], right: [u8], length: std.ffi.CSize) -> i32 {
+        OpenSslAbi.compare(left, right, length)
+    }
+    fn aes_gcm(encrypt: i32, key: [u8], nonce: [u8], aad: [u8], input: [u8], mut out: [u8]) -> i32 {
+        OpenSslAbi.aes_gcm(encrypt, key, nonce, aad, input, mut out)
+    }
+}

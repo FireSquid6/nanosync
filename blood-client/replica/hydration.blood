@@ -1,0 +1,227 @@
+namespace nanosync_replica
+
+// Same-head hydration is serialized with sync by the caller's replica lock.
+pub fn hydrate_file(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote, master: [u8],
+    root: str, ignore: nanosync_sync.IgnoreMatcher, path: str, direction: str, operation: str)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
+        std.Malformed, std.sys.IoError, std.os.Errno, nanosync_protocol.FrameError, nanosync_protocol.RevisionError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    verify_replica_vault(database, remote.vault_id)?
+    if (pending_hydration(database)?).is_some() { fail ApplyError.Conflict }
+    let head = read_head(database, .Applied)?
+    if nanosync_http.get_head(remote)? != head { fail ApplyError.Conflict }
+    let verified = fetch_pull_head(remote, head, master)?
+    let intent = begin_file_hydration(database, remote, verified, root, ignore, path, direction, operation)?
+    resume_file_hydration(database, cache, remote, master, verified, root, ignore, intent)?
+}
+
+pub fn begin_file_hydration(database: nanosync_sqlite.Database, remote: nanosync_http.Remote,
+    verified: nanosync_sync.RemoteManifest, root: str, ignore: nanosync_sync.IgnoreMatcher, path: str, direction: str, operation: str)
+    -> HydrationIntent
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs }
+    fails { ApplyError, JournalError, InstallError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed,
+        std.sys.IoError, std.os.Errno, nanosync_sync.CryptoError, nanosync_sync.ManifestError, nanosync_protocol.RevisionError } {
+    let head = read_head(database, .Applied)?
+    if precedes(head, read_head(database, .Observed)?) || nanosync_http.get_head(remote)? != head || verified.sequence != .Some(head.sequence) ||
+        head.revision_id != .Some(verified.manifest.revision_id.clone()) { fail ApplyError.Conflict }
+    let inventory = read_inventory(database)?
+    let .Some(local) = inventory.entries.find { entry => entry.path == path } else { fail ApplyError.Invalid }
+    let intent = HydrationIntent { id: operation.clone(), entry_id: local.id.clone(), revision: verified.manifest.revision_id.clone(),
+        sequence: head.sequence, direction: direction.clone(), root_device: "", root_inode: "",
+        rename_download: direction == "download" && NativeInstall.hydration_uses_rename() != 0 }
+    let index = hydration_file_index(verified, local, path, direction, ignore)?
+    if direction == "evict" { verify_hydration_presence(remote, verified, index)? }
+    let anchor = std.os.lstat(root)?
+    if !safe_scan_directory(anchor) { fail InstallError.UnsafeDestination }
+    intent.root_device = "${std.sys.stat_dev(anchor)}"
+    intent.root_inode = "${std.sys.stat_ino(anchor)}"
+    if intent.rename_download {
+        validate_hydration(intent)?
+        let directory = std.os.DirFd.open_dir_nofollow(root)?
+        defer directory.close() ?? ()
+        if !same_install_directory(anchor, directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+        let stage = ".nanosync-hydrate-${intent.id}"
+        check_install_staging(directory, stage)?
+        if (stat_directory_at(directory, stage)?).is_some() { fail InstallError.UnsafeStage }
+    }
+    with_worktree_parent(root, path, { parent =>
+        let leaf = verified.manifest.entries[index].name
+        if direction == "evict" {
+            let stamp = verify_hydration_file(parent, leaf, verified.manifest.entries[index].data, 1)?
+            intent.file_device = .Some("${std.sys.stat_dev(stamp)}")
+            intent.file_inode = .Some("${std.sys.stat_ino(stamp)}")
+        } else if (stat_directory_at(parent, leaf)?).is_some() { fail InstallError.Occupied }
+    }, .Some(anchor))?
+    if !same_install_directory(anchor, std.os.lstat(root)?) { fail InstallError.Changed }
+    begin_hydration(database, intent)?
+    intent
+}
+
+priv fn hydration_file_index(verified: nanosync_sync.RemoteManifest, local: InventoryEntry, path: str,
+    direction: str, ignore: nanosync_sync.IgnoreMatcher) -> u64
+    needs { nanosync_sync.UnicodeNames } fails { ApplyError, nanosync_sync.ManifestError } {
+    if ignore.ignores(path, false) || (direction != "evict" && direction != "download") { fail ApplyError.Invalid }
+    let .Some(index) = nanosync_sync.entry_index(verified.manifest.entries, local.id) else { fail ApplyError.Invalid }
+    let .File { sha256, executable, .. } = verified.manifest.entries[index].data else { fail ApplyError.Invalid }
+    if local.kind != .File || local.revision != .Some(verified.manifest.revision_id.clone()) ||
+        local.fingerprint != .Some(sha256.clone()) || local.executable != .Some(executable) ||
+        local.evicted != (direction == "download") || nanosync_sync.materialized_paths(verified.manifest)?[index] != path {
+        fail ApplyError.Conflict
+    }
+    nanosync_sync.validate_manifest_references(verified.manifest, verified.revision)?
+    index
+}
+
+priv fn verify_hydration_presence(remote: nanosync_http.Remote, verified: nanosync_sync.RemoteManifest, index: u64)
+    needs { nanosync_http.Native } fails { ApplyError, nanosync_http.HttpError, std.Malformed } {
+    let .File { chunks, .. } = verified.manifest.entries[index].data else { fail ApplyError.Invalid }
+    let ids: Vec<str> = []
+    for chunk in chunks { ids.push(chunk.object_id.clone()) }
+    if !(nanosync_http.missing_objects(remote, .Chunk, ids, 256)?).is_empty() { fail ApplyError.Conflict }
+}
+
+// Replays legacy intent rows and .nanosync-hydrate-ID stages, including the two-link crash window.
+pub fn resume_file_hydration(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote, master: [u8],
+    verified: nanosync_sync.RemoteManifest, root: str, ignore: nanosync_sync.IgnoreMatcher, intent: HydrationIntent)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
+        std.Malformed, std.sys.IoError, std.os.Errno, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError } {
+    verify_replica_vault(database, remote.vault_id)?
+    if pending_hydration(database)? != .Some(intent.clone()) || verified.sequence != .Some(intent.sequence) { fail ApplyError.Conflict }
+    verify_hydration_state(database, intent)?
+    let use_rename = NativeInstall.hydration_uses_rename() != 0
+    if intent.direction == "download" && intent.rename_download != use_rename { fail ApplyError.Conflict }
+    let inventory = read_inventory(database)?
+    let .Some(local) = inventory.entries.find { entry => entry.id == intent.entry_id } else { fail ApplyError.Invalid }
+    let index = hydration_file_index(verified, local, local.path, intent.direction, ignore)?
+    let anchor = std.os.DirFd.open_dir_nofollow(root)?
+    defer anchor.close() ?? ()
+    let stamp = anchor.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if !safe_scan_directory(stamp) || "${std.sys.stat_dev(stamp)}" != intent.root_device ||
+        "${std.sys.stat_ino(stamp)}" != intent.root_inode || !same_install_directory(stamp, std.os.lstat(root)?) {
+        fail InstallError.Changed
+    }
+    let data = verified.manifest.entries[index].data
+    let leaf = verified.manifest.entries[index].name
+    let stage = ".nanosync-hydrate-${intent.id}"
+    if intent.direction == "evict" {
+        verify_hydration_presence(remote, verified, index)?
+        with_worktree_parent(root, local.path, { parent =>
+            if use_rename { require_no_hydration_probe(anchor, parent, stage)? }
+            if (stat_directory_at(parent, leaf)?).is_some() {
+                let current = verify_hydration_file(parent, leaf, data, 1)?
+                if intent.file_device != .Some("${std.sys.stat_dev(current)}") ||
+                    intent.file_inode != .Some("${std.sys.stat_ino(current)}") { fail InstallError.Changed }
+                if use_rename {
+                    probe_hydration_rename(anchor, parent, stage)?
+                    if !same_stamp(current, parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+                }
+                parent.unlink_at(leaf, 0)?
+            }
+            parent.sync()?
+        }, .Some(stamp))?
+        if !same_install_directory(stamp, std.os.lstat(root)?) { fail InstallError.Changed }
+        finish_hydration(database, intent)?
+        return
+    }
+    if use_rename {
+        resume_hydration_rename(database, cache, remote, master, verified, index, root, local.path, stamp, anchor, stage, intent)?
+        return
+    }
+    with_worktree_parent(root, local.path, { parent =>
+        if (stat_directory_at(parent, leaf)?).is_some() {
+            if (stat_directory_at(anchor, stage)?) is .Some(staged) {
+                let current = verify_hydration_file(parent, leaf, data, 2)?
+                let checked = verify_hydration_file(anchor, stage, data, 2)?
+                if !same_stamp(staged, checked) || std.sys.stat_dev(current) != std.sys.stat_dev(checked) ||
+                    std.sys.stat_ino(current) != std.sys.stat_ino(checked) { fail InstallError.Occupied }
+                discard_stage(anchor, stage)?
+            } else { let _ = verify_hydration_file(parent, leaf, data, 1)? }
+        } else {
+            if (stat_directory_at(anchor, stage)?) is .Some(staged) {
+                if !safe_scan_file(staged) { fail InstallError.UnsafeStage }
+                let .File { executable, .. } = data else { fail ApplyError.Invalid }
+                let valid = {
+                    let _ = verify_hydration_file(anchor, stage, data, 1)?
+                    (std.sys.stat_mode(staged) & 0o777) == (if executable { 0o700 } else { 0o600 })
+                } catch {
+                    InstallError.Changed => false,
+                    _ => ?,
+                }
+                if !valid { discard_stage(anchor, stage)? }
+            }
+            if (stat_directory_at(anchor, stage)?).is_none() {
+                let output = anchor.open_at_bytes(stage, std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+                defer std.sys.Fs.close(move output) ?? ()
+                errdefer discard_stage(anchor, stage) ?? ()
+                write_stage(database, cache, remote, verified, index, master, output)?
+                anchor.sync()?
+            }
+            let _ = verify_hydration_file(anchor, stage, data, 1)?
+            provide { std.mem.Arena } {
+                let source = std.ffi.CStr.from_str(stage)?
+                let target = std.ffi.CStr.from_str(leaf)?
+                let code = NativeInstall.link(anchor.borrow_dir().raw_fd(), source, parent.borrow_dir().raw_fd(), target)
+                if code == std.os.EEXIST { fail InstallError.Occupied }
+                if code != 0 { fail std.os.Errno { code } }
+            }
+            sync_install_dirs(anchor, parent)?
+            let installed = verify_hydration_file(parent, leaf, data, 2)?
+            let staged = verify_hydration_file(anchor, stage, data, 2)?
+            if std.sys.stat_dev(installed) != std.sys.stat_dev(staged) || std.sys.stat_ino(installed) != std.sys.stat_ino(staged) {
+                fail InstallError.Changed
+            }
+            discard_stage(anchor, stage)?
+        }
+        parent.sync()?
+    }, .Some(stamp))?
+    if !same_install_directory(stamp, std.os.lstat(root)?) { fail InstallError.Changed }
+    let identity = FileIdentity { entry_id: intent.entry_id.clone(), device: "", inode: "" }
+    with_worktree_parent(root, local.path, { parent =>
+        let installed = verify_hydration_file(parent, leaf, data, 1)?
+        identity.device = "${std.sys.stat_dev(installed)}"
+        identity.inode = "${std.sys.stat_ino(installed)}"
+    }, .Some(stamp))?
+    finish_hydration(database, intent, .Some(move identity))?
+}
+
+priv fn verify_hydration_file(parent: std.os.DirFd, leaf: str, data: nanosync_sync.EntryData, links: u64) -> std.sys.CStat
+    needs { std.os.Libc, std.sys.Fs, nanosync_sync.NativeCrypto }
+    fails { InstallError, std.os.Errno, std.sys.IoError, nanosync_sync.CryptoError } {
+    let .File { size, sha256, executable, .. } = data else { fail InstallError.Changed }
+    let before = parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(before) & 0o170022) != 0o100000 || !owned(before) || std.sys.stat_nlink(before) != links ||
+        std.sys.stat_size(before) != size.to_i64() || ((std.sys.stat_mode(before) & 0o100) != 0) != executable { fail InstallError.Changed }
+    let input = parent.open_at_bytes(leaf, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close(move input) ?? ()
+    if !same_stamp(before, input.fstat()?) || hash_installed_file(input, size)? != sha256 ||
+        !same_stamp(before, input.fstat()?) || !same_stamp(before, parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) { fail InstallError.Changed }
+    std.sys.Fs.sync(input, .Stable)?
+    before
+}
+
+pub fn recover_hydration(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote, master: [u8],
+    root: str, ignore: nanosync_sync.IgnoreMatcher)
+    needs { nanosync_sqlite.Native, nanosync_http.Native, NativeInstall, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { ApplyError, JournalError, InstallError, CacheError, OpenError, nanosync_sqlite.SqlError, nanosync_http.HttpError,
+        std.Malformed, std.sys.IoError, std.os.Errno, nanosync_protocol.FrameError, nanosync_protocol.RevisionError,
+        nanosync_sync.CryptoError, nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        nanosync_sync.AncestryError, nanosync_sync.HistoryReadError } {
+    let .Some(intent) = pending_hydration(database)? else { return }
+    let _ = nanosync_http.get_capabilities(remote)?
+    let head = nanosync_protocol.Head { revision_id: .Some(intent.revision.clone()), sequence: intent.sequence }
+    let current = nanosync_http.get_head(remote)?
+    if precedes(current, head) || precedes(current, read_head(database, .Observed)?) { fail JournalError.RollbackOrFork }
+    let verified = fetch_pull_head(remote, head, master)?
+    if current != head {
+        let latest = fetch_pull_head(remote, current, master)?
+        let _ = nanosync_sync.verify_remote_path(remote, verified, latest, master, true)?
+    }
+    resume_file_hydration(database, cache, remote, master, verified, root, ignore, intent)?
+}

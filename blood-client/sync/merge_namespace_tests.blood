@@ -1,0 +1,42 @@
+namespace nanosync_sync
+
+priv fn merge_author(revision: str) -> MergeAuthor {
+    MergeAuthor { device: ROOT, revision: revision.clone(), timestamp: "2026-01-02T03:04:05.006Z" }
+}
+
+test "merge namespace keeps the remote name and skips an occupied conflict suffix" {
+    provide { nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let local = merge_author(SECOND)
+        let remote = merge_author(ABSENT)
+        let suffix = " (conflict 123e4567 20260102T030405006Z 123e4567 123e4567"
+        let entries: Vec<MergeCandidate> = [
+            MergeCandidate { entry: file(FIRST, "Résumé.txt", 4, 4), remote_origin: false },
+            MergeCandidate { entry: file(SECOND, "RÉSUMÉ.TXT", 4, 4), remote_origin: true },
+            MergeCandidate { entry: file(ABSENT, "Résumé$suffix-1).txt", 4, 4), remote_origin: true },
+        ]
+        let renamed = resolve_merge_names(mut entries, local, remote)?
+        assert(renamed == [FIRST])
+        assert(entries[0].entry.name == "RÉSUMÉ.TXT")
+        assert(entries[1].entry.name == "Résumé$suffix-1).txt")
+        assert(entries[2].entry.name == "Résumé$suffix-2).txt")
+    }
+}
+
+test "merge namespace preserves tombstone names and rejects colliding tombstones" {
+    provide { nanosync_sync_native.Unistring, std.sys.Random.Live } {
+        let author = merge_author(SECOND)
+        let deleted = file(SECOND, "report.txt", 4, 4)
+        deleted.data = .Tombstone { deleted_kind: .File }
+        let entries: Vec<MergeCandidate> = [
+            MergeCandidate { entry: file(FIRST, "Report.txt", 4, 4), remote_origin: true },
+            MergeCandidate { entry: deleted.clone(), remote_origin: false },
+        ]
+        assert(resolve_merge_names(mut entries, author, author)? == [FIRST])
+        assert(entries[0].entry.id == SECOND && entries[0].entry.name == "report.txt")
+        let duplicate = deleted.clone()
+        duplicate.id = ABSENT
+        entries.push(MergeCandidate { entry: move duplicate, remote_origin: true })
+        let rejected: Option<Vec<str>> = try resolve_merge_names(mut entries, author, author)
+        assert(rejected.is_none())
+    }
+}

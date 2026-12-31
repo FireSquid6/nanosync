@@ -1,0 +1,176 @@
+namespace nanosync_server_storage
+
+pub fn handle(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } {
+    let reply = route(database, disk, pepper, mut state, request) catch {
+        Error.Api { status, code } => {
+            let path = request.path.split("?")[0]
+            let allow = if status == 405 {
+                if path.starts_with("/v1/jobs/") || path == "/v1/admin/integrity/scan" || path == "/v1/head/advance" || path == "/v1/objects/presence" || path == "/v1/auth/password" || path == "/v1/auth/enrollments" || path == "/v1/bootstrap/initialize" || path == "/v1/bootstrap/complete" || path.ends_with("/approve") || path.ends_with("/revoke") { "POST" } else {
+                    if path.starts_with("/v1/bootstrap/objects/") { "PUT" } else {
+                        if path.starts_with("/v1/objects/") { "GET, PUT" } else { "GET" }
+                    }
+                }
+            } else { "" }
+            error_reply(status, code, if allow.is_empty() { "" } else { "Allow: $allow\r\n" })
+        },
+        Error.Limited { milliseconds } => limited_reply(milliseconds),
+        Error.Storage | Error.Unsafe => error_reply(500, "INTERNAL"),
+    }
+    let path = request.path.split("?")[0]
+    if path == "/admin" || path.starts_with("/admin/") { reply.headers.push(BROWSER_HEADERS) }
+    reply
+}
+
+priv fn route(database: nanosync_sqlite.Database, disk: Disk, pepper: [u8], mut state: AuthState, request: Request) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let path = request.path.split("?")[0]
+    if path == "/admin" || path.starts_with("/admin/") { return browser_route(database, disk, mut state, request, path, now()?)? }
+    if path == "/v1/capabilities" {
+        method(request, "GET")?
+        let enabled = !state.browser.origin.is_empty()
+        let advertised = if enabled && state.browser.advertised { ",\"url\":${std.json.encode("${state.browser.origin}/admin")}" } else { "" }
+        return json_reply("{\"webAdministration\":{\"enabled\":$enabled$advertised},\"protocolVersions\":[1],\"revisionFormatVersions\":[1],\"objectFormatVersions\":[1],\"objectTypes\":[\"chunk\",\"manifest\",\"revision-private\"],\"limits\":{\"maximumObjectCiphertextBytes\":$OBJECT_LIMIT,\"maximumReferencesPerRevision\":20000,\"maximumParents\":2,\"maximumPresenceQuery\":1000,\"maximumPageSize\":1000,\"maximumJsonMetadataBytes\":8388608,\"maximumIdempotencyKeyLength\":128,\"chunkSizeBytes\":4194304}}")
+    }
+    if path == "/v1/health" {
+        method(request, "GET")?
+        return json_reply("{\"protocolVersion\":1,\"status\":\"ok\"}")
+    }
+    if path == "/v1/bootstrap/status" {
+        method(request, "GET")?
+        return json_reply("{\"protocolVersion\":1,\"status\":\"${bootstrap_status(database)?}\"}")
+    }
+    if path.starts_with("/v1/bootstrap/") { return bootstrap_route(database, disk, state, request, path)? }
+    if one_of(path, ["/v1/admin/storage", "/v1/admin/retention/dry-run", "/v1/admin/gc/dry-run", "/v1/admin/integrity/scan", "/v1/admin/diagnostics"]) {
+        return maintenance_route(database, disk, pepper, mut state, request, path)?
+    }
+    if path == "/v1/jobs" || path.starts_with("/v1/jobs/") {
+        let identity = authorize(database, request, pepper)?
+        return job_route(mut state.jobs, identity, request, path, now()?)?
+    }
+    if path.starts_with("/v1/auth/") || path.starts_with("/v1/admin/") || path == "/v1/recovery-wrap" || path == "/v1/vaults" {
+        return auth_route(database, pepper, mut state, request, path)?
+    }
+    if !(path == "/v1/head" || path.starts_with("/v1/head/") || path.starts_with("/v1/revisions/") || path.starts_with("/v1/objects/")) {
+        fail Error.Api { status: 404, code: "NOT_FOUND" }
+    }
+    let identity = authorize(database, request, pepper)?
+    if path == "/v1/head" { method(request, "GET")?; return head(database, identity)? }
+    if path == "/v1/head/advance" { return advance(database, disk, identity, request)? }
+    if path == "/v1/objects/presence" { return presence(database, disk, identity, request)? }
+    let parts = path.split("/")
+    if parts.len() == 4 && parts[2] == "revisions" {
+        method(request, "GET")?
+        return revision_reply(database, identity, parts[3])?
+    }
+    if parts.len() == 5 && parts[2] == "objects" {
+        let (kind, id) = object_target(path)?
+        if request.method == "PUT" { return upload(database, disk, identity, request, kind, id)? }
+        if request.method == "GET" { return download(database, disk, identity, request, kind, id)? }
+        fail Error.Api { status: 405, code: "MALFORMED_REQUEST" }
+    }
+    fail Error.Api { status: 404, code: "NOT_FOUND" }
+}
+
+pub struct ListenOptions {
+    pub host: str = "127.0.0.1"
+    pub external_origin: str = ""
+    pub trusted_proxy: str = ""
+    pub cli_output: bool = false
+    pub upgrade: bool = false
+    pub machine: bool = false
+}
+
+pub fn serve(root: str, port: u16, web_ui: bool = false, options: ListenOptions = ListenOptions {})
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { Error, nanosync_daemon.OwnershipError, nanosync_daemon.ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    nanosync_daemon.with_daemon_owner(root, { => serve_owned(root, port, web_ui, options)? })?
+}
+
+priv fn serve_owned(root: str, port: u16, web_ui: bool, options: ListenOptions)
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Stdio }
+    fails { Error, std.sys.IoError } {
+    check_private_files(root)?
+    let database = open_metadata(root, options.upgrade)?
+    defer database.close() ?? ()
+    let pepper = read_pepper(root)?
+    defer {
+        let bytes = pepper.items.slice_mut(0, pepper.len())
+        std.mem.volatile_zero(mut bytes)
+    }
+    let proof = read_bootstrap_proof(root)?
+    if options.upgrade && proof.is_empty() {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+            if Native.provision_bootstrap(path) != 0 { fail Error.Unsafe }
+        }
+        proof = read_bootstrap_proof(root)?
+    }
+    let state = AuthState { bootstrap_proof: move proof }
+    defer { let bytes = state.bootstrap_proof.items.slice_mut(0, state.bootstrap_proof.len()); std.mem.volatile_zero(mut bytes) }
+    // Only ordinary serving owns the full writer lifetime; offline Disk.open stays non-destructive.
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { _ => fail Error.Unsafe }
+        if Native.reclaim_staging(path) != 0 { fail Error.Unsafe }
+    }
+    let disk = Disk.open(root)?
+    defer disk.close()
+    let packed = provide { std.mem.Arena } {
+        let host = std.ffi.CStr.from_str(options.host) catch { _ => fail Error.Unsafe }
+        Native.listen_at(host, port)
+    }
+    if packed < 0 { fail Error.Storage }
+    let listener = (packed >> 16).to_i32()
+    defer { let _ = Native.close_fd(listener) }
+    let ingress = Native.ingress_open(listener) ?? fail Error.Storage
+    defer Native.ingress_close(ingress)
+    let bound = packed & 65535
+    let host = if options.host.contains(":") && !options.host.starts_with("[") { "[${options.host}]" } else { options.host.clone() }
+    let origin = "http://$host:$bound"
+    if web_ui {
+        state.browser.origin = if options.external_origin.is_empty() { origin.clone() } else { options.external_origin.clone() }
+        state.browser.trusted_proxy = options.trusted_proxy.clone()
+        state.browser.advertised = !options.external_origin.is_empty()
+    }
+    let message = if options.cli_output { "Server listening at $origin/" } else { origin.clone() }
+    if options.machine { std.sys.Stdio.eprintln(message) } else { std.sys.Stdio.write_out("$message\n")? }
+    let periodic_cursor = ""
+    let next_scan: i64 = 0
+    let next_cleanup: i64 = 0
+    loop {
+        let time = now()?
+        if Native.ingress_writing(ingress) == 0 && time >= next_cleanup {
+            let failed = cleanup_deleted(database, disk) catch { Error.Storage | Error.Unsafe => 1, _ => ? }
+            if failed > 0 { std.sys.Stdio.eprintln("Vault deletion cleanup failed; will retry") }
+            next_cleanup = time + 1000
+        }
+        if Native.ingress_writing(ingress) == 0 && time >= next_scan {
+            let batch = scan_batch(database, disk, time, periodic_cursor) catch {
+                _ => { std.sys.Stdio.eprintln("Integrity scan failed; investigate storage"); next_scan = time + 60_000; continue },
+            }
+            periodic_cursor = if batch.done { "" } else { batch.cursor.clone() }
+            if batch.missing > 0 || batch.corrupt > 0 { std.sys.Stdio.eprintln("Integrity failures: missing=${batch.missing}, corrupt=${batch.corrupt}") }
+            next_scan = time + 60_000
+        }
+        let result: [i64; 2] = [-5, 0]
+        let received = Native.ingress_next(ingress, mut result)
+        let fd = result[0].to_i32()
+        if fd == -11 { continue }
+        if fd == -125 { break }
+        if fd < 0 { fail Error.Storage }
+        let socket_owned = true
+        defer { if socket_owned { let _ = Native.close_fd(fd) } }
+        if received is .Some(connection) {
+            defer Native.connection_close(connection)
+            let reply = decode_request(connection) catch {
+                Error.Api { status, code } => { let _ = write_reply(fd, error_reply(status, code)) ?? false; continue },
+                Error.Storage | Error.Unsafe | Error.Limited { .. } => fail Error.Storage,
+            }
+            defer { let bytes = reply.body.items.slice_mut(0, reply.body.len()); std.mem.volatile_zero(mut bytes) }
+            if write_reply(fd, handle(database, disk, pepper, mut state, reply), .Some(ingress)) ?? false { socket_owned = false }
+        } else {
+            let code = match result[1] { 1 => "OBJECT_LIMIT_EXCEEDED", 2 => "BODY_LIMIT_EXCEEDED", _ => "MALFORMED_REQUEST" }
+            let _ = write_reply(fd, error_reply(if result[1] == 0 { 400 } else { 413 }, code)) ?? false
+        }
+    }
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "nanosync_http_android"
+    caps: []
+    deps: [Dep { name: "nanosync_http", source: .Path { path: "../../../http" }, caps: [] }]
+    ffi: Ffi {
+        symbols: ["nanosync_android_http_cancel_fd", "nanosync_android_http_peer_fd",
+            "nanosync_android_http_valid_base", "nanosync_android_http_canonical_base", "nanosync_android_http_request",
+            "nanosync_android_http_register"]
+        common: Link { c_sources: ["provider.c"] }
+    }
+}

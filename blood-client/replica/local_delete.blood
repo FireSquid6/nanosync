@@ -1,0 +1,29 @@
+namespace nanosync_replica
+
+priv fn mark_local_deletions(mut manifest: nanosync_sync.Manifest, paths: Vec<str>, previous: Inventory,
+    missing: Vec<u64>, snapshot: Vec<ScannedPath>, expected_paths: std.SecureMap<str, u64>)
+    needs { std.sys.Random } fails { ApplyError, std.sys.IoError } {
+    if missing.is_empty() { return }
+    let identities: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for index in 0..previous.identities.len() { identities.insert(previous.identities[index].entry_id.clone(), index) }
+    let scanned: Set<str> = Set.new()
+    for entry in snapshot {
+        let _ = scanned.insert("${std.sys.stat_dev(entry.stamp)}:${std.sys.stat_ino(entry.stamp)}")
+        if entry.kind != .Directory { continue }
+        let .Some(slot) = expected_paths.get_cloned(entry.path) else { continue }
+        let .Some(index) = identities.get_cloned(manifest.entries[slot].id) else { fail ApplyError.UnsupportedLayout }
+        let expected = previous.identities[index]
+        if !install_identity_matches(entry.stamp, expected.device, expected.inode) { fail ApplyError.Conflict }
+    }
+    for index in missing {
+        let old = manifest.entries[index]
+        let .Some(offset) = identities.get_cloned(old.id) else { fail ApplyError.UnsupportedLayout }
+        let expected = previous.identities[offset]
+        if scanned.contains("${expected.device}:${expected.inode}") || paths[index].is_empty() {
+            fail ApplyError.UnsupportedLayout
+        }
+        let kind: nanosync_sync.FileKind = if old.data is .Directory { .Directory } else { .File }
+        manifest.entries[index].data = .Tombstone { deleted_kind: kind }
+        manifest.entries[index].conflict = .None
+    }
+}

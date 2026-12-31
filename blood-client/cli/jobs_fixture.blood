@@ -1,0 +1,114 @@
+namespace nanosync_job_configuration_fixture
+
+priv fn invalid_jobs(message: str) -> nanosync_cli.Failure {
+    nanosync_cli.Failure { code: "OPERATION_FAILED", message: message.clone() }
+}
+
+@derive(std.Json)
+priv struct JobFixtureRequest {
+    mode: str
+    source: str = ""
+    expression: str = ""
+    paths: Vec<str> = []
+    after: str = "2026-01-01T00:00:00Z"
+    count: u64 = 4
+    monotonic: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct JobFixtureSummary {
+    name: str
+    command: Vec<str>
+    timeout_ms: Option<u64>
+    events: Vec<str>
+}
+
+@derive(std.Json)
+priv struct JobFixtureResult {
+    accepted: bool = true
+    message: str = ""
+    groups: Map<str, Vec<JobFixtureSummary>> = Map.new()
+    group_order: Vec<str> = []
+    times: Vec<i64> = []
+    matches: Vec<bool> = []
+    due: Vec<bool> = []
+    pending: Vec<Option<i64>> = []
+    waits: Vec<i64> = []
+    deadlines: Vec<Option<u64>> = []
+}
+
+priv fn exercise_job_configuration(request: JobFixtureRequest) -> JobFixtureResult
+    needs { nanosync_cli.Native, std.sys.Clock } fails { nanosync_cli.Failure, std.Malformed } {
+    let result = JobFixtureResult {}
+    if request.count > 20 || request.paths.len() > 100 { fail invalid_jobs("Job fixture bounds exceeded") }
+    if request.mode == "config" {
+        let groups = nanosync_cli.parse_jobs(request.source)?
+        for group in groups.keys_view() {
+            result.group_order.push(group.clone())
+            let summaries: Vec<JobFixtureSummary> = []
+            let .Some(jobs) = groups.lookup(group) else { fail invalid_jobs("Missing fixture group") }
+            for job in jobs {
+                summaries.push(JobFixtureSummary { name: job.name.clone(), command: job.argv.clone(), timeout_ms: job.timeout_ms, events: job.events.clone() })
+            }
+            result.groups.insert(group.clone(), move summaries)
+        }
+    } else if request.mode == "cron" {
+        let cron = nanosync_cli.parse_job_cron(request.expression)?
+        let after = std.time.parse_rfc3339(request.after)?.ns
+        for _ in 0..request.count {
+            let .Some(next) = nanosync_cli.next_job_cron(cron, after)? else { break }
+            result.times.push(next / 1_000_000)
+            result.due.push(nanosync_cli.job_cron_due(cron, next)?)
+            after = next
+        }
+    } else if request.mode == "timer" {
+        let cron = nanosync_cli.parse_job_cron(request.expression)?
+        let start = std.time.parse_rfc3339(request.after)?.ns
+        if !request.monotonic.is_empty() && request.monotonic.len() != request.paths.len() { fail invalid_jobs("Missing monotonic observations") }
+        let timer = nanosync_cli.job_cron_timer(0, cron, start, 0)?
+        result.pending.push(timer.next.map { move at => at / 1_000_000 })
+        let previous: u64 = 0
+        for index in 0..request.paths.len() {
+            let wall = std.time.parse_rfc3339(request.paths[index])?.ns
+            if request.monotonic.is_empty() && wall < start { fail invalid_jobs("Missing independent monotonic clock") }
+            let mono = if request.monotonic.is_empty() { (wall - start).to_u64() } else { request.monotonic[index] }
+            if mono < previous { fail invalid_jobs("Monotonic observations moved backward") }
+            previous = mono
+            let fired = nanosync_cli.take_job_cron(mut timer, wall, mono)?
+            result.due.push(fired)
+            if fired { result.times.push(wall / 1_000_000) }
+            result.pending.push(timer.next.map { move at => at / 1_000_000 })
+            result.deadlines.push(timer.deadline)
+            result.waits.push(nanosync_cli.job_wait([timer.clone()], wall, mono, mono / 1_000_000 + 1000)?.ns)
+        }
+    } else if request.mode == "regex" {
+        let source = "{\"jobs\":{\"dev\":[{\"name\":\"benign\",\"command\":[\"never-executed\"],\"file\":{\"pattern\":${std.json.encode(request.expression)},\"events\":[\"create\"]}}]}}"
+        let groups = nanosync_cli.parse_jobs(source)?
+        let .Some(jobs) = groups.lookup("dev") else { fail invalid_jobs("Missing fixture group") }
+        let .Some(pattern) = jobs[0].pattern else { fail invalid_jobs("Missing fixture pattern") }
+        for path in request.paths { result.matches.push(nanosync_cli.match_job_pattern(pattern, path)?) }
+    } else { fail invalid_jobs("Unknown job fixture mode") }
+    result
+}
+
+/// Test-only stdin/stdout probe; not dispatched or installed by the CLI, and never executes jobs.
+pub fn main() -> u8 {
+    provide { nanosync_cli.Native, std.sys.Host } {
+        let output = {
+            let input = std.sys.Stdio.read_all_bytes(65_536)?.to_str()?
+            let requests = std.json.decode<Vec<JobFixtureRequest>>(input)?
+            if requests.len() > 200 { fail invalid_jobs("Too many job fixture requests") }
+            let results: Vec<JobFixtureResult> = []
+            for request in requests {
+                let result = exercise_job_configuration(request) catch {
+                    nanosync_cli.Failure { message, .. } => JobFixtureResult { accepted: false, message },
+                    std.Malformed { .. } => JobFixtureResult { accepted: false, message: "Invalid fixture date" },
+                }
+                results.push(move result)
+            }
+            std.json.encode(results)
+        } catch { _ => { std.sys.Stdio.eprintln("Invalid job fixture input"); return 2 } }
+        std.sys.Stdio.write_out(output) catch { std.sys.IoError { .. } => return 2 }
+        0
+    }
+}

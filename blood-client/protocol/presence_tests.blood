@@ -1,0 +1,41 @@
+namespace nanosync_protocol
+
+priv const FIRST: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const SECOND: str = "2222222222222222222222222222222222222222222222222222222222222222"
+
+priv fn presence(first: str, second: str) -> str {
+    "{\"protocolVersion\":1,\"objectType\":\"chunk\",\"objectIds\":[\"$first\",\"$second\"]}"
+}
+
+test "presence reads distinct sorted IDs from the legacy wire shape" {
+    let parsed = parse_presence_request(presence(FIRST, SECOND))?
+    assert(parsed.kind == .Chunk)
+    assert(parsed.object_ids == [FIRST, SECOND])
+    let escaped = presence(FIRST, SECOND).replace("objectType", r"\u006fbjectType")
+    assert(parse_presence_request(escaped)?.kind == .Chunk)
+}
+
+test "presence refuses duplicate keys, extra keys, trailing bytes and unordered IDs" {
+    let valid = presence(FIRST, SECOND)
+    let repeated = presence(FIRST, FIRST)
+    let reversed = presence(SECOND, FIRST)
+    assert((try parse_presence_request(repeated)).is_err())
+    assert((try parse_presence_request(reversed)).is_err())
+    assert((try parse_presence_request(presence("abc", SECOND))).is_err())
+    assert((try parse_presence_request("$valid null")).is_err())
+    assert((try parse_presence_request(valid.replace("objectType", "objectIds"))).is_err())
+    assert((try parse_presence_request(valid.replace("objectType", "extra"))).is_err())
+    assert((try parse_presence_request(valid.replace("\"protocolVersion\":1", "\"protocolVersion\":true"))).is_err())
+    assert((try parse_presence_request("{\"protocolVersion\":1,\"objectType\":\"chunk\",\"objectIds\":[]}")).is_err())
+}
+
+test "idempotency keys and UUIDs retain ASCII and canonical spelling" {
+    assert(valid_uuid("123e4567-e89b-42d3-a456-426614174000"))
+    assert(!valid_uuid("123E4567-e89b-42d3-a456-426614174000"))
+    assert(!valid_uuid("123e4567-e89b-92d3-a456-426614174000"))
+    assert(!valid_uuid("123e4567-e89b-42d3-c456-426614174000"))
+    assert(valid_idempotency_key("a-42.~/!"))
+    assert(!valid_idempotency_key(""))
+    assert(!valid_idempotency_key("a b"))
+    assert(!valid_idempotency_key("café"))
+}

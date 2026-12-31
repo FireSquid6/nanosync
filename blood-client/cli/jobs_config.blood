@@ -1,0 +1,309 @@
+namespace nanosync_cli
+
+pub struct Job {
+    pub name: str
+    pub argv: Vec<str>
+    pub pattern: Option<JobPattern> = .None
+    pub events: Vec<str> = []
+    pub cron: Option<JobCron> = .None
+    pub timeout_ms: Option<u64> = .None
+}
+
+priv fn invalid_jobs(message: str) -> Failure { Failure { code: "OPERATION_FAILED", message: message.clone() } }
+
+pub fn job_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let first = true
+    for char in name.chars() {
+        let alnum = (char >= 65 && char <= 90) || (char >= 97 && char <= 122) || (char >= 48 && char <= 57)
+        if !alnum && (first || (char != 95 && char != 46 && char != 45)) { return false }
+        first = false
+    }
+    true
+}
+
+priv fn yaml_string(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure } {
+    let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias") }
+    if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a string") }
+    if doc.scalar_style(resolved) == .Plain && (doc.is_null(resolved) || doc.as_bool(resolved).is_some() || doc.as_f64(resolved).is_some()) { fail invalid_jobs("Expected a string, not a YAML number, boolean or null") }
+    let .Some(value) = doc.as_str(resolved) else { fail invalid_jobs("Expected a string") }
+    value
+}
+
+priv fn yaml_number_key(number: f64) -> str fails { Failure } {
+    if number.is_nan() { return "NaN" }
+    if number == std.f64.INFINITY { return "Infinity" }
+    if number == std.f64.NEG_INFINITY { return "-Infinity" }
+    if number.abs() > 9_007_199_254_740_991.0 { fail invalid_jobs("YAML numeric keys must be within the JavaScript safe-number range") }
+    if number == 0.0 { return "0" }
+    let shortest = ""
+    std.text.push_f64_shortest_compact(mut shortest, number)
+    let parts = shortest.split("e")
+    if parts.len() == 1 { return shortest }
+    let exponent = std.num.parse_i64(parts[1]) catch { _ => fail invalid_jobs("Invalid numeric key exponent") }
+    if exponent < -6 { return "${parts[0]}e$exponent" }
+    // Ryu's shortest digits are reused; only ECMAScript's decimal-point threshold differs.
+    let negative = parts[0].starts_with("-")
+    let digits = parts[0].replace("-", "").replace(".", "")
+    let point = exponent + 1
+    let result = if negative { "-" } else { "" }
+    if point <= 0 {
+        result.push("0.")
+        for _ in 0..(0 - point).to_u64() { result.push("0") }
+        result.push(digits)
+    } else {
+        for index in 0..std.num.max(point.to_u64(), digits.len()) {
+            if index == point.to_u64() { result.push(".") }
+            if index < digits.len() { result.push(digits[index..index + 1]) } else { result.push("0") }
+        }
+    }
+    result
+}
+
+priv fn yaml_group_key(doc: yaml.Doc, node: yaml.NodeId) -> str fails { Failure } {
+    let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias key") }
+    if doc.kind(resolved) != .Scalar { fail invalid_jobs("Expected a scalar group key") }
+    if doc.tag(resolved) is .Some(tag) {
+        if std.bytes.eq(tag, "tag:yaml.org,2002:str") { return yaml_string(doc, resolved)? }
+        let spelling = doc.as_str(resolved)
+        if std.bytes.eq(tag, "tag:yaml.org,2002:int") && doc.scalar_style(resolved) == .Plain {
+            if doc.as_u64(resolved) is .Some(number) {
+                let canonical = std.text.show(number)
+                if number <= 9_007_199_254_740_991 && spelling == .Some(canonical.clone()) { return canonical }
+            }
+            fail invalid_jobs("Unsupported tagged integer group key or scalar spelling")
+        }
+        // Bun distinguishes tag spellings that this AST normalizes; only lowercase plain text agrees across them.
+        let boolean = std.bytes.eq(tag, "tag:yaml.org,2002:bool") && (spelling == .Some("true") || spelling == .Some("false"))
+        let null = std.bytes.eq(tag, "tag:yaml.org,2002:null") && spelling == .Some("null")
+        if doc.scalar_style(resolved) != .Plain || (!boolean && !null) { fail invalid_jobs("Unsupported tagged group key or scalar spelling") }
+    }
+    if doc.scalar_style(resolved) != .Plain { return yaml_string(doc, resolved)? }
+    if doc.is_null(resolved) { return "null" }
+    if doc.as_bool(resolved) is .Some(value) { return if value { "true" } else { "false" } }
+    if doc.as_i64(resolved) is .Some(value) { return yaml_number_key(value.to_f64())? }
+    if doc.as_u64(resolved) is .Some(value) { return yaml_number_key(value.to_f64())? }
+    if doc.as_f64(resolved) is .Some(value) { return yaml_number_key(value)? }
+    let raw = yaml_string(doc, resolved)?
+    if raw.starts_with("0x") || raw.starts_with("0o") {
+        let digits = raw[2..raw.len()]
+        let numeric = !digits.is_empty()
+        for char in digits.chars() {
+            let valid = if raw.starts_with("0o") { char >= 48 && char <= 55 }
+                else { (char >= 48 && char <= 57) || (char >= 65 && char <= 70) || (char >= 97 && char <= 102) }
+            if !valid { numeric = false }
+        }
+        if numeric { fail invalid_jobs("YAML integer key exceeds supported range") }
+    }
+    raw
+}
+
+priv fn yaml_index_key(key: str) -> Option<u64> {
+    let number = std.num.parse_u64(key) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if number > 4_294_967_294 || std.text.show(number) != key { return .None }
+    .Some(number)
+}
+
+priv fn yaml_group_order(nodes: Map<str, yaml.NodeId>) -> Vec<str> {
+    let indices: Vec<u64> = []
+    for key in nodes.keys_view() { if yaml_index_key(key) is .Some(index) { indices.push(index) } }
+    indices.sort()
+    let result: Vec<str> = []
+    for index in indices { result.push(std.text.show(index)) }
+    for key in nodes.keys_view() { if yaml_index_key(key).is_none() { result.push(key.clone()) } }
+    result
+}
+
+priv fn yaml_group_insert(mut nodes: Map<str, yaml.NodeId>, group: str, value: yaml.NodeId) fails { Failure } {
+    if !job_name(group) { fail invalid_jobs("Invalid group: $group") }
+    nodes.insert(group.clone(), value)
+    if nodes.len() > 100 { fail invalid_jobs("Expected at most 100 job groups") }
+}
+
+priv fn yaml_group_source(doc: yaml.Doc, source: yaml.NodeId, mut nodes: Map<str, yaml.NodeId>, mut merge_budget: u64) fails { Failure } {
+    let .Some(base) = doc.resolve(source) else { fail invalid_jobs("Invalid YAML alias") }
+    yaml_merge_charge(doc, base, mut merge_budget)?
+    if doc.kind(base) != .Map { fail invalid_jobs("Expected a YAML group merge mapping") }
+    let inherited: Map<str, yaml.NodeId> = Map.new()
+    let child = doc.first_child(base)
+    while child is .Some(key) {
+        let .Some(resolved) = doc.resolve(key) else { fail invalid_jobs("Invalid YAML alias key") }
+        if doc.as_str(resolved) == .Some("<<") { fail invalid_jobs("Nested YAML group merge sources are unsupported") }
+        let group = yaml_group_key(doc, key)?
+        if inherited.contains(group) { fail invalid_jobs("Duplicate YAML group merge source keys are unsupported") }
+        let .Some(value) = doc.next_child(base, key) else { fail invalid_jobs("Invalid group mapping") }
+        yaml_group_insert(mut inherited, group, value)?
+        child = doc.next_child(base, value)
+    }
+    // shortcut: only unique nonrecursive sources have proven reverse-pair order; characterize others before widening.
+    for offset in 0..inherited.len() {
+        let group = inherited.keys_view()[inherited.len() - 1 - offset]
+        if !nodes.contains(group) {
+            let .Some(value) = inherited.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
+            yaml_group_insert(mut nodes, group, value)?
+        }
+    }
+}
+
+priv fn yaml_group_nodes(doc: yaml.Doc, groups: yaml.NodeId, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+    let nodes: Map<str, yaml.NodeId> = Map.new()
+    let charged = false
+    let child = doc.first_child(groups)
+    while child is .Some(key) {
+        let .Some(value) = doc.next_child(groups, key) else { fail invalid_jobs("Invalid group mapping") }
+        let .Some(resolved) = doc.resolve(key) else { fail invalid_jobs("Invalid YAML alias key") }
+        if doc.as_str(resolved) == .Some("<<") {
+            if !charged { yaml_merge_charge(doc, groups, mut merge_budget)?; charged = true }
+            let .Some(base) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
+            if doc.kind(base) == .Seq {
+                yaml_merge_charge(doc, base, mut merge_budget)?
+                let member = doc.first_child(base)
+                while member is .Some(item) {
+                    let .Some(source) = doc.resolve(item) else { fail invalid_jobs("Invalid YAML alias") }
+                    if !doc.is_null(source) { yaml_group_source(doc, source, mut nodes, mut merge_budget)? }
+                    member = doc.next_child(base, item)
+                }
+            } else { yaml_group_source(doc, base, mut nodes, mut merge_budget)? }
+        } else {
+            // Explicit last values override inherited values without changing insertion position.
+            yaml_group_insert(mut nodes, yaml_group_key(doc, key)?, value)?
+        }
+        child = doc.next_child(groups, value)
+    }
+    nodes
+}
+
+priv fn yaml_merge_charge(doc: yaml.Doc, node: yaml.NodeId, mut merge_budget: u64) fails { Failure } {
+    // Count containers too: empty sources and repeated sequence/key scans must not be free.
+    let work = 1 + doc.child_count(node)
+    if work > merge_budget { fail invalid_jobs("YAML merge work budget exceeded") }
+    merge_budget -= work
+}
+
+priv fn yaml_merge_fields(doc: yaml.Doc, base: yaml.NodeId, allowed: Vec<str>, mut fields: Map<str, yaml.NodeId>, depth: u64, mut merge_budget: u64) fails { Failure } {
+    let inherited = yaml_job_fields(doc, base, allowed, depth, mut merge_budget)?
+    for name in allowed {
+        if !fields.contains(name) {
+            if inherited.lookup(name) is .Some(value) { fields.insert(name.clone(), value) }
+        }
+    }
+}
+
+priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, depth: u64, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+    if depth >= 32 { fail invalid_jobs("YAML merge depth limit exceeded") }
+    // Every source visit is charged, including shadowed fields and repeated aliases.
+    if depth > 0 { yaml_merge_charge(doc, node, mut merge_budget)? }
+    if doc.kind(node) != .Map { fail invalid_jobs("Expected a YAML mapping") }
+    let fields: Map<str, yaml.NodeId> = Map.new()
+    let merges: Vec<yaml.NodeId> = []
+    let child = doc.first_child(node)
+    while child is .Some(key) {
+        let name = yaml_string(doc, key)?
+        let .Some(value) = doc.next_child(node, key) else { fail invalid_jobs("Invalid YAML mapping") }
+        if name == "<<" {
+            merges.push(value)
+        } else {
+            if !allowed.contains(name) { fail invalid_jobs("Unexpected job field: $name") }
+            fields.insert(name, value)
+        }
+        child = doc.next_child(node, value)
+    }
+    if depth == 0 && !merges.is_empty() { yaml_merge_charge(doc, node, mut merge_budget)? }
+    // Explicit last values are already present; merge sources fill gaps in encounter order.
+    for merge in merges {
+        let .Some(base) = doc.resolve(merge) else { fail invalid_jobs("Invalid YAML alias") }
+        if doc.kind(base) == .Seq {
+            yaml_merge_charge(doc, base, mut merge_budget)?
+            let member = doc.first_child(base)
+            while member is .Some(item) {
+                let .Some(source) = doc.resolve(item) else { fail invalid_jobs("Invalid YAML alias") }
+                if !doc.is_null(source) {
+                    yaml_merge_fields(doc, source, allowed, mut fields, depth + 1, mut merge_budget)?
+                }
+                member = doc.next_child(base, item)
+            }
+        } else {
+            yaml_merge_fields(doc, base, allowed, mut fields, depth + 1, mut merge_budget)?
+        }
+    }
+    fields
+}
+
+priv fn yaml_job_node(doc: yaml.Doc, fields: Map<str, yaml.NodeId>, key: str) -> yaml.NodeId fails { Failure } {
+    let .Some(node) = fields.lookup(key) else { fail invalid_jobs("Missing job field: $key") }
+    let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias") }
+    resolved
+}
+
+priv fn yaml_strings(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> fails { Failure } {
+    if doc.kind(node) != .Seq { fail invalid_jobs("Expected an array of strings") }
+    let result: Vec<str> = []
+    for index in 0..doc.child_count(node) {
+        let .Some(item) = doc.at(node, index) else { fail invalid_jobs("Invalid YAML array") }
+        result.push(yaml_string(doc, item)?)
+    }
+    result
+}
+
+priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId, mut merge_budget: u64) -> Job needs { Native } fails { Failure } {
+    let .Some(node) = doc.resolve(source_node) else { fail invalid_jobs("Invalid YAML alias") }
+    let fields = yaml_job_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"], 0, mut merge_budget)?
+    let name = yaml_string(doc, yaml_job_node(doc, fields, "name")?)?
+    let argv = yaml_strings(doc, yaml_job_node(doc, fields, "command")?)?
+    if !job_name(name) || argv.is_empty() || argv[0].is_empty() { fail invalid_jobs("Invalid job: unique name and nonempty command argv required") }
+    for arg in argv { if arg.contains("\0") { fail invalid_jobs("Job argv must not contain NUL") } }
+    let result = Job { name, argv }
+    if fields.contains("timeoutMs") {
+        let timeout = yaml_job_node(doc, fields, "timeoutMs")?
+        if doc.scalar_style(timeout) != .Plain { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
+        let .Some(number) = doc.as_f64(timeout) else { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
+        if !number.is_finite() || number < 1.0 || number > 2_147_483_647.0 || number.floor() != number { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
+        result.timeout_ms = .Some(number.to_u64())
+    }
+    if fields.contains("file") {
+        let file = yaml_job_fields(doc, yaml_job_node(doc, fields, "file")?, ["pattern", "events"], 0, mut merge_budget)?
+        let pattern = yaml_string(doc, yaml_job_node(doc, file, "pattern")?)?
+        result.pattern = .Some(compile_job_pattern(pattern)?)
+        result.events = yaml_strings(doc, yaml_job_node(doc, file, "events")?)?
+        if result.events.is_empty() { fail invalid_jobs("Invalid file trigger events") }
+        for event in result.events { if !among(event, ["create", "update", "delete"]) { fail invalid_jobs("Invalid file trigger events") } }
+    }
+    if fields.contains("cron") {
+        let cron = yaml_string(doc, yaml_job_node(doc, fields, "cron")?)?
+        result.cron = .Some(parse_job_cron(cron)?)
+    }
+    result
+}
+
+pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Failure } {
+    let options = yaml.Options.default()
+    options.allow_duplicate_keys = true
+    options.validate_aliases = true
+    options.max_input_bytes = 65_536
+    options.max_nodes = 65_536
+    options.max_depth = 32
+    options.max_alias_expansions = 1000
+    let doc = yaml.parse_with(source, options) catch { _ => fail invalid_jobs("Invalid or oversized job YAML") }
+    let .Some(root) = doc.root_id() else { fail invalid_jobs("Expected jobs: mapping of group names to job arrays") }
+    let merge_budget: u64 = 65_536
+    let fields = yaml_job_fields(doc, root, ["jobs"], 0, mut merge_budget)?
+    let groups = yaml_job_node(doc, fields, "jobs")?
+    if doc.kind(groups) != .Map { fail invalid_jobs("Expected jobs mapping with at most 100 job groups") }
+    let group_nodes = yaml_group_nodes(doc, groups, mut merge_budget)?
+    let result: Map<str, Vec<Job>> = Map.new()
+    for group in yaml_group_order(group_nodes) {
+        let .Some(value) = group_nodes.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
+        let .Some(list) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
+        if doc.kind(list) != .Seq || doc.child_count(list) > 100 { fail invalid_jobs("Expected a job array (maximum 100 jobs per group)") }
+        let jobs: Vec<Job> = []
+        let names: Set<str> = Set.new()
+        for index in 0..doc.child_count(list) {
+            let .Some(item) = doc.at(list, index) else { fail invalid_jobs("Invalid job array") }
+            let job = parse_job(doc, item, mut merge_budget)?
+            if !names.insert(job.name.clone()) { fail invalid_jobs("Invalid job: duplicate name") }
+            jobs.push(move job)
+        }
+        result.insert(group.clone(), move jobs)
+    }
+    result
+}

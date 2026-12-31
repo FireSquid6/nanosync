@@ -1,0 +1,150 @@
+namespace nanosync_cli
+
+pub fn select_server(directory: str, input: Invocation) -> str
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let data = exchange(directory, "connections.list", "{}", input.machine)?
+    let list = std.json.Cursor.new(data).field("connections")?
+    let choices: Vec<Choice> = []
+    let summaries: Vec<str> = []
+    while (list.next_elem()?) is .Some(item) {
+        let id = item.field("serverId")?.as_str()?
+        choices.push(Choice { name: "${item.field("alias")?.as_str()?}: ${item.field("url")?.as_str()?}", value: id })
+        summaries.push(std.text.from_utf8_slice(item.raw()?)?)
+    }
+    let selected = if input.server is .Some(value) { value.clone() } else {
+        choose("Choose a server (--server)", choices, input, "No server connections. Run nanosync client connections add.")?
+    }
+    let found: Option<str> = .None
+    for text in summaries {
+        let item = std.json.Cursor.new(text)
+        let id = item.field("serverId")?.as_str()?
+        if selected == id || selected == item.field("alias")?.as_str()? || selected == item.field("url")?.as_str()? {
+            if found.is_some() { fail Failure { code: "NOT_FOUND", message: "server not found or ambiguous" } }
+            found = .Some(move id)
+        }
+    }
+    let .Some(value) = found else { fail Failure { code: "NOT_FOUND", message: "server not found or ambiguous" } }
+    value
+}
+
+pub fn enroll(directory: str, input: Invocation) -> str
+    needs { Native, Rpc, nanosync_http.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let raw_url = need(input, "--url", "Server URL (--url)")?
+    let url = nanosync_http.canonical_base(raw_url) catch {
+        _ => fail Failure { code: "OPERATION_FAILED", message: "invalid server URL" },
+    }
+    let data = exchange(directory, "connections.list", "{}", input.machine)?
+    let state = std.json.Cursor.new(data)
+    let existing = state.field("connections")?
+    while (existing.next_elem()?) is .Some(item) {
+        if item.field("url")?.as_str()? == url { return std.text.from_utf8_slice(item.raw()?)? }
+    }
+    let pending = state.field("pending")?
+    let saved_alias: Option<str> = .None
+    let saved_name: Option<str> = .None
+    while (pending.next_elem()?) is .Some(item) {
+        if item.field("url")?.as_str()? == url {
+            saved_alias = .Some(item.field("alias")?.as_str()?)
+            saved_name = .Some(item.field("deviceName")?.as_str()?)
+        }
+    }
+    let alias = if input.values.lookup("--alias") is .Some(value) { value.clone() } else if saved_alias is .Some(value) { value.clone() } else {
+        need(input, "--alias", "Connection alias (--alias)")?
+    }
+    let name = if input.values.lookup("--device-name") is .Some(value) { value.clone() } else if saved_name is .Some(value) { value.clone() } else {
+        let buffer: Vec<u8> = Vec.filled(256, 0)
+        let size = Native.hostname(mut buffer.items.slice_mut(0, 256))
+        if size < 0 { fail Failure { code: "OPERATION_FAILED", message: "Could not read device hostname" } }
+        let host = std.text.from_utf8_slice(buffer[0..size.to_u64()])?
+        if can_prompt(input) { prompt("Device display name (--device-name)", input, false, host)? } else { host }
+    }
+    let wait = if input.values.lookup("--wait-ms") is .Some(value) {
+        parse_wait(value)?
+    } else if can_prompt(input) { 9_007_199_254_740_991 } else { 0 }
+    let fresh = input.flags.contains("--fresh")
+    let password = if saved_alias.is_some() && !fresh { "" } else {
+        ",\"password\":${std.json.encode(secret(input, "NANOSYNC_PASSWORD", "--password-file", "Owner password")?)}"
+    }
+    let params = "{\"url\":${std.json.encode(url)},\"alias\":${std.json.encode(alias)},\"deviceName\":${std.json.encode(name)},\"waitMs\":$wait,\"fresh\":$fresh$password}"
+    exchange(directory, "connections.enroll", params, input.machine, std.num.min(wait, 86_400_000) + 30_000)?
+}
+
+pub fn parse_wait(value: str) -> u64 fails { Failure } {
+    let text = value.trim()
+    if text.is_empty() { return 0 }
+    let number = std.num.parse_f64(text) catch { _ => fail invalid_wait() }
+    if !number.is_finite() || number < 0.0 || number > 9_007_199_254_740_991.0 || number.floor() != number { fail invalid_wait() }
+    number.to_u64()
+}
+
+priv fn invalid_wait() -> Failure { Failure { code: "INVALID_INPUT", message: "--wait-ms must be a nonnegative integer" } }
+
+pub fn connect(directory: str, input: Invocation) -> str
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let server = select_server(directory, input)?
+    if !input.machine { diagnostic("Loading available vaults…", false)? }
+    let data = exchange(directory, "vaults.list", "{\"server\":${std.json.encode(server)}}", input.machine)?
+    let list = std.json.Cursor.new(data).field("vaults")?
+    let choices: Vec<Choice> = []
+    let vaults: Vec<str> = []
+    while (list.next_elem()?) is .Some(item) {
+        let id = item.field("vaultId")?.as_str()?
+        choices.push(Choice { name: "${item.field("name")?.as_str()?} — $id", value: id })
+        vaults.push(std.text.from_utf8_slice(item.raw()?)?)
+    }
+    let choice = if input.values.lookup("--vault") is .Some(value) { value.clone() } else {
+        choose("Choose a vault (--vault)", choices, input, "No vaults available. Ask the server owner to run nanosync server vaults create.")?
+    }
+    let selected: Option<str> = .None
+    let unlocked = false
+    for text in vaults {
+        let item = std.json.Cursor.new(text)
+        let id = item.field("vaultId")?.as_str()?
+        if choice == id || choice == item.field("name")?.as_str()? {
+            if selected.is_some() { fail Failure { code: "NOT_FOUND", message: "vault not found or ambiguous" } }
+            selected = .Some(move id)
+            unlocked = item.field("unlocked")?.as_bool()?
+        }
+    }
+    let .Some(vault) = selected else { fail Failure { code: "NOT_FOUND", message: "vault not found or ambiguous" } }
+    let path = input.path ?? std.sys.Fs.resolve(".")?
+    let confirmed = input.confirm_nonempty
+    if !std.sys.Fs.list(path)?.is_empty() && !confirmed {
+        confirmed = input.flags.contains("--yes") || acknowledge("Existing files will participate in synchronization. Continue?", input)?
+        if !confirmed { fail Failure { code: "CANCELLED", message: "connection cancelled" } }
+    }
+    if !unlocked {
+        let recovery = secret(input, "NANOSYNC_RECOVERY_SECRET", "--recovery-file", "Vault recovery key (unlocks encryption on this device; not your owner password)")?
+        let _ = exchange(directory, "vaults.unlock", "{\"server\":${std.json.encode(server)},\"vault\":${std.json.encode(vault)},\"recoverySecret\":${std.json.encode(recovery)}}", input.machine)?
+    }
+    let result = exchange(directory, "points.connect", "{\"server\":${std.json.encode(server)},\"vault\":${std.json.encode(vault)},\"path\":${std.json.encode(path)},\"confirmNonempty\":$confirmed}", input.machine)?
+    if input.machine { diagnostic("Connected; automatic synchronization enabled.", true)? }
+    result
+}
+
+pub fn client_params(directory: str, rpc: str, input: Invocation) -> str
+    needs { Native, Rpc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if rpc == "connections.remove" {
+        let server = select_server(directory, input)?
+        warning("Local removal only: remote device access is NOT revoked. Files and remote data are preserved. --force discards pending synchronization state.", input.machine)?
+        return "{\"server\":${std.json.encode(server)},\"force\":${input.force}}"
+    }
+    if !among(rpc, ["sync", "points.pause", "points.resume", "points.disconnect", "points.repair"]) { return "{}" }
+    let path = input.path ?? std.sys.Fs.resolve(".")?
+    if rpc == "points.repair" { return "{\"path\":${std.json.encode(path)},\"mode\":${std.json.encode(input.repair_mode ?? "")},\"confirmNonempty\":${input.confirm_nonempty}}" }
+    if rpc == "sync" { return "{\"path\":${std.json.encode(path)}}" }
+    if rpc == "points.disconnect" {
+        if input.force { warning("Disconnect discards pending synchronization state. Local files and remote data are preserved.", input.machine)? }
+        return "{\"path\":${std.json.encode(path)},\"force\":${input.force}}"
+    }
+    let data = exchange(directory, "points.list", "{}", input.machine)?
+    let points = std.json.Cursor.new(data).field("bindings")?
+    while (points.next_elem()?) is .Some(point) {
+        if point.field("root")?.as_str()? == path { return "{\"connectionId\":${std.json.encode(point.field("connectionId")?.as_str()?)}}" }
+    }
+    fail Failure { code: "NOT_FOUND", message: "sync point not found; specify its root with --path" }
+}

@@ -1,0 +1,45 @@
+namespace nanosync_sync
+
+pub struct BuiltProposal {
+    pub wire: str
+    pub manifest_object: EncryptedObject
+}
+
+// Freeze the returned bytes before the first head advance; rebuilding changes the encrypted manifest.
+pub fn build_proposal(manifest: Manifest, chunks: Vec<nanosync_protocol.ObjectReference>, master: [u8],
+    expected: str, created_at: str, limits: nanosync_protocol.Capabilities) -> BuiltProposal
+    needs { NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { ManifestWireError, ManifestError, CryptoError, ObjectCryptoError, std.Malformed, std.os.Errno,
+        nanosync_protocol.RevisionError } {
+    if !manifest.parents.contains(expected) { fail nanosync_protocol.RevisionError.InvalidValue }
+    if manifest.parents.len() > limits.parents || chunks.len() >= limits.references || limits.idempotency_key_length < 32 {
+        fail nanosync_protocol.RevisionError.Limit
+    }
+    let encrypted = encrypt_manifest(manifest, master)?
+    let references = chunks.clone()
+    references.push(encrypted.reference.clone())
+    references.sort_unstable_by { a, b =>
+        if a.object_id < b.object_id { .Less } else if a.object_id > b.object_id { .Greater } else { .Equal }
+    }
+    for reference in references {
+        if reference.ciphertext_length > limits.object_bytes { fail nanosync_protocol.RevisionError.Limit }
+    }
+    let revision = nanosync_protocol.Revision {
+        vault_id: manifest.vault_id.clone(), revision_id: manifest.revision_id.clone(), parents: manifest.parents.clone(),
+        creating_device_id: manifest.creating_device_id.clone(), created_at: created_at.clone(),
+        manifest_id: encrypted.reference.object_id.clone(), references: move references,
+        reference_set_mac: "",
+    }
+    validate_manifest_references(manifest, revision)?
+    revision.reference_set_mac = std.enc.hex_str(revision_mac(revision, master)?)
+    let digest = std.enc.hex_str(sha256(manifest.revision_id)?)
+    let key_length = std.num.min(digest.len(), limits.idempotency_key_length)
+    let request = nanosync_protocol.AdvanceRequest {
+        vault_id: manifest.vault_id.clone(), expected_revision_id: .Some(expected.clone()),
+        proposed_revision: move revision, idempotency_key: digest[0..key_length].clone(),
+    }
+    let wire = nanosync_protocol.encode_advance_request(request)?
+    if wire.len() > limits.metadata_bytes { fail nanosync_protocol.RevisionError.Limit }
+    let _ = nanosync_protocol.parse_advance_request(wire)?
+    BuiltProposal { wire: move wire, manifest_object: move encrypted }
+}

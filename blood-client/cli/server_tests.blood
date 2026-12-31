@@ -1,0 +1,62 @@
+namespace nanosync_cli
+
+test "all baseline server and job commands dispatch natively" {
+    for command in [
+        "server init", "server run", "server devices view", "server devices approve", "server devices deny", "server devices revoke",
+        "server vaults view", "server vaults create", "server vaults rename", "server vaults delete",
+        "server admin storage", "server admin retention-dry-run", "server admin gc-dry-run", "server admin scan", "server admin diagnostics",
+    ] {
+        let input = parse(command.split(" "))
+        assert(input.error.is_empty())
+        assert(method(input) == "server")
+        assert(command_help(command).is_some())
+    }
+    for command in ["job approve", "job run", "job trigger build"] { assert(method(parse(command.split(" "))) == "job") }
+}
+
+test "server flags stay scoped and deletion cannot accept force" {
+    for args in [
+        "server init --host localhost", "server devices view --device-id x", "server vaults delete --force", "server vaults delete --name x",
+        "server admin storage --port 7337", "job approve --group dev", "job run --server home", "job trigger build --timeout 1",
+    ] { assert(!parse(args.split(" ")).error.is_empty()) }
+    let input = parse("server run --host 127.0.0.1 --port 7337 --web-ui --external-origin https://sync.example --trusted-proxy 127.0.0.1 --acknowledge-exposure".split(" "))
+    assert(input.error.is_empty() && method(input) == "server")
+    assert(parse("job trigger build --group dev --server home --vault uuid".split(" ")).error.is_empty())
+}
+
+test "owner genesis timestamps preserve all three millisecond digits" {
+    let second = std.time.parse_rfc3339("2026-01-01T00:00:00.000Z")?
+    let remainders: Vec<i64> = [0, 1, 123_456, 999_999]
+    for millis in 0..1000 {
+        for remainder in remainders {
+            let timestamp = std.time.Timestamp { ns: second.ns + millis.to_i64() * 1_000_000 + remainder }
+            let text = creation_timestamp(timestamp)
+            assert(text == "2026-01-01T00:00:00.${millis / 100}${millis / 10 % 10}${millis % 10}Z")
+            assert(nanosync_protocol.valid_timestamp(text))
+            assert(std.time.parse_rfc3339(text)?.ns == second.ns + millis.to_i64() * 1_000_000)
+        }
+    }
+    for (time, expected) in [
+        ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"),
+        ("2026-01-01T00:00:00.0Z", "2026-01-01T00:00:00.000Z"),
+        ("2026-01-01T00:00:00.1Z", "2026-01-01T00:00:00.100Z"),
+        ("2026-01-01T00:00:00.01Z", "2026-01-01T00:00:00.010Z"),
+        ("2026-01-01T00:00:00.001Z", "2026-01-01T00:00:00.001Z"),
+        ("2026-01-01T00:00:00.12Z", "2026-01-01T00:00:00.120Z"),
+        ("2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.1234Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.12345Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.123456Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.1234567Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.12345678Z", "2026-01-01T00:00:00.123Z"),
+        ("2026-01-01T00:00:00.123456789Z", "2026-01-01T00:00:00.123Z"),
+        ("2025-12-31T23:59:59.999999999Z", "2025-12-31T23:59:59.999Z"),
+        ("2026-01-01T01:00:00.010999999+01:00", "2026-01-01T00:00:00.010Z"),
+        ("1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999Z"),
+    ] { assert(creation_timestamp(std.time.parse_rfc3339(time)?) == expected) }
+}
+
+test "loopback acknowledgement does not trust hostname prefixes" {
+    for valid in ["127.0.0.1", "127.1.2.3", "localhost", "LOCALHOST", "::1", "[::1]"] { assert(loopback(valid)) }
+    for invalid in ["localhost.example", "127.0.0.1.example", "127.0.0.256", "127.0.1", "0.0.0.0", "::", ""] { assert(!loopback(invalid)) }
+}

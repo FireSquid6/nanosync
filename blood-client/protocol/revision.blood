@@ -1,0 +1,288 @@
+namespace nanosync_protocol
+
+pub const MAX_REFERENCES: u64 = 20_000
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+@derive(Copy)
+pub enum RevisionError { InvalidShape, UnsupportedVersion, InvalidValue, InvalidOrder, Limit }
+
+pub struct ObjectReference {
+    pub object_id: str
+    pub kind: ObjectKind
+    pub checksum: str
+    pub ciphertext_length: u64
+}
+
+pub struct Revision {
+    pub vault_id: str
+    pub revision_id: str
+    pub parents: Vec<str>
+    pub creating_device_id: str
+    pub created_at: str
+    pub manifest_id: str
+    pub references: Vec<ObjectReference>
+    pub reference_set_mac: str
+}
+
+pub struct AdvanceRequest {
+    pub vault_id: str
+    pub expected_revision_id: Option<str>
+    pub proposed_revision: Revision
+    pub idempotency_key: str
+}
+
+pub fn parse_revision(bytes: [u8]) -> Revision fails { RevisionError } {
+    read_revision(bytes, false)?
+}
+
+pub fn parse_persisted_revision(bytes: [u8]) -> Revision fails { RevisionError } {
+    read_revision(bytes, true)?
+}
+
+priv fn read_revision(bytes: [u8], allow_genesis: bool) -> Revision fails { RevisionError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    decode_revision(std.json.Cursor.new(bytes), allow_genesis) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+pub fn parse_advance_request(bytes: [u8]) -> AdvanceRequest fails { RevisionError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    decode_advance(std.json.Cursor.new(bytes)) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+@derive(Eq)
+pub struct Head {
+    pub revision_id: Option<str>
+    pub sequence: u64
+}
+
+pub fn parse_head(bytes: [u8]) -> Head fails { RevisionError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    decode_head(std.json.Cursor.new(bytes)) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+priv fn decode_head(root: std.json.Cursor) -> Head fails { RevisionError, std.json.Bad } {
+    exact_members(root, 4)?
+    version_one(root, "protocolVersion")?
+    let status = root.field("status")?.as_str()?
+    let revision_id = nullable_uuid(root.field("revisionId")?)?
+    let sequence = checked_integer(root.field("sequence")?, 0, MAX_SAFE_INTEGER)?
+    if status == "head" && revision_id.is_some() && sequence > 0 {
+        return Head { revision_id, sequence }
+    }
+    if status == "initializedWithoutHead" && revision_id.is_none() && sequence == 0 {
+        return Head { revision_id: .None, sequence: 0 }
+    }
+    fail .InvalidValue
+}
+
+pub enum AdvanceResult {
+    Accepted { already_accepted: bool, revision_id: str, sequence: u64 },
+    StaleHead { current_revision_id: Option<str> },
+    MissingObjects { object_ids: Vec<str> },
+    InvalidRevision { reason_code: str },
+}
+
+pub fn parse_advance_result(bytes: [u8]) -> AdvanceResult fails { RevisionError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Limit }
+    decode_result(std.json.Cursor.new(bytes)) catch {
+        std.json.Bad { .. } => fail .InvalidShape,
+        _ => ?,
+    }
+}
+
+priv fn decode_result(root: std.json.Cursor) -> AdvanceResult fails { RevisionError, std.json.Bad } {
+    let status = root.field("status")?.as_str()?
+    match status {
+        "accepted" | "alreadyAccepted" => {
+            exact_members(root, 3)?
+            let revision_id = uuid_field(root, "revisionId")?
+            let sequence = checked_integer(root.field("sequence")?, 1, MAX_SAFE_INTEGER)?
+            .Accepted { already_accepted: status == "alreadyAccepted", revision_id: move revision_id, sequence }
+        }
+        "staleHead" => {
+            exact_members(root, 2)?
+            .StaleHead { current_revision_id: nullable_uuid(root.field("currentRevisionId")?)? }
+        }
+        "missingObjects" => {
+            exact_members(root, 2)?
+            let entries = root.field("objectIds")?
+            let ids: Vec<str> = []
+            while (entries.next_elem()?) is .Some(entry) {
+                if ids.len() == MAX_REFERENCES { fail .Limit }
+                let id = entry.as_str()?
+                if !valid_hex256(id) { fail .InvalidValue }
+                if !ids.is_empty() && id <= ids[ids.len() - 1] { fail .InvalidOrder }
+                ids.push(move id)
+            }
+            if ids.is_empty() { fail .Limit }
+            .MissingObjects { object_ids: move ids }
+        }
+        "invalidRevision" => {
+            exact_members(root, 2)?
+            let reason = root.field("reasonCode")?.as_str()?
+            if !valid_reason(reason) { fail .InvalidValue }
+            .InvalidRevision { reason_code: move reason }
+        }
+        _ => fail .InvalidValue,
+    }
+}
+
+priv fn valid_reason(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let uppercase = byte >= 'A' && byte <= 'Z'
+        if !uppercase && (index == 0 || !((byte >= '0' && byte <= '9') || byte == '_')) { return false }
+    }
+    true
+}
+
+priv fn decode_advance(root: std.json.Cursor) -> AdvanceRequest fails { RevisionError, std.json.Bad } {
+    exact_members(root, 5)?
+    version_one(root, "protocolVersion")?
+    let vault_id = uuid_field(root, "vaultId")?
+    let proposed = root.field("proposedRevision")?
+    let proposed_revision = decode_revision(std.json.Cursor.new(proposed.raw()?), false)?
+    if proposed_revision.vault_id != vault_id { fail .InvalidValue }
+    let expected_revision_id = nullable_uuid(root.field("expectedRevisionId")?)?
+    let idempotency_key = root.field("idempotencyKey")?.as_str()?
+    if !valid_idempotency_key(idempotency_key) { fail .InvalidValue }
+    AdvanceRequest { vault_id: move vault_id, expected_revision_id, proposed_revision: move proposed_revision, idempotency_key: move idempotency_key }
+}
+
+priv fn decode_revision(root: std.json.Cursor, allow_genesis: bool) -> Revision fails { RevisionError, std.json.Bad } {
+    exact_members(root, 10)?
+    version_one(root, "protocolVersion")?
+    version_one(root, "revisionFormatVersion")?
+    let vault_id = uuid_field(root, "vaultId")?
+    let revision_id = uuid_field(root, "revisionId")?
+    let creating_device_id = uuid_field(root, "creatingDeviceId")?
+    let manifest_id = hex_field(root, "encryptedManifestObjectId")?
+    let reference_set_mac = hex_field(root, "referenceSetMac")?
+    let created_at = root.field("createdAt")?.as_str()?
+    if !valid_timestamp(created_at) { fail .InvalidValue }
+    let parents = read_parents(root.field("parents")?, revision_id, allow_genesis)?
+    let references = read_references(root.field("references")?, manifest_id)?
+    Revision {
+        vault_id: move vault_id, revision_id: move revision_id, creating_device_id: move creating_device_id,
+        manifest_id: move manifest_id, reference_set_mac: move reference_set_mac, created_at: move created_at,
+        parents: move parents, references: move references,
+    }
+}
+
+priv fn read_parents(move cursor: std.json.Cursor, revision_id: str, allow_genesis: bool) -> Vec<str> fails { RevisionError, std.json.Bad } {
+    let parents: Vec<str> = []
+    while (cursor.next_elem()?) is .Some(entry) {
+        if parents.len() == 2 { fail .Limit }
+        let id = entry.as_str()?
+        if !valid_uuid(id) || id == revision_id { fail .InvalidValue }
+        if !parents.is_empty() && id <= parents[parents.len() - 1] { fail .InvalidOrder }
+        parents.push(move id)
+    }
+    if parents.is_empty() && !allow_genesis { fail .Limit }
+    parents
+}
+
+priv fn read_references(move cursor: std.json.Cursor, manifest_id: str) -> Vec<ObjectReference> fails { RevisionError, std.json.Bad } {
+    let references: Vec<ObjectReference> = []
+    let has_manifest = false
+    while (cursor.next_elem()?) is .Some(entry) {
+        if references.len() == MAX_REFERENCES { fail .Limit }
+        let item = decode_reference(entry)?
+        if !references.is_empty() && item.object_id <= references[references.len() - 1].object_id { fail .InvalidOrder }
+        if item.object_id == manifest_id && item.kind == .Manifest { has_manifest = true }
+        references.push(move item)
+    }
+    if references.is_empty() { fail .Limit }
+    if !has_manifest { fail .InvalidValue }
+    references
+}
+
+priv fn decode_reference(root: std.json.Cursor) -> ObjectReference fails { RevisionError, std.json.Bad } {
+    exact_members(root, 5)?
+    version_one(root, "objectFormatVersion")?
+    let object_id = hex_field(root, "objectId")?
+    let checksum = hex_field(root, "ciphertextChecksum")?
+    let kind: ObjectKind = match root.field("objectType")?.as_str()? {
+        "chunk" => .Chunk,
+        "manifest" => .Manifest,
+        "revision-private" => .RevisionPrivate,
+        _ => fail .InvalidValue,
+    }
+    let minimum: u64 = if kind == .Chunk { 97 } else { 109 }
+    let maximum = if kind == .Chunk { CHUNK_SIZE + 96 } else { MAX_OBJECT_BYTES }
+    let ciphertext_length = checked_integer(root.field("ciphertextLength")?, minimum, maximum)?
+    ObjectReference { object_id: move object_id, kind, checksum: move checksum, ciphertext_length }
+}
+
+priv fn exact_members(cursor: std.json.Cursor, expected: u64) fails { RevisionError, std.json.Bad } {
+    let fields = cursor
+    let count: u64 = 0
+    while (fields.next_field()?).is_some() {
+        count += 1
+        if count > expected { fail .InvalidShape }
+    }
+    // Callers look up every required key; size equality then excludes unknown and duplicate keys.
+    if count != expected || !fields.at_end() { fail .InvalidShape }
+}
+
+priv fn checked_integer(value: std.json.Cursor, minimum: u64, maximum: u64) -> u64 fails { RevisionError, std.json.Bad } {
+    let number = value.as_f64()?
+    if number < minimum.to_f64() || number > maximum.to_f64() { fail .Limit }
+    let whole = number.to_u64()
+    if whole.to_f64() != number { fail .InvalidValue }
+    whole
+}
+
+priv fn version_one(root: std.json.Cursor, key: str) fails { RevisionError, std.json.Bad } {
+    if checked_integer(root.field(key)?, 0, MAX_SAFE_INTEGER)? != 1 { fail .UnsupportedVersion }
+}
+
+priv fn uuid_field(root: std.json.Cursor, key: str) -> str fails { RevisionError, std.json.Bad } {
+    let value = root.field(key)?.as_str()?
+    if !valid_uuid(value) { fail .InvalidValue }
+    value
+}
+
+priv fn nullable_uuid(value: std.json.Cursor) -> Option<str> fails { RevisionError, std.json.Bad } {
+    if (value.kind()?) is .Null { return .None }
+    let id = value.as_str()?
+    if !valid_uuid(id) { fail .InvalidValue }
+    .Some(move id)
+}
+
+priv fn hex_field(root: std.json.Cursor, key: str) -> str fails { RevisionError, std.json.Bad } {
+    let value = root.field(key)?.as_str()?
+    if !valid_hex256(value) { fail .InvalidValue }
+    value
+}
+
+pub fn valid_timestamp(value: str) -> bool {
+    if value.len() != 24 { return false }
+    for index in 0..24 {
+        let byte = value.byte(index)
+        let valid = match index {
+            4 | 7 => byte == '-',
+            10 => byte == 'T',
+            13 | 16 => byte == ':',
+            19 => byte == '.',
+            23 => byte == 'Z',
+            _ => byte >= '0' && byte <= '9',
+        }
+        if !valid { return false }
+    }
+    if (try std.time.parse_date(value[0..10])).is_err() { return false }
+    let hour = std.num.parse_u64(value[11..13]) ?? 99
+    let minute = std.num.parse_u64(value[14..16]) ?? 99
+    let second = std.num.parse_u64(value[17..19]) ?? 99
+    hour <= 23 && minute <= 59 && second <= 59
+}

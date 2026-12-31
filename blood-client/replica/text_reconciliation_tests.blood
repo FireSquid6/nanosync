@@ -1,0 +1,60 @@
+namespace nanosync_replica
+
+priv fn cached_text_revision(db: nanosync_sqlite.Database, cache: Cache, id: str, parent: str, text: str,
+    master: [u8], limits: nanosync_protocol.Capabilities, directories: Vec<nanosync_sync.Entry> = []) -> nanosync_sync.RemoteManifest
+    needs { nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames,
+        std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { CacheError, OpenError, nanosync_sqlite.SqlError, std.sys.IoError, std.os.Errno, std.Malformed,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError } {
+    let chunk = nanosync_sync.encrypt_chunk(text, master, VAULT)?
+    cache_put(db, cache, VAULT, chunk.reference, text)?
+    let manifest = nanosync_sync.Manifest {
+        vault_id: VAULT, revision_id: id.clone(), parents: [parent.clone()], creating_device_id: DEVICE,
+        entries: [
+            nanosync_sync.Entry { id: VAULT, parent_id: .None, name: "", data: .Directory },
+            nanosync_sync.Entry { id: DEVICE, parent_id: .Some(VAULT), name: "test.txt", data: .File {
+                size: text.len(), sha256: std.enc.hex_str(nanosync_sync.sha256(text)?), executable: false,
+                chunks: [nanosync_sync.Chunk { object_id: chunk.reference.object_id.clone(), length: text.len() }],
+            } },
+        ],
+    }
+    for entry in directories { manifest.entries.push(entry.clone()) }
+    let proposal = nanosync_sync.build_proposal(manifest, [chunk.reference.clone()], master, parent, "2026-01-01T00:00:00.000Z", limits)?
+    let request = nanosync_protocol.parse_advance_request(proposal.wire)?
+    let revision = request.proposed_revision
+    let decoded = nanosync_sync.decrypt_manifest(proposal.manifest_object.frame, nanosync_protocol.encode_revision(revision)?, master, VAULT)?
+    nanosync_sync.RemoteManifest { manifest: move decoded, revision: revision.clone(), sequence: .None }
+}
+
+test "reconciliation merges authenticated cached text and returns the encrypted result" {
+    provide { nanosync_sqlite.Native, OfflineHttp, nanosync_sync_native.OpenSsl, nanosync_sync_native.Unistring,
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Live } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-merge-cache")?
+        defer scratch.close_quiet()
+        let db = open_replica(scratch.path(), VAULT, DEVICE)?
+        defer db.close() ?? ()
+        let cache = open_cache(db, scratch.path())?
+        let master: [u8; 32] = [0; 32]
+        let limits = nanosync_protocol.Capabilities {
+            object_types: [.Chunk, .Manifest], object_bytes: nanosync_protocol.MAX_OBJECT_BYTES,
+            references: 100, parents: 2, presence_batch: 100, page_size: 100,
+            metadata_bytes: nanosync_protocol.MAX_JSON_METADATA_BYTES, idempotency_key_length: 64,
+            web_admin_enabled: false,
+        }
+        let base = cached_text_revision(db, cache, FIRST, VAULT, "a\nb\nc\n", master, limits)?
+        let local = cached_text_revision(db, cache, SECOND, FIRST, "x\nb\nc\n", master, limits)?
+        let incoming = "123e4567-e89b-42d3-a456-426614174004"
+        let remote = cached_text_revision(db, cache, incoming, FIRST, "a\nb\ny\n", master, limits)?
+        let inputs = ReconciliationInputs { base: move base, local: move local, remote: move remote, remote_path: [] }
+        let offline = nanosync_http.Remote { base_url: "", token: "", vault_id: VAULT }
+        let merged_id = "123e4567-e89b-42d3-a456-426614174005"
+        let merged = merge_reconciliation(db, cache, offline, inputs, master, merged_id, DEVICE)?
+        assert(merged.tree.notices.is_empty() && merged.tree.manifest.entries.len() == 2 && merged.chunks.len() == 1)
+        let object = merged.chunks[0]
+        let plaintext = nanosync_sync.decrypt_object(object.frame, master, VAULT, object.reference)?
+        assert(std.text.from_utf8(plaintext)? == "x\nb\ny\n")
+        let .File { chunks, .. } = merged.tree.manifest.entries[1].data else { assert(false); return }
+        assert(chunks.len() == 1 && chunks[0].object_id == object.reference.object_id)
+    }
+}

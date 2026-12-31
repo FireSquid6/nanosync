@@ -1,0 +1,134 @@
+namespace nanosync_server_storage
+
+pub fn bootstrap_status(database: nanosync_sqlite.Database) -> str needs { nanosync_sqlite.Native } fails { Error } {
+    let row = query(database, "SELECT b.lifecycle,b.vault_id,b.principal_id,b.initial_device_id,b.sealed_at_ms,s.current_head_revision_id,s.current_sequence,a.principal_id,i.device_id,i.principal_id,i.vault_id,w.vault_id FROM bootstrap_state b LEFT JOIN server_state s ON s.singleton=1 LEFT JOIN accounts a ON a.singleton=1 LEFT JOIN initial_devices i ON i.singleton=1 LEFT JOIN recovery_wraps w ON w.singleton=1 WHERE b.singleton=1")?
+    defer row.finish() ?? ()
+    if !step(mut row)? {
+        if exists(database, "SELECT 1 FROM accounts WHERE singleton=1")? { return "sealed" }
+        if scalar(database, "SELECT (SELECT count(*) FROM server_state)+(SELECT count(*) FROM initial_devices)+(SELECT count(*) FROM recovery_wraps)")? != 0 { fail Error.Storage }
+        return "uninitialized"
+    }
+    if text(row, 2)? != text(row, 7)? || text(row, 3)? != text(row, 8)? || text(row, 2)? != text(row, 9)? ||
+        text(row, 1)? != text(row, 10)? || text(row, 1)? != text(row, 11)? { fail Error.Storage }
+    let .Some(_) = verifier(database)? else { fail Error.Storage }
+    let lifecycle = text(row, 0)?
+    if lifecycle == "initialized" {
+        if nullable(row, 5)?.is_some() || integer(row, 6)? != 0 || !(row.is_null(4) catch { _ => fail Error.Storage }) { fail Error.Storage }
+        return "initializedWithoutHead"
+    }
+    if lifecycle != "sealed" || nullable(row, 5)?.is_none() || integer(row, 6)? < 1 || (row.is_null(4) catch { _ => fail Error.Storage }) { fail Error.Storage }
+    if !exists(database, "SELECT 1 FROM revisions r JOIN server_state s ON r.vault_id=s.vault_id AND r.revision_id=s.current_head_revision_id AND r.accepted_sequence=s.current_sequence WHERE s.singleton=1")? ||
+        !exists(database, "SELECT 1 FROM revisions r JOIN bootstrap_state b ON r.vault_id=b.vault_id AND r.creating_device_id=b.initial_device_id WHERE r.accepted_sequence=1 AND NOT EXISTS(SELECT 1 FROM revision_parents p WHERE p.vault_id=r.vault_id AND p.revision_id=r.revision_id)")? { fail Error.Storage }
+    "sealed"
+}
+
+pub fn bootstrap_context(database: nanosync_sqlite.Database) -> Identity needs { nanosync_sqlite.Native } fails { Error } {
+    if bootstrap_status(database)? != "initializedWithoutHead" { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    let row = query(database, "SELECT principal_id,initial_device_id,vault_id FROM bootstrap_state WHERE singleton=1 AND lifecycle='initialized'")?
+    defer row.finish() ?? ()
+    if !step(mut row)? { fail Error.Api { status: 403, code: "FORBIDDEN" } }
+    Identity { principal: text(row, 0)?, device: text(row, 1)?, vault: text(row, 2)?, legacy: true }
+}
+
+pub fn wrap_field(root: std.json.Cursor) -> nanosync_protocol.RecoveryWrap fails { Error } {
+    let field = root.field("recoveryWrap") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let parsed = std.json.Cursor.new(bytes)
+    exact(parsed, ["version", "algorithm", "nonce", "ciphertext"])?
+    let version = parsed.field("version") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let number = version.as_f64() catch { _ => fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" } }
+    if number != 1.0 { fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" } }
+    nanosync_protocol.parse_recovery_wrap(bytes) catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+}
+
+pub fn create_account(database: nanosync_sqlite.Database, principal: str, password: [u8], time: i64)
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    let value = hash_password(password)?
+    execute_blobs(database, "INSERT INTO accounts(singleton,principal_id,password_algorithm,password_version,password_memory_kib,password_iterations,password_parallelism,created_at_ms,password_updated_at_ms,password_salt,password_hash) VALUES(1,?,'argon2id',19,65536,3,1,?,?,?,?)",
+        [principal.clone(), "$time", "$time"], [value.salt.clone(), value.hash.clone()])?
+}
+
+pub fn bootstrap_initialize(database: nanosync_sqlite.Database, request: Request, time: i64) -> Reply
+    needs { Native, nanosync_sqlite.Native } fails { Error } {
+    json_body(request, nanosync_protocol.MAX_JSON_METADATA_BYTES)?
+    let root = std.json.Cursor.new(request.body)
+    exact(root, ["protocolVersion", "principalId", "vaultId", "initialDeviceId", "password", "recoveryWrap"])?
+    protocol_one(root)?
+    let principal = uuid_field(root, "principalId")?
+    let vault = uuid_field(root, "vaultId")?
+    let device = uuid_field(root, "initialDeviceId")?
+    let password = std.bytes.of_str(string_field(root, "password")?)
+    defer { let bytes = password.items.slice_mut(0, password.len()); std.mem.volatile_zero(mut bytes) }
+    if password.is_empty() || password.len() > 1024 { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let wrap = wrap_field(root)?
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    if bootstrap_status(database)? != "uninitialized" { fail Error.Api { status: 409, code: "CONFLICT" } }
+    execute(database, "INSERT INTO server_state(singleton,vault_id,current_head_revision_id,current_sequence) VALUES(1,?,NULL,0)", [vault.clone()])?
+    create_account(database, principal, password, time)?
+    execute(database, "INSERT INTO initial_devices(singleton,device_id,principal_id,vault_id,created_at_ms) VALUES(1,?,?,?,?)", [device.clone(), principal.clone(), vault.clone(), "$time"])?
+    execute(database, "INSERT INTO devices(device_id,principal_id,vault_id,state,role,credential_digest,is_initial,created_at_ms) VALUES(?,?,?,'pending','administrator',NULL,1,?)", [device.clone(), principal.clone(), vault.clone(), "$time"])?
+    insert_wrap(database, vault, wrap, true)?
+    execute(database, "INSERT INTO bootstrap_state(singleton,vault_id,principal_id,initial_device_id,lifecycle,initialized_at_ms,sealed_at_ms) VALUES(1,?,?,?,'initialized',?,NULL)", [vault.clone(), principal.clone(), device.clone(), "$time"])?
+    control(database, "COMMIT")?
+    json_reply("{\"protocolVersion\":1,\"status\":\"initializedWithoutHead\"}", 201)
+}
+
+pub fn genesis_field(root: std.json.Cursor, vault: str) -> (nanosync_protocol.Revision, str) fails { Error } {
+    let field = root.field("genesisRevision") catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let bytes = field.raw() catch { _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let revision = nanosync_protocol.parse_persisted_revision(bytes) catch {
+        nanosync_protocol.RevisionError.UnsupportedVersion => fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" },
+        _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
+    }
+    if revision.vault_id != vault || !revision.parents.is_empty() { fail Error.Api { status: 400, code: "MALFORMED_REQUEST" } }
+    let canonical = nanosync_protocol.canonical_persisted_revision(bytes) catch { _ => fail Error.Storage }
+    (revision, canonical)
+}
+
+pub fn bootstrap_complete(database: nanosync_sqlite.Database, disk: Disk, request: Request, time: i64) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    json_body(request, nanosync_protocol.MAX_JSON_METADATA_BYTES)?
+    let root = std.json.Cursor.new(request.body)
+    exact(root, ["protocolVersion", "vaultId", "genesisRevision"])?
+    protocol_one(root)?
+    let vault = uuid_field(root, "vaultId")?
+    let (revision, canonical) = genesis_field(root, vault)?
+    control(database, "BEGIN IMMEDIATE")?
+    defer control(database, "ROLLBACK") ?? ()
+    let identity = bootstrap_context(database)?
+    if identity.vault != vault || identity.device != revision.creating_device_id { fail Error.Api { status: 409, code: "CONFLICT" } }
+    let missing: Vec<str> = []
+    for reference in revision.references {
+        let available = catalog_matches(database, vault, reference)?
+        if available {
+            if disk.read(object_key(true, vault, reference.kind, reference.object_id))? is .Some(bytes) {
+                available = bytes.len() == reference.ciphertext_length && digest(bytes)? == reference.checksum
+            } else { available = false }
+        }
+        if !available { missing.push(reference.object_id.clone()) }
+    }
+    if !missing.is_empty() { return json_reply("{\"protocolVersion\":1,\"status\":\"missingObjects\",\"objectIds\":${std.json.encode(missing)}}") }
+    insert_revision(database, revision, canonical, ZERO_DIGEST)?
+    accept_genesis(database, revision)?
+    execute(database, "UPDATE bootstrap_state SET lifecycle='sealed',sealed_at_ms=? WHERE singleton=1 AND lifecycle='initialized'", ["$time"])?
+    control(database, "COMMIT")?
+    json_reply("{\"protocolVersion\":1,\"status\":\"accepted\",\"revisionId\":\"${revision.revision_id}\",\"sequence\":1}")
+}
+
+pub fn accept_genesis(database: nanosync_sqlite.Database, revision: nanosync_protocol.Revision) needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "UPDATE revisions SET accepted_sequence=1 WHERE vault_id=? AND revision_id=?", [revision.vault_id.clone(), revision.revision_id.clone()])?
+    execute(database, "UPDATE server_state SET current_head_revision_id=?,current_sequence=1 WHERE vault_id=?", [revision.revision_id.clone(), revision.vault_id.clone()])?
+}
+
+pub fn insert_wrap(database: nanosync_sqlite.Database, vault: str, wrap: nanosync_protocol.RecoveryWrap, legacy: bool = false)
+    needs { nanosync_sqlite.Native } fails { Error } {
+    execute_blobs(database, "INSERT INTO recovery_wraps(singleton,vault_id,wrap_version,algorithm,nonce,ciphertext) VALUES(NULLIF(?,''),?,1,'A256GCM',?,?)",
+        [if legacy { "1" } else { "" }, vault.clone()], [copy_bytes(wrap.nonce), copy_bytes(wrap.ciphertext)])?
+}
+
+pub fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = []
+    for byte in bytes { result.push(byte) }
+    result
+}

@@ -1,0 +1,60 @@
+namespace nanosync_daemon
+
+// Read credentials only for a previously validated binding. The HTTP layer owns endpoint policy.
+pub fn read_bound_remote(client: str, binding: Binding) -> nanosync_http.Remote
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !nanosync_protocol.valid_uuid(binding.server_id) || !nanosync_protocol.valid_uuid(binding.vault_id) ||
+        !nanosync_protocol.valid_uuid(binding.device_id) { fail .Invalid }
+    let parent = open_schedule_directory(client)?
+    defer parent.close() ?? ()
+    let servers = parent.open_dir_at_nofollow("servers")?
+    defer servers.close() ?? ()
+    let path = std.path.join(client, "servers")
+    let stamp = servers.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_schedule_directory(path, stamp)?
+    let .Some(text) = read_private_state(servers, "${binding.server_id}.json", 2048)? else { fail Error.Unknown }
+    if !same_schedule_stamp(stamp, servers.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
+    check_schedule_directory(path, stamp)?
+    decode_bound_remote(binding, text)?
+}
+
+priv fn decode_bound_remote(binding: Binding, text: str) -> nanosync_http.Remote
+    needs { nanosync_http.Native } fails { Error, std.Malformed, std.json.Bad } {
+    let registration = decode_registration(text, binding.server_id)?
+    if registration.device != binding.device_id { fail .Invalid }
+    nanosync_http.Remote { base_url: registration.url.clone(), token: registration.token.clone(), vault_id: binding.vault_id.clone() }
+}
+
+pub fn read_registrations(client: str) -> Vec<Registration>
+    needs { std.os.Libc, std.sys.Fs, nanosync_http.Native }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed } {
+    read_connection_records<Registration, Error>(client, false, { text, id => decode_registration(text, id) catch { _ => fail Error.Invalid } })?
+}
+
+pub struct Registration {
+    pub id: str
+    pub alias: str
+    pub device: str
+    pub url: str
+    pub token: str
+}
+
+priv fn decode_registration(text: str, id: str) -> Registration
+    needs { nanosync_http.Native } fails { Error, std.Malformed, std.json.Bad } {
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) {
+        if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !fields.at_end() || seen.len() != 6 { fail .Invalid }
+    let record = std.json.Cursor.new(text)
+    let device = record.field("deviceId")?.as_str()?
+    if !nanosync_protocol.valid_uuid(id) || !nanosync_protocol.valid_uuid(device) ||
+        record.field("version")?.as_f64()? != 1.0 || record.field("serverId")?.as_str()? != id { fail .Invalid }
+    let alias = record.field("name")?.as_str()?
+    let address = record.field("baseUrl")?.as_str()?
+    let token = record.field("token")?.as_str()?
+    if !nanosync_http.valid_registered_endpoint(address, token) { fail .Invalid }
+    Registration { id: id.clone(), alias: move alias, device: move device, url: move address, token: move token }
+}

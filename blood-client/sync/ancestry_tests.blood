@@ -1,0 +1,85 @@
+namespace nanosync_sync
+
+priv fn node(id: str, sequence: Option<u64>, move parents: Vec<str>) -> HistoryNode {
+    HistoryNode { revision_id: id.clone(), sequence, parents: move parents }
+}
+
+priv fn diamond(id: str) -> HistoryNode {
+    match id {
+        "base" => node(id, .Some(1), []),
+        "accepted" => node(id, .Some(4), ["base"]),
+        "stale" => node(id, .None, ["accepted"]),
+        "blocked" => node(id, .Some(3), ["stale"]),
+        _ => node(id, .None, []),
+    }
+}
+
+test "ancestry handles shared prepared parents under different accepted sequence bounds" {
+    provide { std.sys.Random.Live } {
+        let base = diamond("base")
+        let head = node("head", .Some(8), ["blocked", "stale"])
+        let path = remote_path(base, head, false, diamond)?
+        assert(path.len() == 3)
+        assert(path[0].revision_id == "accepted")
+        assert(path[1].revision_id == "stale")
+        assert(path[2].revision_id == "head")
+        let rejected: Option<Vec<HistoryNode>> = try remote_path(base, head, true, diamond)
+        assert(rejected.is_none())
+    }
+}
+
+priv fn numbered(id: str) -> HistoryNode fails { std.Malformed, std.Overflow } {
+    let sequence = std.num.parse_u64(id)?
+    let parents: Vec<str> = if sequence > 1 { ["${sequence - 1}"] } else { [] }
+    node(id, .Some(sequence), move parents)
+}
+
+test "ancestry accepts long histories and refuses traversal past the node budget" {
+    provide { std.sys.Random.Live } {
+        let base = numbered("1")?
+        let head = numbered("65")?
+        let path = remote_path(base, head, true, numbered)?
+        assert(path.len() == 64 && path[0].sequence == .Some(2) && path[63].sequence == .Some(65))
+        let limit = MAX_ANCESTRY_NODES + 2
+        let too_far = numbered("$limit")?
+        let stopped = remote_path(base, too_far, true, numbered) catch {
+            AncestryError.Limit => [],
+            _ => ?,
+        }
+        assert(stopped.is_empty())
+    }
+}
+
+test "genesis discovery is bounded and rejects cycles mismatched IDs and non-bootstrap roots" {
+    provide { std.sys.Random.Live } {
+        let root = genesis_node(numbered("65")?, numbered)?
+        assert(root.revision_id == "1" && root.sequence == .Some(1))
+        let direct = node("head", .Some(2), ["base"])
+        let wrong_id: Option<HistoryNode> = try genesis_node(direct, { _ => node("other", .Some(1), []) })
+        assert(wrong_id.is_none())
+        let wrong_sequence: Option<HistoryNode> = try genesis_node(node("base", .Some(2), []), numbered)
+        assert(wrong_sequence.is_none())
+        let cycle: Option<HistoryNode> = try genesis_node(direct, { id => node(id, .None, [id.clone()]) })
+        assert(cycle.is_none())
+        let limit = MAX_ANCESTRY_NODES + 2
+        let stopped = genesis_node(numbered("$limit")?, numbered) catch {
+            AncestryError.Limit => node("limit", .None, []),
+            _ => ?,
+        }
+        assert(stopped.revision_id == "limit")
+    }
+}
+
+test "ancestry does not trust returned IDs, mismatched base sequences, or cycles" {
+    provide { std.sys.Random.Live } {
+        let base = node("base", .Some(1), [])
+        let direct = node("head", .Some(2), ["base"])
+        let wrong_id: Option<Vec<HistoryNode>> = try remote_path(base, direct, false, { _ => node("other", .Some(1), []) })
+        assert(wrong_id.is_none())
+        let wrong_sequence: Option<Vec<HistoryNode>> = try remote_path(base, direct, false, { id => node(id, .Some(0), []) })
+        assert(wrong_sequence.is_none())
+        let cycle = node("head", .Some(2), ["self"])
+        let cyclic: Option<Vec<HistoryNode>> = try remote_path(base, cycle, false, { id => node(id, .None, [id.clone()]) })
+        assert(cyclic.is_none())
+    }
+}

@@ -1,0 +1,163 @@
+namespace nanosync_cli
+
+pub fn owner_call(directory: str, operation: str, body: str = "{}") -> str
+    needs { nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { Failure } {
+    nanosync_server_storage.owner_request(directory, "{\"operation\":${std.json.encode(operation)},\"input\":$body}") catch {
+        _ => fail Failure { code: "OPERATION_FAILED", message: "Server-local operation refused; check ownership, identity, permissions and existing state." },
+    }
+}
+
+pub fn checked_uuid(value: str) -> str fails { Failure } {
+    if !nanosync_protocol.valid_uuid(value) { fail Failure { code: "OPERATION_FAILED", message: "Invalid UUID" } }
+    value.clone()
+}
+
+priv fn select_owner_item(directory: str, operation: str, input: Invocation, flag: str, title: str, empty: str, active: bool = false) -> str
+    needs { Native, nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    if input.values.lookup(flag) is .Some(value) { return checked_uuid(value)? }
+    if !can_prompt(input) { return checked_uuid(need(input, flag, title)?)? }
+    let data = owner_call(directory, operation)?
+    let list = std.json.Cursor.new(data)
+    let choices: Vec<Choice> = []
+    while (list.next_elem()?) is .Some(item) {
+        if active && item.field("state")?.as_str()? != "active" { continue }
+        let id_key = if operation == "vaults" { "vaultId" } else { "deviceId" }
+        let name_key = if operation == "vaults" { "name" } else { "displayName" }
+        let id = item.field(id_key)?.as_str()?
+        choices.push(Choice { name: "${item.field(name_key)?.as_str()?} — $id", value: id })
+    }
+    checked_uuid(choose(title, choices, input, empty)?)?
+}
+
+pub fn loopback(address: str) -> bool {
+    let host = std.text.ascii_lower_str(address)
+    if among(host, ["localhost", "::1", "[::1]"]) { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        for byte in part.chars() { if byte < 48 || byte > 57 { return false } }
+        let number = std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if number > 255 { return false }
+    }
+    true
+}
+
+pub fn listen_options(input: Invocation) -> (u16, nanosync_server_storage.ListenOptions)
+    needs { Native, nanosync_http.Native, nanosync_server_storage.Native, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let host = input.values.lookup("--host") ?? "127.0.0.1"
+    if host.is_empty() || host.contains("/") || host.contains("\0") { fail Failure { code: "OPERATION_FAILED", message: "hostname is invalid" } }
+    for char in host.chars() { if char <= 32 { fail Failure { code: "OPERATION_FAILED", message: "hostname is invalid" } } }
+    if !loopback(host) {
+        if !input.flags.contains("--acknowledge-exposure") { fail Failure { code: "OPERATION_FAILED", message: "non-loopback binding requires explicit trusted-network acknowledgement" } }
+        warning("Nanosync is binding outside loopback without built-in transport encryption; use a trusted network or TLS proxy.", input.machine)?
+    }
+    let raw_port = input.values.lookup("--port") ?? "7337"
+    let port = std.num.parse_f64(raw_port.trim()) catch { _ => fail invalid_port() }
+    if !port.is_finite() || port < 1.0 || port > 65535.0 || port.floor() != port { fail invalid_port() }
+    let origin = input.values.lookup("--external-origin") ?? ""
+    if input.values.contains("--external-origin") {
+        let canonical = nanosync_http.canonical_base(origin) catch { _ => fail invalid_origin() }
+        let parts = origin.split("://")
+        if canonical != origin || parts.len() != 2 || parts[1].contains("/") || (!origin.starts_with("https://") && !origin.starts_with("http://")) { fail invalid_origin() }
+    }
+    let proxy = input.values.lookup("--trusted-proxy") ?? ""
+    if input.values.contains("--trusted-proxy") {
+        if !origin.starts_with("https://") { fail Failure { code: "OPERATION_FAILED", message: "trusted proxies require an HTTPS externalOrigin" } }
+        let valid = provide { std.mem.Arena } {
+            let address = std.ffi.CStr.from_str(proxy) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "trusted proxies must be exact IP addresses" } }
+            nanosync_server_storage.Native.ip(address) != 0
+        }
+        if !valid { fail Failure { code: "OPERATION_FAILED", message: "trusted proxies must be exact IP addresses" } }
+    }
+    let bound_host = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+    (port.to_u16(), nanosync_server_storage.ListenOptions { host: bound_host, external_origin: origin, trusted_proxy: proxy, cli_output: true, upgrade: true, machine: input.machine })
+}
+
+priv fn invalid_port() -> Failure { Failure { code: "OPERATION_FAILED", message: "port must be an integer from 1 through 65535" } }
+priv fn invalid_origin() -> Failure { Failure { code: "OPERATION_FAILED", message: "externalOrigin must be a secure origin (or loopback HTTP)" } }
+
+pub fn server_command(input: Invocation) -> str
+    needs { Native, nanosync_server_storage.Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto, nanosync_sync.UnicodeNames, nanosync_http.Native,
+        std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let directory = absolute(need(input, "--server-dir", "Server directory (--server-dir)")?)?
+    if input.words[1] == "init" {
+        let password = secret(input, "NANOSYNC_PASSWORD", "--password-file", "Owner password")?
+        if !input.values.contains("--password-file") && (std.sys.Env.var("NANOSYNC_PASSWORD") ?? "").is_empty() &&
+            password != prompt("Confirm owner password", input, true)? { fail Failure { code: "INVALID_INPUT", message: "password confirmation mismatch" } }
+        if password.is_empty() || password.len() > 1024 { fail Failure { code: "OPERATION_FAILED", message: "password must be 1..1024 bytes" } }
+        progress("Initializing server…", input.machine)?
+        let metadata = std.path.join(directory, "metadata.sqlite")
+        if !std.sys.Fs.exists(metadata)? {
+            let parent = std.path.parent(directory) ?? "/"
+            std.sys.Fs.make_dir_all(parent)?
+            nanosync_server_storage.initialize_directory(directory, false) catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Server initialization refused unsafe or partial existing state." } }
+        }
+        try {
+            nanosync_daemon.with_daemon_owner(directory, { =>
+                let database = nanosync_server_storage.open_metadata(directory, true)?
+                defer database.close() ?? ()
+                let _ = nanosync_server_storage.owner_operation(database, "{\"operation\":\"setup\",\"input\":{\"protocolVersion\":1,\"password\":${std.json.encode(password)}}}")?
+            })?
+        } catch { _ => fail Failure { code: "OPERATION_FAILED", message: "Server initialization refused; existing owner credentials are never replaced." } }
+        return "{\"initialized\":true,\"serverDirectory\":${std.json.encode(directory)}}"
+    }
+    if input.words[1] == "run" {
+        let (port, options) = listen_options(input)?
+        progress("Starting server…", input.machine)?
+        nanosync_server_storage.serve(directory, port, input.flags.contains("--web-ui"), options) catch {
+            _ => fail Failure { code: "OPERATION_FAILED", message: "Server startup refused unsafe, busy or unavailable storage." },
+        }
+        return "{\"stopped\":true}"
+    }
+    let action = input.words[2]
+    if input.words[1] == "admin" {
+        progress("Preparing server report…", input.machine)?
+        return owner_call(directory, action)?
+    }
+    if input.words[1] == "devices" {
+        if action == "view" { return "{\"devices\":${owner_call(directory, "devices")?},\"pending\":${owner_call(directory, "pending")?}}" }
+        let revoke = action == "revoke"
+        let id = select_owner_item(directory, if revoke { "devices" } else { "pending" }, input, "--device-id", "Choose a device to $action (--device-id)",
+            if revoke { "No active devices to revoke." } else { "No pending requests. Run nanosync client connections add on a client." }, revoke)?
+        if revoke {
+            warning("Revocation blocks future access; downloaded ciphertext, plaintext and keys are not erased.", input.machine)?
+            if !input.flags.contains("--yes") && !acknowledge("Revoke this device?", input)? { fail Failure { code: "CANCELLED", message: "revocation cancelled" } }
+            let _ = owner_call(directory, "revoke", "{\"deviceId\":${std.json.encode(id)}}")?
+        } else {
+            let pending = owner_call(directory, "pending")?
+            let list = std.json.Cursor.new(pending)
+            while (list.next_elem()?) is .Some(item) {
+                if item.field("deviceId")?.as_str()? == id { diagnostic("Verification code: ${item.field("verificationCode")?.as_str()?}", input.machine)? }
+            }
+            let _ = owner_call(directory, "decide", "{\"protocolVersion\":1,\"deviceId\":${std.json.encode(id)},\"decision\":${std.json.encode(action)}}")?
+        }
+        let status = if revoke { "revoked" } else if action == "approve" { "approved" } else { "denied" }
+        return "{\"deviceId\":${std.json.encode(id)},\"status\":\"$status\"}"
+    }
+    if action == "view" { return "{\"vaults\":${owner_call(directory, "vaults")?}}" }
+    if action == "create" { return provision(directory, input)? }
+    let id = select_owner_item(directory, "vaults", input, "--vault", "Choose a vault (--vault)", "No vaults. Create one with nanosync server vaults create.")?
+    if action == "rename" {
+        let name = need(input, "--name", "New vault name (--name)")?
+        let _ = owner_call(directory, "renameVault", "{\"vaultId\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}")?
+        return "{\"vaultId\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}"
+    }
+    let data = owner_call(directory, "vaults")?
+    let list = std.json.Cursor.new(data)
+    let name: Option<str> = .None
+    while (list.next_elem()?) is .Some(item) { if item.field("vaultId")?.as_str()? == id { name = .Some(item.field("name")?.as_str()?) } }
+    let .Some(name) = name else { fail Failure { code: "NOT_FOUND", message: "vault not found" } }
+    warning("PERMANENT deletion: $directory / $name / $id. History, encrypted objects and recovery wraps are destroyed. Recovery keys cannot restore data without a server backup. Offline clients may have unsynced work. Client files are preserved.", input.machine)?
+    if can_prompt(input) {
+        if prompt("Type exact vault name: $name", input)? != name { fail Failure { code: "INVALID_INPUT", message: "vault name confirmation mismatch" } }
+    } else {
+        let .Some(confirm) = input.values.lookup("--confirm-delete") else { fail Failure { code: "INPUT_REQUIRED", message: "--confirm-delete <same vault UUID> is required in scripts; --yes/--force cannot authorize deletion" } }
+        if confirm != id { fail Failure { code: "INVALID_INPUT", message: "--confirm-delete must equal --vault UUID" } }
+    }
+    let _ = owner_call(directory, "deleteVault", "{\"vaultId\":${std.json.encode(id)},\"confirmDelete\":${std.json.encode(id)}}")?
+    "{\"vaultId\":${std.json.encode(id)},\"status\":\"deleted\",\"cleanup\":\"pending\"}"
+}

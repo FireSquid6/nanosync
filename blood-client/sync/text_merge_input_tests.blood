@@ -1,0 +1,23 @@
+namespace nanosync_sync
+
+test "text merge keeps BOM, CRLF, and an unterminated final line" {
+    assert(text_merge_lines("\u{feff}one\r\ntwo") == .Some(["\u{feff}one\r\n", "two"]))
+    assert(text_merge_lines("one\n") == .Some(["one\n"]))
+    assert(text_merge_lines("") == .Some([]))
+    assert(text_merge_lines("one\0two").is_none())
+    assert(text_merge_lines([255]).is_none())
+    let lines: Vec<u8> = Vec.filled(2049, '\n')
+    assert(text_merge_lines(lines[0..2048]).is_some() && text_merge_lines(lines).is_none())
+}
+
+test "text merge budget rejects large files and differing executable modes" {
+    let budget = TextMergeBudget.start()
+    let small = file(FIRST, "text", MAX_TEXT_MERGE_BYTES, MAX_TEXT_MERGE_BYTES)
+    let large = file(FIRST, "text", MAX_TEXT_MERGE_BYTES + 1, MAX_TEXT_MERGE_BYTES + 1)
+    let executable = small.clone()
+    executable.data = .File { size: 0, sha256: DIGEST, executable: true, chunks: [] }
+    assert(!budget.allow(small.data, large.data, small.data))
+    assert(!budget.allow(small.data, executable.data, small.data))
+    for _ in 0..10 { assert(budget.allow(small.data, small.data, small.data)) }
+    assert(!budget.allow(small.data, small.data, small.data))
+}

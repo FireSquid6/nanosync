@@ -1,0 +1,94 @@
+namespace nanosync_sync
+
+pub const MAX_ANCESTRY_NODES: u64 = 16_384
+
+pub struct HistoryNode {
+    pub revision_id: str
+    pub parents: Vec<str>
+    pub sequence: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub enum AncestryError { Sequence, FetchMismatch, Limit, NoPath }
+
+// Find the bootstrap root without trusting an unbounded or cyclic parent chain.
+pub fn genesis_node(head: HistoryNode, fetch: str -> HistoryNode fails E) -> HistoryNode
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    let current = head.clone()
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new()?
+    while !current.parents.is_empty() {
+        if seen.get_cloned(current.revision_id).is_some() { fail .NoPath }
+        if seen.len() >= MAX_ANCESTRY_NODES { fail .Limit }
+        seen.insert(current.revision_id.clone(), true)
+        let id = current.parents[0]
+        let parent = fetch(id)?
+        if parent.revision_id != id { fail .FetchMismatch }
+        current = move parent
+    }
+    if current.sequence != .Some(1) { fail .Sequence }
+    current
+}
+
+priv struct Frame {
+    node: HistoryNode
+    next_parent: u64 = 0
+    upper: u64
+}
+
+// Fetch returns nodes from the same authenticated vault. Results exclude the base and ascend to head.
+pub fn remote_path(base: HistoryNode, head: HistoryNode, accepted_only: bool,
+    fetch: str -> HistoryNode fails E) -> Vec<HistoryNode> needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    let .Some(base_sequence) = base.sequence else { fail .Sequence }
+    let .Some(head_sequence) = head.sequence else { fail .Sequence }
+    if base_sequence == 0 || head_sequence <= base_sequence || base.revision_id == head.revision_id { fail .Sequence }
+    ancestry_path(base, head, accepted_only, base_sequence, head_sequence, fetch)?
+}
+
+// A merge proposal may descend from several prepared local merges rather than its original branch directly.
+pub fn prepared_path(base: HistoryNode, head: HistoryNode, fetch: str -> HistoryNode fails E) -> Vec<HistoryNode>
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    let head_sequence = head.sequence ?? 9_007_199_254_740_992
+    if base.sequence.is_some() || head_sequence == 0 || base.revision_id == head.revision_id { fail .Sequence }
+    ancestry_path(base, head, false, 0, head_sequence, fetch)?
+}
+
+priv fn ancestry_path(base: HistoryNode, head: HistoryNode, accepted_only: bool, base_sequence: u64,
+    head_sequence: u64, fetch: str -> HistoryNode fails E) -> Vec<HistoryNode>
+    needs { std.sys.Random } fails { AncestryError, std.sys.IoError, E } {
+    // Track the loosest bound already examined for each node. A different branch may reach the same
+    // prepared node under a greater bound and make an otherwise rejected sequence path possible.
+    let seen: std.SecureMap<str, u64> = std.SecureMap.new()?
+    seen.insert(head.revision_id.clone(), head_sequence)
+    let stack: Vec<Frame> = [Frame { node: head.clone(), upper: head_sequence }]
+    let visited: u64 = 1
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let index = stack[top].next_parent
+        if index >= stack[top].node.parents.len() {
+            stack.truncate(top)
+            continue
+        }
+        let id = stack[top].node.parents[index].clone()
+        let upper = stack[top].upper
+        stack[top].next_parent += 1
+        let parent = fetch(id)?
+        if parent.revision_id != id { fail .FetchMismatch }
+        if id == base.revision_id && parent.sequence != base.sequence { fail .Sequence }
+        if parent.sequence is .Some(sequence) {
+            if sequence >= upper { continue }
+        } else if accepted_only { continue }
+        if id == base.revision_id {
+            let path: Vec<HistoryNode> = Vec.with_capacity(stack.len())
+            for index in 0..stack.len() { path.push(stack[stack.len() - 1 - index].node.clone()) }
+            return path
+        }
+        let next_upper = parent.sequence ?? upper
+        if next_upper <= base_sequence { continue }
+        if (seen.get_cloned(id) ?? 0) >= next_upper { continue }
+        if visited == MAX_ANCESTRY_NODES { fail .Limit }
+        visited += 1
+        seen.insert(move id, next_upper)
+        stack.push(Frame { node: move parent, upper: next_upper })
+    }
+    fail .NoPath
+}

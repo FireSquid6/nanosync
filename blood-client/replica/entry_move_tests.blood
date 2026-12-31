@@ -1,0 +1,56 @@
+namespace nanosync_replica
+
+test "entry move preserves occupied destinations and rejects edited content on replay" {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-move")?
+        defer scratch.close_quiet()
+        let target = scratch.join("target")?
+        std.sys.Fs.create_dir_mode(target, 0o700)?
+        let original = scratch.join("old")?
+        let destination_path = std.path.join(target, "new")
+        std.sys.write_text(original, "abc")?
+        std.sys.write_text(destination_path, "local")?
+        let source = std.os.DirFd.open_dir_nofollow(scratch.path())?
+        defer source.close() ?? ()
+        let destination = std.os.DirFd.open_dir_nofollow(target)?
+        defer destination.close() ?? ()
+        let stamp = std.os.lstat(original)?
+        let identity = InstallIdentity { device: std.sys.stat_dev(stamp), inode: std.sys.stat_ino(stamp) }
+        let fingerprint: Option<str> = .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let occupied = { resume_entry_move(source, "old", destination, "new", identity, fingerprint)?; false } catch {
+            InstallError.Occupied => true,
+            _ => ?,
+        }
+        assert(occupied && std.sys.Fs.read_text(original)? == "abc" && std.sys.Fs.read_text(destination_path)? == "local")
+        std.sys.Fs.remove(destination_path)?
+        resume_entry_move(source, "old", destination, "new", identity, fingerprint)?
+        resume_entry_move(source, "old", destination, "new", identity, fingerprint)?
+        assert(!std.sys.Fs.exists(original)? && std.sys.stat_ino(std.os.lstat(destination_path)?) == identity.inode)
+        {
+            let file = std.sys.Fs.open(destination_path, .WriteOnlyNoFollow)?
+            defer std.sys.Fs.close(move file) ?? ()
+            std.sys.Fs.write_all(file, "xyz")?
+        }
+        let edited = { resume_entry_move(source, "old", destination, "new", identity, fingerprint)?; false } catch {
+            InstallError.Changed => true,
+            _ => ?,
+        }
+        assert(edited && std.sys.Fs.read_text(destination_path)? == "xyz")
+    }
+}
+
+test "directory move preserves existing children across replay" {
+    provide { NativeInstall, nanosync_sync_native.OpenSsl, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-move-directory")?
+        defer scratch.close_quiet()
+        std.sys.Fs.create_dir_mode(scratch.join("old")?, 0o700)?
+        std.sys.write_text(scratch.join("old/child")?, "keep")?
+        let root = std.os.DirFd.open_dir_nofollow(scratch.path())?
+        defer root.close() ?? ()
+        let stamp = root.fstatat("old", std.os.AT_SYMLINK_NOFOLLOW)?
+        let identity = InstallIdentity { device: std.sys.stat_dev(stamp), inode: std.sys.stat_ino(stamp) }
+        resume_entry_move(root, "old", root, "new", identity, .None)?
+        resume_entry_move(root, "old", root, "new", identity, .None)?
+        assert(std.sys.Fs.read_text(scratch.join("new/child")?)? == "keep")
+    }
+}

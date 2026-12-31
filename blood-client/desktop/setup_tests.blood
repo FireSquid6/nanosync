@@ -1,0 +1,140 @@
+namespace nanosync_desktop
+
+priv fn setup_state() -> State {
+    let s = State { cfg: config(.Some("/cli with spaces"), .Some("/private/client")) }
+    s.report.status = .Some(Status { points: [] })
+    s.report.connections = .Some(Connections {
+        connections: [Server { serverId: "server", alias: "home", url: "http://localhost:8000", deviceId: "device", status: "connected" }]
+        pending: [Enrollment { alias: "pending", url: "http://localhost:9000", deviceId: "pending", deviceName: "desktop", status: "pending" },
+            Enrollment { alias: "denied", url: "http://localhost:9001", deviceId: "denied", deviceName: "desktop", status: "denied" }]
+    })
+    s
+}
+
+test "setup consent and cancellation never enqueue a mutation" {
+    let s = setup_state()
+    let cmds = ui.Cmds.new<Msg>()
+    for panel in [Panel.Setup, .Enroll, .Remove] {
+        update(mut s, .Begin { panel, target: if panel == .Remove { "server" } else { "" } }, mut cmds)
+        assert s.form.panel == panel
+        assert s.setup_request.is_none()
+        update(mut s, .Cancel, mut cmds)
+        assert s.form.panel == .None
+        assert s.setup_request.is_none()
+        assert !s.busy
+    }
+    s.report.status = .None
+    update(mut s, .Begin { panel: .Setup, target: "" }, mut cmds)
+    update(mut s, .SubmitSetup, mut cmds)
+    assert s.setup_request == .Some(SetupAction.Service)
+    assert s.busy
+    update(mut s, .SubmitSetup, mut cmds)
+    assert s.setup_request == .Some(SetupAction.Service)
+}
+
+test "new enrollment requires fields and fresh identity is explicit and pinned" {
+    let s = setup_state()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Begin { panel: .Enroll, target: "" }, mut cmds)
+    assert submit_setup(s).is_none()
+    update(mut s, .Url { value: " http://localhost:8001 " }, mut cmds)
+    update(mut s, .Alias { value: " new home " }, mut cmds)
+    assert submit_setup(s) == .Some(SetupAction.Enroll { url: "http://localhost:8001", alias: "new home", name: "Linux desktop", fresh: false, resume: false })
+    update(mut s, .Cancel, mut cmds)
+    update(mut s, .CheckEnrollment { id: "denied" }, mut cmds)
+    assert s.setup_request.is_none()
+    update(mut s, .Begin { panel: .Enroll, target: "pending" }, mut cmds)
+    assert s.form.panel == .None
+    update(mut s, .Begin { panel: .Enroll, target: "denied" }, mut cmds)
+    assert s.form.fresh
+    update(mut s, .Url { value: "http://other" }, mut cmds)
+    update(mut s, .Alias { value: "other" }, mut cmds)
+    assert s.form.url == "http://localhost:9001"
+    assert s.form.alias == "denied"
+    update(mut s, .Cancel, mut cmds)
+    update(mut s, .CheckEnrollment { id: "pending" }, mut cmds)
+    assert s.setup_request == .Some(SetupAction.Enroll { url: "http://localhost:9000", alias: "pending", name: "desktop", fresh: false, resume: true })
+}
+
+test "vault choices and linking preserve force and nonempty opt in boundaries" {
+    let s = setup_state()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Begin { panel: .Link, target: "missing" }, mut cmds)
+    assert s.setup_request.is_none()
+    update(mut s, .Begin { panel: .Link, target: "server" }, mut cmds)
+    assert s.setup_request == .Some(SetupAction.Vaults { server: "server" })
+    let data = Vaults { vaults: [Vault { vaultId: "vault", name: "Notes", unlocked: false }] }
+    accept(mut s, Report { connections: s.report.connections.clone(), status: s.report.status.clone(), setup: .Some(SetupOutcome { vaults: .Some(data) }) })
+    assert s.form.vault == "vault"
+    assert !s.form.nonempty
+    assert submit_setup(s).is_none()
+    update(mut s, .Root { value: "/folder; $(not shell)" }, mut cmds)
+    assert submit_setup(s) == .Some(SetupAction.Link { server: "server", vault: "vault", root: "/folder; $(not shell)", unlocked: false, nonempty: false })
+    update(mut s, .Nonempty, mut cmds)
+    assert s.form.nonempty
+    accept(mut s, Report { setup: .Some(SetupOutcome {}), notice: "Folder selection cancelled" })
+    assert s.form.root == "/folder; $(not shell)"
+    update(mut s, .Cancel, mut cmds)
+    assert !s.form.nonempty
+    assert s.form.vaults.is_none()
+}
+
+test "forced removal requires an explicit toggle on each new confirmation" {
+    let s = setup_state()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Begin { panel: .Remove, target: "server" }, mut cmds)
+    assert submit_setup(s) == .Some(SetupAction.Remove { server: "server", force: false })
+    update(mut s, .Force, mut cmds)
+    assert submit_setup(s) == .Some(SetupAction.Remove { server: "server", force: true })
+    update(mut s, .Cancel, mut cmds)
+    update(mut s, .Begin { panel: .Remove, target: "server" }, mut cmds)
+    assert !s.form.force
+    update(mut s, .Refresh, mut cmds)
+    assert s.form.panel == .None
+    assert s.setup_request.is_none()
+}
+
+test "setup does not mutate from stale daemon state or implicit directories" {
+    let s = setup_state()
+    let cmds = ui.Cmds.new<Msg>()
+    accept(mut s, Report { connections_error: "offline", status_error: "offline" })
+    update(mut s, .Begin { panel: .Enroll, target: "" }, mut cmds)
+    update(mut s, .CheckEnrollment { id: "pending" }, mut cmds)
+    assert s.setup_request.is_none()
+    s.cfg.directory = .None
+    update(mut s, .Begin { panel: .Setup, target: "" }, mut cmds)
+    assert s.form.panel == .None
+    assert !s.report.notice.is_empty()
+    assert !config(.Some("/cli"), .Some("relative")).error.is_empty()
+    assert config(.Some("/cli"), .Some("/private/other/../client")).directory == .Some("/private/client")
+}
+
+test "native administration opener validates advertised HTTP admin links" {
+    provide { nanosync_http_curl.Curl } {
+        assert eligible_admin("http://localhost:8000", "http://localhost:8000/admin")
+        assert eligible_admin("http://localhost:8000", "https://admin.example/admin")
+        for link in ["file:///admin", "http://user:password@localhost:8000/admin", "http://localhost:8000/admin?token=secret", "http://localhost:8000/other", "http://localhost:8000/admin#secret"] {
+            assert !eligible_admin("http://localhost:8000", link)
+        }
+    }
+}
+
+test "setup errors are actionable and never reflect transport text" {
+    assert error_message("NONEMPTY").contains("Explicitly confirm")
+    assert error_message("CONNECTION_IN_USE").contains("forced removal")
+    assert error_message("UNSYNCED_WORK").contains("pending sync state")
+    assert !error_message("password=secret").contains("secret")
+    assert setup_error("vaults.unlock", "OPERATION_FAILED").contains("recovery key")
+    assert setup_error("points.connect", "OPERATION_FAILED").contains("nonoverlapping")
+    assert setup_error("points.disconnect", "OPERATION_FAILED").contains("Pending work")
+    assert enrollment_notice("denied").contains("denied")
+    assert enrollment_notice("expired").contains("expired")
+    assert enrollment_notice("approved").contains("registered")
+}
+
+test "native dialog delimiter removal preserves meaningful spaces and newlines" {
+    assert dialog_value("/folder with spaces \n") == "/folder with spaces "
+    assert dialog_value(" password \n") == " password "
+    assert dialog_value("/folder\n\n") == "/folder\n"
+    assert dialog_value("") == ""
+}

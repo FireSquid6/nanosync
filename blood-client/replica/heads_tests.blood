@@ -1,0 +1,73 @@
+namespace nanosync_replica
+
+priv const VAULT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const DEVICE: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const FIRST: str = "123e4567-e89b-42d3-a456-426614174002"
+priv const SECOND: str = "123e4567-e89b-42d3-a456-426614174003"
+
+priv fn head(id: str, sequence: u64) -> nanosync_protocol.Head {
+    nanosync_protocol.Head { revision_id: .Some(id.clone()), sequence }
+}
+
+priv fn record_rejected(db: nanosync_sqlite.Database, kind: HeadKind, next: nanosync_protocol.Head) -> bool needs { nanosync_sqlite.Native } {
+    let recorded: Option<()> = try record_head(db, kind, next)
+    recorded.is_none()
+}
+
+test "replica heads and identity survive reopening an on-disk WAL database" {
+    provide { nanosync_sqlite.Native, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-heads")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        {
+            let db = open_replica(root, VAULT, DEVICE)?
+            defer db.close() ?? ()
+            assert(read_head(db, .Applied)?.sequence == 0)
+            record_head(db, .Observed, head(FIRST, 1))?
+            record_head(db, .Accepted, head(FIRST, 1))?
+            record_head(db, .Applied, head(FIRST, 1))?
+            record_head(db, .Accepted, head(SECOND, 2))?
+        }
+        let reopened = open_replica(root, VAULT, DEVICE)?
+        defer reopened.close() ?? ()
+        let bad: Option<()> = try bind_identity(reopened, VAULT, FIRST)
+        assert(bad.is_none())
+        bind_identity(reopened, VAULT, DEVICE)?
+        assert(read_head(reopened, .Applied)? == head(FIRST, 1))
+        assert(read_head(reopened, .Accepted)? == head(SECOND, 2))
+        assert(record_rejected(reopened, .Observed, head(FIRST, 1)))
+        assert(record_rejected(reopened, .Accepted, head(FIRST, 2)))
+        assert(record_rejected(reopened, .Applied, head(FIRST, 2)))
+        assert(record_rejected(reopened, .Applied, head(SECOND, 3)))
+        record_head(reopened, .Applied, head(SECOND, 2))?
+        assert(read_head(reopened, .Applied)? == head(SECOND, 2))
+    }
+}
+
+test "replica opener rejects symlinked database and dangling sidecar before setup" {
+    provide { nanosync_sqlite.Native, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let scratch = std.r#test.TempDir.with_prefix("nanosync-unsafe")?
+        defer scratch.close_quiet()
+        let root = scratch.path()
+        let path = scratch.join("local.sqlite")?
+        let sidecar = scratch.join("local.sqlite-wal")?
+        let sentinel = scratch.join("untouched")?
+        std.sys.write_text(sentinel, "keep")?
+        std.sys.Fs.symlink(sentinel, path)?
+        assert(rejects_open(root))
+        assert(std.sys.Fs.read_text(sentinel)? == "keep")
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(scratch.join("missing")?, sidecar)?
+        assert(rejects_open(root))
+        assert(!std.sys.Fs.exists(path)?)
+    }
+}
+
+priv fn rejects_open(root: str) -> bool needs { nanosync_sqlite.Native, std.sys.Fs, std.os.Libc } {
+    let attempt: Option<nanosync_sqlite.Database> = try open_replica(root, VAULT, DEVICE)
+    if move attempt is .Some(db) {
+        db.close() ?? ()
+        return false
+    }
+    true
+}

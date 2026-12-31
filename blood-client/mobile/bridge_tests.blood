@@ -1,0 +1,99 @@
+namespace nanosync_mobile
+
+test "preview navigation contains only allowlisted routes and never persists or starts work" {
+    for route in ["", "android", "ios", "sync-status"] {
+        let input = std.bytes.of_str(std.json.encode(mobile.Event { app: "nanosync", action: route.clone() }))
+        let output: Vec<u8> = Vec.filled(4096, 0)
+        let size = step(input.view_of(), mut output.items.slice_mut(0, output.len()))
+        assert size > 0 && size <= output.len()
+        let frame: mobile.Frame = std.json.decode_bytes(output.items.slice(0, size))?
+        assert frame.state == route
+        assert !frame.persist && frame.effects.is_empty()
+        let back = std.bytes.of_str(std.json.encode(mobile.Event { app: "nanosync", state: route.clone(), action: "back" }))
+        let back_size = step(back.view_of(), mut output.items.slice_mut(0, output.len()))
+        let home: mobile.Frame = std.json.decode_bytes(output.items.slice(0, back_size))?
+        assert home.state == "" && home.root.key == "overview"
+    }
+}
+
+test "standalone sync status does not invent a result or a timestamp" {
+    let .Some(frame) = preview(mobile.Event { app: "nanosync", action: "sync-status" }) else { assert false; return }
+    assert frame.root.key == "sync-status"
+    let json = std.json.encode(frame.root)
+    assert json.contains("No local sync result available.") && json.contains("Last successful sync: Not recorded.")
+    assert !frame.persist && frame.effects.is_empty()
+}
+
+test "local journal status distinguishes no applied revision, pending apply and conflicts" {
+    let empty = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 0, accepted: 0, conflicts: 0 })))
+    assert empty.contains("No revision applied yet.") && !empty.contains("pending local apply")
+    let applied = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 2, accepted: 2, conflicts: 0 })))
+    assert applied.contains("Locally applied revision: 2.") && !applied.contains("Needs attention")
+    let attention = std.json.encode(status_view(.Some(LocalSyncStatus { applied: 2, accepted: 3, conflicts: 2 })))
+    assert attention.contains("Locally applied revision: 2.") && attention.contains("pending local apply")
+    assert attention.contains("Needs attention: 2 open conflicts.")
+    for view in [empty, applied, attention] { assert view.contains("Last successful sync: Not recorded.") }
+}
+
+test "event values never enter frames including lifecycle and unknown credential callbacks" {
+    for action in ["", "android", "ios", "sync-status", "back", "lifecycle"] {
+        let input = std.bytes.of_str(std.json.encode(mobile.Event {
+            app: "nanosync", action: action.clone(), value: "synthetic-password-token-recovery"
+        }))
+        let output: Vec<u8> = Vec.filled(4096, 0)
+        let size = step(input.view_of(), mut output.items.slice_mut(0, output.len()))
+        assert size > 0 && size <= output.len()
+        let frame: mobile.Frame = std.json.decode_bytes(output.items.slice(0, size))?
+        let json = std.json.encode(frame)
+        assert !json.contains("synthetic-password-token-recovery")
+        assert !frame.persist && frame.effects.is_empty()
+    }
+    let output: Vec<u8> = Vec.filled(4096, 42)
+    for event in [
+        mobile.Event { app: "sync" },
+        mobile.Event { app: "nanosync", state: "synthetic-password-token-recovery" },
+        mobile.Event { app: "nanosync", action: "secure.get", value: "synthetic-password-token-recovery" }
+    ] {
+        let input = std.bytes.of_str(std.json.encode(event))
+        assert step(input.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+        assert output[0] == 42
+    }
+}
+
+test "packet retry is pure and separated state overrides embedded state" {
+    let input = std.bytes.of_str("{\"app\":\"nanosync\",\"state\":\"synthetic-secret\",\"action\":\"lifecycle\",\"value\":\"background\"}")
+    let state = std.bytes.of_str("ios")
+    let short: Vec<u8> = [42, 42, 42]
+    let size = dispatch(input.view_of(), state.view_of(), mut short.items.slice_mut(0, short.len()))
+    assert size > short.len()
+    for byte in short { assert byte == 42 }
+    let output: Vec<u8> = Vec.filled(size, 0)
+    assert dispatch(input.view_of(), state.view_of(), mut output.items.slice_mut(0, size)) == size
+    assert std.bytes.load_u32_le(output.view_of(), 0) == 3
+    assert std.text.from_utf8_slice(output.items.slice(4, 7))? == "ios"
+    let frame: mobile.Frame = std.json.decode_bytes(output.items.slice(7, size))?
+    assert frame.state == "" && frame.root.key == "ios"
+    assert !frame.persist && frame.effects.is_empty()
+    assert !std.text.from_utf8_slice(output.items.slice(4, size))?.contains("synthetic-secret")
+    let retry: Vec<u8> = Vec.filled(size, 0)
+    assert dispatch(input.view_of(), state.view_of(), mut retry.items.slice_mut(0, size)) == size
+    assert output == retry
+}
+
+test "malformed and oversized bridge inputs leave output untouched" {
+    let output: Vec<u8> = Vec.filled(4096, 42)
+    let empty: Vec<u8> = []
+    for json in ["{", "{}", "{\"app\":7}", "{\"app\":\"nanosync\",\"action\":\"sync\"}"] {
+        let input = std.bytes.of_str(json)
+        assert dispatch(input.view_of(), empty.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+    }
+    let input = std.bytes.of_str("{\"app\":\"nanosync\"}")
+    let bad: Vec<u8> = [255]
+    assert dispatch(input.view_of(), bad.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+    let large: Vec<u8> = Vec.filled(16385, 32)
+    assert step(large.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+    assert dispatch(large.view_of(), empty.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+    let state: Vec<u8> = Vec.filled(33, 32)
+    assert dispatch(input.view_of(), state.view_of(), mut output.items.slice_mut(0, output.len())) == 0
+    for byte in output { assert byte == 42 }
+}

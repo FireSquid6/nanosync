@@ -1,0 +1,78 @@
+namespace nanosync_sync
+
+@derive(Copy)
+pub enum CryptoError { InvalidSize, Failed, Authentication }
+
+// Each digest context is owned by one Sha256 until close; providers must not share that state.
+pub shareable service NativeCrypto {
+    fn digest(input: [u8], mut out: [u8]) -> i32
+    fn digest_begin() -> Option<std.ffi.Ptr<u8>>
+    fn digest_update(context: std.ffi.Ptr<u8>, input: [u8]) -> i32
+    fn digest_final(context: std.ffi.Ptr<u8>, mut out: [u8]) -> i32
+    fn digest_free(context: std.ffi.Ptr<u8>)
+    fn hmac(key: [u8], input: [u8], mut out: [u8]) -> i32
+    fn hkdf(key: [u8], salt: [u8], info: [u8], mut out: [u8]) -> i32
+    // Compare the requested bytes in constant time; zero means equal.
+    fn compare(left: [u8], right: [u8], length: std.ffi.CSize) -> i32
+    fn aes_gcm(encrypt: i32, key: [u8], nonce: [u8], aad: [u8], input: [u8], mut out: [u8]) -> i32
+}
+
+pub fn sha256(input: [u8]) -> [u8; 32] needs { NativeCrypto } fails { CryptoError } {
+    let out: [u8; 32] = [0; 32]
+    if NativeCrypto.digest(input, mut out) != 1 { fail .Failed }
+    out
+}
+
+pub linear struct Sha256 { priv context: std.ffi.Ptr<u8> }
+
+pub fn Sha256.start() -> Sha256 needs { NativeCrypto } fails { CryptoError } {
+    let .Some(context) = NativeCrypto.digest_begin() else { fail .Failed }
+    Sha256 { context }
+}
+
+pub fn Sha256.update(mut digest: Sha256, input: [u8]) needs { NativeCrypto } fails { CryptoError } {
+    if NativeCrypto.digest_update(digest.context, input) != 1 { fail .Failed }
+}
+
+pub fn Sha256.finish(mut digest: Sha256) -> [u8; 32] needs { NativeCrypto } fails { CryptoError } {
+    let out: [u8; 32] = [0; 32]
+    if NativeCrypto.digest_final(digest.context, mut out) != 1 { fail .Failed }
+    out
+}
+
+pub fn Sha256.close(move digest: Sha256) needs { NativeCrypto } {
+    let Sha256 { context } = move digest
+    NativeCrypto.digest_free(context)
+}
+
+pub fn hmac_sha256(key: [u8], input: [u8]) -> [u8; 32] needs { NativeCrypto } fails { CryptoError } {
+    let out: [u8; 32] = [0; 32]
+    if NativeCrypto.hmac(key, input, mut out) != 1 { fail .Failed }
+    out
+}
+
+pub fn hkdf_sha256(key: [u8], salt: [u8], info: [u8]) -> [u8; 32] needs { NativeCrypto } fails { CryptoError } {
+    let out: [u8; 32] = [0; 32]
+    if NativeCrypto.hkdf(key, salt, info, mut out) != 1 { fail .Failed }
+    out
+}
+
+pub fn seal_aes256(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> needs { NativeCrypto } fails { CryptoError } {
+    if key.len() != 32 || nonce.len() != 12 || plaintext.len() > nanosync_protocol.CHUNK_SIZE { fail .InvalidSize }
+    let size = plaintext.len() + 16
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let target = out.items.slice_mut(0, size)
+    if NativeCrypto.aes_gcm(1, key, nonce, aad, plaintext, mut target) != 1 { fail .Failed }
+    out
+}
+
+pub fn open_aes256(key: [u8], nonce: [u8], aad: [u8], ciphertext: [u8]) -> Vec<u8> needs { NativeCrypto } fails { CryptoError } {
+    if key.len() != 32 || nonce.len() != 12 || ciphertext.len() < 16 || ciphertext.len() > nanosync_protocol.CHUNK_SIZE + 16 {
+        fail .InvalidSize
+    }
+    let size = ciphertext.len() - 16
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let target = out.items.slice_mut(0, size)
+    if NativeCrypto.aes_gcm(0, key, nonce, aad, ciphertext, mut target) != 1 { fail .Authentication }
+    out
+}

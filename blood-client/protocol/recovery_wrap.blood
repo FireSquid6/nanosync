@@ -1,0 +1,47 @@
+namespace nanosync_protocol
+
+@derive(Copy)
+pub struct RecoveryWrap {
+    pub nonce: [u8; 12]
+    pub ciphertext: [u8; 48]
+}
+
+@derive(Copy)
+pub enum WrapError { Shape, Encoding, Version }
+
+pub fn parse_recovery_wrap(bytes: [u8]) -> RecoveryWrap fails { WrapError } {
+    if bytes.len() > MAX_JSON_METADATA_BYTES { fail .Shape }
+    read_wrap(bytes) catch {
+        std.json.Bad { .. } => fail .Shape,
+        std.Malformed { .. } => fail .Encoding,
+        _ => ?,
+    }
+}
+
+priv fn read_wrap(bytes: [u8]) -> RecoveryWrap fails { WrapError, std.json.Bad, std.Malformed } {
+    let object = std.json.Cursor.new(bytes)
+    let keys = object
+    let count: u64 = 0
+    while (keys.next_field()?).is_some() {
+        count += 1
+        if count > 4 { fail .Shape }
+    }
+    if count != 4 || !keys.at_end() { fail .Shape }
+    if object.field("version")?.as_f64()? != 1.0 || object.field("algorithm")?.as_str()? != "A256GCM" { fail .Version }
+    let nonce_value = object.field("nonce")?.as_str()?
+    let ciphertext_value = object.field("ciphertext")?.as_str()?
+    if nonce_value.len() != 16 || ciphertext_value.len() != 64 { fail .Encoding }
+    let nonce: [u8; 12] = [0; 12]
+    let ciphertext: [u8; 48] = [0; 48]
+    let nonce_written = std.enc.base64_decode_into(nonce_value, .UrlNoPad, mut nonce)?
+    let cipher_written = std.enc.base64_decode_into(ciphertext_value, .UrlNoPad, mut ciphertext)?
+    if nonce_written != 12 || cipher_written != 48 || std.enc.base64_str(nonce, .UrlNoPad) != nonce_value ||
+        std.enc.base64_str(ciphertext, .UrlNoPad) != ciphertext_value { fail .Encoding }
+    RecoveryWrap { nonce, ciphertext }
+}
+
+pub fn encode_recovery_wrap(wrap: RecoveryWrap) -> str {
+    let nonce = std.enc.base64_str(wrap.nonce, .UrlNoPad)
+    let ciphertext = std.enc.base64_str(wrap.ciphertext, .UrlNoPad)
+    "{\"algorithm\":\"A256GCM\",\"ciphertext\":\"$ciphertext\",\"nonce\":\"$nonce\",\"version\":1}"
+}

@@ -1,0 +1,78 @@
+namespace nanosync_unicode_proof
+
+priv const ROOT: str = "123e4567-e89b-42d3-a456-426614174000"
+priv const FIRST: str = "123e4567-e89b-42d3-a456-426614174001"
+priv const SECOND: str = "123e4567-e89b-42d3-a456-426614174002"
+
+priv extern service VersionAbi {
+    fn pinned_version() -> i32 = "nanosync_unicode_proof_pinned_version"
+}
+
+@export("nanosync_unicode_proof")
+pub fn check() -> u8 {
+    provide { VersionAbi, nanosync_unicode_mobile.Unistring } {
+        if VersionAbi.pinned_version() != 1 { return 4 }
+        if !keys_match() { return 1 }
+        if !abi_bounds() { return 2 }
+        if !manifest_names() { return 3 }
+        0
+    }
+}
+
+priv fn keys_match() -> bool needs { nanosync_sync.UnicodeNames } {
+    for (name, key) in [("Étage", "étage"), ("ΟΣ", "ος"), ("ΟΣΑ", "οσα"), ("ΟΣ\u{27}", "ος\u{27}"),
+                        ("Iİ", "ii\u{307}"), ("ß", "ß"), ("ﬃ", "ﬃ"), ("\u{16EA0}", "\u{16EBB}")] {
+        let before = name.clone()
+        if nanosync_sync.unicode_name_key(name) != .Some(key.clone()) || name != before { return false }
+    }
+    nanosync_sync.unicode_name_key("E\u{301}tage").is_none() && nanosync_sync.unicode_name_key("").is_none()
+}
+
+priv fn abi_bounds() -> bool needs { nanosync_sync.UnicodeNames } {
+    let output: [u8; 384] = [165; 384]
+    let invalid: Vec<Vec<u8>> = [[192, 175], [237, 160, 128], [244, 144, 128, 128], [226, 130], [65, 128]]
+    for bytes in invalid {
+        let before = bytes.clone()
+        if nanosync_sync.UnicodeNames.name_key(bytes, mut output) != -1 || bytes != before { return false }
+    }
+    if output != [165; 384] { return false }
+
+    let name = ""
+    let expected = ""
+    for _ in 0..127 {
+        name.push("İ")
+        expected.push("i\u{307}")
+    }
+    name.push("I")
+    expected.push("i")
+    let before = name.clone()
+    if nanosync_sync.unicode_name_key(name) != .Some(expected.clone()) { return false }
+    if nanosync_sync.UnicodeNames.name_key(name, mut output[1..382]) != -1 { return false }
+    if output[0] != 165 || output[382] != 165 || output[383] != 165 || name != before { return false }
+    if nanosync_sync.UnicodeNames.name_key(name, mut output[1..383]) != 382 { return false }
+    if output[1..383] != std.bytes.of_str(expected) { return false }
+    if output[0] != 165 || output[383] != 165 || name != before { return false }
+    name.push("Z")
+    nanosync_sync.unicode_name_key(name).is_none()
+}
+
+priv fn manifest_names() -> bool needs { nanosync_sync.UnicodeNames } {
+    let verified: Option<bool> = try manifest_round_trip()
+    verified == .Some(true)
+}
+
+priv fn manifest_round_trip() -> bool needs { nanosync_sync.UnicodeNames } fails { nanosync_sync.ManifestError, nanosync_sync.ManifestWireError, std.Malformed } {
+    let wire = "{\"creatingDeviceId\":\"$SECOND\",\"entries\":[{\"id\":\"$ROOT\",\"kind\":\"directory\",\"name\":\"\",\"parentId\":null},{\"id\":\"$FIRST\",\"kind\":\"directory\",\"name\":\"Étage\",\"parentId\":\"$ROOT\"},{\"id\":\"$SECOND\",\"kind\":\"directory\",\"name\":\"İ\",\"parentId\":\"$ROOT\"}],\"parents\":[],\"revisionId\":\"$FIRST\",\"vaultId\":\"$ROOT\",\"version\":1}"
+    let manifest = nanosync_sync.decode_manifest(wire)?
+    if manifest.entries[1].name != "Étage" || manifest.entries[2].name != "İ" { return false }
+    if nanosync_sync.encode_manifest(manifest)?.to_str()? != wire { return false }
+    let noncanonical = { nanosync_sync.decode_manifest(wire.replace("Étage", "E\u{301}tage"))?; false } catch {
+        nanosync_sync.ManifestError.Name => true,
+        _ => ?,
+    }
+    let collision = { nanosync_sync.decode_manifest(wire.replace("Étage", "i\u{307}"))?; false } catch {
+        nanosync_sync.ManifestError.DuplicateName => true,
+        _ => ?,
+    }
+    noncanonical && collision
+}

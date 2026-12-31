@@ -1,0 +1,233 @@
+namespace nanosync_sync
+
+@derive(Copy)
+pub enum TreeMergeError { Ancestry, DivergentIdentity, DirectoryDeletion }
+
+pub enum MergeNotice { Location { entry_id: str }, Content { entry_id: str, copy_id: str }, DeleteEdit { entry_id: str, copy_id: str }, DirectoryDelete { entry_id: str, copy_id: str }, Name { entry_id: str } }
+
+pub struct TreeMerge {
+    pub manifest: Manifest
+    pub notices: Vec<MergeNotice>
+}
+
+pub struct MergeRevision {
+    pub id: str
+    pub device: str
+    pub local_time: str
+    pub remote_time: str
+}
+
+// The caller supplies authenticated content for text merging.
+pub fn merge_direct_trees(base: Manifest, local: Manifest, remote: Manifest, output: MergeRevision,
+    resolve_text: (Entry, Entry, Entry) -> Option<EntryData> fails E) -> TreeMerge
+    needs { NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { TreeMergeError, ManifestError, ManifestWireError, ConflictAllocationError, CryptoError, std.sys.IoError, E } {
+    if !remote.parents.contains(base.revision_id) { fail TreeMergeError.Ancestry }
+    merge_trees(base, local, remote, output, resolve_text)?
+}
+
+// An empty genesis has no shared file history to replay. The caller has authenticated
+// the ascending remote path, which excludes genesis and includes the remote head.
+pub fn merge_initial_import_trees(base: Manifest, local: Manifest, remote: Manifest, path: Vec<HistoryNode>,
+    remote_sequence: Option<u64>, output: MergeRevision) -> TreeMerge
+    needs { NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { TreeMergeError, ManifestError, ManifestWireError, ConflictAllocationError, CryptoError, std.sys.IoError } {
+    if !base.parents.is_empty() || base.entries.len() != 1 ||
+        path.is_empty() || path.len() > MAX_ANCESTRY_NODES { fail TreeMergeError.Ancestry }
+    let prior = base.revision_id.clone()
+    let sequence: u64 = 1
+    for node in path {
+        if !node.parents.contains(prior) { fail TreeMergeError.Ancestry }
+        if node.sequence is .Some(next) {
+            if next <= sequence { fail TreeMergeError.Ancestry }
+            sequence = next
+        }
+        prior = node.revision_id.clone()
+    }
+    let tip = path[path.len() - 1]
+    if tip.revision_id != remote.revision_id || tip.parents != remote.parents ||
+        tip.sequence != remote_sequence || remote_sequence != .Some(sequence) { fail TreeMergeError.Ancestry }
+    merge_trees(base, local, remote, output, { _, _, _ => .None })?
+}
+
+priv fn merge_trees(base: Manifest, local: Manifest, remote: Manifest, output: MergeRevision,
+    resolve_text: (Entry, Entry, Entry) -> Option<EntryData> fails E) -> TreeMerge
+    needs { NativeCrypto, UnicodeNames, std.sys.Random }
+    fails { TreeMergeError, ManifestError, ManifestWireError, ConflictAllocationError, CryptoError, std.sys.IoError, E } {
+    for manifest in [base.clone(), local.clone(), remote.clone()] { validate_tree(manifest, unicode_name_key)? }
+    if base.vault_id != local.vault_id || base.vault_id != remote.vault_id ||
+        !local.parents.contains(base.revision_id) ||
+        local.revision_id == remote.revision_id || output.id == base.revision_id || output.id == local.revision_id ||
+        output.id == remote.revision_id || !nanosync_protocol.valid_timestamp(output.local_time) ||
+        !nanosync_protocol.valid_timestamp(output.remote_time) { fail .Ancestry }
+    let root = merge_root(base)?
+    if merge_root(local)? != root || merge_root(remote)? != root { fail ManifestError.Root }
+    let identity = MergeIdentity { vault: base.vault_id.clone(), base: base.revision_id.clone(),
+        local: local.revision_id.clone(), remote: remote.revision_id.clone() }
+    let ids: Vec<str> = []
+    let reserved: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for branch in [base.clone(), local.clone(), remote.clone()] {
+        for entry in branch.entries {
+            if reserved.get_cloned(entry.id).is_none() {
+                reserved.insert(entry.id.clone(), true)
+                ids.push(entry.id.clone())
+            }
+        }
+    }
+    ids.sort()
+    let normalized = normalize_imports(base, local, remote)?
+    let left_covered = directory_deletion_coverage(base, normalized)?
+    let right_covered = directory_deletion_coverage(base, remote)?
+    let directories = directory_rescues(base, normalized, remote)?
+    let keep_left = directory_descendant_marks(normalized, { id => directories.required.get_cloned(id).is_some() })?
+    let keep_right = directory_descendant_marks(remote, { id => directories.required.get_cloned(id).is_some() })?
+    let candidates: Vec<MergeCandidate> = []
+    let notices: Vec<MergeNotice> = []
+    for id in ids {
+        let left = merge_entry_at(normalized, id)
+        let right = merge_entry_at(remote, id)
+        if entry_index(base.entries, id) is .Some(index) {
+            let old = base.entries[index]
+            if left is .Some(a) && right is .Some(b) {
+                merge_existing_entry(old, a, b, identity, mut directories, mut reserved, mut candidates, mut notices, resolve_text)?
+            } else {
+                if (left.is_none() && !left_covered[index]) || (right.is_none() && !right_covered[index]) {
+                    fail .DivergentIdentity
+                }
+                if left is .Some(a) && entry_index(normalized.entries, id) is .Some(i) && keep_left[i] {
+                    validate_retained_descendant(old, a)?
+                    candidates.push(MergeCandidate { entry: a.clone(), remote_origin: false })
+                    continue
+                }
+                if right is .Some(b) && entry_index(remote.entries, id) is .Some(i) && keep_right[i] {
+                    validate_retained_descendant(old, b)?
+                    candidates.push(MergeCandidate { entry: b.clone(), remote_origin: true })
+                    continue
+                }
+                if (old.data is .Tombstone { .. }) || (left is .Some(a) && a != old) || (right is .Some(b) && b != old) {
+                    fail .DirectoryDeletion
+                }
+            }
+        } else if left is .Some(a) {
+            if right is .Some(b) && a != b { fail .DivergentIdentity }
+            candidates.push(MergeCandidate { entry: move a, remote_origin: false })
+        } else if right is .Some(b) {
+            candidates.push(MergeCandidate { entry: move b, remote_origin: true })
+        }
+    }
+    resolve_directory_parents(base, identity, mut directories, mut reserved, mut candidates, mut notices)?
+    let left_author = MergeAuthor { device: local.creating_device_id.clone(), revision: local.revision_id.clone(), timestamp: output.local_time.clone() }
+    let right_author = MergeAuthor { device: remote.creating_device_id.clone(), revision: remote.revision_id.clone(), timestamp: output.remote_time.clone() }
+    for entry_id in resolve_merge_names(mut candidates, left_author, right_author)? {
+        notices.push(.Name { entry_id: entry_id.clone() })
+    }
+    let entries: Vec<Entry> = []
+    for candidate in candidates { entries.push(candidate.entry.clone()) }
+    entries.sort_unstable_by { a, b => if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+    let parents: Vec<str> = [local.revision_id.clone(), remote.revision_id.clone()]
+    parents.sort()
+    let manifest = Manifest { vault_id: base.vault_id.clone(), revision_id: output.id.clone(), parents: move parents,
+        creating_device_id: output.device.clone(), entries: move entries }
+    let _ = encode_manifest(manifest)?
+    TreeMerge { manifest: move manifest, notices: move notices }
+}
+
+priv fn merge_existing_entry(old: Entry, left: Entry, right: Entry, identity: MergeIdentity,
+    mut directories: DirectoryMerge, mut reserved: std.SecureMap<str, bool>, mut candidates: Vec<MergeCandidate>, mut notices: Vec<MergeNotice>,
+    resolve_text: (Entry, Entry, Entry) -> Option<EntryData> fails E)
+    needs { NativeCrypto } fails { TreeMergeError, ManifestError, ConflictAllocationError, CryptoError, E } {
+    let left_deleted = left.data is .Tombstone { .. }
+    let right_deleted = right.data is .Tombstone { .. }
+    if !left_deleted && !right_deleted {
+        let result = merge_live_entry(old, left, right, identity, mut reserved, resolve_text)?
+        candidates.push(MergeCandidate { entry: move result.entry, remote_origin: result.remote_origin })
+        if result.location_conflict { notices.push(.Location { entry_id: old.id.clone() }) }
+        if result.content_copy is .Some(copy) {
+            notices.push(.Content { entry_id: old.id.clone(), copy_id: copy.id.clone() })
+            candidates.push(MergeCandidate { entry: move copy, remote_origin: false })
+        }
+        return
+    }
+    if old.data is .Directory {
+        merge_deleted_directory(old, left, right, identity, mut directories, mut reserved, mut candidates, mut notices)?
+        return
+    }
+    if old.data is .Tombstone { .. } {
+        if left.data != old.data || right.data != old.data ||
+            (!same_entry_location(left, right) && !same_entry_location(old, left) && !same_entry_location(old, right)) {
+            fail .DivergentIdentity
+        }
+        let selected = if same_entry_location(old, left) { right.clone() } else { left.clone() }
+        candidates.push(MergeCandidate { entry: move selected, remote_origin: true })
+        return
+    }
+    for side in [left.clone(), right.clone()] {
+        if side.data is .Tombstone { deleted_kind } {
+            if deleted_kind != .File { fail .DivergentIdentity }
+        } else if !(side.data is .File { .. }) || side.conflict != old.conflict { fail .DivergentIdentity }
+    }
+    let deleted = if left_deleted { left.clone() } else { right.clone() }
+    candidates.push(MergeCandidate { entry: move deleted, remote_origin: !left_deleted })
+    if left_deleted && right_deleted { return }
+    let live = if left_deleted { right } else { left }
+    if live == old { return }
+    let source = if left_deleted { "remote" } else { "local" }
+    let copy = live.clone()
+    copy.id = allocate_conflict_id(identity, "deleted/${old.id}/$source", mut reserved)?
+    copy.conflict = .Some(Conflict { source_entry_id: old.id.clone(),
+        source_revision_id: if left_deleted { identity.remote.clone() } else { identity.local.clone() } })
+    notices.push(.DeleteEdit { entry_id: old.id.clone(), copy_id: copy.id.clone() })
+    candidates.push(MergeCandidate { entry: move copy, remote_origin: left_deleted })
+}
+
+priv fn validate_retained_descendant(old: Entry, entry: Entry) fails { TreeMergeError } {
+    if entry.data is .Tombstone { deleted_kind } {
+        if (old.data is .File { .. } && deleted_kind == .File) ||
+            (old.data is .Directory && deleted_kind == .Directory) || entry.data == old.data { return }
+    } else if entry.conflict == old.conflict {
+        if (old.data is .File { .. } && entry.data is .File { .. }) ||
+            (old.data is .Directory && entry.data is .Directory) { return }
+    }
+    fail .DivergentIdentity
+}
+
+priv fn directory_deletion_coverage(base: Manifest, branch: Manifest) -> Vec<bool> fails { ManifestError } {
+    directory_descendant_marks(base, { id =>
+        merge_entry_at(branch, id) is .Some(entry) && entry.data is .Tombstone { deleted_kind: .Directory }
+    })?
+}
+
+priv fn directory_descendant_marks(base: Manifest, marked: str -> bool) -> Vec<bool> fails { ManifestError } {
+    let covered = Vec.filled(base.entries.len(), false)
+    let visited = Vec.filled(base.entries.len(), false)
+    let chain: Vec<u64> = []
+    for start in 0..base.entries.len() {
+        let index = start
+        while !visited[index] {
+            let .Some(parent) = base.entries[index].parent_id else {
+                visited[index] = true
+                break
+            }
+            chain.push(index)
+            let .Some(parent_index) = entry_index(base.entries, parent) else { fail .Parent }
+            index = parent_index
+        }
+        while !chain.is_empty() {
+            let child = chain.pop() catch { NotFound { .. } => fail .Parent }
+            covered[child] = covered[index] || marked(base.entries[index].id)
+            visited[child] = true
+            index = child
+        }
+    }
+    covered
+}
+
+priv fn merge_entry_at(manifest: Manifest, id: str) -> Option<Entry> {
+    let .Some(index) = entry_index(manifest.entries, id) else { return .None }
+    .Some(manifest.entries[index].clone())
+}
+
+priv fn merge_root(manifest: Manifest) -> Entry fails { ManifestError } {
+    for entry in manifest.entries { if entry.parent_id.is_none() { return entry.clone() } }
+    fail .Root
+}

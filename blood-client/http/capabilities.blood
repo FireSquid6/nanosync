@@ -1,0 +1,14 @@
+namespace nanosync_http
+
+pub fn get_capabilities(remote: Remote) -> nanosync_protocol.Capabilities needs { Native } fails { HttpError, std.Malformed } {
+    let url = remote_url(remote, "/v1/capabilities")?
+    let reply = check_json(get(url, "", "", nanosync_protocol.MAX_JSON_METADATA_BYTES)?)?
+    decode_capabilities(reply.bytes) catch { std.json.Bad { .. } => fail .UnexpectedResponse, _ => ? }
+}
+
+pub fn decode_capabilities(bytes: [u8]) -> nanosync_protocol.Capabilities fails { HttpError, std.json.Bad } {
+    nanosync_protocol.decode_capabilities(bytes) catch {
+        nanosync_protocol.CapabilityError.InvalidResponse => fail HttpError.UnexpectedResponse,
+        _ => ?,
+    }
+}

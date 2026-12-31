@@ -1,0 +1,60 @@
+namespace nanosync_replica
+
+priv struct LocalLayout {
+    pub expected: std.SecureMap<str, u64>
+    pub moved: Set<u64>
+    pub missing: Vec<u64>
+    pub matched: u64
+}
+
+// Claim identities across the entire snapshot before falling back to paths: swaps are not replacements.
+priv fn plan_local_moves(manifest: nanosync_sync.Manifest, paths: Vec<str>, previous: Inventory,
+    snapshot: Vec<ScannedPath>, reserved: Set<str>, expected: std.SecureMap<str, u64>) -> LocalLayout
+    needs { std.sys.Random } fails { ApplyError, std.sys.IoError } {
+    let by_inode: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for identity in previous.identities {
+        let .Some(slot) = nanosync_sync.entry_index(manifest.entries, identity.entry_id) else { continue }
+        let key = "${identity.device}:${identity.inode}"
+        if by_inode.get_cloned(key).is_some() { fail ApplyError.Invalid }
+        by_inode.insert(key, slot)
+    }
+    let assigned: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let claimed: Set<u64> = Set.new()
+    let moved: Set<u64> = Set.new()
+    for scanned in snapshot {
+        if reserved.contains(scanned.path) && expected.get_cloned(scanned.path).is_none() { fail ApplyError.UnsupportedLayout }
+        let key = "${std.sys.stat_dev(scanned.stamp)}:${std.sys.stat_ino(scanned.stamp)}"
+        let .Some(slot) = by_inode.get_cloned(key) else { continue }
+        if expected.get_cloned(paths[slot]) != .Some(slot) || scanned.kind != inventory_kind(manifest.entries[slot].data) ||
+            !claimed.insert(slot) { fail ApplyError.UnsupportedLayout }
+        assigned.insert(scanned.path.clone(), slot)
+        if paths[slot] != scanned.path { let _ = moved.insert(slot) }
+    }
+    for scanned in snapshot {
+        if assigned.get_cloned(scanned.path).is_some() { continue }
+        if expected.get_cloned(scanned.path) is .Some(slot) && !claimed.contains(slot) {
+            if scanned.kind != inventory_kind(manifest.entries[slot].data) { fail ApplyError.UnsupportedLayout }
+            let _ = claimed.insert(slot)
+            assigned.insert(scanned.path.clone(), slot)
+        }
+    }
+    if !moved.is_empty() {
+        let .Some(root) = by_inode.get_cloned("${std.sys.stat_dev(snapshot[0].stamp)}:${std.sys.stat_ino(snapshot[0].stamp)}") else {
+            fail ApplyError.Conflict
+        }
+        if !paths[root].is_empty() { fail ApplyError.Conflict }
+        // An excluded tracked descendant must not silently become visible under a moved directory.
+        for slot in moved.items_view() {
+            if !(manifest.entries[slot].data is .Directory) { continue }
+            for index in 0..paths.len() {
+                if paths[index].starts_with("${paths[slot]}/") && reserved.contains(paths[index]) &&
+                    expected.get_cloned(paths[index]).is_none() { fail ApplyError.UnsupportedLayout }
+            }
+        }
+    }
+    let missing: Vec<u64> = []
+    for index in 0..paths.len() {
+        if expected.get_cloned(paths[index]) == .Some(index) && !claimed.contains(index) { missing.push(index) }
+    }
+    LocalLayout { expected: move assigned, moved: move moved, missing: move missing, matched: claimed.len() }
+}

@@ -1,0 +1,93 @@
+namespace nanosync_daemon
+
+pub extern service NativeControl {
+    fn make_private(directory: i32) -> i32 = "nanosync_control_private"
+    fn check_peer(fd: i32) -> i32 = "nanosync_control_peer"
+}
+
+priv const CONTROL_NAME: str = "control.sock"
+
+pub fn with_owned_control_listener(root: str, run: std.os.Fd -> () fails E)
+    needs { NativeControl, std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { E, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    with_daemon_owner(root, { => bind_control_listener(root, true, run)? })?
+}
+
+// The host holds the daemon ownership lock and supplies its existing private daemon directory.
+// Never replace an occupied path, even if it appears to be a stale socket.
+pub fn with_control_listener(root: str, run: std.os.Fd -> () fails E)
+    needs { NativeControl, std.os.Libc, std.sys.Fs }
+    fails { E, ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    bind_control_listener(root, false, run)?
+}
+
+priv fn bind_control_listener(root: str, recover: bool, run: std.os.Fd -> () fails E)
+    needs { NativeControl, std.os.Libc, std.sys.Fs }
+    fails { E, ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    if std.path.join(root, CONTROL_NAME).len() > 103 { fail ScheduleFileError.Unsafe }
+    let dir = open_schedule_directory(root)?
+    defer dir.close() ?? ()
+    let raw = dir.borrow_dir().raw_fd()
+    let anchored_path = "/proc/self/fd/$raw/$CONTROL_NAME"
+    if recover { clear_stale_control_socket(dir, anchored_path)? }
+    let listener = std.os.unix_listen(anchored_path, 16)?
+    defer std.os.close_quiet(move listener)
+    let stamp = dir.fstatat(CONTROL_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if (std.sys.stat_mode(stamp) & 0o170000) != 0o140000 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail ScheduleFileError.Unsafe }
+    errdefer remove_control_socket(dir, stamp) ?? ()
+    let status = NativeControl.make_private(raw)
+    if status != 0 { fail std.os.Errno { code: status } }
+    let private_stamp = dir.fstatat(CONTROL_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_control_inode(stamp, private_stamp) || (std.sys.stat_mode(private_stamp) & 0o177777) != 0o140600 {
+        fail ScheduleFileError.Unsafe
+    }
+    check_schedule_directory(root, dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)?
+    run(listener)?
+    remove_control_socket(dir, stamp)?
+}
+
+pub fn accept_control_peer(listener: std.os.Fd) -> std.os.Fd
+    needs { NativeControl, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_accept(listener)?
+    errdefer std.os.close_quiet(move fd)
+    let status = NativeControl.check_peer(fd.borrow().raw_fd())
+    if status != 0 { fail std.os.Errno { code: status } }
+    fd
+}
+
+// A refused connection is the only probe result that permits removal.
+priv fn clear_stale_control_socket(dir: std.os.DirFd, path: str)
+    needs { std.os.Libc } fails { ScheduleFileError, std.os.Errno } {
+    let stamp = dir.fstatat(CONTROL_NAME, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return,
+        _ => ?,
+    }
+    if (std.sys.stat_mode(stamp) & 0o177777) != 0o140600 || std.sys.stat_nlink(stamp) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail ScheduleFileError.Unsafe }
+    let refused = {
+        let probe = std.os.unix_connect_nonblocking(path)?
+        std.os.close_quiet(move probe)
+        false
+    } catch {
+        std.os.Errno { code } if code == std.os.ECONNREFUSED => true,
+        _ => ?,
+    }
+    if !refused { fail std.os.Errno { code: std.os.EADDRINUSE } }
+    let current = dir.fstatat(CONTROL_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_schedule_stamp(stamp, current) { fail ScheduleFileError.Unsafe }
+    remove_control_socket(dir, stamp)?
+    dir.sync()?
+}
+
+priv fn remove_control_socket(dir: std.os.DirFd, stamp: std.sys.CStat)
+    needs { std.os.Libc } fails { ScheduleFileError, std.os.Errno } {
+    let current = dir.fstatat(CONTROL_NAME, std.os.AT_SYMLINK_NOFOLLOW)?
+    if !same_control_inode(stamp, current) { fail ScheduleFileError.Unsafe }
+    dir.unlink_at(CONTROL_NAME, 0)?
+}
+
+priv fn same_control_inode(before: std.sys.CStat, after: std.sys.CStat) -> bool {
+    std.sys.stat_dev(before) == std.sys.stat_dev(after) && std.sys.stat_ino(before) == std.sys.stat_ino(after) &&
+        (std.sys.stat_mode(after) & 0o170000) == 0o140000 && std.sys.stat_uid(before) == std.sys.stat_uid(after)
+}

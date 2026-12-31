@@ -1,0 +1,34 @@
+namespace nanosync_replica
+
+// Under the replica lock, retry the exact frozen request. Keep unrepaired proposals and
+// return the stale reply only after preserving the authenticated branch for reconciliation.
+pub fn recover_prepared_proposal(database: nanosync_sqlite.Database, cache: Cache, remote: nanosync_http.Remote,
+    master: [u8], caps: nanosync_protocol.Capabilities, root: str, ignore: nanosync_sync.IgnoreMatcher,
+    evicted: Set<str>) -> Option<nanosync_protocol.AdvanceResult>
+    needs { nanosync_sqlite.Native, nanosync_http.Native, nanosync_sync.NativeCrypto,
+        nanosync_sync.UnicodeNames, std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { ProposalError, JournalError, nanosync_sqlite.SqlError, nanosync_http.HttpError, std.Malformed, std.json.Bad,
+        nanosync_protocol.RevisionError, nanosync_protocol.FrameError, nanosync_sync.CryptoError,
+        nanosync_sync.ObjectCryptoError, nanosync_sync.ManifestError, nanosync_sync.ManifestWireError,
+        CacheError, OpenError, PreflightError, TreeScanError, InstallError, FileScanError, std.sys.IoError, std.os.Errno } {
+    let .Some(proposal) = read_proposal(database)? else { return .None }
+    if (read_restore(database)?).is_some() {
+        let .Some(reply) = replay_cached_proposal(database, cache, remote, master, caps)? else { fail ProposalError.Missing }
+        if reply is .StaleHead { .. } {
+            discard_stale_restore(database)?
+            fail ProposalError.Acceptance
+        }
+        return .Some(move reply)
+    }
+    let .Some(cached) = replay_cached_proposal(database, cache, remote, master, caps)? else { fail ProposalError.Missing }
+    let result = if cached is .MissingObjects { .. } {
+        let .Some(repaired) = replay_worktree_proposal(database, remote, master, caps, root, ignore, evicted)? else {
+            fail ProposalError.Missing
+        }
+        repaired
+    } else { cached.clone() }
+    if result is .StaleHead { .. } {
+        reconcile_stale_proposal(database, remote, master, proposal.request.proposed_revision.revision_id, result)?
+    }
+    .Some(move result)
+}

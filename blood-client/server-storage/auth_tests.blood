@@ -1,0 +1,81 @@
+namespace nanosync_server_storage
+
+test "password admission counts successes and rolls over at the exact fake-clock boundary" {
+    let state = AuthState {}
+    for _ in 0..5 { admit_password(mut state, 100)? }
+    assert((try admit_password(mut state, 60_099)).is_err())
+    admit_password(mut state, 60_100)?
+    assert(state.attempts == [60_100])
+}
+
+test "authentication JSON rejects duplicate unknown trailing and escaped duplicate fields" {
+    for body in [
+        "{\"protocolVersion\":1,\"password\":\"x\",\"extra\":true}",
+        "{\"protocolVersion\":1,\"password\":\"x\",\"password\":\"y\"}",
+        "{\"protocolVersion\":1,\"password\":\"x\",\"pass\\u0077ord\":\"y\"}",
+        "{\"protocolVersion\":1,\"password\":\"x\"} trailing",
+        "{\"protocolVersion\":1,\"password\":\"\"}",
+    ] { assert((try parse_password(std.json.Cursor.new(body))).is_err()) }
+    assert(parse_password(std.json.Cursor.new("{\"protocolVersion\":1,\"password\":\"x\"}"))? == [120])
+    assert(!bounded_text("\u{85}", 128))
+    assert((try canonical_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB", 32)).is_err())
+}
+
+test "OpenSSL Argon2id produces baseline records and verifies without custom crypto" {
+    provide { Native, nanosync_sync_native.OpenSsl } {
+        let record = hash_password("fixture password")?
+        assert(baseline(record))
+        assert(verify_password("fixture password", record))
+        assert(!verify_password("wrong password", record))
+        assert(nanosync_protocol.valid_uuid(owner_uuid()?))
+    }
+}
+
+test "audit retention prunes strictly before 365 days through transactional login cleanup" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
+        let database = auth_database()?
+        defer database.close() ?? ()
+        let time: i64 = 1_790_640_000_000
+        let cutoff = time - 31_536_000_000
+        audit_auth(database, "vault.created", cutoff + 1, "", TEST_DEVICE)?
+        audit_auth(database, "vault.deleted", cutoff - 1, "", TEST_DEVICE)?
+        audit_auth(database, "vault.renamed", cutoff, "", TEST_DEVICE)?
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 3)
+        assert(login_failed(database, time)? == 0)
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 3)
+        let rows = query(database, "SELECT sequence,event_type,occurred_at_ms,origin,actor_id,target_id FROM audit_events ORDER BY sequence DESC")?
+        defer rows.finish() ?? ()
+        let sequences: Vec<i64> = [4, 3, 1]
+        for sequence in sequences {
+            assert(step(mut rows)?)
+            assert(integer(rows, 0)? == sequence)
+            assert(text(rows, 1)? == (if sequence == 4 { "login.failure" } else if sequence == 3 { "vault.renamed" } else { "vault.created" }))
+            assert(integer(rows, 2)? == (if sequence == 4 { time } else if sequence == 3 { cutoff } else { cutoff + 1 }))
+            assert(text(rows, 3)? == "server-local")
+            assert(nullable(rows, 4)?.is_none())
+            assert(nullable(rows, 5)? == (if sequence == 4 { .None } else { .Some(TEST_DEVICE.clone()) }))
+        }
+        assert(!step(mut rows)?)
+        assert(scalar(database, "SELECT seq FROM sqlite_sequence WHERE name='audit_events'")? == 4)
+    }
+}
+
+test "fresh baseline migrations preserve schema and persistent login failures transactionally" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl } {
+        let database = nanosync_sqlite.Database.open_existing(":memory:")?
+        defer database.close() ?? ()
+        control(database, "PRAGMA foreign_keys=ON")?
+        upgrade_metadata(database)?
+        assert(bootstrap_status(database)? == "uninitialized")
+        assert(login_failed(database, 100)? == 0)
+        assert(login_failed(database, 101)? == 0)
+        assert(login_failed(database, 102)? == 0)
+        assert(login_failed(database, 103)? == 0)
+        assert(login_failed(database, 104)? == 900_000)
+        assert(lockout_remaining(database, 105)? == 899_999)
+        assert(login_failed(database, 106, true)? == 899_998)
+        assert(login_failed(database, 900_104)? == 0)
+        assert(scalar(database, "SELECT failed_attempts FROM authentication_rate_limit")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM audit_events")? == 7)
+    }
+}

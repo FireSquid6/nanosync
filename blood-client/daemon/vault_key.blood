@@ -1,0 +1,44 @@
+namespace nanosync_daemon
+
+// The callback borrows the decoded key. Do not put it in scheduler state or RPC results.
+pub fn with_vault_key(client: str, server_id: str, vault_id: str, use_key: [u8] -> () fails E) -> bool
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad, E } {
+    if !nanosync_protocol.valid_uuid(server_id) || !nanosync_protocol.valid_uuid(vault_id) { fail .Invalid }
+    let parent = open_schedule_directory(client)?
+    defer parent.close() ?? ()
+    let keys = parent.open_dir_at_nofollow("keys") catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return false,
+        _ => ?,
+    }
+    defer keys.close() ?? ()
+    let path = std.path.join(client, "keys")
+    let stamp = keys.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_schedule_directory(path, stamp)?
+    let .Some(text) = read_private_state(keys, "$server_id-$vault_id.json", 1024)? else { return false }
+    if !same_schedule_stamp(stamp, keys.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?) { fail ScheduleFileError.Unsafe }
+    check_schedule_directory(path, stamp)?
+    let key = decode_vault_key(text, server_id, vault_id)?
+    defer {
+        let bytes = key.items.slice_mut(0, 32)
+        std.mem.volatile_zero(mut bytes)
+    }
+    use_key(key)?
+    true
+}
+
+priv fn decode_vault_key(text: str, server_id: str, vault_id: str) -> Vec<u8>
+    fails { Error, std.Malformed, std.json.Bad } {
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) {
+        if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid }
+    }
+    if !fields.at_end() || seen.len() != 4 { fail .Invalid }
+    let record = std.json.Cursor.new(text)
+    if record.field("version")?.as_f64()? != 1.0 || record.field("serverId")?.as_str()? != server_id ||
+        record.field("vaultId")?.as_str()? != vault_id { fail .Invalid }
+    let encoded = record.field("masterKey")?.as_str()?
+    if !nanosync_protocol.valid_hex256(encoded) { fail .Invalid }
+    std.enc.hex_decode_vec(encoded)?
+}

@@ -1,0 +1,88 @@
+--- OnboardingCheck.kt
++++ OnboardingCheck.kt
+@@ -7,2 +7,4 @@
+ import android.os.Process
++import dev.blood.mobile.EntryKind
++import dev.blood.mobile.FixtureResult
+ import dev.blood.mobile.enrollment.ApprovedVaultJob
+@@ -15,3 +17,2 @@
+ import dev.blood.mobile.transport.AndroidHttp
+-import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.withTimeout
+@@ -43,15 +44,42 @@
+             val args = checkNotNull(arguments)
++            if (args.keySet() == setOf("status")) {
++                val marker = BridgeDriver(this) { point = it }.status(checkNotNull(args.getString("status")))
++                finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "\n$marker\n") })
++                return
++            }
+-            check(args.keySet() == setOf("phase", "port", "vault"))
+-            val phase = Phase.values()[number(args, "phase", Phase.values().indices)]
++            val mode = args.getString("input")
++            val baseArgs = setOf("phase", "port", "vault")
++            check(args.keySet() == if (mode == null) baseArgs else baseArgs + "input")
++            check(mode in setOf(null, "native", "empty"))
++            val phase = Phase.values()[number(args, "phase", 0..3)]
+             val port = number(args, "port", 1..65535)
+             val vault = checkNotNull(args.getString("vault")).also { check(validVaultId(it)) }
++            val kind = if (mode == null) null else when (phase) {
++                Phase.PENDING -> EntryKind.PASSWORD
++                Phase.RECOVERED -> EntryKind.RECOVERY
++                else -> error("unexpected native input phase")
++            }
++            check(mode != "empty" || phase == Phase.PENDING)
++            val expected = if (mode == "empty") FixtureResult.ERROR else when (phase) {
++                Phase.PENDING -> FixtureResult.PENDING
++                Phase.WRONG_KEY -> FixtureResult.APPROVED
++                Phase.RECOVERED -> FixtureResult.RECOVERED
++                Phase.PUBLISHED -> FixtureResult.PUBLISHED
++                else -> error("unsupported bridge phase")
++            }
+             System.loadLibrary("live_jni")
+-            point = "anchor"
+-            val anchor = lockHome()
+-            point = "anchor-$anchor"
+-            check(anchor >= 0)
+-            val id = ParcelFileDescriptor.adoptFd(anchor).use { handle ->
+-                runBlocking { withTimeout(90_000) { step(handle.fd, phase, port, vault) } }
++            val inject = if (mode == "native") {
++                { openAnchor().use { checkNotNull(consume(it.fd)) } }
++            } else null
++            val marker = BridgeDriver(this) { point = it }.run(expected, kind, inject) { submitted ->
++                val id = openAnchor().use { handle ->
++                    withTimeout(90_000) {
++                        step(handle.fd, phase, port, vault) {
++                            checkNotNull(if (kind == null) consume(handle.fd) else submitted)
++                        }
++                    }
++                }
++                "PASS phase=${phase.ordinal} pid=${Process.myPid()} device=$id$chunks"
+             }
+-            Activity.RESULT_OK to "PASS phase=${phase.ordinal} pid=${Process.myPid()} device=$id$chunks"
++            Activity.RESULT_OK to marker
+         } catch (_: Exception) {
+@@ -65,1 +93,9 @@
++    private fun openAnchor(): ParcelFileDescriptor {
++        point = "anchor"
++        val anchor = lockHome()
++        point = "anchor-$anchor"
++        check(anchor >= 0)
++        return ParcelFileDescriptor.adoptFd(anchor)
++    }
++
+     private fun number(args: Bundle, name: String, range: IntRange): Int {
+@@ -70,2 +106,3 @@
+-    private suspend fun step(anchor: Int, phase: Phase, port: Int, vault: String): UUID {
++    private suspend fun step(anchor: Int, phase: Phase, port: Int, vault: String,
++                             readInput: () -> ByteArray): UUID {
+         val origin = "http://127.0.0.1:$port"
+@@ -76,3 +113,3 @@
+             Phase.PENDING -> {
+-                val input = checkNotNull(consume(anchor))
++                val input = readInput()
+                 val receipt = try {
+@@ -92,3 +129,3 @@
+                     check(!recovery.exists())
+-                    val input = checkNotNull(consume(anchor))
++                    val input = readInput()
+                     try { recovery.unlock(input) } finally { input.fill(0) }

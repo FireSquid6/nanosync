@@ -1,0 +1,118 @@
+namespace nanosync_daemon
+
+priv fn remove_connection(client: str, choice: str, force: bool, mut scheduler: Scheduler) -> str
+    needs { ScheduleStore, std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_http.Native }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let registry = ensure_state_directory(client, "registry-lock")?
+    let result = ""
+    with_daemon_owner(registry, { =>
+        let server = select_registration(client, choice)?
+        let attached: Vec<Binding> = []
+        let ids: Vec<str> = []
+        for binding in read_bindings(client)? {
+            if binding.server_id == server.id {
+                attached.push(binding.clone())
+                ids.push(binding.connection_id.clone())
+            }
+        }
+        if !attached.is_empty() && !force { fail Error.Removing }
+        // The preview has one synchronous worker; never forget an undrained operation.
+        for id in ids { if scheduler.status(id)?.running { fail Error.Busy } }
+        scheduler.begin_remove(ids)?
+        errdefer scheduler.remove_done(false) ?? ()
+        remove_locked_bindings(client, attached, server.id)?
+        scheduler.remove_done(true) catch { _ => fail Error.PersistenceUncertain }
+        result = "{\"serverId\":\"${server.id}\",\"removed\":true,\"remotelyRevoked\":false}"
+    }) catch {
+        error => {
+            if !result.is_empty() { fail Error.PersistenceUncertain }
+            fail error
+        },
+    }
+    result
+}
+
+// Hold every replica lock, in saved UUID order, before validating or changing any binding.
+priv fn remove_locked_bindings(client: str, bindings: Vec<Binding>, server: str)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random }
+    fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let leases = Vec.new_linear<OwnerLease>()
+    defer leases.drain_with { move lease => close_owner(move lease) ?? () }
+    let replicas = ensure_state_directory(client, "replicas")?
+    for binding in bindings {
+        let replica = ensure_state_directory(replicas, binding.connection_id)?
+        leases.push_linear(acquire_owner(replica)?)
+    }
+    for binding in bindings { validate_removal_root(client, binding)? }
+    {
+        for binding in bindings { remove_binding_files(client, binding)? }
+        unlink_private_record(std.path.join(client, "servers"), "$server.json")?
+    } catch { _ => fail Error.PersistenceUncertain }
+    while !leases.is_empty() {
+        let lease = leases.pop_linear() catch { NotFound { .. } => fail Error.Invalid }
+        close_owner(move lease) catch { _ => fail ScheduleFileError.CommitUnknown }
+    }
+}
+
+priv fn validate_removal_root(client: str, binding: Binding)
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = binding.root
+    if paths_overlap(root, client) { fail ScheduleFileError.Unsafe }
+    let exists = { std.os.lstat(root)?; true } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => false,
+        _ => ?,
+    }
+    if !exists { return }
+    if std.sys.Fs.resolve(root)? != root { fail ScheduleFileError.Unsafe }
+    let directory = std.os.DirFd.open_dir_nofollow(root)?
+    defer directory.close() ?? ()
+    let stamp = directory.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.os.current_euid() != .Some(std.sys.stat_uid(stamp)) { fail ScheduleFileError.Unsafe }
+    let .Some(text) = read_private_state(directory, ".nanosync", 512)? else { fail Error.Unknown }
+    let fields = std.json.Cursor.new(text)
+    let seen: Set<str> = Set.new()
+    while (fields.next_field()?) is .Some(field) { if !seen.insert(rpc_field_name(field.key_raw)?) { fail .Invalid } }
+    if !fields.at_end() || seen.len() != 2 { fail .Invalid }
+    let marker = std.json.Cursor.new(text)
+    if marker.field("version")?.as_f64()? != 1.0 || marker.field("connectionId")?.as_str()? != binding.connection_id { fail .Invalid }
+    if !same_schedule_stamp(stamp, std.os.lstat(root)?) { fail ScheduleFileError.Unsafe }
+}
+
+priv fn unlink_private_record(path: str, name: str)
+    needs { std.os.Libc, std.sys.Fs }
+    fails { ScheduleFileError, std.os.Errno, std.sys.IoError } {
+    let directory = open_schedule_directory(path)?
+    defer directory.close() ?? ()
+    if (private_file_stamp(directory, name)?).is_none() { fail .Unsafe }
+    directory.unlink_at(name, 0)?
+    directory.sync() catch { _ => fail ScheduleFileError.CommitUnknown }
+}
+
+priv fn remove_binding_files(client: str, binding: Binding)
+    needs { std.os.Libc, std.sys.Fs }
+    fails { Error, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
+    validate_removal_root(client, binding)?
+    let exists = { std.os.lstat(binding.root)?; true } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => false,
+        _ => ?,
+    }
+    if exists {
+        let root = std.os.DirFd.open_dir_nofollow(binding.root)?
+        defer root.close() ?? ()
+        root.unlink_at(".nanosync", 0)?
+        root.sync() catch { _ => fail ScheduleFileError.CommitUnknown }
+    }
+    unlink_private_record(std.path.join(client, "connections"), "${binding.connection_id}.json")?
+    let replica = open_schedule_directory(std.path.join(std.path.join(client, "replicas"), binding.connection_id))?
+    defer replica.close() ?? ()
+    for name in ["chunks", "local.sqlite", "local.sqlite-wal", "local.sqlite-shm", "local.sqlite-journal"] {
+        let stamp = replica.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => continue,
+            _ => ?,
+        }
+        if (std.sys.stat_mode(stamp) & 0o170000) == 0o040000 { replica.remove_tree_at_bytes(name)? }
+        else { replica.unlink_at(name, 0)? }
+    }
+    replica.sync() catch { _ => fail ScheduleFileError.CommitUnknown }
+}
