@@ -84,6 +84,14 @@ mkdir -p "$out"
 bun blood-client/interop/real-server.ts "$out/nanosync-interop"
 ```
 
+For only populated local vault deletion parity, pass the **normal CLI**, not the interop probe:
+
+```sh
+bun blood-client/interop/real-server.ts "$out/nanosync" --cli-vault-delete-only
+```
+
+This opt-in provisions two disposable named vaults in Bun-compatible storage, enrolls a real client, and commits a chunk and non-genesis head through ordinary uploads. After stopping the owner, separate copied stores exercise Blood/Bun confirmation refusal, exact JSON success streams, human/JSON views, and read-only persisted-state/file-stat checks. It checks tombstoning with cleanup pending, not physical object GC. Run in a private network/PID/tmp namespace; see [captured commands and limits](cli-linux-parity-evidence.md#populated-vault-deletion-at-clean-1b62ff4).
+
 The real-server fixture runs two Blood replicas through a full sync pass: one publishes, the other preserves its stale proposal, publishes a two-parent text merge, and both converge. It also checks first sync of populated folders into an already populated vault: local-only and remote-only files survive, same-path file conflicts retain both contents, and a local file conflicting with a remote directory is preserved under a conflict name. An identical independent import adopts existing identities without replacing local content. Reopened frozen imports reject unexpected local files and changed content before merging, then resume once the original tree is restored.
 
 The `core-history` portion starts two Blood replicas from shared nonempty history, leaves one offline, then advances four remote revisions including a two-parent merge. It verifies nonoverlapping text convergence, an overlapping edit/revert retaining the offline conflict copy, local-only and remote-only additions, and unchanged file preservation. Shared history is reconciled one accepted revision at a time through authenticated prepared merge branches; only the final merge advances the accepted server head. Separate probe processes resume both a frozen original branch and an accepted multi-step merge before apply. Changed frozen worktrees are refused without overwriting files.

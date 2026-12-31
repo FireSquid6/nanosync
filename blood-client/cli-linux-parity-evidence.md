@@ -4534,3 +4534,222 @@ Only inactive ELF, runner/checker, ABI/closure/build/hygiene metadata and safe
 validated summaries/socket metadata remained in OUT for t41; no usable fixture state, raw PTY trace, receipt or credential file. t41 verified the binary and fixture hashes, reran `bash "$OUT/run.sh" t41-vault-retry` and `bash "$OUT/run.sh" t41-owner-init owner-init`, then ran `"$PYTHON" "$OUT/verify.py" "$OUT" t41-vault-retry t41-owner-init`. All 18 observations passed with empty stderr, only namespace setup socket calls, and no surviving fixture scratch or traced process. The coordinator removed only this OUT and checked its absence. Not rerun: other EOF/key/signal
 modes, whole suites, Blood check/lint/tests (no Blood changes), installed release,
 other platforms or mobile. No broader recovery/retry or parity-gate closure.
+
+## Populated vault deletion at clean `1b62ff4`
+
+Started clean at `1b62ff4` (`Distinguish active prompt input hangup from pre-launch
+EOF`). Read the CLI automation/deletion/storage documentation, earlier
+noninteractive refusal checks and the genesis-only deletion evidence above.
+Only `interop/real-server.ts`, new `interop/cli-vault-delete.ts`, the README and
+this evidence change. No product mismatch was found or product code changed.
+
+### Scope and real population
+
+The dedicated `--cli-vault-delete-only` opt-in takes the **normal CLI ELF**,
+not an interop/server-preview binary; it does not run the default replica suite.
+It reuses the real-server fixture's ephemeral loopback port helper and existing
+`initializeServerOwner`, `runServer`, enrollment/unlock and `HttpRemote` APIs.
+Normal Bun CLI creation provisions exactly two named vaults, `populated-selected`
+and `survivor`, with protected recovery-file delivery. Enrollment submits a real
+request, approves it through the existing local owner operation and resumes it;
+no token, authority, ciphertext, ledger or catalog rows are fabricated.
+
+This is the existing **Bun-compatible metadata schema v6 and vault-scoped
+object layout**, not a pre-v6 migration or old unnamed `singleton=1` object-path
+experiment. The old bootstrap-only vault is unnamed and unavailable to normal
+CLI selection, so the opt-in deliberately uses ordinary named provisioning
+rather than patching its metadata. Both implementations receive separate
+stopped, compatible copies of the same template.
+
+The selected vault gets a real encrypted `fixture.txt` chunk and ordinary
+`HttpRemote.publish` upload/advance from genesis sequence 1 to sequence **2**,
+with an actual parent edge and committed manifest. Normal head retrieval and
+chunk download verify that seed before shutdown. Its catalog has **three**
+objects: genesis manifest, chunk, non-genesis manifest; the survivor stays at
+sequence **1**, with one genesis manifest. No recovery material or object bytes
+are printed or retained outside the disposable runtime namespace.
+
+The fixture awaits `runServer.stop()`, verifies loopback connection refusal and
+absence of `.sync-owner`, **then** copies the store and invokes destructive
+commands. The copied Blood ELF lives under `installed prefix with spaces/bin`,
+with a CWD outside the checkout, sanitized environment, PATH containing only
+that prefix and legacy fallback explicitly unavailable. Bun is invoked by its
+absolute pinned path against unchanged CLI source; it is the oracle, not a
+Blood runtime dependency. No personal state is mounted into runtime.
+
+### Observed comparison
+
+For **both** implementations, exact command stdout/stderr and status assertions
+pass. `$SELECTED` and `$SURVIVOR` below stand for disposable UUIDs; `$ROOT` is a
+separate private store per implementation. Every invocation adds
+`--non-interactive`; `$CLI` is either the copied ELF or pinned Bun plus main.ts.
+
+```sh
+$CLI server --server-dir "$ROOT" vaults delete --vault "$SELECTED" --json --yes --non-interactive
+# exit 2; empty stdout; warning then INPUT_REQUIRED on stderr
+$CLI server --server-dir "$ROOT" vaults delete --vault "$SELECTED" --json --confirm-delete "$SURVIVOR" --non-interactive
+# exit 2; empty stdout; warning then INVALID_INPUT on stderr
+$CLI server --server-dir "$ROOT" vaults delete --vault "$SELECTED" --json --force --non-interactive
+# exit 2; empty stdout; INVALID_INPUT unknown option '--force', no deletion warning
+$CLI server --server-dir "$ROOT" vaults delete --vault "$SELECTED" --json --confirm-delete "$SELECTED" --non-interactive
+# exit 0; exact success below on stdout; only permanent-deletion warning on stderr
+$CLI server --server-dir "$ROOT" vaults view --json --non-interactive
+$CLI server --server-dir "$ROOT" vaults view --non-interactive
+```
+
+The missing-confirmation error is exactly
+`--confirm-delete <same vault UUID> is required in scripts; --yes/--force cannot authorize deletion`;
+the wrong-confirmation error is exactly
+`--confirm-delete must equal --vault UUID`. `--force` is actually **unsupported**
+for this command, not an accepted override. The fixture checks each refusal
+leaves all inspected state unchanged. No PTY or confirmation bypass was needed;
+this does not extend the earlier exact-name PTY evidence to populated stores.
+
+Exact machine success (UUID redacted) is one newline-terminated stdout document:
+
+```json
+{"ok":true,"code":"OK","data":{"vaultId":"<SELECTED>","status":"deleted","cleanup":"pending"}}
+```
+
+JSON-mode stderr is exactly the ordinary unprefixed `PERMANENT deletion: ...`
+warning, with run-specific root/name/UUID and the existing backup/offline-client
+warning; no success result appears there. Both human and JSON views list only
+`survivor`, with its original UUID/name and sequence 1. The human result is
+compared with the existing ordinary formatter, not a custom interpretation.
+
+Read-only SQLite inspection before/after checks both vaults' persisted
+name/head/sequence, catalog object IDs/types/lengths, accepted revision IDs and
+manifest IDs, parent edges, revision references, recovery-wrap presence, migration
+ledger, deletion marker and local deletion audit. It never selects key/wrap
+contents or opens ciphertext files for this inspection. Catalogued files are
+`lstat` checked as private single-link regular files of catalogued length.
+After success, **all those original rows and all four catalogued files remain**;
+only the selected vault's pending tombstone and one server-local `vault.deleted`
+audit observation are added among inspected records. The survivor is unchanged.
+Views do not advance cleanup. This proves logical tombstoning/visibility and
+**pending** cleanup, not metadata reclamation, object-content byte equality,
+secure erasure, physical object GC or cleanup completion. In particular the
+selected chunk file is **left present**, not removed, at the observation boundary.
+
+### Pinned build, ABI and exact isolated proof
+
+Private retained OUT: `/tmp/ns-cli-populated-delete.fzXSo1` (0700).
+Blood **0.0.23 #304e45c1**, package/store vintage **ce5d0f30**, Bun **1.4.2**,
+Linux x86-64. Fresh optimized `BLOOD_CPU=generic` ordinary `nanosync_cli.main`:
+
+- ELF: `d3708bf76eb648b7a1db3e22a42692bdba133c314e77e7a7d46d10afd2e7e612`
+- `real-server.ts`: `086cb003c1487fe5e72105dd0c6905cfaf27d9551db66ab74e4f44791e10482a`
+- `cli-vault-delete.ts`: `5997ec692b448955618de1a6c684ee4d387585b369f6a410ceb08625167f6c6c`
+
+`abi.log` records file/readelf/ldd and exact versions. Stripped dynamic PIE,
+x86-64-baseline ISA note, Linux 3.10.0 ABI note, GLIBC symbols through **2.42**,
+loader `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`.
+Direct libraries are libm, llhttp 9.4, pthread, crypto 3, sqlite3, curl 4,
+unistring 5 and libc; all resolve to captured Nix paths. The runtime explicit
+glibc/gcc library path replaces unavailable checkout build-library RUNPATHs.
+This remains a Nix-host copied-prefix Linux preview, not a portable release,
+minimum CPU/ABI qualification or installer test. `final-hashes`/`fixture.sha256`
+are authoritative for final fixture hashes (ABI collection preceded final
+fixture-only assertion edits).
+
+Exact build preparation from checkout root, using cached dependencies only:
+
+```sh
+umask 077
+OUT=$(mktemp -d /tmp/ns-cli-populated-delete.XXXXXX)
+mkdir -m700 "$OUT"/{home,config,cache,data,state,runtime}
+cp -a /home/firesquid/.cache/blood/v1/pkgs "$OUT/pkg-cache"
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+(cd blood-client && BLOOD_OFFLINE=1 BLOOD_DAEMON=0 BLOOD_CPU=generic BLOOD_PKG_CACHE="$OUT/pkg-cache" \
+ /usr/bin/bwrap --unshare-net --die-with-parent --ro-bind / / --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --setenv HOME "$OUT/home" --setenv XDG_CONFIG_HOME "$OUT/config" --setenv XDG_CACHE_HOME "$OUT/cache" \
+ --setenv XDG_DATA_HOME "$OUT/data" --setenv XDG_STATE_HOME "$OUT/state" --setenv XDG_RUNTIME_DIR "$OUT/runtime" \
+ -- nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+```
+
+Retained `build.sh` implements that command; `build.sh check cli` and
+`build.sh lint cli` replace only the final Blood arguments. Both exit **0**;
+lint reports the existing `nanosync_cli.choose` unused-`std.Malformed` advice.
+No Blood files were changed and no native/full test suites were run.
+
+Closure preparation used:
+
+```sh
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+NIX=/nix/var/nix/profiles/default/bin/nix
+{ ldd "$OUT/nanosync"; ldd "$BUN"; printf '%s\n' "$BUN" /nix/store/j7qx4s4mr17j1wqgvqdzj33lmrnzb387-gcc-16.2.0-lib; } |
+ grep -oE '/nix/store/[^/ ]+' | sort -u > "$OUT/runtime-roots"
+"$NIX" path-info --offline -r $(<"$OUT/runtime-roots") | sort -u > "$OUT/runtime-closure"
+"$NIX" store verify --offline --no-trust $(<"$OUT/runtime-closure") > "$OUT/store-verify.log" 2>&1
+bash "$OUT/run.sh" final
+"$PYTHON" "$OUT/verify.py" final > "$OUT/final.verification.json"
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --module preserve --moduleResolution bundler --target esnext --types bun --skipLibCheck --allowImportingTsExtensions blood-client/interop/cli-vault-delete.ts blood-client/interop/real-server.ts
+"$PYTHON" /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/cli-vault-delete.ts blood-client/interop/real-server.ts --json
+```
+
+All **22** runtime closure paths verify. Retained `run.sh` checks artifact and
+fixture digests, mounts that closure and this checkout read-only at `/repo`,
+mounts only the ELF at `/input/nanosync`, and uses private proc/dev/tmp plus
+`bwrap --unshare-all --die-with-parent --new-session --clearenv`. HOME `/tmp`,
+PATH `/absent`, cwd `/tmp`, LC_ALL `C.UTF-8`, explicit captured glibc/gcc
+`LD_LIBRARY_PATH`. There is no host HOME/tmp/etc or writable checkout mount.
+The inner command is exactly:
+
+```sh
+<BUN> /repo/blood-client/interop/real-server.ts /input/nanosync --cli-vault-delete-only
+```
+
+An outer 300-second timeout is a hang safety guard, not a timing assertion.
+Strace is restricted to `socket,bind,connect,listen,accept,accept4,getsockname,getpeername,shutdown`;
+no read/write, HTTP/PTY payload, argv/environment or secret tracing.
+The final proof exits 0. Its safe stderr is exactly six public enrollment
+instruction/status lines, not unexpected CLI stderr; CLI streams are separately
+captured/asserted inside the fixture. Verifier checks both safe summaries,
+all traced IP addresses **127.0.0.1 only**, scratch-removal sentinel and absence
+of **142** traced host process/thread IDs. Every ordinary command is awaited;
+the server releases ownership/listener before deletion and all fixture roots,
+keys, recovery files and copied executables are removed in `finally` and by
+namespace destruction. No application state or owned child remains.
+
+Two initial fixture-development failures were not product failures: `runServer`
+rejects port 0 (fixed by reusing the existing free-port helper), and the first
+expectation treated `--force` as accepted (it is unknown in both CLIs). A
+subsequent successful development pass preceded final assertion tightening;
+`final` is the completed final-digest proof. No failures were hidden by relaxing
+confirmation, stream, persisted-state or cleanup expectations. Typechecking,
+whitespace and codehygiene execution pass. Hygiene 0.5.0 still flags long exact
+SQL/protocol/assertion lines; they are not a clean structural-lint claim. Its
+advertised 0.8.0 update was not installed.
+
+### Teardown and independent replay handoff
+
+Only compiler scratch/cache/HOME/XDG from this run are removed after checks:
+
+```sh
+find "$OUT/pkg-cache" "$OUT/store" -type d -exec chmod u+w {} +
+rm -rf -- "$OUT/pkg-cache" "$OUT/store" "$OUT/home" "$OUT/config" "$OUT/cache" "$OUT/data" "$OUT/state" "$OUT/runtime"
+rm -- /tmp/ns-cli-populated-delete-current
+git diff --quiet 1b62ff4 -- packages bun.lock package.json blood-client/cli blood-client/flake.nix blood-client/flake.lock blood-client/package.lock flake.nix flake.lock
+git diff --cached --exit-code
+git diff --check
+```
+
+Retain only inert ELF, scripts, digest/ABI/closure/check logs, safe observations
+and socket metadata in this exact OUT for coordinator review. Independent
+coordinator replay passed independently once: both exact stream pairs, all retained files, pending cleanup, loopback-only traffic and teardown. The commands used were:
+
+```sh
+OUT=/tmp/ns-cli-populated-delete.fzXSo1
+bash "$OUT/run.sh" coordinator
+/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3 "$OUT/verify.py" coordinator
+# To reproduce after cleanup, rebuild into fresh OUT and restore the replay scripts
+# and runtime-closure from .cache/cli-populated-delete-1b62ff4 on minibox-one.
+# The coordinator removed the original OUT, including its binaries and traces.
+```
+
+No personal-state testing, dependency installation/update, agent, host/mobile
+runtime, crypto research, persistent goal, commit, staging or push. Not run:
+PTY on populated stores, physical cleanup/GC, legacy singleton migration,
+whole suites, other platforms, installer/release qualification or broader
+parity gates. No physical object-GC parity claim is made.

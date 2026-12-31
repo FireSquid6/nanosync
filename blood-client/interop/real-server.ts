@@ -74,8 +74,12 @@ async function runProbe(binary: string, input: object, ...args: string[]): Promi
 
 const binary = process.argv[2];
 if (!binary) {
-  throw new Error('usage: bun blood-client/interop/real-server.ts BLOOD_INTEROP_BINARY');
+  throw new Error('usage: bun blood-client/interop/real-server.ts BLOOD_INTEROP_BINARY | BLOOD_CLI --cli-vault-delete-only');
 }
+if (process.argv[3] === '--cli-vault-delete-only') {
+  const { cliVaultDelete } = await import('./cli-vault-delete.ts');
+  await cliVaultDelete(binary, await loopbackPort());
+} else {
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-interop-'));
 let server: Awaited<ReturnType<typeof runServer>> | undefined;
 try {
@@ -524,4 +528,5 @@ try {
   console.log('Blood replicas converged, including populated first sync and durable import recovery; unchanged heads skipped a full pass.');
 } finally {
   try { await server?.stop(); } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
 }
