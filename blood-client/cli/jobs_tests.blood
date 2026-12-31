@@ -306,6 +306,66 @@ test "job YAML float keys stay refused through duplicates aliases merges and inv
     ] { assert((try parse_jobs(source)).is_err()) }
 } }
 
+test "job YAML single mapping merges retain overrides duplicates and literal argv" { provide { Native } {
+    for key in ["<<", "'<<'", "\"\\x3c<\"", "!!str <<", "!!merge <<", "!<tag:yaml.org,2002:merge> <<", "!!%6derge <<", "!custom <<"] {
+        for body in [
+            "$key: {name: ignored, name: x, command: [], command: [echo, 'literal; not a shell', ''], timeoutMs: 0}, timeoutMs: 12",
+            "timeoutMs: 12, $key: {name: ignored, name: x, command: [], command: [echo, 'literal; not a shell', ''], timeoutMs: 0}",
+        ] {
+            let groups = parse_jobs("jobs: {dev: [{$body}]}")?
+            let .Some(jobs) = groups.lookup("dev") else { assert(false); return }
+            assert(jobs.len() == 1 && jobs[0].name == "x")
+            assert(jobs[0].argv == ["echo", "literal; not a shell", ""] && jobs[0].timeout_ms == .Some(12))
+        }
+    }
+    let groups = parse_jobs("jobs: {dev: [&sample {name: x, command: [echo, ok], file: &file {pattern: literal, events: [create]}}], other: [{name: first, <<: *sample, name: kept, file: {events: [update], <<: *file}}]}")?
+    assert(groups.keys_view() == ["dev", "other"])
+    let .Some(jobs) = groups.lookup("other") else { assert(false); return }
+    assert(jobs.len() == 1 && jobs[0].name == "kept" && jobs[0].argv == ["echo", "ok"])
+    assert(jobs[0].events == ["update"])
+    let .Some(pattern) = jobs[0].pattern else { assert(false); return }
+    assert(match_job_pattern(pattern, "literal")?)
+} }
+
+test "job YAML merges preserve schema validation and refuse expanded merge shapes" { provide { Native } {
+    for body in [
+        "<<: {name: x, command: []}", "<<: {name: bad/name, command: [echo]}",
+        "<<: {name: x, command: [false]}", "<<: {name: x, command: [echo, \"\\0\"]}",
+        "<<: {name: x, command: [echo], timeoutMs: 0}",
+        "<<: {name: x, command: [echo], cron: nonsense}",
+        "<<: {name: x, command: [echo], file: {pattern: '[', events: [create]}}",
+        "<<: {name: x, command: [echo], file: {pattern: x, events: [read]}}",
+        "<<: {name: x, command: [echo], unknown: x}",
+        "<<: {name: x, command: [echo]}, command: []",
+        "<<: {name: x, command: [echo], file: {<<: {pattern: x, events: [create], unknown: x}}}",
+        "<<: *missing", "<<: null", "<<: text", "<<: []", "<<: [{name: x, command: [echo]}]",
+        "<<: {name: x, command: [echo]}, <<: {}",
+        "<<: {<<: {name: x, command: [echo]}}",
+    ] { assert((try parse_jobs("jobs: {dev: [{$body}]}" )).is_err()) }
+    assert((try parse_jobs("jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}" )).is_err())
+    assert((try parse_jobs("jobs: {dev: [&sample {<<: *sample, name: x, command: [echo]}]}" )).is_err())
+    assert((try parse_jobs("<<: {jobs: {dev: []}}" )).is_err())
+    assert((try parse_jobs("jobs: {<<: {dev: []}}" )).is_err())
+} }
+
+test "job YAML merge scans share a bounded budget and retain input depth limits" { provide { Native } {
+    let source = "jobs: {dev: [&sample {name: base,"
+    for _ in 0..1000 { source.push("command: [echo],") }
+    source.push("}")
+    for index in 0..32 { source.push(",{<<: *sample, name: j$index}") }
+    assert(parse_jobs("$source]}")?.len() == 1)
+    source.push(",{<<: *sample, name: over}]}")
+    assert((try parse_jobs(source)).is_err())
+    let deep = "jobs: {dev: [{<<: {name: x, command: "
+    for _ in 0..33 { deep.push("[") }
+    for _ in 0..33 { deep.push("]") }
+    deep.push("}, command: [echo]}]}")
+    assert((try parse_jobs(deep)).is_err())
+    let oversized = "jobs: {dev: [{<<: {name: x, command: [echo]}}]}\n#"
+    for _ in 0..65_536 { oversized.push("x") }
+    assert((try parse_jobs(oversized)).is_err())
+} }
+
 test "job identifiers and timeout boundaries are explicit" { provide { Native } {
     for valid in ["a", "1", "dev.build-1_x"] { assert(job_name(valid)) }
     for invalid in ["", ".hidden", "../outside", "group name", "x\n", "λ"] { assert(!job_name(invalid)) }

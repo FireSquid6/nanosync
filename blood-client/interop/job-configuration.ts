@@ -148,16 +148,103 @@ function compare(cases: Case[], expected: Result[], actual: Result[], zone: stri
   }
 }
 
+function mergeCases(): Case[] {
+  const cases: Case[] = [];
+  const add = (label: string, source: string, accepted: boolean, gap?: Case['gap']) => {
+    const request: Request = { mode: 'config', source };
+    assert.equal(oracle(request).accepted, accepted, label);
+    cases.push({ label: `YAML merge ${label}`, request, gap });
+  };
+  for (const key of ['<<', '"<<"', "'<<'", '"\\x3c<"', '!!str <<', '!!merge <<',
+    '!<tag:yaml.org,2002:merge> <<', '!!%6derge <<', '!merge <<', '!custom <<']) {
+    for (const [body, name] of [
+      [`${key}: {name: x, command: [echo, ok]}`, 'x'],
+      [`name: kept, ${key}: {name: x, command: [echo, ok]}`, 'kept'],
+      [`${key}: {name: x, command: [echo, ok]}, name: kept`, 'kept'],
+      [`name: first, ${key}: {name: x, command: [echo, ok]}, name: last`, 'last'],
+      [`${key}: {name: ignored, name: x, command: [], command: [echo, ok], `
+        + 'timeoutMs: 0}, timeoutMs: 12', 'x'],
+    ] as const) {
+      const source = `jobs: {dev: [{${body}}]}`;
+      const result = oracle({ mode: 'config', source });
+      assert.equal(result.groups.dev?.[0]?.name, name);
+      assert.deepEqual(result.groups.dev?.[0]?.command, ['echo', 'ok']);
+      add(body, source, true);
+    }
+  }
+  for (const source of [
+    'jobs: {dev: [&sample {name: x, command: [echo, ok]}], other: [{<<: *sample, name: y}]}',
+    'jobs: {dev: [{<<: {name: x, command: [echo], cron: bad}, cron: "@daily"}]}',
+    'jobs: {dev: [{<<: {name: x, command: [echo], file: invalid}, file: {pattern: x, events: [create]}}]}',
+    'jobs: {dev: [{name: x, command: [echo], '
+      + 'file: {events: [update], <<: {pattern: x, events: [read]}}}]}',
+    'jobs: {dev: [&sample {name: x, command: [echo], '
+      + 'file: &file {pattern: x, events: [create]}}], '
+      + 'other: [{<<: *sample, name: y, file: {<<: *file, events: [delete]}}]}',
+    'jobs: {dev: [{<<: {name: x, command: [echo, "literal; not a shell", ""]}}]}',
+    'jobs: {dev: [{<<: {name: x, command: [echo], timeoutMs: 2147483647}}]}',
+    'jobs: {dev: [{<<: {name: x, command: [echo], timeoutMs: 1}}]}',
+  ]) add(source, source, true);
+  for (const body of [
+    '<<: {name: x, command: []}', '<<: {name: bad/name, command: [echo]}',
+    '<<: {name: x, command: [false]}', '<<: {name: x, command: [echo, "\\0"]}',
+    '<<: {name: x, command: [echo], timeoutMs: 0}',
+    '<<: {name: x, command: [echo], timeoutMs: 2147483648}',
+    '<<: {name: x, command: [echo], timeoutMs: "1"}',
+    '<<: {name: x, command: [echo], cron: nonsense}',
+    '<<: {name: x, command: [echo], file: {pattern: "[", events: [create]}}',
+    '<<: {name: x, command: [echo], file: {pattern: x, events: [read]}}',
+    '<<: {name: x, command: [echo], unknown: x}', '<<: {name: x, command: [echo]}, command: []',
+    '<<: *missing', '<<: null', '<<: text', '<<: 1', '<<: []', '<<: [null]',
+    '<<: {name: x, command: [echo], file: {<<: {pattern: x, events: [create], unknown: x}}}',
+  ]) add(body, `jobs: {dev: [{${body}}]}`, false);
+  add('duplicate names', 'jobs: {dev: [&sample {name: x, command: [echo]}, {<<: *sample}]}', false);
+  for (const [body, name, command] of [
+    ['<<: {name: x, command: [echo]}, <<: {name: y, command: [printf]}', 'x', ['echo']],
+    ['<<: [{name: x, command: [echo]}, {name: y, command: [printf]}]', 'x', ['echo']],
+    ['<<: [{name: y, command: [printf]}, {name: x, command: [echo]}]', 'y', ['printf']],
+    ['<<: {name: x}, <<: {command: [echo]}', 'x', ['echo']],
+    ['<<: [{name: x}, {command: [echo]}]', 'x', ['echo']],
+    ['<<: {<<: {name: x, command: [echo]}}', 'x', ['echo']],
+    ['name: x, command: [echo], <<: [null]', 'x', ['echo']],
+  ] as const) {
+    const source = `jobs: {dev: [{${body}}]}`;
+    const result = oracle({ mode: 'config', source });
+    assert.equal(result.groups.dev?.[0]?.name, name);
+    assert.deepEqual(result.groups.dev?.[0]?.command, command);
+    add(body, source, true, 'refused');
+  }
+  for (const source of ['<<: {jobs: {dev: []}}', 'jobs: {<<: {dev: []}}']) {
+    add('root/groups stay excluded', source, true, 'refused');
+  }
+  const base = `jobs: {dev: [&sample {name: base, ${'command: [echo],'.repeat(1000)}}`;
+  const aliases = Array.from({ length: 32 }, (_, index) => `,{<<: *sample, name: j${index}}`);
+  const within = base + aliases.join('');
+  add('shared scan budget within', `${within}]}`, true);
+  add('shared scan budget over', `${within},{<<: *sample, name: over}]}`, true, 'refused');
+  const nested = '['.repeat(33) + ']'.repeat(33);
+  const deep = `jobs: {dev: [{<<: {name: x, command: ${nested}}, command: [echo]}]}`;
+  add('shadowed depth still bounded', deep, true, 'refused');
+  return cases;
+}
+
 assert.equal(Bun.version, '1.4.2');
 const cronerManifest = new URL('../../packages/cli/node_modules/croner/package.json', import.meta.url);
 assert.equal((await Bun.file(cronerManifest).json()).version, '11.0.1');
 if (process.argv[2] === '--oracle') {
   const requests = JSON.parse(await Bun.stdin.text()) as Request[];
   process.stdout.write(JSON.stringify(requests.map(oracle)));
+} else if (process.argv[3] === '--merges') {
+  const cases = mergeCases();
+  const requests = cases.map(item => item.request);
+  compare(cases, await probe([process.execPath, import.meta.path, '--oracle'], requests, 'UTC'),
+    await probe([resolve(process.argv[2]!)], requests, 'UTC'), 'UTC');
+  const refused = cases.filter(item => item.gap).length;
+  console.log(`job configuration merges: ${cases.length} cases; ${refused} explicit refusals`);
 } else {
   assert(process.argv[2], 'usage: bun job-configuration.ts BLOOD_JOB_CONFIGURATION_FIXTURE');
   const executable = resolve(process.argv[2]);
-  const cases: Case[] = [];
+  const cases: Case[] = mergeCases();
   const cron = (expression: string, after = '2026-02-01T00:00:00Z', gap?: Case['gap']) => {
     cases.push({ label: expression, gap,
       request: { mode: 'cron', expression, after, count: 4 } });

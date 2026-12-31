@@ -131,6 +131,46 @@ priv fn yaml_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>) fails {
     }
 }
 
+priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
+    if doc.kind(node) != .Map { fail invalid_jobs("Expected a YAML mapping") }
+    let fields: Map<str, yaml.NodeId> = Map.new()
+    let merge: Option<yaml.NodeId> = .None
+    let child = doc.first_child(node)
+    while child is .Some(key) {
+        let name = yaml_string(doc, key)?
+        let .Some(value) = doc.next_child(node, key) else { fail invalid_jobs("Invalid YAML mapping") }
+        if name == "<<" {
+            // shortcut: one nonrecursive mapping merge only; widen after separate Bun parity characterization.
+            if merge.is_some() { fail invalid_jobs("Multiple YAML merges are unsupported") }
+            let .Some(resolved) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
+            merge = .Some(resolved)
+        } else {
+            if !allowed.contains(name) { fail invalid_jobs("Unexpected job field: $name") }
+            fields.insert(name, value)
+        }
+        child = doc.next_child(node, value)
+    }
+    if merge is .Some(base) {
+        // Charge repeated anchor scans globally, without traversing or cloning value subtrees.
+        let work = doc.child_count(base)
+        if work > merge_budget { fail invalid_jobs("YAML merge work budget exceeded") }
+        merge_budget -= work
+        yaml_fields(doc, base, allowed)?
+        for name in allowed {
+            if !fields.contains(name) {
+                if doc.get(base, name) is .Some(value) { fields.insert(name.clone(), value) }
+            }
+        }
+    }
+    fields
+}
+
+priv fn yaml_job_node(doc: yaml.Doc, fields: Map<str, yaml.NodeId>, key: str) -> yaml.NodeId fails { Failure } {
+    let .Some(node) = fields.lookup(key) else { fail invalid_jobs("Missing job field: $key") }
+    let .Some(resolved) = doc.resolve(node) else { fail invalid_jobs("Invalid YAML alias") }
+    resolved
+}
+
 priv fn yaml_strings(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> fails { Failure } {
     if doc.kind(node) != .Seq { fail invalid_jobs("Expected an array of strings") }
     let result: Vec<str> = []
@@ -141,32 +181,31 @@ priv fn yaml_strings(doc: yaml.Doc, node: yaml.NodeId) -> Vec<str> fails { Failu
     result
 }
 
-priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId) -> Job needs { Native } fails { Failure } {
+priv fn parse_job(doc: yaml.Doc, source_node: yaml.NodeId, mut merge_budget: u64) -> Job needs { Native } fails { Failure } {
     let .Some(node) = doc.resolve(source_node) else { fail invalid_jobs("Invalid YAML alias") }
-    yaml_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"])?
-    let name = yaml_string(doc, yaml_node(doc, node, "name")?)?
-    let argv = yaml_strings(doc, yaml_node(doc, node, "command")?)?
+    let fields = yaml_job_fields(doc, node, ["name", "command", "file", "cron", "timeoutMs"], mut merge_budget)?
+    let name = yaml_string(doc, yaml_job_node(doc, fields, "name")?)?
+    let argv = yaml_strings(doc, yaml_job_node(doc, fields, "command")?)?
     if !job_name(name) || argv.is_empty() || argv[0].is_empty() { fail invalid_jobs("Invalid job: unique name and nonempty command argv required") }
     for arg in argv { if arg.contains("\0") { fail invalid_jobs("Job argv must not contain NUL") } }
     let result = Job { name, argv }
-    if doc.get(node, "timeoutMs").is_some() {
-        let timeout = yaml_node(doc, node, "timeoutMs")?
+    if fields.contains("timeoutMs") {
+        let timeout = yaml_job_node(doc, fields, "timeoutMs")?
         if doc.scalar_style(timeout) != .Plain { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
         let .Some(number) = doc.as_f64(timeout) else { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
         if !number.is_finite() || number < 1.0 || number > 2_147_483_647.0 || number.floor() != number { fail invalid_jobs("Invalid timeoutMs: expected an integer from 1 to 2147483647") }
         result.timeout_ms = .Some(number.to_u64())
     }
-    if doc.get(node, "file").is_some() {
-        let file = yaml_node(doc, node, "file")?
-        yaml_fields(doc, file, ["pattern", "events"])?
-        let pattern = yaml_string(doc, yaml_node(doc, file, "pattern")?)?
+    if fields.contains("file") {
+        let file = yaml_job_fields(doc, yaml_job_node(doc, fields, "file")?, ["pattern", "events"], mut merge_budget)?
+        let pattern = yaml_string(doc, yaml_job_node(doc, file, "pattern")?)?
         result.pattern = .Some(compile_job_pattern(pattern)?)
-        result.events = yaml_strings(doc, yaml_node(doc, file, "events")?)?
+        result.events = yaml_strings(doc, yaml_job_node(doc, file, "events")?)?
         if result.events.is_empty() { fail invalid_jobs("Invalid file trigger events") }
         for event in result.events { if !among(event, ["create", "update", "delete"]) { fail invalid_jobs("Invalid file trigger events") } }
     }
-    if doc.get(node, "cron").is_some() {
-        let cron = yaml_string(doc, yaml_node(doc, node, "cron")?)?
+    if fields.contains("cron") {
+        let cron = yaml_string(doc, yaml_job_node(doc, fields, "cron")?)?
         result.cron = .Some(parse_job_cron(cron)?)
     }
     result
@@ -197,6 +236,7 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Fa
         child = doc.next_child(groups, value)
     }
     let result: Map<str, Vec<Job>> = Map.new()
+    let merge_budget: u64 = 65_536
     for group in yaml_group_order(group_nodes) {
         let .Some(value) = group_nodes.lookup(group) else { fail invalid_jobs("Invalid group mapping") }
         let .Some(list) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
@@ -205,7 +245,7 @@ pub fn parse_jobs(source: str) -> Map<str, Vec<Job>> needs { Native } fails { Fa
         let names: Set<str> = Set.new()
         for index in 0..doc.child_count(list) {
             let .Some(item) = doc.at(list, index) else { fail invalid_jobs("Invalid job array") }
-            let job = parse_job(doc, item)?
+            let job = parse_job(doc, item, mut merge_budget)?
             if !names.insert(job.name.clone()) { fail invalid_jobs("Invalid job: duplicate name") }
             jobs.push(move job)
         }
