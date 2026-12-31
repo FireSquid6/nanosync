@@ -113,8 +113,15 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
     let length = integer(row, 1)?
     let version = integer(row, 2)?
     if length > EXISTING_READ_LIMIT.to_i64() { fail Error.Api { status: 503, code: "UNAVAILABLE" } }
+    // Only positive, supported catalog lengths may reject a range before touching disk.
+    let range: (u64, u64) = if length > 0 {
+        byte_range(request.range, length.to_u64()) catch {
+            Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */$length\r\n"),
+            _ => ?,
+        }
+    } else { (0, 0) }
     if length > OBJECT_LIMIT.to_i64() {
-        return download_existing(database, disk, identity, request, kind, id, checksum, length.to_u64(), version)?
+        return download_existing(database, disk, identity, request, kind, id, checksum, length.to_u64(), version, range)?
     }
     let bytes = disk.read(object_key(identity.legacy, identity.vault, kind, id))?
     let .Some(body) = bytes else {
@@ -125,9 +132,11 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
         mark_unavailable(database, identity, id, "corrupt")?
         fail Error.Api { status: 503, code: "UNAVAILABLE" }
     }
-    let (start, end) = byte_range(request.range, body.len()) catch {
-        Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */${body.len()}\r\n"),
-        _ => ?,
+    let (start, end) = if length > 0 { range } else {
+        byte_range(request.range, body.len()) catch {
+            Error.Api { status, code } => return error_reply(status, code, "Content-Range: bytes */${body.len()}\r\n"),
+            _ => ?,
+        }
     }
     let partial = !request.range.is_empty()
     let range_header = if partial { "Content-Range: bytes $start-${end - 1}/${body.len()}\r\n" } else { "" }
@@ -136,7 +145,7 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
 }
 
 priv fn download_existing(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request,
-    kind: nanosync_protocol.ObjectKind, id: str, checksum: str, length: u64, version: i64) -> Reply
+    kind: nanosync_protocol.ObjectKind, id: str, checksum: str, length: u64, version: i64, range: (u64, u64)) -> Reply
     needs { Native, nanosync_sqlite.Native } fails { Error } {
     let out: [u8; 112] = [0; 112]
     let file = provide { std.mem.Arena } {
@@ -155,13 +164,7 @@ priv fn download_existing(database: nanosync_sqlite.Database, disk: Disk, identi
         mark_unavailable(database, identity, id, "corrupt")?
         fail Error.Api { status: 503, code: "UNAVAILABLE" }
     }
-    let (start, end) = byte_range(request.range, length) catch {
-        Error.Api { status, code } => {
-            reply.close()
-            return error_reply(status, code, "Content-Range: bytes */$length\r\n")
-        },
-        _ => ?,
-    }
+    let (start, end) = range
     reply.start = start
     reply.end = end
     let partial = !request.range.is_empty()

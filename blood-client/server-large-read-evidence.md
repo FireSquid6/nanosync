@@ -1,3 +1,75 @@
+# Bounded GET range ordering at 36bd267 — independently verified
+
+Started clean at `36bd267214a5dc9273c123b5fea718253a8a4d01`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. Read legacy `ObjectService.get`/`parseRange`, Blood download/parser, route authorization, disk/Reply ownership, scanner, existing read tests, large-read fixture and evidence. No agents/goals, staging, commit/push, pins/dependencies/defaults, production baseline packages, native ABI, scheduler/queue, host/mobile/release changes.
+
+## Narrow change and parser comparison
+
+Legacy parses against catalog length before opening storage. Blood previously read/verified/marked first in both buffered and file-backed branches. Both parsers support one ASCII-decimal closed/open/suffix range, clip the end, reject zero suffix, reversed/out-of-bounds starts and values above JS's safe-integer ceiling, and return 416/MALFORMED_REQUEST with catalog Content-Range. Blood's empty string means absent Range; legacy distinguishes an absent header from an empty header (the latter is 416). Legacy's regex also has JavaScript `$` end-anchor semantics for a final newline in direct calls; that is not an accepted embedded-newline HTTP header case. Neither parser nor HTTP header grammar changed; no universal malformed-string equivalence claim.
+
+`download` now parses **once for positive catalog lengths through 67,108,864 inclusive**, before `Disk.read` or `Native.read_open`, and passes the validated tuple into `download_existing`. Invalid supported ranges return an ordinary 416 Reply before any object open/read/hash or GET integrity marking. Missing catalog still returns 404 first; above the existing read ceiling still returns 503 first without marking. Nonpositive catalog values retain the old disk/length/digest failure path and late zero-length parsing, not an early integer conversion or new 416 policy. Valid schema rows cannot contain nonpositive lengths; no schema bypass was used to fabricate them.
+
+All successful length/full-digest verification, range clipping, headers and selected-byte checks remain. Large reads still preverify before success and transfer the same owned fd through Reply to same-fd egress; `errdefer`, failed-write closure and transport borrowing remain unchanged. Invalid ranges no longer acquire an fd, so their former post-open explicit close is unnecessary. No legacy stream/digest change and no authorization bypass. This changes error precedence only for the requested positive in-cap case; it does not repair unavailable objects or lift any cap.
+
+## Executed verification
+
+- **24/24 default and 24/24 explicit native Blood tests pass** across read/server/maintenance/vault/admin/enrollment. New deterministic read tests use 109 and 8,388,609-byte catalogued fixtures: missing and same-length checksum-corrupt objects each return exact 416 JSON and catalog Content-Range for out-of-bounds, reversed, zero-suffix and malformed ranges, leaving integrity `verified` and checked-at NULL. Subsequent full and valid-range requests still return 503 and set missing/corrupt plus a non-NULL checked-at. No assertion depends on elapsed time or a timestamp changing. Missing-row 404 and invalid-range overcap 503 controls pass. Existing native fd/span/failed-write tests remain. The old corrupt+invalid expectation was intentionally changed to corrupt+valid, because the requested order now makes corrupt+invalid 416.
+- **Both final real-kernel isolated loopback fixtures pass**, preview and ordinary CLI human/JSON. The old full/valid-range matrix and all its byte/header, health, cap, handoff, stream, exit, listener and cleanup assertions are retained. Sizes: 99, 8,388,608, 8,388,609, 9,437,292, 67,108,864 and 67,108,865. Legacy full/valid reads remain 200/206 at every size; Blood remains 200/206 through 64 MiB and 503/UNAVAILABLE above it.
+- Before each old matrix, four new invalid requests assert exact public status/code/Content-Range. Legacy and Blood in-cap return **416 / MALFORMED_REQUEST / `bytes */length`**; Blood above cap returns **503 / UNAVAILABLE / no Content-Range**. Both runtimes additionally require **401 / UNAUTHORIZED / no Content-Range** without credentials and **404 / NOT_FOUND / no Content-Range** for an authorized absent row.
+- The existing offline missing 8 MiB+1 and same-length corrupt 9 MiB mutations remain under the normal ownership lease, with no live mutation. A normal legacy restart and then Blood each receive the four invalid ranges and return 416 with catalog length. Blood then runs the unchanged full/all-valid-range 503 matrix, exact 69-byte UNAVAILABLE body and absent Content-Range. Legacy full corrupt streaming is not relabelled as digest verification. Runtime scanner warnings remain exactly the existing missing=1/corrupt=1 contract.
+- **Catalog status/timestamp non-mutation is asserted in the deterministic native tests, not via a racy live-server snapshot:** the unchanged periodic scanner independently updates checked-at timestamps, including on already missing/corrupt rows. Runtime assertions cover the paired public requests; they do not claim the scanner is suspended. Buffered unavailable-object mutation coverage is native; small healthy and large healthy/unavailable paths run over real HTTP.
+- Existing native C self-check passes unchanged, including owning verifier cleanup, known-byte/digest/length/ceiling, positioned full/range reads, same-fd borrowing, partial cursor/retry, deadline/cancellation/failure cases and scratch removal. C warning gates, Blood check/lint, fresh preview/CLI builds and strict TypeScript pass. Offline codehygiene has no final squiggles after two layout-only blank lines; installed 0.5.0 advertises 0.8.0, not updated.
+
+Development-only refusals: the first native run required explicit tuple/list integer types; the next required owned clones of loop strings placed in Request. Both were fixed without policy changes; all final gates above pass. No sleeps, retries or wall-clock correctness bounds were added. Large opaque frames remain framing/checksum evidence, **not AEAD/decryption**.
+
+## Exact commands, ABI and cleanup
+
+From repository root. Actual private OUT: `/tmp/ns-range-order.YhbwuE`. Cached pinned tools only, fresh private Blood store, no target/CPU override. Commands redirected fixed-label logs into OUT; raw child streams remain in fixture memory and are neither printed nor saved. Runtime logs contain safe fixed stage/status/count labels only. Every fixture uses disposable credentials/state, owns/reaps its processes and asserts scratch/ownership removal. No real deployment or public-network access. The bwrap sandbox clears environment, hides home, mounts host/checkout read-only, isolates kernel network/PIDs and `/tmp`, and exposes only owned OUT writable. The outer timeout is a safety guard, not a correctness deadline.
+
+```sh
+git status --short
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+OUT=$(mktemp -d /tmp/ns-range-order.XXXXXX)
+chmod 700 "$OUT"
+mkdir -m 700 "$OUT/home"
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test --engine native server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood server-storage/admin_tests.blood server-storage/enrollment_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" test server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood server-storage/admin_tests.blood server-storage/enrollment_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" check nanosync_server_preview.main nanosync_cli.main server-storage/read_tests.blood server-storage/server_tests.blood server-storage/maintenance_tests.blood server-storage/vault_tests.blood server-storage/admin_tests.blood server-storage/enrollment_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" lint server-storage/objects.blood server-storage/read_tests.blood)
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview")
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync")
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/disk.c server-storage/transport.c)
+(cd blood-client && nix develop --offline path:. --command clang -std=c11 -Wall -Wextra -Werror -Wno-unused-command-line-argument interop/server-read-test.c -lcrypto -lllhttp -o "$OUT/read-test")
+/usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+  --ro-bind / / --tmpfs /home --ro-bind "$PWD" "$PWD" \
+  --tmpfs /tmp --bind "$OUT" "$OUT" --proc /proc --dev /dev \
+  --clearenv --setenv HOME "$OUT/home" --setenv PATH /usr/bin:/bin \
+  --chdir "$PWD" /usr/bin/timeout --signal=TERM --kill-after=10s 180s \
+  "$OUT/read-test"
+# Same bwrap prefix, separately executed with each final executable/argument list:
+# "$BUN" blood-client/interop/server-large-read.ts "$OUT/server-preview"
+# "$BUN" blood-client/interop/server-large-read.ts "$OUT/nanosync" --cli-server-run
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-large-read.ts
+(cd blood-client && nix develop --offline path:. --command python3 /home/firesquid/.pi/agent/skills/codehygiene "$PWD/interop/server-large-read.ts" --json)
+{ uname -sm; blood --version; "$BUN" --version; file "$OUT/server-preview" "$OUT/nanosync"; readelf -l "$OUT/server-preview" | grep interpreter; readelf -l "$OUT/nanosync" | grep interpreter; ldd "$OUT/server-preview"; ldd "$OUT/nanosync"; sha256sum "$OUT/server-preview" "$OUT/nanosync"; }
+(cd blood-client && nix develop --offline path:. --command clang --version)
+git diff --exit-code -- packages blood-client/flake.nix blood-client/flake.lock blood-client/server-storage/disk.c blood-client/server-storage/transport.c blood-client/cli blood-client/server-preview
+git diff --cached --exit-code
+git diff --check
+rm -rf -- "$OUT"
+test ! -e "$OUT"
+rm -f -- /tmp/ns-range-order-current
+```
+
+Actual ABI: Linux x86_64; Blood **0.0.23** (`304e45c1`, store vintage `ce5d0f30`), Bun **1.4.2**, Clang **21.1.8**. Preview and CLI: stripped dynamic ELF64 PIE, GNU/Linux 3.10.0 note, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`; glibc **2.44-25**, OpenSSL **3.5.8**, SQLite **3.53.3**, llhttp **9.4.3**, libunistring **1.4.2**, zlib **1.3.2**; CLI additionally curl **8.22.0** and its existing closure. SHA-256: preview **`ea6442a9344ccfb031a3ce7ac9e1aa3b6734825dda166eb7bd7e4e37e924c80e`**, CLI **`7703a02c4bcbb4ba8b9ed09ce723ad8cd3fad5bffbd8c67dffe5a180986b0ddb`**. No native symbol/signature/allowlist or ABI-support-floor change. Build/runtime logs and binaries removed with OUT after inspection; no credentials retained.
+
+No new blocker observed. **Still limited:** 64 MiB read ceiling, 8 MiB advertised/upload cap, serial full-file preverification and cooperative immutable-file assumptions. No concurrency/load, broad standalone auth suite, browser/admin runtime, TLS/proxy, installed-service, platform/release or deployment parity claim; no checklist closes or baseline replacement. **t41 independently reran the documented commands with fresh owned scratch (excluding repeated hygiene and the child-specific scratch pointer removal): default/native Blood, C, strict TypeScript, matching binary digests, and both real runtime modes including the four authorization/catalog control passes and teardown.** Historical evidence follows.
+
+---
+
 # Ordinary CLI SERVING verification at 3839fdf — t41 independently verifies
 
 Started clean at `3839fdf83063d7ef052a8a00f68a094396fe7f2a`, matching the locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` reported already up to date. No fetch/remote-freshness claim. Read the existing large-read fixture/evidence and the ordinary `cli-offline.py --server-run` contract, including its completed capabilities-response barrier. This is one bounded ordinary CLI serving slice, not an installer or deployment result. **t41 independently rebuilt both CLI and preview and reran both runtime modes successfully.** No agents, goals, installs/dependencies, staging, commit or push.

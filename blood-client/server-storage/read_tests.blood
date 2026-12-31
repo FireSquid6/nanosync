@@ -1,6 +1,6 @@
 namespace nanosync_server_storage
 
-test "existing large reads preverify before ranges retain ownership and mark missing or corrupt" {
+test "existing large reads preverify valid ranges retain ownership and mark missing or corrupt" {
     provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
         let temporary = std.r#test.TempDir.with_prefix("nanosync-large-read")?
         defer temporary.close_quiet()
@@ -43,7 +43,7 @@ test "existing large reads preverify before ranges retain ownership and mark mis
         refused.close()
         execute(database, "DELETE FROM object_catalog")?
         read_catalog(database, length, ZERO_DIGEST)?
-        let corrupt = download(database, disk, identity, invalid, .Manifest, ZERO_DIGEST) catch {
+        let corrupt = download(database, disk, identity, request, .Manifest, ZERO_DIGEST) catch {
             Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
             _ => ?,
         }
@@ -51,12 +51,59 @@ test "existing large reads preverify before ranges retain ownership and mark mis
         assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='corrupt'")?)
         execute(database, "DELETE FROM object_catalog")?
         read_catalog(database, EXISTING_READ_LIMIT + 1, checksum)?
-        let capped = download(database, disk, identity, request, .Manifest, ZERO_DIGEST) catch {
+        let capped = download(database, disk, identity, invalid, .Manifest, ZERO_DIGEST) catch {
             Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
             _ => ?,
         }
         capped.close()
         assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='verified'")?)
+    }
+}
+
+test "positive supported catalog ranges reject before disk and leave integrity unchanged" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let lengths: Vec<u64> = [109, OBJECT_LIMIT + 1]
+        for length in lengths {
+            let temporary = std.r#test.TempDir.with_prefix("nanosync-range-order")?
+            defer temporary.close_quiet()
+            let root = std.path.join(temporary.path(), "server")
+            initialize_directory(root)?
+            let disk = Disk.open(root)?
+            defer disk.close()
+            let database = auth_database()?
+            defer database.close() ?? ()
+            execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+            let identity = Identity { principal: "", device: "", vault: MAINTENANCE_VAULT.clone(), legacy: true }
+            let bytes: Vec<u8> = Vec.filled(length, 0)
+            read_catalog(database, length, ZERO_DIGEST)?
+            for state in ["missing", "corrupt"] {
+                for range in ["bytes=$length-", "bytes=6-5", "bytes=-0", "bytes=bad"] {
+                    let reply = download(database, disk, identity, Request { method: "GET", path: "", range: range.clone() }, .Manifest, ZERO_DIGEST)?
+                    assert(reply.status == 416 && reply.file == -1)
+                    assert(reply.body == std.bytes.of_str("{\"protocolVersion\":1,\"code\":\"MALFORMED_REQUEST\",\"message\":\"Request failed\"}"))
+                    assert(reply.headers == "Content-Type: application/json; charset=utf-8\r\nContent-Range: bytes */$length\r\n")
+                    reply.close()
+                    assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='verified' AND integrity_checked_at_ms IS NULL")?)
+                }
+                for range in ["", "bytes=80-95"] {
+                    let reply = download(database, disk, identity, Request { method: "GET", path: "", range: range.clone() }, .Manifest, ZERO_DIGEST) catch {
+                        Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+                        _ => ?,
+                    }
+                    assert(reply.status == 503)
+                    reply.close()
+                    assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status=? AND integrity_checked_at_ms IS NOT NULL", [state.clone()])?)
+                }
+                execute(database, "UPDATE object_catalog SET integrity_status='verified',integrity_checked_at_ms=NULL")?
+                if state == "missing" { assert(disk.put(object_key(true, identity.vault, .Manifest, ZERO_DIGEST), bytes)?) }
+            }
+            execute(database, "DELETE FROM object_catalog")?
+            let absent = download(database, disk, identity, Request { method: "GET", path: "", range: "bytes=bad" }, .Manifest, ZERO_DIGEST) catch {
+                Error.Api { status, code } => { assert(status == 404 && code == "NOT_FOUND"); error_reply(status, code) },
+                _ => ?,
+            }
+            absent.close()
+        }
     }
 }
 

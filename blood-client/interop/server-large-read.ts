@@ -154,11 +154,48 @@ async function healthy(url: string) {
   assert.deepEqual(await response.json(), { protocolVersion: 1, status: 'ok' });
 }
 
+async function invalidRanges(
+  url: string, token: string, vault: string, object: EncryptedObject, capped: boolean,
+) {
+  const length = object.frame.length;
+  const path = `/v1/objects/${object.reference.objectType}/${object.reference.objectId}`;
+  for (const range of [`bytes=${length}-`, 'bytes=6-5', 'bytes=-0', 'bytes=bad']) {
+    const response = await fetch(new URL(path, url), { headers: {
+      authorization: `Bearer ${token}`, 'x-nanosync-vault-id': vault, range,
+    } });
+    assert.equal(response.status, capped ? 503 : 416);
+    const body = await response.json();
+    assert.equal(body.protocolVersion, 1);
+    assert.equal(body.code, capped ? 'UNAVAILABLE' : 'MALFORMED_REQUEST');
+    assert.equal(response.headers.get('content-range'), capped ? null : `bytes */${length}`);
+    assert.equal(response.headers.get('x-nanosync-ciphertext-sha256'), null);
+  }
+  console.log(`${stage}: invalid ranges status=${capped ? 503 : 416}; exact code/content-range`);
+}
+
+async function rangeControls(url: string, token: string, vault: string, object: EncryptedObject) {
+  for (const authorized of [false, true]) {
+    const id = authorized ? '0'.repeat(64) : object.reference.objectId;
+    assert(!authorized || id !== object.reference.objectId);
+    const response = await fetch(new URL(`/v1/objects/${object.reference.objectType}/${id}`, url), {
+      headers: { 'x-nanosync-vault-id': vault, range: 'bytes=bad',
+        ...(authorized ? { authorization: `Bearer ${token}` } : {}) },
+    });
+    assert.equal(response.status, authorized ? 404 : 401);
+    const body = await response.json();
+    assert.equal(body.protocolVersion, 1);
+    assert.equal(body.code, authorized ? 'NOT_FOUND' : 'UNAUTHORIZED');
+    assert.equal(response.headers.get('content-range'), null);
+  }
+  console.log('invalid range controls: unauthorized 401; absent catalog 404; no content-range');
+}
+
 async function compare(
   url: string, token: string, vault: string, object: EncryptedObject, unavailable: boolean,
 ) {
   const path = `/v1/objects/${object.reference.objectType}/${object.reference.objectId}`;
   const length = object.frame.length;
+  await invalidRanges(url, token, vault, object, unavailable && length > 67_108_864);
   const spans = [
     { range: undefined, start: 0, end: length },
     { range: 'bytes=80-95', start: 80, end: 96 },
@@ -312,6 +349,8 @@ try {
     console.log('observer ownership lease released');
     return;
   }
+  stage = 'legacy range controls';
+  await rangeControls(legacy.url, saved.token, saved.vaultId, control);
   stage = 'legacy large';
   await compare(legacy.url, saved.token, saved.vaultId, large, false);
   stage = 'legacy control';
@@ -327,6 +366,8 @@ try {
   await healthy(preview.url);
   const blood = new HttpRemote({ ...saved, baseUrl: preview.url, fetch, retries: 0 });
   assert.deepEqual(await blood.capabilities(), bloodCapabilities);
+  stage = 'Blood range controls';
+  await rangeControls(preview.url, saved.token, saved.vaultId, control);
   stage = 'Blood large';
   await compare(preview.url, saved.token, saved.vaultId, large, false);
   stage = 'Blood control';
@@ -352,6 +393,14 @@ try {
     try { assert.equal(writeSync(file, new Uint8Array([1]), 0, 1, large.frame.length - 1), 1); }
     finally { closeSync(file); }
   } finally { release(); }
+
+  stage = 'legacy unavailable-object invalid ranges';
+  legacy = await runServer({ directory, host: '127.0.0.1', port: 7337, scanIntervalMs: 2_147_483_647 });
+  await invalidRanges(legacy.url, saved.token, saved.vaultId, boundaries[1]!, false);
+  await invalidRanges(legacy.url, saved.token, saved.vaultId, large, false);
+  await legacy.stop(); legacy = undefined;
+  assert(!existsSync(join(directory, '.sync-owner')));
+
   preview = await startPreview(true);
   stage = 'Blood missing';
   await compare(preview.url, saved.token, saved.vaultId, boundaries[1]!, true);
