@@ -595,20 +595,22 @@ def verify_server_selection(commands, environment, work, root):
         server_ids = {item["vaultId"] for item in vaults}
         assert len(server_ids) == 2 and identities.isdisjoint(server_ids)
         identities.update(server_ids)
-        target = vaults[1]
         # Hash only: evidence must not contain password hashes, wraps, or recovery material.
         state = {str(path.relative_to(server)): hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in server.rglob("*") if path.is_file()}
-        refusals = [([], b"\n"), (["--json"], b"\n"), ([], b"No\n"), (["--json"], b"No\n")]
-        for flags, answer in refusals:
-            selection = b"\x1b[B\n" if implementation == "bun" else b"2\n"
+        refusals = [(0, [], b"\n"), (0, ["--json"], b"No\n"),
+                    (1, [], b"\n"), (1, ["--json"], b"\n"),
+                    (1, [], b"No\n"), (1, ["--json"], b"No\n")]
+        for selected, flags, answer in refusals:
+            target = vaults[selected]
+            selection = b"\n" if selected == 0 else (b"\x1b[B\n" if implementation == "bun" else b"2\n")
             marker = b"Choose a vault (--vault)"
             if implementation == "native":
                 marker += b" (number): "
             status, stdout, stderr, transcript = terminal(
                 command, local + ["vaults", "delete"] + flags,
                 {**environment, "TERM": "xterm-256color"}, work,
-                actions=[(marker, selection), (b"Type exact vault name: t41-beta-decline", answer)],
+                actions=[(marker, selection), (f"Type exact vault name: {target['name']}".encode(), answer)],
             )
             assert status == 2 and stdout == stderr == b"", (status, stdout, stderr, transcript)
             warning = (f"PERMANENT deletion: {server} / {target['name']} / {target['vaultId']}. "
@@ -616,7 +618,7 @@ def verify_server_selection(commands, environment, work, root):
                        "Recovery keys cannot restore data without a server backup. "
                        "Offline clients may have unsynced work. Client files are preserved.").encode()
             assert warning in transcript, transcript
-            assert b"Type exact vault name: t41-alpha-keep" not in transcript
+            assert f"Type exact vault name: {vaults[1 - selected]['name']}".encode() not in transcript
             suffix = error if flags else b"Error [INVALID_INPUT]: vault name confirmation mismatch"
             assert transcript.endswith(suffix + b"\r\n"), transcript
             assert all(secret not in transcript for secret in secrets)
@@ -692,7 +694,10 @@ with tempfile.TemporaryDirectory(prefix="ns-cli-offline-") as scratch:
         print("Private input/server/HOME/XDG/prefix scratch removed on exit; no listener/auth activity.")
         sys.exit(0)
     if server_selection:
-        verify_server_selection(commands, environment, work, root)
+        try:
+            verify_server_selection(commands, environment, work, root)
+        except Exception:
+            raise SystemExit("Server-selection verification failed; captured output discarded.") from None
         print(f"Installed ELF SHA256: {hashlib.sha256(cli.read_bytes()).hexdigest()}")
         print("Owned server/HOME/XDG/prefix scratch removed on exit; no listener or deletion invoked.")
         sys.exit(0)

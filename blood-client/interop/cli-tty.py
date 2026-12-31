@@ -72,7 +72,7 @@ os.close(master)
 assert b"must-never-echo" not in transcript
 assert b'"code":"INTERRUPTED"' in transcript
 
-# Even one server and one vault require explicit choices; interruption has no mutation.
+# Even one server and one vault require prompts; Enter selects first, interruption has no mutation.
 master, slave = pty.openpty()
 process = subprocess.Popen(
     [cli, "client", "vaults", "connect", "--path", root, "--json", "--client-dir", root],
@@ -82,8 +82,6 @@ try:
     transcript = read_until(master, process, b"Choose a server (--server) (number): ")
     assert b"1) home:" in transcript
     os.write(master, b"\n")
-    read_until(master, process, b"Choose a server (--server) (number): ")
-    os.write(master, b"1\n")
     read_until(master, process, b"Choose a vault (--vault) (number): ")
     process.send_signal(signal.SIGINT)
     stdout, _ = process.communicate(timeout=30)

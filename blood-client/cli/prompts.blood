@@ -53,6 +53,7 @@ pub fn choose(title: str, choices: Vec<Choice>, input: Invocation, empty: str) -
     for index in 0..choices.len() { diagnostic("${index + 1}) ${readable(choices[index].name).replace("\n", " ")}", input.machine)? }
     while true {
         let answer = prompt("$title (number)", input)?
+        if answer.is_empty() { return choices[0].value.clone() }
         let index = std.num.parse_u64(answer.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
         if index > 0 && index <= choices.len() { return choices[index - 1].value.clone() }
         diagnostic("Choose one of the listed numbers.", input.machine)?
