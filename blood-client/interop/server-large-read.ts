@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { publicHead, queuedHealth } from './server-queued-health.ts';
 import { readShutdown } from './server-read-shutdown.ts';
+import { uploadIngress } from './server-upload-ingress.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
@@ -25,6 +26,9 @@ assert(process.argv.length === 3 ||
 const cliServerRun = process.argv[3] === '--cli-server-run';
 const observer = process.env.NS_TEST_EGRESS_OBSERVER;
 const readHold = process.env.NS_TEST_READ_HOLD;
+const uploadObserver = process.env.NS_TEST_UPLOAD_INGRESS;
+assert(!uploadObserver || (!observer && !readHold && !process.env.NS_TEST_EGRESS_GUARD &&
+  !process.env.NS_TEST_INDEX_CHROMIUM && !process.env.NS_TEST_FRONTEND_GET));
 assert(!observer || (!cliServerRun && !process.env.NS_TEST_EGRESS_GUARD && !readHold));
 assert(!readHold || !process.env.NS_TEST_EGRESS_GUARD);
 assert(!process.env.NS_TEST_FRONTEND_GET || ['true', 'populated'].includes(process.env.NS_TEST_FRONTEND_GET));
@@ -362,7 +366,8 @@ try {
     assert.equal(refused.stdout.length, 0);
     assert.equal(JSON.parse(refused.stderr.toString()).code, 'OPERATION_FAILED');
     assert(!existsSync(join(directory, '.sync-owner')));
-    console.log('ordinary CLI rejects port 0; fixed namespace ports 7337/7338/7339');
+    console.log(uploadObserver ? 'COPIED_CLI_PORT_ZERO_REFUSED' :
+      'ordinary CLI rejects port 0; fixed namespace ports 7337/7338/7339');
   }
   // Run only in a fresh network namespace; legacy config rejects port 0.
   legacy = await runServer({ directory, host: '127.0.0.1', port: 7337, scanIntervalMs: 2_147_483_647 });
@@ -375,6 +380,20 @@ try {
   stage = 'encrypt/upload';
   const saved = credentials(client);
   const master = Buffer.from(saved.masterKey, 'hex');
+  if (uploadObserver) {
+    stage = 'authorized upload ingress';
+    const plaintext = new Uint8Array(4 * 1024 * 1024);
+    for (let index = 0; index < plaintext.length; index++) plaintext[index] = index % 251;
+    const object = await encryptChunk(plaintext, master, saved.vaultId);
+    master.fill(0);
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    console.log('ORDINARY_BOOTSTRAP_COMPLETE_LEGACY_STOPPED');
+    await uploadIngress(cliServerRun ? cliBinary : binary, directory, saved.token, saved.vaultId,
+      object, resolve(uploadObserver), cliServerRun ? cliEnvironment : undefined);
+    assert(!existsSync(join(directory, '.sync-owner')));
+    return;
+  }
   const large = await opaque(9 * 1024 * 1024 + 108, master, saved.vaultId);
   const boundaries: EncryptedObject[] = [];
   for (const length of observer || readHold || process.env.NS_TEST_INDEX_CHROMIUM ? [] : [8_388_608, 8_388_609, 67_108_864, 67_108_865]) {
@@ -528,7 +547,8 @@ try {
     try { await preview?.stop(); } finally {
       rmSync(scratch, { recursive: true, force: true });
       assert(!existsSync(scratch));
-      console.log('owned scratch removed; fixture runtimes stopped/reaped');
+      console.log(uploadObserver ? 'UPLOAD_SCRATCH_REMOVED_RUNTIMES_REAPED' :
+        'owned scratch removed; fixture runtimes stopped/reaped');
     }
   }
 }
