@@ -1,0 +1,278 @@
+namespace nanosync_server_storage
+
+priv fn final_upload_frame() -> Vec<u8> fails { Error } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("NSOBJ001")
+    frame.push_u16_be(1)
+    frame.push_u16_be(1)
+    frame.push_byte(1)
+    frame.push_byte(0)
+    frame.push_u16_be(0)
+    frame.push_bytes(std.enc.hex_decode_vec("123e4567e89b42d3a456426614174000") catch { _ => fail Error.Storage })
+    let identifier: Vec<u8> = Vec.filled(32, 0x11)
+    frame.push_bytes(identifier)
+    frame.push_u64_be(1)
+    frame.push_u64_be(1)
+    let payload: Vec<u8> = Vec.filled(17, 0)
+    frame.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+// Test-only owner/publisher, NOT the native validation owner or a wire adapter.
+priv linear struct FinalStage { priv bytes: Vec<u8>, priv calls: u64 = 0, priv fail_publish: bool = false }
+
+priv fn FinalStage.close(move stage: FinalStage) {
+    let FinalStage { bytes: _, calls: _, fail_publish: _ } = move stage
+}
+
+priv fn final_attempt(database: nanosync_sqlite.Database, disk: Disk, request: Request,
+    mut stage: FinalStage, prefix: [u8], length: u64, checksum: str) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    finalize_staged_upload(database, TEST_PEPPER, request, prefix, length, checksum, { key =>
+        assert(key == object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))
+        stage.calls += 1
+        // This write must roll back on publication failure or later catalog conflict.
+        execute(database, "UPDATE server_state SET name='publishing' WHERE vault_id=?", [VAULT_TEST_ID.clone()])?
+        if stage.fail_publish { fail Error.Storage }
+        disk.put(key, stage.bytes)?
+    })?
+}
+
+priv fn final_status(database: nanosync_sqlite.Database, disk: Disk, request: Request,
+    mut stage: FinalStage, prefix: [u8], length: u64, checksum: str) -> str
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let reply = final_attempt(database, disk, request, mut stage, prefix, length, checksum) catch {
+        Error.Api { status, code } => return "$status:$code",
+        Error.Storage => return "500:INTERNAL",
+        _ => ?,
+    }
+    defer reply.close()
+    assert(reply.headers == "Content-Type: application/json; charset=utf-8\r\n")
+    "${reply.status}:${std.text.from_utf8_slice(reply.body) catch { _ => fail Error.Storage }}"
+}
+
+priv fn final_database() -> nanosync_sqlite.Database
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
+    let database = auth_database() catch { _ => fail Error.Storage }
+    errdefer database.close() ?? ()
+    execute(database, "INSERT INTO server_state(vault_id,name,current_sequence) VALUES(?,'Admission',0)", [VAULT_TEST_ID.clone()])?
+    move database
+}
+
+priv fn final_rolled_back(database: nanosync_sqlite.Database, before: str)
+    needs { nanosync_sqlite.Native } fails { Error } {
+    assert(upload_state(database)? == before)
+    let row = query(database, "SELECT name FROM server_state WHERE vault_id=?", [VAULT_TEST_ID.clone()])?
+    defer row.finish() ?? ()
+    assert(step(mut row)? && text(row, 0)? == "Admission")
+    control(database, "BEGIN IMMEDIATE")?
+    control(database, "ROLLBACK")?
+}
+
+test "staged final shared transaction stores exact bytes replays before evidence and preserves duplicate discipline" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-upload-final")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = final_database()?
+        defer database.close() ?? ()
+        let request = admission_request(admission_device(database)?)
+        let bytes = final_upload_frame()?
+        let prefix = bytes.slice(0, 80)
+        request.checksum = digest(bytes)?
+        let stage = FinalStage { bytes: bytes.clone() }
+        defer stage.close()
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "201:{\"protocolVersion\":1,\"status\":\"stored\"}")
+        assert(stage.calls == 1 && stage.bytes == bytes)
+        let key = object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID)
+        assert(disk.read(key)? == .Some(bytes.clone()))
+        let before = upload_state(database)?
+        let untouched = FinalStage { bytes: bytes.clone(), fail_publish: true }
+        defer untouched.close()
+        // Malformed evidence and an armed failure cannot be touched on replay.
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "200:{\"protocolVersion\":1,\"status\":\"stored\"}")
+        let state = AuthState {}
+        let buffered = handle(database, disk, TEST_PEPPER, mut state, request)
+        assert(buffered.status == 200 && buffered.body == std.bytes.of_str("{\"protocolVersion\":1,\"status\":\"stored\"}"))
+        buffered.close()
+        assert(upload_state(database)? == before)
+        request.checksum = ZERO_DIGEST.clone()
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "409:IDEMPOTENCY_KEY_REUSE")
+        assert(untouched.calls == 0 && untouched.bytes == bytes)
+        assert(upload_state(database)? == before)
+        request.checksum = digest(bytes)?
+        // Seed a separate malformed terminal record without weakening the immutable-record trigger.
+        execute(database, "INSERT INTO idempotency_records SELECT principal_id,device_id,operation,'corrupt-terminal',request_digest,outcome,'{}',created_at_ms,expires_at_ms FROM idempotency_records", [])?
+        request.idempotency_key = "corrupt-terminal"
+        let corrupt = upload_state(database)?
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "500:INTERNAL")
+        assert(untouched.calls == 0 && upload_state(database)? == corrupt)
+        execute(database, "UPDATE object_catalog SET integrity_status='corrupt',integrity_checked_at_ms=42", [])?
+        request.idempotency_key = "duplicate"
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "200:{\"protocolVersion\":1,\"status\":\"alreadyPresent\"}")
+        assert(stage.calls == 2 && scalar(database, "SELECT count(*) FROM object_catalog WHERE integrity_status='unchecked' AND integrity_checked_at_ms IS NULL")? == 1)
+        assert(scalar(database, "SELECT count(*) FROM idempotency_records")? == 3)
+        assert(disk.read(key)? == .Some(bytes.clone()))
+        let duplicate = upload_state(database)?
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "200:{\"protocolVersion\":1,\"status\":\"alreadyPresent\"}")
+        assert(untouched.calls == 0 && upload_state(database)? == duplicate)
+        // Exact catalog matching still happens AFTER byte-equal no-replace publication.
+        // Replace the fixture row rather than bypassing immutable catalog UPDATE protection.
+        execute(database, "DELETE FROM object_catalog", [])?
+        execute(database, "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status,integrity_checked_at_ms) VALUES(?,?,'chunk',?,98,1,1,'corrupt',42)", [VAULT_TEST_ID.clone(), ADMISSION_ID.clone(), request.checksum.clone()])?
+        execute(database, "UPDATE server_state SET name='Admission'", [])?
+        let conflict = upload_state(database)?
+        request.idempotency_key = "catalog-conflict"
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "409:CONFLICT")
+        assert(stage.calls == 3 && disk.read(key)? == .Some(bytes.clone()))
+        final_rolled_back(database, conflict)?
+    }
+}
+
+test "staged and buffered final validation share actual prefix length error priority without publication" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-upload-final-errors")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = final_database()?
+        defer database.close() ?? ()
+        let request = admission_request(admission_device(database)?)
+        let bytes = final_upload_frame()?
+        let stage = FinalStage { bytes: bytes.clone() }
+        defer stage.close()
+        let state = AuthState {}
+        let before = upload_state(database)?
+        // Invalid frame beats checksum, actual byte count beats the invalid frame.
+        for fixture in ["length", "magic", "version", "crypto", "kind", "vault", "id", "complete", "limit", "checksum"] {
+            let body = bytes.clone()
+            let expected = match fixture {
+                "length" => { let _ = body.pop()?; body[0] = 0; "400:LENGTH_MISMATCH" },
+                "magic" => { body[0] = 0; "400:MALFORMED_REQUEST" },
+                "version" => { body[9] = 2; "400:UNSUPPORTED_FORMAT_VERSION" },
+                "crypto" => { body[11] = 2; "400:UNSUPPORTED_FORMAT_VERSION" },
+                "kind" => { body[12] = 2; body[13] = 12; "400:MALFORMED_REQUEST" },
+                "vault" => { body[16] = 0; "400:MALFORMED_REQUEST" },
+                "id" => { body[32] = 0; "400:MALFORMED_REQUEST" },
+                "complete" => { body[71] = 2; body[79] = 2; "400:LENGTH_MISMATCH" },
+                "limit" => { body[64] = 255; "413:OBJECT_LIMIT_EXCEEDED" },
+                _ => "400:CHECKSUM_MISMATCH",
+            }
+            request.body = body.clone()
+            let prefix = body.slice(0, 80)
+            assert(final_status(database, disk, request, mut stage, prefix, body.len(), digest(body)?)? == expected)
+            let reply = handle(database, disk, TEST_PEPPER, mut state, request)
+            defer reply.close()
+            let parts = expected.split(":")
+            assert("${reply.status}" == parts[0] && std.text.from_utf8_slice(reply.body)?.contains(parts[1]))
+            assert(stage.calls == 0 && stage.bytes == bytes)
+            final_rolled_back(database, before)?
+            assert(disk.size(object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))?.is_none())
+        }
+        assert(final_status(database, disk, request, mut stage, [], 97, ZERO_DIGEST)? == "400:MALFORMED_REQUEST")
+        assert(stage.calls == 0)
+        request.body = []
+        let identity = authorize(database, request, TEST_PEPPER)?
+        let rejected = upload(database, disk, identity, request, .Chunk, "") catch {
+            Error.Api { status, code } => { assert(status == 400 && code == "LENGTH_MISMATCH"); error_reply(status, code) },
+            _ => ?,
+        }
+        rejected.close()
+        final_rolled_back(database, before)?
+    }
+}
+
+test "staged final reauthorizes actual request after admission and rejects tombstone before replay" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-upload-final-auth")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = final_database()?
+        defer database.close() ?? ()
+        let request = admission_request(admission_device(database)?)
+        let bytes = final_upload_frame()?
+        let prefix = bytes.slice(0, 80)
+        request.checksum = digest(bytes)?
+        let stage = FinalStage { bytes: bytes.clone() }
+        defer stage.close()
+        assert(admission(database, request)? == 97)
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "201:{\"protocolVersion\":1,\"status\":\"stored\"}")
+        let before = upload_state(database)?
+        let untouched = FinalStage { bytes: bytes.clone(), fail_publish: true }
+        defer untouched.close()
+        let candidate = request.clone()
+        candidate.authorization = ""
+        candidate.path = "/v1/objects/bad/bad"
+        candidate.protocol_version = "2"
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "401:UNAUTHORIZED")
+        candidate.authorization = request.authorization.clone()
+        candidate.vault = OTHER_DEVICE.clone()
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "403:FORBIDDEN")
+        candidate.vault = VAULT_TEST_ID.clone()
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "400:MALFORMED_REQUEST")
+        candidate.path = request.path.clone()
+        candidate.method = "POST"
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "405:MALFORMED_REQUEST")
+        candidate.method = "PUT"
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "400:UNSUPPORTED_PROTOCOL_VERSION")
+        candidate.protocol_version = "1"
+        candidate.object_version = "2"
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "400:UNSUPPORTED_FORMAT_VERSION")
+        candidate.object_version = "1"
+        candidate.content_length = "097"
+        assert(final_status(database, disk, candidate, mut untouched, [], 0, "bad")? == "400:MALFORMED_REQUEST")
+        assert(admission(database, request)? == 97)
+        execute(database, "INSERT INTO vault_deletions(vault_id,deleted_at_ms,cleanup_state) VALUES(?,103,'pending')", [VAULT_TEST_ID.clone()])?
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "410:VAULT_DELETED")
+        revoke_device(database, TEST_DEVICE, 104)?
+        assert(final_status(database, disk, request, mut untouched, [], 0, "bad")? == "401:UNAUTHORIZED")
+        assert(untouched.calls == 0 && untouched.bytes == bytes && upload_state(database)? == before)
+        assert(disk.read(object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))? == .Some(bytes.clone()))
+    }
+}
+
+test "staged final publish failure and no replace collision roll back real metadata" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temporary = std.r#test.TempDir.with_prefix("nanosync-upload-final-publish")?
+        defer temporary.close_quiet()
+        let root = std.path.join(temporary.path(), "server")
+        initialize_directory(root)?
+        let disk = Disk.open(root)?
+        defer disk.close()
+        let database = final_database()?
+        defer database.close() ?? ()
+        let request = admission_request(admission_device(database)?)
+        let bytes = final_upload_frame()?
+        let prefix = bytes.slice(0, 80)
+        request.checksum = digest(bytes)?
+        let stage = FinalStage { bytes: bytes.clone(), fail_publish: true }
+        defer stage.close()
+        let before = upload_state(database)?
+        let key = object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID)
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "500:INTERNAL")
+        assert(stage.calls == 1 && stage.bytes == bytes && disk.size(key)?.is_none())
+        final_rolled_back(database, before)?
+        let occupied = bytes.clone()
+        occupied[96] = 1
+        assert(disk.put(key, occupied)?)
+        stage.fail_publish = false
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "409:CONFLICT")
+        assert(stage.calls == 2 && stage.bytes == bytes && disk.read(key)? == .Some(occupied.clone()))
+        final_rolled_back(database, before)?
+        // A later persistence error must not return success or retain catalog/callback writes.
+        stage.bytes = occupied.clone()
+        request.checksum = digest(occupied)?
+        control(database, "CREATE TEMP TRIGGER final_persist_failure BEFORE INSERT ON idempotency_records BEGIN SELECT RAISE(ABORT,'fixture'); END")?
+        assert(final_status(database, disk, request, mut stage, prefix, 97, request.checksum)? == "500:INTERNAL")
+        assert(stage.calls == 3 && disk.read(key)? == .Some(occupied.clone()))
+        final_rolled_back(database, before)?
+    }
+}

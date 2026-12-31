@@ -3,6 +3,17 @@ namespace nanosync_server_storage
 pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity, request: Request, kind: nanosync_protocol.ObjectKind, id: str) -> Reply
     needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error } {
     let length = upload_length(request, kind)?
+    upload_transaction(database, identity, request, kind, id, length, { =>
+        validate_upload_frame(request.body[0..std.num.min(80, request.body.len())], request.body.len(), identity, kind, id, length)?
+        if digest(request.body)? != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
+        disk.put(object_key(identity.legacy, identity.vault, kind, id), request.body)?
+    })?
+}
+
+// Scoped callback runs once, only after the current-vault/replay gate; never retained.
+priv fn upload_transaction(database: nanosync_sqlite.Database, identity: Identity, request: Request,
+    kind: nanosync_protocol.ObjectKind, id: str, length: u64, publish: () -> bool fails E) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error, E } {
     let request_digest = digest(std.text.join(["put-object-v1", identity.vault.clone(), kind_text(kind), id.clone(), "$length", request.checksum.clone(), "1"], "\0"))?
     let operation = operation(identity, "put-object-v1")
     control(database, "BEGIN IMMEDIATE")?
@@ -13,9 +24,7 @@ pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity
         control(database, "COMMIT")?
         return json_reply(result)
     }
-    validate_upload_frame(request, identity, kind, id, length)?
-    if digest(request.body)? != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
-    let stored = disk.put(object_key(identity.legacy, identity.vault, kind, id), request.body)?
+    let stored = publish()?
     let reference = nanosync_protocol.ObjectReference { object_id: id.clone(), kind, checksum: request.checksum.clone(), ciphertext_length: length }
     let existing = query(database, "SELECT object_id FROM object_catalog WHERE vault_id=? AND object_id=?", [identity.vault.clone(), id.clone()])?
     defer existing.finish() ?? ()
@@ -32,6 +41,24 @@ pub fn upload(database: nanosync_sqlite.Database, disk: Disk, identity: Identity
     persist_result(database, identity, TerminalRecord { operation, key: request.idempotency_key.clone(), digest: request_digest, result: result.clone(), outcome: "success" })?
     control(database, "COMMIT")?
     json_reply(result, if stored { 201 } else { 200 })
+}
+
+// Private composition only: evidence must come from the same exclusively owned, verified stage.
+// Caller retains/defer-disposes that owner on EVERY exit; publish borrows it only for this call,
+// binds only the supplied key, and preserves Disk.put's no-replace/byte-equal collision contract.
+// No stage consumption, bind or publication is allowed before this callback is invoked.
+priv fn finalize_staged_upload(database: nanosync_sqlite.Database, pepper: [u8], request: Request,
+    prefix: [u8], actual_length: u64, actual_digest: str, publish: str -> bool fails E) -> Reply
+    needs { Native, nanosync_sqlite.Native, nanosync_sync.NativeCrypto } fails { Error, E } {
+    let identity = authorize(database, request, pepper)?
+    let (kind, id) = object_target(request.path.split("?")[0])?
+    method(request, "PUT")?
+    let length = upload_length(request, kind)?
+    upload_transaction(database, identity, request, kind, id, length, { =>
+        validate_upload_frame(prefix, actual_length, identity, kind, id, length)?
+        if actual_digest != request.checksum { fail Error.Api { status: 400, code: "CHECKSUM_MISMATCH" } }
+        publish(object_key(identity.legacy, identity.vault, kind, id))?
+    })?
 }
 
 priv fn object_target(path: str) -> (nanosync_protocol.ObjectKind, str) fails { Error } {
@@ -73,9 +100,9 @@ priv fn validate_upload_result(result: str) fails { Error } {
     }
 }
 
-priv fn validate_upload_frame(request: Request, identity: Identity, kind: nanosync_protocol.ObjectKind, id: str, length: u64) fails { Error } {
-    if request.body.len() != length { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
-    let header = nanosync_protocol.parse_object_header(request.body[0..80]) catch {
+priv fn validate_upload_frame(prefix: [u8], actual_length: u64, identity: Identity, kind: nanosync_protocol.ObjectKind, id: str, length: u64) fails { Error } {
+    if actual_length != length { fail Error.Api { status: 400, code: "LENGTH_MISMATCH" } }
+    let header = nanosync_protocol.parse_object_header(prefix) catch {
         nanosync_protocol.FrameError.UnsupportedVersion { .. } => fail Error.Api { status: 400, code: "UNSUPPORTED_FORMAT_VERSION" },
         nanosync_protocol.FrameError.Limit { .. } => fail Error.Api { status: 413, code: "OBJECT_LIMIT_EXCEEDED" },
         _ => fail Error.Api { status: 400, code: "MALFORMED_REQUEST" },
