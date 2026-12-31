@@ -1,5 +1,7 @@
 # Exact small embedded index during one queued file from f57550b
 
+Follow-up from `45abc15`: [real-browser measurement and first integration blocker](server-browser-index-blocker.md). Header names were measured with cached Chromium; the guarded browser document proof failed. Candidate code/tests were discarded; no browser allowance is integrated.
+
 Started clean at `f57550b9e4b1a0cd9de003927291ea5cf7b4dde1`, equal to locally recorded `origin/blood-rewrite`; `git merge --ff-only origin/blood-rewrite` returned already up to date. No remote-fetch freshness claim. No agents, goals, staging, commit or push. **t41 independently reran the documented commands in fresh owned scratch, omitting the repeated hygiene invocation. Native/ASan, Blood, TS/assets/ABI, ingress, controlled-index and normal CLI checks passed; the observer-only backpressure regression also passed with no index coverage claim. Both binary digests matched, captured runner stderr was empty, and owned scratch was removed.**
 
 ## Scope and authority
