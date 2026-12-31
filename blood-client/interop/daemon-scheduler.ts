@@ -365,8 +365,41 @@ try {
   }), { code: 'ENOENT' });
   assert.equal(failedHeads - failuresBefore, 1);
   assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
+  const stoppedPid = child.process.pid;
+  child = launch(false);
+  await child.ready;
+  assert.notEqual(child.process.pid, stoppedPid);
+  assert.match(readFileSync(join(client, 'daemon', '.sync-owner'), 'utf8'),
+    new RegExp(`^${child.process.pid}:[1-9][0-9]*\\n$`));
+  assert(statSync(daemonSocketPath(client)).isSocket());
+  assert.equal(statSync(daemonSocketPath(client)).mode & 0o777, 0o600);
+  const reopened = await status();
+  assert.equal(reopened.paused, true);
+  assert.equal(reopened.running, false);
+  assert.equal(reopened.queued, false);
+  assert.equal(reopened.status, 'paused');
+  assert.equal(reopened.error, null);
+  assert.equal(reopened.lastSuccess, beforeFailure.lastSuccess);
+  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
+  assert.equal(failHeads, 0);
+  assert.equal(failedHeads - failuresBefore, 1);
+  assert(!existsSync(join(state, '.sync-owner')));
+  assert(!existsSync(join(client, 'registry-lock', '.sync-owner')));
+
+  await child.stop();
+  await assert.rejects(new Promise<void>((resolve, reject) => {
+    const socket = createConnection(daemonSocketPath(client));
+    socket.once('error', reject);
+    socket.once('connect', () => { socket.destroy(); resolve(); });
+  }), { code: 'ENOENT' });
+  assert(!existsSync(join(state, '.sync-owner')));
+  assert(!existsSync(join(client, 'registry-lock', '.sync-owner')));
+  assert.equal(failHeads, 0);
+  assert.equal(failedHeads - failuresBefore, 1);
+  assert.deepEqual(readFileSync(schedulePath), pausedSchedule);
   child = undefined;
   console.log('daemon-scheduler: normal paused full-sync failure retained success and schedule');
+  console.log('daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared');
   console.log('daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed;'
     + ' idle/local/remote/retry/recovery/pause/manual/restart, real preview observer,'
     + ' accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified');

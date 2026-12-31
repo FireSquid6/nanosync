@@ -1,6 +1,6 @@
 # Bounded DAEMON scheduler verification
 
-Latest slice: [normal full-sync failure at clean `8fa4508`](#normal-full-sync-failure-at-clean-8fa4508). The earlier clean `395d7d4` verification below remains separate historical evidence.
+Latest slice: [ordinary paused reopen at clean `ec81dfa`](#ordinary-paused-reopen-at-clean-ec81dfa). The [normal full-sync failure](#normal-full-sync-failure-at-clean-8fa4508) recorded by `d546156` and earlier clean `395d7d4` verification below remain separate historical evidence.
 
 ## Result and scope
 
@@ -176,3 +176,194 @@ There were **three wrapper invocations**, not a first-attempt clean pass. The fi
 Offline codehygiene ran on the touched TypeScript file: exit 0; six `cramped_layout` findings on the adjacent post-failure assertions were retained as one readable invariant group, not a clean-hygiene claim. Its update notice advertised 0.8.0; no update performed. `git diff --check` passed. The scratch wrapper was removed after recording its hash.
 
 **Remaining limits:** this closes only one bounded live failed-full-sync timestamp comparison in a paused, single-point normal preview. No reopen/retry matrix, installed-service/login/reboot, release/platform certification, mobile, public networking or full-parity claim. All checklist gates remain open; t41 independently rebuilt identical interop/preview binaries and reran the entire extended fixture: both exact labels, exit 0, empty stderr, and no leftover scheduler scratch or children.
+
+## Ordinary paused reopen at clean ec81dfa
+
+Started with clean `parity-cli` at `ec81dfa769e51a15077ea649b615e8b75779d05b`. `git fetch origin` succeeded; freshly fetched `origin/blood-rewrite` equals HEAD, and `git merge --ff-only origin/blood-rewrite` reported already up to date. An initial mistaken ff-only check against `origin/main` refused divergence without changing HEAD or files; no merge/rebase/reset was performed. Read the failure section recorded by `d546156`, the complete scheduler fixture and the scheduler persistence/status contract before editing.
+
+Only `interop/daemon-scheduler.ts` and this evidence changed. This adds one fresh ordinary preview process **after the existing actual failed full sync and ordinary stop**, reopening the exact same disposable persisted client directory. Existing assertions and both output labels remain unchanged. No runtime behavior, dependencies, pins, defaults, historical assertions, checklist gates, goals, delegation, staging, commit or push changed. No installation, reboot, mobile, personal data or user service was used. **t41's independent review/verification is not claimed by this implementing run.**
+
+### Assertions and observed error semantics
+
+The existing case still establishes a real successful ordinary full sync with non-null `lastSuccess`, persisted pause, then exactly one admitted ordinary full sync failing at the proxy's real server-head 503; the immediate failed status retains that success and byte-identical schedule. Its generic `OPERATION_FAILED` / exit 2 remains correct for the diagnostic-only, invalid-protocol-envelope 503 body, not validated remote-code exit 5.
+
+After the existing stop/exit/readiness/stderr/owner/socket checks and real socket `ENOENT` probe, `launch(false)` starts a fresh ordinary preview with the same `client` path. New assertions require a different process PID, a real private Unix socket (mode 0600), and the normal owner record matching the new PID and a positive start-time field. A successful normal authenticated `status` RPC requires paused, not running, not queued, status `paused`, **null error**, the exact prior non-null `lastSuccess`, and the entire persisted schedule byte-for-byte equal to the pre-failure buffer. No manual sync, resume, test RPC or stepped time is used during reopen.
+
+This is **transient error clearance on process reconstruction**, not recovery through another successful sync: `daemon/README.md` specifies only pause and lastSuccess in persisted schedule; `Scheduler.add` restores those saved fields into a new `Point`, whose error flag defaults false, while `Scheduler.status` exposes only the current flag. The live reopen observed exactly that null error. No expectation that the previous error survives restart, no new runtime behavior and no retroactive historical assertion are introduced.
+
+Replica/registry owner absence is asserted after reopen and after its ordinary stop. The existing stop helper requires exit 0, exact `ready\n`, empty stderr, absent daemon owner and absent socket; another real socket connection must reject with `ENOENT`. Final assertions recheck byte-identical schedule, exhausted failure budget and exactly one consumed 503 **relative to this case's baseline, through final shutdown**. Earlier intentional stepped failures are preserved and are not miscounted as part of this one-503 slice.
+
+### Actual execution, digests and teardown
+
+One wrapper invocation and one complete extended fixture invocation passed, without retries or expectation patches. Fresh builds used a fresh mode-0700 `mkdtemp` build/store root, pinned Bun 1.4.2, Blood 0.0.23, Clang 21.1.8, `BLOOD_OFFLINE=1 BLOOD_DAEMON=0`, and `nix develop --offline --no-write-lock-file path:.`; no CPU/target overrides. Unchanged flake/package locks and GitHub revisions are those recorded above. Build exit 0. Both fresh binaries matched the prior exact SHA-256 values:
+
+- Interop: `39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412`.
+- Ordinary daemon preview: `f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223`.
+- Executed extended fixture source: `285d6606c22a5353c65590591d7562eb81b6c26f1d5894a53e63ba5be28a7e35`.
+- Executed scratch wrapper source: `a8e7feb0c05d64b60b574446dc371926f9f203b8ad895c3ce0c805633fcd9203`.
+
+Each binary's captured `readelf -h`, `readelf -l` and `ldd` exited 0 with empty stderr: Linux x86_64 ELF64 dynamic PIE, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`, glibc 2.44-25, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3. This is not a portability/support-floor claim.
+
+Actual bwrap kernel preflight required distinct net/PID namespace identities, only `lo` from `socket.if_nameindex()`, empty private `/sys`, and real loopback bind/listen/connect/accept with bidirectional bytes. Private tmpfs `/tmp`, hidden `/home` and read-only repository/build/wrapper mounts excluded personal client state; no interface configuration or public network. The complete fixture exited 0, stdout matched the following fixed bytes including final LF, and stderr was empty. Child streams remained captured in memory and were never forwarded or saved:
+
+```text
+daemon-scheduler: normal paused full-sync failure retained success and schedule
+daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared
+daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed; idle/local/remote/retry/recovery/pause/manual/restart, real preview observer, accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified
+```
+
+After child return/stream EOF, no `/tmp/ns-scheduler-*` remained and `/proc` contained only the wrapper and its actual ancestor chain. Bwrap/timeout exited 0 with exact internal success label and empty stderr; the 300-second timeout was only a hang guard and did not fire. Fixture `finally` stopped proxy/server and removed disposable data. Outer `finally` removed the owned fresh build/store directory, asserted its absence, and checked host `/proc` for exact owned binary/fixture argv entries without exposing PIDs or command lines: none remained. The sole public wrapper result was `DAEMON_PAUSED_REOPEN_PASS`, exit 0. No raw output, credentials, database dumps or private runtime paths were retained. Scratch wrapper removal and final `git diff --check` are recorded below.
+
+### Exact reproducible commands
+
+Run from `/home/firesquid/worktrees/nanosync/parity-cli`; save the complete Python block below verbatim as `/tmp/nanosync-daemon-paused-reopen.py` (trailing LF). It is the actual executed wrapper, not a substitute verification recipe. The wrapper defines the exact build and bwrap argv, captures/suppresses all child streams, validates fixed output, and emits only a fixed stage on failure. Stop on its first failure, without retries. Offline here describes the pinned build; the **runtime fixture** additionally has actual kernel network isolation.
+
+```sh
+git status --short
+git fetch origin
+git rev-parse HEAD origin/blood-rewrite
+git merge --ff-only origin/blood-rewrite
+PYTHON=/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3
+sha256sum /tmp/nanosync-daemon-paused-reopen.py blood-client/interop/daemon-scheduler.ts
+"$PYTHON" /tmp/nanosync-daemon-paused-reopen.py 2>/dev/null
+# After success, offline readability check (only new line-range findings reviewed):
+"$PYTHON" /home/firesquid/.pi/agent/skills/codehygiene blood-client/interop/daemon-scheduler.ts --json
+git diff --check
+git diff --exit-code -- flake.nix flake.lock blood-client/flake.nix blood-client/flake.lock blood-client/package.lock
+```
+
+<!-- paused-reopen-wrapper-source -->
+```python
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+ROOT = '/home/firesquid/worktrees/nanosync/parity-cli'
+PYTHON = '/nix/store/xfhj15sv26cqaxyis8ac9aqgkjsk3lj8-python3-3.14.7-env/bin/python3'
+BUN = '/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun'
+NIX = '/nix/var/nix/profiles/default/bin/nix'
+WRAPPER = str(Path(__file__).resolve())
+EXPECTED = (
+    'daemon-scheduler: normal paused full-sync failure retained success and schedule\n'
+    'daemon-scheduler: normal paused reopen retained success and schedule; transient error cleared\n'
+    'daemon-scheduler: exact full-pass counts 1/1/2/3/4/5/6/7/8/9 passed; idle/local/remote/retry/recovery/pause/manual/restart, real preview observer, accepted-reply cancellation, byte-identical replay and unsafe-mutation drain verified\n'
+).encode()
+stage = 'initialization'
+
+
+def capture(args, **kwargs):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeError('check failed')
+
+
+def no_owned_processes(entries):
+    for command in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            argv = command.read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue
+        require(not any(entry.encode() in argv for entry in entries))
+
+
+def runtime(out, host_net, host_pid):
+    global stage
+    stage = 'namespace-preflight'
+    require(os.readlink('/proc/self/ns/net') != host_net)
+    require(os.readlink('/proc/self/ns/pid') != host_pid)
+    require([name for _, name in socket.if_nameindex()] == ['lo'])
+    require(not list(Path('/sys').iterdir()))
+    Path('/tmp/home').mkdir(mode=0o700)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        with socket.create_connection(listener.getsockname()) as client:
+            connection, _ = listener.accept()
+            with connection:
+                client.sendall(b'a')
+                require(connection.recv(1) == b'a')
+                connection.sendall(b'b')
+                require(client.recv(1) == b'b')
+    stage = 'fixture-exit'
+    result = capture([BUN, 'blood-client/interop/daemon-scheduler.ts', out + '/interop', out + '/daemon-preview'], cwd=ROOT)
+    require(result.returncode == 0)
+    stage = 'fixture-stdout'
+    require(result.stdout == EXPECTED)
+    stage = 'fixture-stderr'
+    require(result.stderr == b'')
+    stage = 'fixture-scratch'
+    require(not list(Path('/tmp').glob('ns-scheduler-*')))
+    stage = 'namespace-teardown'
+    ancestors = set()
+    pid = os.getpid()
+    while pid:
+        ancestors.add(pid)
+        status = Path(f'/proc/{pid}/status').read_text()
+        pid = int(re.search(r'^PPid:\s+(\d+)$', status, re.M)[1])
+    require({int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()} <= ancestors)
+    print('DAEMON_PAUSED_REOPEN_RUNTIME_PASS')
+
+
+def host():
+    global stage
+    out = tempfile.mkdtemp(prefix='ns-daemon-paused-reopen-')
+    binaries = [out + '/interop', out + '/daemon-preview']
+    try:
+        stage = 'pinned-bun'
+        result = capture([BUN, '--version'])
+        require(result.returncode == 0 and result.stdout == b'1.4.2\n' and result.stderr == b'')
+        environment = dict(os.environ, BLOOD_OFFLINE='1', BLOOD_DAEMON='0', PATH='/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin')
+        stage = 'offline-build'
+        result = capture([NIX, 'develop', '--offline', '--no-write-lock-file', 'path:.', '--command', 'bash', '-ec', 'blood --version | grep -q "0.0.23"; clang --version | grep -q "21.1.8"; blood --db "$1/store" build nanosync_interop.main -o "$1/interop"; blood --db "$1/store" build nanosync_daemon_preview.main -o "$1/daemon-preview"', 'bash', out], cwd=ROOT + '/blood-client', env=environment)
+        require(result.returncode == 0)
+        stage = 'digest-abi'
+        digests = ['39b7558777f12dfa88a022e519e2b95dcc6723db52cac29e7ceaf2d8f24dd412', 'f556789fe4d97cca3fe230d66d689dfb6a8e1733cb55beb5136c94c91df03223']
+        for binary, digest in zip(binaries, digests):
+            require(hashlib.sha256(Path(binary).read_bytes()).hexdigest() == digest)
+            for command, fragments in [
+                (['/usr/bin/readelf', '-h', binary], [b'ELF64', b'DYN', b'Advanced Micro Devices X86-64']),
+                (['/usr/bin/readelf', '-l', binary], [b'/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2']),
+                (['/usr/bin/ldd', binary], [b'glibc-2.44-25', b'openssl-3.5.8', b'sqlite-3.53.3', b'llhttp-9.4.3']),
+            ]:
+                result = capture(command)
+                require(result.returncode == 0 and result.stderr == b'')
+                require(all(fragment in result.stdout for fragment in fragments))
+        stage = 'sandbox'
+        result = capture(['/usr/bin/bwrap', '--unshare-net', '--unshare-pid', '--die-with-parent', '--new-session', '--ro-bind', '/', '/', '--tmpfs', '/home', '--ro-bind', ROOT, ROOT, '--tmpfs', '/tmp', '--ro-bind', out, out, '--ro-bind', WRAPPER, WRAPPER, '--tmpfs', '/sys', '--proc', '/proc', '--dev', '/dev', '--clearenv', '--setenv', 'HOME', '/tmp/home', '--setenv', 'TMPDIR', '/tmp', '--setenv', 'PATH', '/usr/bin:/bin', '--chdir', ROOT, '/usr/bin/timeout', '--signal=TERM', '--kill-after=10s', '300s', PYTHON, WRAPPER, '--runtime', out, os.readlink('/proc/self/ns/net'), os.readlink('/proc/self/ns/pid')])
+        if result.returncode != 0:
+            labels = {'namespace-preflight', 'fixture-exit', 'fixture-stdout', 'fixture-stderr', 'fixture-scratch', 'namespace-teardown'}
+            for label in labels:
+                if result.stdout == f'DAEMON_PAUSED_REOPEN_BLOCKED {label}\n'.encode():
+                    stage = label
+            require(False)
+        require(result.stdout == b'DAEMON_PAUSED_REOPEN_RUNTIME_PASS\n' and result.stderr == b'')
+    finally:
+        shutil.rmtree(out)
+        require(not Path(out).exists())
+        no_owned_processes(binaries + ['blood-client/interop/daemon-scheduler.ts'])
+    print('DAEMON_PAUSED_REOPEN_PASS')
+
+
+try:
+    if len(sys.argv) > 1 and sys.argv[1] == '--runtime':
+        runtime(*sys.argv[2:])
+    else:
+        host()
+except Exception:
+    print('DAEMON_PAUSED_REOPEN_BLOCKED ' + stage)
+    sys.exit(1)
+```
+<!-- /paused-reopen-wrapper-source -->
+
+Offline codehygiene exited 0; its new-range layout/duplicate-block/long-label findings were retained to preserve the prior checks and keep this bounded reopen invariant group explicit, not a clean-hygiene claim. The scratch wrapper's offline check also exited 0 with nine dense-line findings on explicit argv/constants, retained for exact reproduction. It advertised 0.8.0; no update or installation was performed. No separately selected Blood unit tests were rerun. No installed/release parity, retry matrix or other gate is claimed. t41 verified both source digests, extracted the embedded wrapper to a fresh owned directory, and independently ran it: fresh builds, exact `DAEMON_PAUSED_REOPEN_PASS`, exit 0, empty wrapper stderr and cleanup all passed.
+
+Post-run Python checks required the embedded source bytes to equal the executed wrapper and its recorded SHA-256, scanned host `/proc/[0-9]*/cmdline` for exact wrapper/fixture argv entries (none), then unlinked the owned wrapper and required absence. These returned only `EVIDENCE_WRAPPER_EXACT_MATCH`, `WRAPPER_CODEHYGIENE_EXIT 0`, the fixed finding counts and `OWNED_WRAPPER_REMOVED_NO_EXACT_ARGV_REMAINS`. Initial documentation `git diff --check` found one extra blank line at EOF; it was removed before the final clean check. Final diff is confined to this evidence and 33 added fixture lines, with no prior fixture assertion deleted.
