@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium, expect, type Browser } from '@playwright/test';
@@ -18,12 +19,90 @@ import { ServerMaintenance } from '../../packages/server-core/src/maintenance.ts
 assert.equal(Bun.version, '1.4.2', 'use the pinned baseline Bun');
 assert(process.argv[2], 'usage: bun blood-client/interop/server-admin.ts BLOOD_SERVER_PREVIEW');
 const binary = resolve(process.argv[2]!);
+const cliServerRun = process.argv[3] === '--cli-server-run';
+if (cliServerRun) assert(process.argv.length === 5 && process.argv[4]);
 const scratch = mkdtempSync(join(tmpdir(), 'nanosync-server-admin-'));
 const root = join(scratch, 'server');
 const password = 'disposable browser fixture password';
 let running: Awaited<ReturnType<typeof start>> | undefined;
 let address = '';
 let browser: Browser | undefined;
+let phase = 'BROWSER_LAUNCH';
+let cleanupWarningExpected = false;
+let cliBinary = '';
+const cliEnvironment: Record<string, string> = {};
+const safeCodes = new Set(['ERR_ASSERTION', 'ENOENT', 'EACCES', 'ECONNREFUSED',
+  'OPERATION_FAILED', 'CLI_EXIT_BEFORE_READY']);
+
+async function startCli(web: boolean, integrityFailures: boolean) {
+  const port = 7340;
+  const url = `http://127.0.0.1:${port}`;
+  const listening = `Server listening at ${url}/\n`;
+  const child = Bun.spawn([cliBinary, 'server', 'run', '--server-dir', root,
+    '--host', '127.0.0.1', '--port', String(port), '--non-interactive', '--json',
+    ...(web ? ['--web-ui'] : [])], {
+    cwd: join(scratch, 'outside checkout'), env: cliEnvironment,
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+  });
+  const ready = Promise.withResolvers<void>();
+  const output = new Response(child.stdout).text();
+  const errors = (async () => {
+    let text = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of child.stderr) {
+      text += decoder.decode(bytes, { stream: true });
+      if (text.startsWith(listening)) ready.resolve();
+    }
+    return text + decoder.decode();
+  })();
+  try {
+    await Promise.race([ready.promise, child.exited.then(async () => {
+      let code = 'CLI_EXIT_BEFORE_READY';
+      try {
+        const result = JSON.parse(await errors);
+        if (result?.code === 'OPERATION_FAILED') code = result.code;
+      } catch { /* Non-JSON child streams are deliberately not exposed. */ }
+      throw Object.assign(Error('CLI did not reach readiness'), { code });
+    })]);
+    const barrier = await fetch(url + '/v1/capabilities');
+    assert.equal(barrier.status, 200);
+    assert.deepEqual((await barrier.json()).webAdministration, { enabled: web });
+    address = url;
+    console.log('COPIED_CLI_READY_BARRIER_PASS');
+    return { async stop() {
+      child.kill('SIGTERM');
+      assert.equal(await child.exited, 0);
+      assert.equal(await output, '{"ok":true,"code":"OK","data":{"stopped":true}}\n');
+      const stderr = await errors;
+      assert(stderr.startsWith(listening));
+      const warnings = stderr.slice(listening.length);
+      const expectedWarning = integrityFailures ? 'Integrity failures: missing=1, corrupt=1'
+        : cleanupWarningExpected ? 'Vault deletion cleanup failed; will retry' : null;
+      if (warnings || integrityFailures) {
+        const lines = warnings.split('\n');
+        assert(lines.pop() === '' && lines.length > 0 &&
+          lines.every(line => line === expectedWarning));
+        if (cleanupWarningExpected) console.log('EXPECTED_VAULT_CLEANUP_WARNING_PASS');
+      }
+      await new Promise<void>((accept, reject) => {
+        const socket = connect({ host: '127.0.0.1', port });
+        socket.once('connect', () => { socket.destroy(); reject(Error('listener still reachable')); });
+        socket.once('error', error => {
+          if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') accept();
+          else reject(error);
+        });
+      });
+      assert(!existsSync(join(root, '.sync-owner')));
+      console.log('COPIED_CLI_EXACT_STREAMS_STOP_RELEASE_PASS');
+    } };
+  } catch (error) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await child.exited;
+    await output;
+    await errors;
+    throw error;
+  }
+}
 
 async function local(operation: string, input: unknown = {}, success = true) {
   const child = Bun.spawn([binary, '--disposable-owner', root], {
@@ -37,7 +116,8 @@ async function local(operation: string, input: unknown = {}, success = true) {
   assert.equal(code, 0, errors);
   return JSON.parse(out);
 }
-async function start(web = true) {
+async function start(web = true, integrityFailures = false) {
+  if (cliServerRun) return startCli(web, integrityFailures);
   const args = [binary, '--disposable-existing', root, '--port', '0', ...(web ? ['--web-ui'] : [])];
   const child = Bun.spawn(args, {
     stdout: 'pipe', stderr: 'pipe', stdin: 'ignore',
@@ -120,7 +200,7 @@ async function maintenanceObjects(token: string, vaultId: string, masterKey: str
     });
     return database.all('SELECT * FROM metadata_migrations ORDER BY version');
   });
-  running = await start();
+  running = await start(true, true);
   const scanned = await (await request('/v1/admin/integrity/scan', 200, { token, method: 'POST' })).json();
   assert.deepEqual(scanned.counts, { verified: 2, missing: 1, corrupt: 1 });
   assert.equal(scanned.done, true);
@@ -204,11 +284,31 @@ async function benignRunner(token: string, vaultId: string) {
 }
 
 try {
+  if (cliServerRun) {
+    phase = 'COPIED_CLI_SETUP';
+    const bin = join(scratch, 'copied prefix with spaces', 'bin');
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    cliBinary = join(bin, 'nanosync');
+    copyFileSync(resolve(process.argv[4]!), cliBinary);
+    chmodSync(cliBinary, 0o700);
+    mkdirSync(join(scratch, 'outside checkout'), { mode: 0o700 });
+    cliEnvironment.PATH = bin;
+    cliEnvironment.NANOSYNC_LEGACY_CLI = '/absent/legacy-nanosync';
+    for (const name of ['HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+      'XDG_DATA_HOME', 'XDG_RUNTIME_DIR']) {
+      const directory = join(scratch, name);
+      mkdirSync(directory, { mode: 0o700 });
+      cliEnvironment[name] = directory;
+    }
+  }
+  phase = 'BROWSER_LAUNCH';
   browser = await chromium.launch({
     headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   });
+  phase = 'DISPOSABLE_INIT';
   const init = Bun.spawn([binary, '--disposable-init', root], { stdout: 'pipe', stderr: 'pipe' });
   assert.equal(await init.exited, 0, await new Response(init.stderr).text());
+  phase = 'DISABLED_BOOTSTRAP';
   running = await start(false);
   const disabledPaths = [
     ...Object.keys(adminAssets), '/admin/api/session', '/admin/api/devices', '/admin/api/vaults',
@@ -231,6 +331,7 @@ try {
   await request('/v1/admin/integrity/scan', 200, { token: saved.token, method: 'POST' });
   await request('/v1/admin/gc/collect', 404, { token: saved.token, method: 'POST' });
   await stop();
+  phase = 'OFFLINE_ORACLE';
   const offline = await local('diagnostics');
   metadata(db => {
     const repo = new MaintenanceRepository(db);
@@ -238,6 +339,7 @@ try {
     assert.equal(offline.retention.deletableRevisions, 0);
     assert.equal(offline.gc.graceMs, 86_400_000);
   });
+  phase = 'BUNDLED_BROWSER_ADMIN';
   running = await start();
   assert.deepEqual((await (await request('/v1/capabilities', 200)).json()).webAdministration, { enabled: true });
   for (const [path, asset] of Object.entries(adminAssets)) {
@@ -250,6 +352,8 @@ try {
     assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   }
   for (const path of ['/admin/files', '/admin/assets/unknown.js']) await request(path, 404);
+  if (cliServerRun) console.log('BUNDLED_ASSETS_EXACT_PASS');
+  phase = 'BROWSER_SESSION';
   const sessionPath = '/admin/api/session';
   const invalidOrigins: Record<string, string>[] = [{}, { origin: 'null', 'x-nanosync-csrf': 'login' },
     { origin: 'https://foreign.invalid', 'x-nanosync-csrf': 'login' }, { origin: address }];
@@ -284,6 +388,7 @@ try {
     await request(path, 401, { headers: auth, ...(path.includes('jobs') ? { body: { group: 'dev', jobs: [] } } : {}) });
   }
 
+  phase = 'BROWSER_ENROLLMENTS';
   const memberToken = await login(address, password);
   await request('/v1/jobs/claim', 401, { token: memberToken, body: { group: 'dev', jobs: [] } });
   const memberId = randomUUID();
@@ -305,6 +410,7 @@ try {
   const denied = await request('/v1/auth/enrollments/status', 200, { token: deniedToken });
   assert.equal((await denied.json()).status, 'denied');
 
+  phase = 'JOBS';
   const vaultHeader = { 'x-nanosync-vault-id': saved.vaultId };
   const job = (action: string, body: unknown, expected = 200, token = saved.token, headers = vaultHeader) =>
     request('/v1/jobs/' + action, expected, { token, body, headers });
@@ -336,6 +442,7 @@ try {
   await job('trigger', { group: 'full', name: 'check' }, 429);
   await benignRunner(saved.token, saved.vaultId);
 
+  phase = 'BROWSER_VAULT_ACTIVITY';
   await page.getByRole('button', { name: 'Revoke Browser approved', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
   await page.getByRole('button', { name: 'Confirm revocation', exact: true }).click();
@@ -390,6 +497,7 @@ try {
   writeFileSync(outside, 'must survive cleanup', { mode: 0o600 });
   const unsafeObject = join(extraDirectory, 'e'.repeat(64));
   symlinkSync(outside, unsafeObject);
+  cleanupWarningExpected = true;
   await page.getByRole('button', { name: 'Delete Renamed fixture', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
   await page.getByLabel('Exact vault name').fill('wrong name');
@@ -411,6 +519,7 @@ try {
   for (const query of ['limit=0', 'limit=101', 'limit=1&limit=2', 'secret=x']) await request('/admin/api/activity?' + query, 400, { headers: auth });
   await page.screenshot({ path: '/tmp/nanosync-server-admin-browser.png', fullPage: true });
 
+  phase = 'RESTARTS_CLEANUP_LOCKOUT';
   await page.getByRole('button', { name: 'Log out', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Log in', exact: true })).toBeVisible();
   await request(sessionPath, 401, { headers: auth });
@@ -426,6 +535,7 @@ try {
   assert.equal(metadata(db => db.get<{ cleanup_state: string }>('SELECT cleanup_state FROM vault_deletions WHERE vault_id=?', [created.vaultId]))!.cleanup_state, 'pending');
   assert.equal(readFileSync(outside, 'utf8'), 'must survive cleanup');
   unlinkSync(unsafeObject);
+  cleanupWarningExpected = false;
   running = await start();
   await request('/v1/health', 200); // Startup maintenance has completed before the first accepted request.
   assert(!existsSync(extraObject));
@@ -446,10 +556,29 @@ try {
   assert.equal(metadata(db => db.get<{ cleanup_state: string }>('SELECT cleanup_state FROM vault_deletions WHERE vault_id=?', [created.vaultId]))!.cleanup_state, 'complete');
   assert.equal(metadata(db => db.get<{ count: number }>('SELECT count(*) AS count FROM object_catalog WHERE vault_id=?', [created.vaultId]))!.count, 0);
   await context.close();
+  phase = 'MAINTENANCE_9MIB';
   await maintenanceObjects(saved.token, saved.vaultId, saved.masterKey);
   console.log('server-admin: authenticated maintenance, opt-in byte-exact assets, real browser encrypted receipt/replay, approval/denial/revocation, rename/confirmed deletion/activity, session separation/logout/restart, bounded isolated volatile jobs passed');
+} catch (error) {
+  if (!cliServerRun) throw error;
+  const code = (error as NodeJS.ErrnoException)?.code;
+  console.log(`SERVER_ADMIN_BLOCKED_${phase}`);
+  console.log(`SERVER_ADMIN_CODE_${code && safeCodes.has(code) ? code : 'UNCLASSIFIED'}`);
+  const line = error instanceof Error && error.stack?.match(/\/interop\/server-admin\.ts:([1-9][0-9]{0,2}):[1-9][0-9]{0,2}\b/)?.[1];
+  if (line) console.log(`SERVER_ADMIN_SOURCE_LINE_${line}`);
+  process.exitCode = 1;
 } finally {
-  await stop();
-  await browser?.close();
-  rmSync(scratch, { recursive: true, force: true });
+  if (!cliServerRun) {
+    await stop();
+    await browser?.close();
+    rmSync(scratch, { recursive: true, force: true });
+  } else {
+    try { await stop(); } finally {
+      try { await browser?.close(); } finally {
+        rmSync(scratch, { recursive: true, force: true });
+        assert(!existsSync(scratch));
+        console.log('SERVER_ADMIN_SCRATCH_REMOVED_PASS');
+      }
+    }
+  }
 }

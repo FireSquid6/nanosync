@@ -169,3 +169,104 @@ ABI inspection commands: `uname -srmo`, pinned `blood --version`, `file` on old/
 Final checks/cleanup: `git diff --check`, empty-index check, unchanged original `server-admin.ts`, owned OUT/pointer removal with absence checks. No broad/native Blood suites, preview rebuild, Chromium suite, agents/goals, staging, commits or push.
 
 **Next checkpoint: real enabled dashboard using the bundled assets in normal copied-CLI mode.** Only enabled readiness/capabilities are proved here, not browser owner workflows, provisioning/enrollment/activity/restart through the full suite. No TLS/proxy/cloud/deployment/service/release gate closes. Linux loopback restart semantics only; cross-platform and wildcard/mixed-address interactions remain untested.
+
+## Enabled copied-CLI attempt from clean `94c6060` — blocked
+
+One fresh offline preview build, one fresh offline CLI build, focused strict TS checks before runtime and after the preview-only cleanup preservation below, **one** full existing Chromium fixture invocation. No production/assets/dependency changes, agents, goals, mobile, commits or push. t41 integrates. Opt-in test compatibility is retained for inspection, not claimed verified end-to-end.
+
+- [x] Pinned offline preview/CLI builds and strict TS pass.
+- [x] Disabled copied CLI: exact readiness, completed capabilities 200/body, bootstrap/enrollment/maintenance assertions and exact SIGTERM stop JSON/stderr, exit 0, listener `ECONNREFUSED`, absent `.sync-owner`.
+- [x] Enabled copied CLI: exact readiness plus capabilities `enabled=true`; **every** bundled asset byte/header comparison passes. Real full Chromium workflow runs without asset shortcuts; existing jobs assertions pass.
+- [ ] Full fixture: first safe classification **`SERVER_ADMIN_BLOCKED_RESTARTS_CLEANUP_LOCKOUT` / `SERVER_ADMIN_CODE_ERR_ASSERTION`**. Exit 1, not timeout. Stopped without retry, debug rerun, port change, fallback or production fix. The bounded phase covers logout/restart/deletion cleanup/lockout assertions; no exact failing assertion or root cause is inferred from discarded streams. No enabled-mode exact-stop or subsequent-restart success label was emitted.
+- [x] Fixture scratch absence positively labelled. Chromium close is awaited by the finally path; private network/PID/tmp namespace exited. No runtime database, cookie, password, secret, screenshot/profile, raw child stream or trace retained. Secondary stderr was captured/discarded, not diagnosed.
+- [ ] Full maintenance/9 MiB phase and independent verification remain open. No parity gate closes. No no-option runtime rerun, hygiene or other suites after the blocker. One static-only cleanup-branch correction preserves the exact original no-option finally sequence; strict TS rechecked, no runtime retried.
+
+Exact safe runtime output:
+
+```text
+COPIED_CLI_READY_BARRIER_PASS
+COPIED_CLI_EXACT_STREAMS_STOP_RELEASE_PASS
+COPIED_CLI_READY_BARRIER_PASS
+BUNDLED_ASSETS_EXACT_PASS
+FIXTURE_JOBS_PASS
+SERVER_ADMIN_BLOCKED_RESTARTS_CLEANUP_LOCKOUT
+SERVER_ADMIN_CODE_ERR_ASSERTION
+SERVER_ADMIN_SCRATCH_REMOVED_PASS
+FIXTURE_STDERR_DISCARDED
+FIXTURE_BLOCKED
+```
+
+### Retained contract and t41 handoff
+
+ABI: `bun interop/server-admin.ts PREVIEW [--cli-server-run CLI]`. No-option preview dispatcher/argv, assertions and original finally sequence remain. Opt-in finally cleanup is nested to remove scratch even if stop assertions fail. After the blocker, the no-option finally branch was explicitly restored without changing the exercised CLI branch; strict TS passed again. No runtime retry or diagnosis. Preview is invoked only for disposable initialization and the existing offline/local oracle, never as a live server in opt-in mode. Normal copied CLI always uses fixed **7340**, including every later requested restart. Its only PATH entry is the spaced copied bin directory; absent legacy fallback, disposable HOME/all five XDG directories and cwd outside checkout. No live Bun/preview fallback. Existing baseline job subprocesses still use explicit Bun as their benign test runner, not as a server.
+
+Live argv: `COPIED_CLI server run --server-dir ROOT --host 127.0.0.1 --port 7340 --non-interactive --json [--web-ui]`. Exact readiness stderr is `Server listening at http://127.0.0.1:7340/\n`; exact stop stdout is `{"ok":true,"code":"OK","data":{"stopped":true}}\n`. Only the existing missing/corrupt maintenance phase permits repeated exact `Integrity failures: missing=1, corrupt=1` warning lines. That phase was not reached. Phase literals and error codes are preclassified, bounded and explicitly whitelisted; arbitrary errors/streams are not printed. Runtime capture accepts only fixed complete output labels.
+
+Owned **0700** `/tmp/ns-cli-admin-next.BNFK0i` remains intentionally for t41: fresh `server-preview`, `nanosync`, compiler store/build logs, strict TS log, `abi.log`, `runtime-safe.log`, safe `namespace.log`, final `server-admin.ts.snapshot`, runtime-attempted `server-admin.ts.attempted`, `capture.ts`, executable `run.sh`. Pointer `/tmp/ns-cli-admin-next-current`. The runner checks fixture/snapshot equality before launch. Do not count the retained failed run as independent verification. No child namespace is intentionally kept alive.
+
+### Exact commands and ABI
+
+Repository root; no CPU/target override, pin update or download. All build/check logs captured under owned OUT; only fixed pass/failure labels printed.
+
+```sh
+OUT=$(mktemp -d /tmp/ns-cli-admin-next.XXXXXX) # actual /tmp/ns-cli-admin-next.BNFK0i
+chmod 700 "$OUT"
+printf '%s\n' "$OUT" > /tmp/ns-cli-admin-next-current
+export PATH=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/bin:/nix/var/nix/profiles/default/bin:$PATH
+export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_server_preview.main -o "$OUT/server-preview") >"$OUT/preview-build.log" 2>&1
+(cd blood-client && nix develop --offline path:. --command blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync") >"$OUT/cli-build.log" 2>&1
+BUN=/nix/store/216mr46yy8xspaydgapjhf4a21y643ji-bun-1.4.2/bin/bun
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-admin.ts >"$OUT/ts.log" 2>&1
+cp blood-client/interop/server-admin.ts "$OUT/server-admin.ts.snapshot"
+chmod 700 "$OUT/run.sh"
+"$OUT/run.sh" >"$OUT/runtime-safe.log" 2>&1 # once; exit 1
+# After static-only no-option finally preservation; no runtime retry:
+cp "$OUT/server-admin.ts.snapshot" "$OUT/server-admin.ts.attempted"
+cp blood-client/interop/server-admin.ts "$OUT/server-admin.ts.snapshot"
+"$BUN" node_modules/typescript/bin/tsc --noEmit --strict --noUncheckedIndexedAccess --skipLibCheck --target ESNext --module ESNext --moduleResolution Bundler --allowImportingTsExtensions --types bun blood-client/interop/server-admin.ts >"$OUT/ts-final.log" 2>&1
+```
+
+`run.sh`/`capture.ts` retained above contain the exact invocation and complete fixed-label whitelist. Runtime namespace command inside the runner:
+
+```sh
+REPO=/home/firesquid/worktrees/nanosync/parity-cli
+/usr/bin/bwrap --unshare-net --unshare-pid --die-with-parent --new-session \
+ --ro-bind / / --tmpfs /home --ro-bind "$REPO" "$REPO" --tmpfs /tmp --ro-bind "$OUT" "$OUT" --proc /proc --dev /dev \
+ --clearenv --setenv HOME /tmp/home --setenv TMPDIR /tmp --setenv PATH /usr/bin:/bin \
+ --setenv XDG_CONFIG_HOME /tmp/home/config --setenv XDG_STATE_HOME /tmp/home/state \
+ --setenv XDG_CACHE_HOME /tmp/home/cache --setenv XDG_DATA_HOME /tmp/home/data --setenv XDG_RUNTIME_DIR /tmp/home/runtime \
+ --setenv PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH /nix/store/swyvvpx6r2hn4vi0g17bry5sjniafbi9-chromium-159.0.8154.107/bin/chromium \
+ --chdir /tmp /usr/bin/timeout --signal=TERM --kill-after=10s 300s \
+ "$BUN" "$OUT/capture.ts" "$REPO/blood-client/interop/server-admin.ts" "$OUT/server-preview" "$OUT/nanosync"
+```
+
+Headless Chromium is the existing pinned explicit executable with no extra args; user-requested bwrap isolation, not a human desktop/adm session. Outer timeout is a guard only. Read-only host/checkout/build artifacts, hidden home, cleared environment, private loopback/PIDs/tmp; namespace teardown removes remaining listeners/processes/state.
+
+Static ABI metadata after stop (no further test): `uname -srmo`, `getconf GNU_LIBC_VERSION`, absolute pinned `blood --version`, `bun --version`, `chromium --version`, `file`, `readelf -l`, `ldd`, `sha256sum` on both ELFs/snapshot, captured in `abi.log`. Linux **7.0.0-48-generic x86_64**, host glibc **2.43**, Blood **0.0.23** (`304e45c1`, vintage `ce5d0f30`), Bun **1.4.2**, Chromium **159.0.8154.107**. Both stripped dynamic ELF64 x86-64 PIE, SYSV, GNU/Linux **3.10.0** note, interpreter `/nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2`. Existing glibc **2.44-25**, llhttp **9.4.3**, OpenSSL **3.5.8**, SQLite **3.53.3**, libunistring **1.4.2**, zlib **1.3.2**; CLI curl **8.22.0** closure. No ABI/platform-floor claim.
+
+SHA-256:
+
+- Preview: `79ed3580f325d53780dad4598ebaaf78d4d541858f1b07901c47a91ee8ab0b08`
+- CLI: `1c39771f60c9ead9f578dcf49eda629989146f7d481bc1e729320eda30bc8565`
+- Runtime-attempted fixture: `11d82f0b975b565ed88f90c3b4b7496f41062377cbbe48369a1dd055c6fed312`
+- Final fixture snapshot: `2c9ddf89f0cc6e0ba8c6e2d3478186891471a6dc9206aad64eaf12e6fb0a0011`
+
+`git diff --check` and empty-index check pass. **Deferred cleanup, only after t41's single verification** (not executed):
+
+```sh
+rm -rf -- /tmp/ns-cli-admin-next.BNFK0i
+rm -f -- /tmp/ns-cli-admin-next-current
+test ! -e /tmp/ns-cli-admin-next.BNFK0i
+test ! -e /tmp/ns-cli-admin-next-current
+```
+
+The initial attempt did not establish full success. See the coordinator follow-up below.
+
+## Copied CLI full browser fixture pass
+
+The coordinator reused the retained pinned ELFs and the same isolated runner. One diagnostic reproduction added only a bounded numeric fixture coordinate and matched the prior failure at the exact stop-stderr assertion. The fixture deliberately inserts an unsafe symlink to keep deletion cleanup pending across a restart. The test now allows only the exact `Vault deletion cleanup failed; will retry` diagnostic while that symlink is present; it still demands the exact other streams and keeps the existing pending/completed cleanup, untouched outside file, and warning checks. No runtime or broader allowance changed.
+
+After this fixture correction, the strict TS command above and one full isolated `$OUT/run.sh` passed on fixture SHA-256 `45e6032e6f743afda075b303df84139e5dd0b0f406aa4f47538695cc570da87c`. The same complete label whitelist accepts the additional `EXPECTED_VAULT_CLEANUP_WARNING_PASS` and bounded numeric `SERVER_ADMIN_SOURCE_LINE_` labels. The full run reported seven `COPIED_CLI_READY_BARRIER_PASS` and seven `COPIED_CLI_EXACT_STREAMS_STOP_RELEASE_PASS`, two expected cleanup-warning matches, exact bundled assets, jobs, 9 MiB maintenance, fixture completion, scratch absence, empty fixture stderr and exit 0. The unchanged full browser assertions covered owner login/session separation/logout, encrypted vault receipt/replay, enrollment approval/denial/revocation, rename, confirmed deletion/activity, pending-to-complete cleanup and restart-persistent lockout. See the ABI and runtime command above; no rebuild was required for the test-only correction.
+
+The local ignored archive `.cache/server-admin-cli-94c6060/` retains only the runner, capture helper, ABI metadata and safe labels; recreate the documented owned OUT for another run. Owned OUT, pointer and fixture/browser scratch were removed. The no-option preview and broader suites were not rerun. This is copied-CLI loopback runtime evidence, not an installer, portable/service, public TLS/proxy/cloud, sustained-operation or release pass.
