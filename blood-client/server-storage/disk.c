@@ -761,7 +761,7 @@ struct stream_validation {
     struct staged_write write;
     struct file_inspect inspect;
     unsigned char evidence[112], digest[32];
-    int inspecting, verified, taken, terminal;
+    int inspecting, verified, taken, terminal, expected_digest, matched;
 };
 
 static __attribute__((unused)) int stream_validation_begin(struct stream_validation *owner,
@@ -780,6 +780,7 @@ static __attribute__((unused)) int stream_validation_abort(struct stream_validat
 }
 
 // Seal before inspection: no append, reopen, descriptor transfer or partial evidence output.
+// NULL selects private actual-evidence mode; explicit request-digest match is then mandatory.
 static __attribute__((unused)) int stream_validation_start(struct stream_validation *owner,
     const unsigned char digest[32]) {
     struct staged_write *write = &owner->write;
@@ -789,7 +790,8 @@ static __attribute__((unused)) int stream_validation_start(struct stream_validat
     if (write->received != write->expected) return write->result = -EBADMSG;
     if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
     if (lseek(write->file, 0, SEEK_SET) < 0) return write->result = -errno;
-    memcpy(owner->digest, digest, sizeof(owner->digest));
+    owner->expected_digest = digest != NULL;
+    if (digest) memcpy(owner->digest, digest, sizeof(owner->digest));
     file_inspect_init(&owner->inspect, write->file, write->expected, owner->evidence);
     owner->inspecting = 1;
     return 0;
@@ -806,8 +808,11 @@ static __attribute__((unused)) int stream_validation_step(struct stream_validati
     if (!owner->inspect.done) return -EAGAIN;
     if (owner->inspect.result != (int64_t)write->expected)
         return write->result = owner->inspect.result < 0 ? (int)owner->inspect.result : -EBADMSG;
-    if (CRYPTO_memcmp(owner->evidence + 80, owner->digest, 32))
-        return write->result = -EBADMSG;
+    if (owner->expected_digest) {
+        if (CRYPTO_memcmp(owner->evidence + 80, owner->digest, 32))
+            return write->result = -EBADMSG;
+        owner->matched = 1;
+    }
     owner->verified = 1;
     return 0;
 }
@@ -821,6 +826,18 @@ static __attribute__((unused)) int stream_validation_take(struct stream_validati
     if (!owner->verified || owner->taken || owner->terminal) return -EAGAIN;
     memcpy(out, owner->evidence, sizeof(owner->evidence));
     owner->taken = 1;
+    return 0;
+}
+
+// Match only complete, taken evidence; a failed match permanently forbids binding.
+static __attribute__((unused)) int stream_validation_match(struct stream_validation *owner,
+    const unsigned char *digest, uint64_t length) {
+    if (owner->write.result) return owner->write.result;
+    if (!owner->taken || owner->terminal || !digest || length != 32)
+        return owner->write.result = -EPERM;
+    if (CRYPTO_memcmp(owner->evidence + 80, digest, 32))
+        return owner->write.result = -EBADMSG;
+    owner->matched = 1;
     return 0;
 }
 
@@ -844,7 +861,8 @@ static __attribute__((unused)) int stream_validation_bind(struct stream_validati
     const char *key) {
     struct staged_write *write = &owner->write;
     if (write->result) return write->result;
-    if (!owner->taken || owner->terminal || write->parent >= 0) return write->result = -EPERM;
+    if (!owner->taken || !owner->matched || owner->terminal || write->parent >= 0)
+        return write->result = -EPERM;
     if (nanosync_server_stop_requested()) return write->result = -ECANCELED;
     write->result = stream_validation_identity(owner);
     if (write->result) return write->result;
@@ -926,7 +944,7 @@ static int stream_validation_existing(struct stream_validation *owner) {
 static __attribute__((unused)) int stream_validation_publish(struct stream_validation *owner) {
     struct staged_write *write = &owner->write;
     if (owner->terminal) return write->result ? write->result : -EBADF;
-    if (!write->result && (!owner->taken || write->parent < 0)) write->result = -EPERM;
+    if (!write->result && (!owner->taken || !owner->matched || write->parent < 0)) write->result = -EPERM;
     if (!write->result && nanosync_server_stop_requested()) write->result = -ECANCELED;
     if (!write->result && fsync(write->file)) write->result = -errno;
     if (!write->result) write->result = stream_validation_identity(owner);

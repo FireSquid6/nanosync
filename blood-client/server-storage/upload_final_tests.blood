@@ -32,7 +32,8 @@ priv fn final_attempt(database: nanosync_sqlite.Database, disk: Disk, request: R
         let bytes: Vec<u8> = []
         for byte in prefix { bytes.push(byte) }
         (move bytes, length, checksum.clone())
-    }, { key =>
+    }, { key, request_digest =>
+        assert(request_digest == request.checksum)
         assert(key == object_key(false, VAULT_TEST_ID, .Chunk, ADMISSION_ID))
         stage.calls += 1
         // This write must roll back on publication failure or later catalog conflict.

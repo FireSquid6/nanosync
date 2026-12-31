@@ -6,8 +6,8 @@ cd "$ROOT"
 export PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 export BLOOD_OFFLINE=1 BLOOD_DAEMON=0
 BLOOD=/nix/store/pi70x744hwl3s1i3rp3bjm5wx6y6iwcz-blood-0.0.23/libexec/blood/blood
-BASE=a5da39526932c3ae63cfe28e4c3ea89423d0e3e8
-ARTIFACT=${1:-"$ROOT/.cache/server-private-upload-a5da395"}
+BASE=8a6e5b4e8bec9e0d8ed29cc6b8b167a68181888c
+ARTIFACT=${1:-"$ROOT/.cache/server-private-upload-8a6e5b4"}
 mkdir -p -- "$ARTIFACT"
 ARTIFACT=$(realpath "$ARTIFACT")
 OUT=$(mktemp -d /tmp/ns-private-upload.XXXXXX)
@@ -20,12 +20,15 @@ trap cleanup EXIT
 test -x "$BLOOD"
 test -x /usr/bin/bwrap
 test -d /home/firesquid/.cache/blood/v1/pkgs
+test "$(git rev-parse HEAD)" = "$BASE"
 git diff --exit-code "$BASE" -- blood-client/server-storage blood-client/server-preview \
     blood-client/sync blood-client/protocol blood-client/sqlite blood-client/{flake.nix,flake.lock,package.lock} \
-    ':!blood-client/server-storage/objects.blood' ':!blood-client/server-storage/upload_final_tests.blood'
+    ':!blood-client/server-storage/objects.blood' ':!blood-client/server-storage/upload_final_tests.blood' \
+    ':!blood-client/server-storage/disk.c'
 mkdir "$OUT/src"
 git archive "$BASE" blood-client | tar -x -C "$OUT/src"
-cp blood-client/server-storage/{objects.blood,upload_final_tests.blood} "$OUT/src/blood-client/server-storage/"
+cp "$OUT/src/blood-client/server-storage/disk.c" "$OUT/base-disk.c"
+cp blood-client/server-storage/{disk.c,objects.blood,upload_final_tests.blood} "$OUT/src/blood-client/server-storage/"
 cp -a /home/firesquid/.cache/blood/v1/pkgs "$BLOOD_PKG_CACHE"
 cp blood-client/interop/server-private-upload.c "$OUT/src/blood-client/server-storage/private-upload.c"
 cp blood-client/interop/server-private-upload-tests.blood "$OUT/src/blood-client/server-storage/private_upload_tests.blood"
@@ -46,8 +49,10 @@ readlink /proc/self/ns/pid > "$OUT/host-pid"
     test "$(stat -f -c %T /tmp)" = tmpfs
     test "$(awk -F: "NR>2 {gsub(/ /, \"\", \$1); print \$1}" /proc/net/dev)" = lo
     echo PRIVATE_NET_PID_TMP_PASS
+    test "$("$BLOOD" --version)" = "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)"
     "$BLOOD" --version
-    "$BLOOD_CC" --version
+    "$BLOOD_CC" --version > "$OUT/clang-version"
+    grep -Fx "clang version 21.1.8" "$OUT/clang-version"
     python3 - <<"PY"
 from pathlib import Path
 path = Path("server-storage/package.blood")
@@ -62,9 +67,34 @@ text = text.replace(old, old + "".join(f"\"ns_fixture_{symbol}\", " for symbol i
 path.write_text(text)
 PY
     echo PRIVATE_OVERLAY_ONLY_PASS
+    for source in "$OUT/base-disk.c" server-storage/disk.c; do
+        name=$(basename "$source" .c)
+        "$BLOOD_CC" -O2 -Wall -Wextra -Werror -Wno-unused-command-line-argument -Iserver-storage -c "$source" -o "$OUT/$name.o"
+        nm -g --defined-only "$OUT/$name.o" | awk "{print \$2, \$3}" > "$OUT/$name.symbols"
+    done
+    cmp "$OUT/base-disk.symbols" "$OUT/disk.symbols"
+    echo DISK_EXPORTED_SYMBOLS_UNCHANGED_PASS
     "$BLOOD_CC" -Wall -Wextra -Werror -Wno-unused-command-line-argument -fsyntax-only server-storage/private-upload.c
     "$BLOOD_CC" -Wno-unused-command-line-argument -S -emit-llvm -O0 server-storage/private-upload.c -o "$OUT/bridge.ll"
     grep -E "^define .*@ns_fixture_" "$OUT/bridge.ll"
+    python3 - <<"PY"
+import os, re
+from pathlib import Path
+text = Path(os.environ["OUT"], "bridge.ll").read_text()
+expected = {
+    "open": ("ptr", "ptr i64 ptr i64 ptr i64"),
+    "field": ("i32", "ptr i32 ptr i64"), "stage": ("i32", "ptr ptr i64"),
+    "evidence": ("i32", "ptr ptr i64"), "publish": ("i32", "ptr ptr ptr i64"),
+    "calls": ("i32", "ptr"), "inspections": ("i32", "ptr"), "length": ("i64", "ptr"),
+    "reply": ("i32", "ptr ptr i64 ptr i64 i32 i64 i64 i64"), "close": ("i32", "ptr"),
+}
+actual = {}
+for result, name, args in re.findall(r"^define (\w+) @ns_fixture_(\w+)\(([^)]*)\)", text, re.M):
+    assert name not in actual
+    actual[name] = (result, " ".join(arg.split()[0] for arg in args.split(",")))
+assert actual == expected, actual
+assert "target triple = \"x86_64-unknown-linux-gnu\"" in text
+PY
     echo BRIDGE_ABI_PASS
     "$BLOOD" --db "$OUT/store" test --engine native --show-output server-storage/private_upload_tests.blood
     echo COUPLED_NATIVE_WIRE_PASS
@@ -77,8 +107,9 @@ PY
     echo FIXTURE_TMP_CLEAN_PASS
     ') > "$ARTIFACT/focused.log" 2>&1
 grep -E '^(target (datalayout|triple)|define .*@ns_fixture_)' "$OUT/bridge.ll" > "$ARTIFACT/bridge-abi.txt"
+cp "$OUT/disk.symbols" "$ARTIFACT/disk.symbols"
 sha256sum blood-client/interop/server-private-upload{.c,-tests.blood,-replay.sh} \
-    blood-client/server-storage/{objects.blood,upload_final_tests.blood} \
+    blood-client/server-storage/{disk.c,objects.blood,upload_final_tests.blood} \
     blood-client/{flake.nix,flake.lock,package.lock} > "$ARTIFACT/source.sha256"
 git diff --check
 cleanup

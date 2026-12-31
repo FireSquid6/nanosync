@@ -1,5 +1,14 @@
 // Test-only amalgam, compiled solely in the disposable replay overlay.
+#define _GNU_SOURCE
+#include <openssl/evp.h>
+static int fixture_inspections;
+static int fixture_digest_init(EVP_MD_CTX *context, const EVP_MD *type, ENGINE *engine) {
+    fixture_inspections++;
+    return EVP_DigestInit_ex(context, type, engine);
+}
+#define EVP_DigestInit_ex fixture_digest_init
 #include "disk.c"
+#undef EVP_DigestInit_ex
 #undef _POSIX_C_SOURCE
 #include "transport.c"
 #include <assert.h>
@@ -136,29 +145,42 @@ int32_t ns_fixture_stage(void *handle, void *disk, uint64_t expected) {
 int32_t ns_fixture_evidence(void *handle, unsigned char *out, uint64_t out_size) {
     struct fixture_upload *owner = handle;
     assert(owner->phase == 2 && !owner->inspections && out_size == 112);
-    owner->inspections++;
-    // Measure the actual digest first: Blood's frame errors must beat advertised SHA mismatch.
-    // The unchanged verifier then supplies typed, one-shot evidence from this same fd.
-    unsigned char measured[112];
-    int file = owner->stage.write.file;
-    if (lseek(file, 0, SEEK_SET) < 0) return -errno;
-    int64_t count = inspect_file(file, owner->stage.write.expected, measured);
-    if (count < 0) return (int)count;
-    if ((uint64_t)count != owner->stage.write.expected) return -EIO;
-    int result = stream_validation_start(&owner->stage, measured + 80);
+    int before = fixture_inspections;
+    int result = stream_validation_start(&owner->stage, NULL);
     if (result) return result;
     do { result = stream_validation_step(&owner->stage); } while (result == -EAGAIN);
     if (result) return result;
     result = stream_validation_take(&owner->stage, out);
-    if (!result) owner->phase = 3;
+    owner->inspections = fixture_inspections - before;
+    assert(owner->inspections == 1);
+    if (!result) {
+        // Borrowed copies exercise refusal only: never dispose or publish these aliases.
+        struct stream_validation missing = owner->stage, wrong = owner->stage;
+        assert(stream_validation_bind(&missing, "must-not-bind/object") == -EPERM);
+        assert(missing.write.parent == -1 && !missing.matched);
+        assert(stream_validation_match(&missing, out + 80, 32) == -EPERM);
+        missing = owner->stage;
+        assert(stream_validation_match(&missing, NULL, 0) == -EPERM);
+        assert(stream_validation_bind(&missing, "must-not-bind/object") == -EPERM);
+        unsigned char digest[32];
+        memcpy(digest, out + 80, 32);
+        digest[0] ^= 1;
+        assert(stream_validation_match(&wrong, digest, 32) == -EBADMSG);
+        assert(stream_validation_match(&wrong, out + 80, 32) == -EBADMSG);
+        assert(stream_validation_bind(&wrong, "must-not-bind/object") == -EBADMSG);
+        assert(wrong.write.parent == -1 && !wrong.matched);
+        owner->phase = 3;
+    }
     return result;
 }
 
-int32_t ns_fixture_publish(void *handle, const char *key) {
+int32_t ns_fixture_publish(void *handle, const char *key,
+    const unsigned char *digest, uint64_t digest_size) {
     struct fixture_upload *owner = handle;
     assert(owner->phase == 3 && !owner->publications);
     owner->publications++;
-    int result = stream_validation_bind(&owner->stage, key);
+    int result = stream_validation_match(&owner->stage, digest, digest_size);
+    if (!result) result = stream_validation_bind(&owner->stage, key);
     return result ? result : stream_validation_publish(&owner->stage);
 }
 

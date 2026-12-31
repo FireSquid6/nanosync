@@ -7,7 +7,7 @@ priv extern service UploadFixture {
     fn stage(handle: std.ffi.Ptr<u8>, disk: std.ffi.Ptr<u8>, expected: u64) -> i32 = "ns_fixture_stage"
     fn evidence(handle: std.ffi.Ptr<u8>, mut out: [u8]) -> i32 = "ns_fixture_evidence"
     fn inspections(handle: std.ffi.Ptr<u8>) -> i32 = "ns_fixture_inspections"
-    fn publish(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr) -> i32 = "ns_fixture_publish"
+    fn publish(handle: std.ffi.Ptr<u8>, key: std.ffi.CStr, digest: [u8]) -> i32 = "ns_fixture_publish"
     fn calls(handle: std.ffi.Ptr<u8>) -> i32 = "ns_fixture_calls"
     fn length(handle: std.ffi.Ptr<u8>) -> u64 = "ns_fixture_length"
     fn reply(handle: std.ffi.Ptr<u8>, header: [u8], body: [u8], file: i32, length: u64, start: u64, end: u64) -> i32 = "ns_fixture_reply"
@@ -62,10 +62,11 @@ priv fn wire_evidence(owner: WireUpload) -> (Vec<u8>, u64, str) needs { UploadFi
     (move prefix, UploadFixture.length(owner.handle), std.enc.hex_str(evidence[80..112]))
 }
 
-priv fn wire_publish(owner: WireUpload, key: str) -> bool needs { UploadFixture } fails { Error } {
+priv fn wire_publish(owner: WireUpload, key: str, request_digest: str) -> bool needs { UploadFixture } fails { Error } {
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(key) catch { _ => fail Error.Unsafe }
-        let result = UploadFixture.publish(owner.handle, name)
+        let checksum = std.enc.hex_decode_vec(request_digest) catch { _ => fail Error.Storage }
+        let result = UploadFixture.publish(owner.handle, name, checksum)
         if result == 2 { fail Error.Api { status: 409, code: "CONFLICT" } }
         if result < 0 { fail Error.Storage }
         assert(result == 0 || result == 1)
@@ -157,7 +158,7 @@ test "private native owner and Blood transaction enrolled 4 MiB loopback upload 
             if attempt == 8 { revoke_device(database, TEST_DEVICE, 104)? }
             let snapshot = upload_state(database)?
             let reply = finalize_staged_upload(database, TEST_PEPPER, request,
-                { => wire_evidence(owner)? }, { target => wire_publish(owner, target)? }) catch {
+                { => wire_evidence(owner)? }, { target, request_digest => wire_publish(owner, target, request_digest)? }) catch {
                     Error.Api { status: denied, code } => error_reply(denied, code),
                     _ => ?,
                 }

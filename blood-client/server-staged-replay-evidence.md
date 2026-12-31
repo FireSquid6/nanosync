@@ -13,6 +13,8 @@ For t41 integration; **not a production selector or serving qualification**. Sta
 - [x] One final passing pinned offline coupled native test, focused check/lint (including adapted `upload_final_tests.blood`), C diagnostics, Bash syntax, C codehygiene and diff whitespace checks.
 - [x] Owned private net/PID/tmp namespaces; only loopback; all fixture sockets, children and stages closed/reaped/disposed, fixture roots empty and build/cache/source scratch removed.
 
+The two-pass cost below is historical; the [clean `8a6e5b4` follow-up](server-single-inspection-evidence.md) retains this ordering with one inspection and a mandatory explicit native request-checksum match.
+
 ## Evidence contract, not a guessed errno mapping
 
 The private lazy callback returns `(Vec<u8> prefix, u64 received, str actual_sha256)` from the same exclusive native owner. Receipt does not inspect, bind, publish or authorize success. Replay can reply at the completed-receipt phase; fresh publication still requires verified/taken evidence and unchanged native bind/publish checks.
