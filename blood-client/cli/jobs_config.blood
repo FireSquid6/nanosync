@@ -131,35 +131,56 @@ priv fn yaml_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>) fails {
     }
 }
 
+priv fn yaml_merge_charge(doc: yaml.Doc, node: yaml.NodeId, mut merge_budget: u64) fails { Failure } {
+    // Count containers too: empty sources and repeated sequence/key scans must not be free.
+    let work = 1 + doc.child_count(node)
+    if work > merge_budget { fail invalid_jobs("YAML merge work budget exceeded") }
+    merge_budget -= work
+}
+
+priv fn yaml_merge_fields(doc: yaml.Doc, base: yaml.NodeId, allowed: Vec<str>, mut fields: Map<str, yaml.NodeId>, mut merge_budget: u64) fails { Failure } {
+    yaml_merge_charge(doc, base, mut merge_budget)?
+    // shortcut: nonrecursive mapping sources only; nested merges require separate parity work.
+    yaml_fields(doc, base, allowed)?
+    for name in allowed {
+        if !fields.contains(name) {
+            if doc.get(base, name) is .Some(value) { fields.insert(name.clone(), value) }
+        }
+    }
+}
+
 priv fn yaml_job_fields(doc: yaml.Doc, node: yaml.NodeId, allowed: Vec<str>, mut merge_budget: u64) -> Map<str, yaml.NodeId> fails { Failure } {
     if doc.kind(node) != .Map { fail invalid_jobs("Expected a YAML mapping") }
     let fields: Map<str, yaml.NodeId> = Map.new()
-    let merge: Option<yaml.NodeId> = .None
+    let merges: Vec<yaml.NodeId> = []
     let child = doc.first_child(node)
     while child is .Some(key) {
         let name = yaml_string(doc, key)?
         let .Some(value) = doc.next_child(node, key) else { fail invalid_jobs("Invalid YAML mapping") }
         if name == "<<" {
-            // shortcut: one nonrecursive mapping merge only; widen after separate Bun parity characterization.
-            if merge.is_some() { fail invalid_jobs("Multiple YAML merges are unsupported") }
-            let .Some(resolved) = doc.resolve(value) else { fail invalid_jobs("Invalid YAML alias") }
-            merge = .Some(resolved)
+            merges.push(value)
         } else {
             if !allowed.contains(name) { fail invalid_jobs("Unexpected job field: $name") }
             fields.insert(name, value)
         }
         child = doc.next_child(node, value)
     }
-    if merge is .Some(base) {
-        // Charge repeated anchor scans globally, without traversing or cloning value subtrees.
-        let work = doc.child_count(base)
-        if work > merge_budget { fail invalid_jobs("YAML merge work budget exceeded") }
-        merge_budget -= work
-        yaml_fields(doc, base, allowed)?
-        for name in allowed {
-            if !fields.contains(name) {
-                if doc.get(base, name) is .Some(value) { fields.insert(name.clone(), value) }
+    if !merges.is_empty() { yaml_merge_charge(doc, node, mut merge_budget)? }
+    // Explicit last values are already present; merge sources fill gaps in encounter order.
+    for merge in merges {
+        let .Some(base) = doc.resolve(merge) else { fail invalid_jobs("Invalid YAML alias") }
+        if doc.kind(base) == .Seq {
+            yaml_merge_charge(doc, base, mut merge_budget)?
+            let member = doc.first_child(base)
+            while member is .Some(item) {
+                let .Some(source) = doc.resolve(item) else { fail invalid_jobs("Invalid YAML alias") }
+                if !doc.is_null(source) {
+                    yaml_merge_fields(doc, source, allowed, mut fields, mut merge_budget)?
+                }
+                member = doc.next_child(base, item)
             }
+        } else {
+            yaml_merge_fields(doc, base, allowed, mut fields, mut merge_budget)?
         }
     }
     fields

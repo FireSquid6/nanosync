@@ -205,15 +205,68 @@ function mergeCases(): Case[] {
     ['<<: [{name: y, command: [printf]}, {name: x, command: [echo]}]', 'y', ['printf']],
     ['<<: {name: x}, <<: {command: [echo]}', 'x', ['echo']],
     ['<<: [{name: x}, {command: [echo]}]', 'x', ['echo']],
-    ['<<: {<<: {name: x, command: [echo]}}', 'x', ['echo']],
     ['name: x, command: [echo], <<: [null]', 'x', ['echo']],
   ] as const) {
     const source = `jobs: {dev: [{${body}}]}`;
     const result = oracle({ mode: 'config', source });
     assert.equal(result.groups.dev?.[0]?.name, name);
     assert.deepEqual(result.groups.dev?.[0]?.command, command);
-    add(body, source, true, 'refused');
+    add(body, source, true);
   }
+  for (const body of [
+    '<<: [{name: ignored, name: x, command: [], command: [echo]}, {name: later, command: [printf]}]',
+    '<<: {name: ignored, name: x, command: [], command: [echo]}, <<: {name: later, command: [printf]}',
+    '<<: [{name: x}, {}], <<: {name: later, command: [echo]}',
+    '<<: {name: x}, <<: [null, {name: later, command: [echo]}, {}]',
+    '<<: [{name: x}], <<: [{name: later}, {command: [echo]}]',
+    'name: x, <<: [{name: later, command: [echo]}], <<: {name: last}',
+    '<<: {name: later, command: [echo]}, name: x, <<: [{name: last}]',
+    '<<: [{name: later, command: [echo]}], <<: {name: last}, name: first, name: x',
+    'name: x, command: [echo], <<: []', 'name: x, command: [echo], <<: [null, ~, {}, null]',
+  ]) {
+    const source = `jobs: {dev: [{${body}}]}`;
+    const job = oracle({ mode: 'config', source }).groups.dev?.[0];
+    assert.equal(job?.name, 'x');
+    assert.deepEqual(job?.command, ['echo']);
+    add(body, source, true);
+  }
+  for (const body of [
+    '<<: [{pattern: ignored, pattern: literal, events: [read], events: [create]}, '
+      + '{pattern: "[", events: [delete]}]',
+    '<<: {pattern: literal}, <<: [{pattern: "[", events: [create]}]',
+    '<<: [{pattern: literal}], <<: {pattern: "[", events: [create]}',
+    'events: [create], <<: [{pattern: literal, events: [read]}], <<: {events: [delete]}',
+    '<<: {pattern: literal, events: [read]}, events: [create], <<: [{events: [delete]}]',
+    '<<: [{pattern: literal, events: [read]}], <<: {events: [delete]}, events: [read], events: [create]',
+    'pattern: literal, events: [create], <<: [null, {}, ~], <<: []',
+  ]) {
+    const source = `jobs: {dev: [{name: x, command: [echo], file: {${body}}}]}`;
+    assert.deepEqual(oracle({ mode: 'config', source }).groups.dev?.[0]?.events, ['create']);
+    add(body, source, true);
+  }
+  add('sequence aliases in job and file', 'jobs: {dev: [&sample {name: base, command: [echo], '
+    + 'file: &file {pattern: literal, events: [create]}}], other: [{<<: [*sample, {name: later}], '
+    + 'name: x, file: {<<: [*file, {events: [delete]}]}}]}', true);
+  for (const scope of ['job', 'file']) {
+    for (const merge of ['[]', '[{}]', '[null]', '[~]', '[null, {}, null]', '{}',
+      '[text]', '[false]', '[1]', '[[]]', 'null', '~', '[,]']) {
+      const source = scope === 'job' ? `jobs: {dev: [{name: x, command: [echo], <<: ${merge}}]}`
+        : `jobs: {dev: [{name: x, command: [echo], file: {pattern: x, events: [create], <<: ${merge}}}]}`;
+      const unsupported = ['[text]', '[false]', '[1]', '[[]]'].includes(merge);
+      add(`${scope} empty/null/unsupported ${merge}`, source,
+        !['null', '~', '[,]'].includes(merge), unsupported ? 'refused' : undefined);
+    }
+  }
+  for (const body of [
+    '<<: [{name: x, command: []}, {command: [echo]}]',
+    '<<: [{name: x, command: [echo]}, {unknown: x}]',
+    'name: x, command: [echo], <<: [{unknown: x}]',
+    'name: x, command: [echo], file: {<<: [{pattern: x, events: [create]}, {unknown: x}]}',
+  ]) add(body, `jobs: {dev: [{${body}}]}`, false);
+  for (const body of [
+    '<<: {<<: {name: x, command: [echo]}}',
+    '<<: [{name: x, command: [echo]}, {<<: {name: later}}]',
+  ]) add(body, `jobs: {dev: [{${body}}]}`, true, 'refused');
   for (const source of ['<<: {jobs: {dev: []}}', 'jobs: {<<: {dev: []}}']) {
     add('root/groups stay excluded', source, true, 'refused');
   }
@@ -222,6 +275,22 @@ function mergeCases(): Case[] {
   const within = base + aliases.join('');
   add('shared scan budget within', `${within}]}`, true);
   add('shared scan budget over', `${within},{<<: *sample, name: over}]}`, true, 'refused');
+  for (const file of [false, true]) {
+    for (const shape of ['null', '{}', 'keys'] as const) {
+      const body = shape === 'keys' ? '<<: [],'.repeat(1000) : `<<: [${`${shape},`.repeat(1000)}]`;
+      const job = file ? `name: x, command: [echo], file: {pattern: literal, events: [create], ${body}}`
+        : `name: x, command: [echo], ${body}`;
+      const count = { keys: 21, '{}': 32, null: 65 }[shape]!;
+      const source = `jobs: {base: [&sample {${job}}]`
+        + Array.from({ length: count - 1 }, (_, index) => `,g${index}: [*sample]`).join('');
+      add(`${file ? 'file' : 'job'} ${shape} work within`, `${source}}`, true);
+      add(`${file ? 'file' : 'job'} ${shape} work over`, `${source},over: [*sample]}`, true, 'refused');
+    }
+  }
+  const plain = `jobs: {base: [&sample {name: x, ${'command: [echo],'.repeat(1000)}}]`
+    + Array.from({ length: 33 }, (_, index) => `,g${index}: [*sample]`).join('') + '}';
+  assert(34 * 2003 > 65_536);
+  add('nonmerge alias reuse above merge-only work allowance', plain, true);
   const nested = '['.repeat(33) + ']'.repeat(33);
   const deep = `jobs: {dev: [{<<: {name: x, command: ${nested}}, command: [echo]}]}`;
   add('shadowed depth still bounded', deep, true, 'refused');
