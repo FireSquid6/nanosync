@@ -138,7 +138,7 @@ priv fn scheduler_status_json(scheduler: Scheduler, client: str, busy: bool = fa
     executing: Option<str> = .None, coordinated: bool = false) -> str
     needs { std.os.Libc, std.sys.Fs, std.sys.Random, nanosync_sqlite.Native }
     fails { Error, OwnershipError, ScheduleFileError, std.os.Errno, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let counts = if busy { Map.new<str, u64>() } else { local_conflict_counts(client)? }
+    let counts: Option<Map<str, Option<u64>>> = if busy { .None } else { local_conflict_counts(client)? }
     let points: Vec<str> = []
     for status in scheduler.list()? {
         let id = std.json.encode(status.connection_id)
@@ -147,7 +147,8 @@ priv fn scheduler_status_json(scheduler: Scheduler, client: str, busy: bool = fa
         let state = if running { "running" } else if queued { "queued" } else {
             match status.state { .Running => "idle", .Paused => "paused", .Error => "error", .Idle => "idle" }
         }
-        let conflicts = if busy { "null" } else { "${counts.lookup(status.connection_id) ?? 0}" }
+        let count: Option<u64> = if counts is .Some(values) { values.lookup(status.connection_id) ?? .Some(0) } else { .None }
+        let conflicts = if count is .Some(value) { "$value" } else { "null" }
         let last = if status.last_success is .Some(at) { "$at" } else { "null" }
         let message = if status.error is .Some(text) { std.json.encode(text) } else { "null" }
         points.push("{\"connectionId\":$id,\"paused\":${status.paused},\"running\":$running,\"queued\":$queued,\"status\":\"$state\",\"error\":$message,\"lastSuccess\":$last,\"openConflicts\":$conflicts}")

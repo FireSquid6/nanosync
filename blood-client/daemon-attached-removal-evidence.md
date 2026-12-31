@@ -92,3 +92,36 @@ CLI ELF  e4ff0a881804311914009bc53129a7208b69fc1d3c572b7c1c11402fb2c5bf1d
 ```
 
 `git diff --check` passed. Offline codehygiene 0.5.0 ran using existing Nix Python with NumPy (system Python lacked it); dense/layout findings retained for compact assertions and argv, not a clean-hygiene claim. Update 0.8.0 advertised, not installed. No broad matrix or parity checkbox closure; The coordinator removed the retained owned OUT directory after replay.
+
+## Bounded status compatibility from clean `b94cd8b`
+
+Passed the extended **same paired paused reconstructed-local fixture**, not live sync. Only status acquisition/projection changed: typed replica `OwnershipError.Busy` yields `openConflicts:null` for that point, preserving numeric peers; typed registry acquisition Busy yields all null without reading bindings. Worker-busy all-null semantics and absent-row zero default remain. All ownership/private-state checks, error refusal, scheduler fields, mutations and cleanup remain. Desktop already accepts optional/nullable counts; no desktop change or runtime claim.
+
+The actual legacy `acquireSyncLock` lease still holds the second selected replica with verified PID/starttime and private-file ABI. Exact status/list projections now succeed before/while/after the forced-removal rollback: Blood counts `[0,null,0]` by binding identity while held, then all zero after release; legacy status stays unchanged. Owner bytes/inode/metadata and complete held inventory remain unchanged. The existing forced refusal, positive first/registry lease reacquisition and final two-root cleanup/control preservation still pass. An additional actual legacy registry lease yields all-null Blood status and unchanged inventory, then numeric restoration. One private malformed replica owner record refuses Blood status with the exact existing safe error, leaves inventory unchanged, releases registry ownership, and restores status after test-owned removal. No unlocked journal read or fabricated lock-zero.
+
+### Exact setup and single replay
+
+Adapted the previous retained runner template. Strict standalone TypeScript: zero diagnostics. One successful fresh offline pinned `nanosync_cli.main` ELF build from an owned source copy/private store, Blood 0.0.23, Clang 21.1.8, Bun 1.4.2; unchanged GitHub flake locks, no CPU/target overrides. Earlier build commands refused before code generation (nullable type inference, then linear errdefer ownership); a diagnostic repeat reproduced the first refusal. Explicit Option annotations and the existing non-linear publish/release pattern resolved them. Focused check/lint of the two status functions passed; no broad tests. Core successful build command, cwd `$OUT/source`:
+
+```sh
+nix develop --offline --no-write-lock-file path:. --command \
+  blood --db "$OUT/store" build nanosync_cli.main -o "$OUT/nanosync"
+```
+
+`readelf -h/-l` and `ldd`: x86-64 ELF64 PIE, Nix glibc 2.44-25 interpreter, OpenSSL 3.5.8, SQLite 3.53.3, llhttp 9.4.3, curl 8.22.0, no missing libraries. Full inventory in `abi.txt`; not a portable/support-floor certification.
+
+**One actual bwrap run passed**, verifying distinct kernel net/PID identities, loopback-only bidirectional socket exchange, private tmpfs `/tmp`, empty `/sys`, hidden home, read-only checkout/OUT, clear environment and private cwd. Exact bwrap argv/environment and 300s build/120s runtime TERM/KILL hang guards are in `run.py`; neither guard fired. Only allowlisted runtime phase labels are printed, no raw child diagnostics/state. Observed labels: `STRICT_TS_PASS`, `FRESH_PINNED_BUILD_PASS`, `ABI_PASS`, `KERNEL_NET_PID_TMP_PASS`, `ATTACHED_REMOVAL_PASS`.
+
+Mode-0700 **`/tmp/ns-attached-status-b94cd8b`** retains runner/checker, candidate snapshots, successful source/store, ELF/copied prefix, ABI and safe phase records for **t41's single replay**, independently replayed after matching both production source snapshots and the fixture snapshot. The same strict TS, ELF ABI, kernel isolation and attached-removal pass labels matched; no coordinator rebuild or broader rerun. Runner checks fixture/two production-source snapshot identity and stored ELF digest. From the same checkout, without rebuilding:
+
+```sh
+/tmp/ns-attached-status-b94cd8b/run.sh --replay
+```
+
+```text
+fixture  0d8562cc0252839dcb6f0fc56ba359a4b14e90d2f063fba291b9051d8ad4280b
+runner   5ac11e24e4f6bc457a1b48d11bfae0fdc7dd471a6afce34235751c9df01ee91e
+CLI ELF  b1992e6c6be781d1634933bd776993797df8269dd3fb5c1226e70dded61a023c
+```
+
+Fixture finally reaps each daemon, checks exact stopped output, absent sockets/owners and removes its owned `/tmp/ns-attached-*` runtime tree. Runner checks namespace process/scratch absence and host fixture/ELF argv absence. Rejected/diagnostic source/store copies removed; the coordinator removed successful OUT after replay. Ignored `.cache/daemon-attached-status-b94cd8b/` retains runner/checker/ABI/snapshots/labels, not fixture state. Offline hygiene ran with existing Nix Python/NumPy after system Python lacked NumPy; compact assertion/argv dense/layout findings retained, not a clean-hygiene claim. Hygiene 0.8.0 update advertised, not installed. `git diff --check` passed. No dependencies, goals, agents, mobile/host changes, commit/push, broad suites or parity-gate closure.

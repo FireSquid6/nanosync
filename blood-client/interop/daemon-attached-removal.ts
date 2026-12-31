@@ -93,7 +93,7 @@ async function run(kind: 'legacy' | 'blood') {
     }
     return text;
   })();
-  async function projection(remaining: typeof bindings, servers: typeof registrations, held = false) {
+  async function projection(remaining: typeof bindings, servers: typeof registrations, held?: 'replica' | 'registry') {
     assert.deepEqual(await daemonRequest(client, 'points.list', {}), { bindings: remaining.map(binding => ({
       ...binding, serverAlias: binding.serverId === selected ? 'selected' : 'control',
     })) });
@@ -101,15 +101,10 @@ async function run(kind: 'legacy' | 'blood') {
       connections: servers.map(info => ({ serverId: info.serverId, alias: info.name, url: info.baseUrl,
         deviceId: info.deviceId, status: 'approved' })), pending: [],
     });
-    if (held && kind === 'blood') {
-      await assert.rejects(daemonRequest(client, 'status', {}), {
-        code: 'OPERATION_FAILED', message: 'Could not read local sync status', exitCode: 2,
-      });
-      return;
-    }
     assert.deepEqual(await daemonRequest(client, 'status', {}), { points: remaining.map(binding => ({
       connectionId: binding.connectionId, paused: true, running: false, status: 'paused', error: null,
-      lastSuccess: null, ...(kind === 'blood' ? { queued: false, openConflicts: 0 } : {}),
+      lastSuccess: null, ...(kind === 'blood' ? { queued: false,
+        openConflicts: held === 'registry' || (held === 'replica' && binding === bindings[1]) ? null : 0 } : {}),
     })) });
   }
   try {
@@ -148,7 +143,7 @@ async function run(kind: 'legacy' | 'blood') {
       assert.throws(() => acquireSyncLock(second), { message: 'another live process owns the sync ownership lock' });
       assert.deepEqual(snapshot(home), seed);
       const held = snapshot(home, true);
-      await projection(pointOrder, serverOrder, true);
+      await projection(pointOrder, serverOrder, 'replica');
       phase = `${kind}-rollback`;
       await assert.rejects(daemonRequest(client, 'connections.remove', { server: 'selected', force: true }), {
         code: 'OPERATION_FAILED', exitCode: 2,
@@ -158,7 +153,9 @@ async function run(kind: 'legacy' | 'blood') {
       assert.deepEqual(snapshot(home, true), held);
       assert.deepEqual(readFileSync(ownerPath), owner);
       assert.deepEqual(identity(), current);
-      await projection(pointOrder, serverOrder, true);
+      await projection(pointOrder, serverOrder, 'replica');
+      assert.deepEqual(readFileSync(ownerPath), owner);
+      assert.deepEqual(identity(), current);
       for (const path of [replicas[0]!, join(client, 'registry-lock')]) {
         assert.deepEqual(readdirSync(path).filter(name => name.startsWith('.sync-owner')), []);
         acquireSyncLock(path)();
@@ -169,6 +166,30 @@ async function run(kind: 'legacy' | 'blood') {
     assert.deepEqual(snapshot(home), seed);
     assert(!existsSync(ownerPath));
     await projection(pointOrder, serverOrder);
+    phase = `${kind}-registry`;
+    const registry = join(client, 'registry-lock');
+    const releaseRegistry = acquireSyncLock(registry);
+    try {
+      const held = snapshot(home, true);
+      await projection(pointOrder, serverOrder, 'registry');
+      assert.deepEqual(snapshot(home, true), held);
+    } finally { releaseRegistry(); }
+    await projection(pointOrder, serverOrder);
+    assert.deepEqual(snapshot(home), seed);
+    if (kind === 'blood') {
+      phase = 'blood-unsafe';
+      file(ownerPath, 'invalid owner record\n');
+      try {
+        const unsafe = snapshot(home, true);
+        await assert.rejects(daemonRequest(client, 'status', {}), {
+          code: 'OPERATION_FAILED', message: 'Could not read local sync status', exitCode: 2,
+        });
+        assert.deepEqual(snapshot(home, true), unsafe);
+        acquireSyncLock(registry)();
+      } finally { rmSync(ownerPath); }
+      await projection(pointOrder, serverOrder);
+      assert.deepEqual(snapshot(home), seed);
+    }
     phase = `${kind}-force`;
     assert.deepEqual(await daemonRequest(client, 'connections.remove', { server: 'selected', force: true }), {
       serverId: selected, removed: true, remotelyRevoked: false,
