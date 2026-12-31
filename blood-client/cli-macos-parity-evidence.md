@@ -9,6 +9,68 @@ The build had no explicit Blood `--target` or CPU override. The compiler selecte
 `arm64-apple-macosx15.0` on that host; this was a native build attempt, not a
 cross-link or a test on macOS 15.
 
+## Bounded first-TU follow-up at clean `dbf4ed8`
+
+**Stopped without a source patch.** The first blocker is still
+[`cli/native.c:122`](cli/native.c#L122): no supported Darwin atomic close-on-exec
+Unix stream socket creation was found in the pinned build environment. Plain
+`socket()` followed by `fcntl(F_SETFD, FD_CLOEXEC)` leaves a spawn inheritance
+window; `F_DUPFD_CLOEXEC` only protects the duplicate, not the original socket.
+Setting `O_NONBLOCK` separately does not address that window.
+
+- **RPC:** [`main.run`](cli/main.blood#L119) routes standalone RPC separately
+  from desktop launch, jobs and service entry points; client enroll/connect
+  also call [`exchange`](cli/rpc.blood#L68). `exchange` validates the private
+  socket path, calls `Rpc.open`, and defers `Rpc.close` on success. At the C ABI,
+  open returns an `int64_t` handle or negative native errno, line returns an
+  `int32_t` length/EOF/negative errno, and close closes the fd and wipes the
+  allocation. The send keeps `MSG_NOSIGNAL`; open errors clean up locally.
+- **Why standalone sequencing is insufficient:** `exchange` is public and
+  `Rpc` is a shareable FFI provider. [Desktop setup](desktop/setup.blood#L71)
+  already calls it from a [worker](desktop/main.blood#L380); the host also has
+  [`Process.run_status` subprocess paths](desktop/client.blood#L155). The current
+  UI serializes its own work with `busy`; this is not a process-wide guarantee
+  on the exported provider. A host can call `exchange` on one thread while
+  another spawns a child that inherits open fds. Neither `Rpc.open` nor the
+  public API coordinates with such a spawn. No race was measured in the desktop.
+- **Secret file:** enroll, connect and server init reach
+  [`secret`](cli/prompts.blood#L69); prepared recovery also uses the durable
+  branch from [`provision`](cli/provision.blood#L97). Both C symbols return an
+  `int32_t` byte count or negative native errno. The reader uses atomic
+  `O_CLOEXEC` and real `O_NOFOLLOW`, checks regular file/mode/owner/link count and
+  bounds, verifies identity, size and mtime to nanosecond precision, and closes
+  its fds. The durable branch also syncs the file and opens its parent with
+  `O_NOFOLLOW | O_DIRECTORY` for directory sync. The Blood wrapper wipes the
+  staging buffer and maps read failure to `OPERATION_FAILED`. No checks were
+  removed or changed; Darwin exposes real `O_NOFOLLOW` with `_DARWIN_C_SOURCE`
+  and names the timestamp `st_mtimespec`.
+
+One pinned offline native invocation reproduced the blocker (Blood 0.0.23
+`#d1b78d0b`, store `#ce5d0f30`; Clang 21.1.8, `arm64-apple-darwin`). Used the
+scratch environment and locked Nix shell below, with the existing absolute
+`blood` executable saved as `BLOOD_BIN` before changing HOME. In that shell:
+
+```sh
+"$BLOOD_BIN" pkg fetch --offline
+"$BLOOD_BIN" build nanosync_cli.main -o "$OUT/nanosync"
+"$BLOOD_CC" --target=arm64-apple-macosx15.0 -D_DARWIN_C_SOURCE -fsyntax-only cli/native.c
+```
+
+Fetch exited 0. Build exited 1 (`error: native link failed for nanosync_cli.main`,
+`cli/native.c: clang exited 1`); no executable. Clang reported undeclared
+`SOCK_CLOEXEC`/`SOCK_NONBLOCK` at `122:45`/`122:60`, undeclared `O_NOFOLLOW` at
+`381:48`/`406:69`, and four missing `st_mtim` members at
+`417:16`/`417:40`/`417:65`/`417:90`. The focused syntax probe exited 1 with just
+those two socket and four timestamp errors: both `O_NOFOLLOW` errors cleared.
+The owned `/private/tmp/nanosync-cli-mac-dbf4ed8.UglFaOrL` directory (including
+logs, cache, DB, packages, HOME, and TMPDIR) was removed. No native fixture,
+CLI, service or UI was run.
+
+**Next requirement:** find a supported atomic descriptor primitive or establish
+process-wide spawn exclusion for the shared RPC provider before changing this
+TU. The earlier independent `cli/jobs.c` condition-clock diagnostic below was
+not rechecked and is not a newly observed build failure. No parity gate closed.
+
 ## Exact failure and reproduction
 
 From the repository root, with the existing Blood 0.0.23 on `PATH` and cached Nix
