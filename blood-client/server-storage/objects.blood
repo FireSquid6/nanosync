@@ -120,7 +120,9 @@ pub fn download(database: nanosync_sqlite.Database, disk: Disk, identity: Identi
             _ => ?,
         }
     } else { (0, 0) }
-    if length > OBJECT_LIMIT.to_i64() {
+    // Keep tiny and out-of-ordinary-cap chunk catalogs on their existing path.
+    if length > OBJECT_LIMIT.to_i64() ||
+        (kind == .Chunk && length >= 97 && length <= (nanosync_protocol.CHUNK_SIZE + 96).to_i64()) {
         return download_existing(database, disk, identity, request, kind, id, checksum, length.to_u64(), version, range)?
     }
     let bytes = disk.read(object_key(identity.legacy, identity.vault, kind, id))?
@@ -153,6 +155,8 @@ priv fn download_existing(database: nanosync_sqlite.Database, disk: Disk, identi
         Native.read_open(disk.handle, name, length, mut out)
     }
     if file < 0 {
+        // Ordinary buffered reads treated unsafe opens and over-buffer files as storage errors.
+        if length <= OBJECT_LIMIT && file != -2 && file != -74 { fail Error.Storage }
         let state = if file == -2 { "missing" } else { "corrupt" }
         if file != -2 && file != -1 && file != -20 && file != -22 && file != -40 && file != -74 { fail Error.Storage }
         mark_unavailable(database, identity, id, state)?

@@ -25,6 +25,10 @@ assert(process.argv.length === 3 ||
   (process.argv.length === 4 && process.argv[3] === '--cli-server-run'));
 const cliServerRun = process.argv[3] === '--cli-server-run';
 const observer = process.env.NS_TEST_EGRESS_OBSERVER;
+const ordinaryChunk = process.env.NS_TEST_ORDINARY_CHUNK;
+assert(!ordinaryChunk || (ordinaryChunk === 'true' && observer && !cliServerRun &&
+  !process.env.NS_TEST_INDEX_CHROMIUM && !process.env.NS_TEST_UPLOAD_INGRESS &&
+  !process.env.NS_TEST_READ_HOLD), 'ordinary chunk mode requires only the passive egress observer');
 const readHold = process.env.NS_TEST_READ_HOLD;
 const uploadObserver = process.env.NS_TEST_UPLOAD_INGRESS;
 const uploadEarlyEof = process.env.NS_TEST_UPLOAD_EARLY_EOF;
@@ -386,6 +390,30 @@ try {
   stage = 'encrypt/upload';
   const saved = credentials(client);
   const master = Buffer.from(saved.masterKey, 'hex');
+  if (ordinaryChunk) {
+    stage = 'ordinary chunk generation';
+    const plaintext = new Uint8Array(4 * 1024 * 1024);
+    for (let index = 0; index < plaintext.length; index++) plaintext[index] = index % 251;
+    const object = await encryptChunk(plaintext, master, saved.vaultId);
+    master.fill(0);
+    assert.equal(object.frame.length, 4_194_400);
+    await legacy.stop(); legacy = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'ordinary Blood chunk upload';
+    preview = await startPreview();
+    const remote = new HttpRemote({ ...saved, baseUrl: preview.url, fetch, retries: 0 });
+    const caps = await remote.capabilities();
+    assert.equal(caps.limits.maximumObjectCiphertextBytes, 8_388_608);
+    assert.equal(await remote.upload(object, saved.vaultId, 'ordinary-chunk-egress'), 'stored');
+    await healthy(preview.url);
+    await preview.stop(); preview = undefined;
+    assert(!existsSync(join(directory, '.sync-owner')));
+    stage = 'ordinary chunk observed nonwritable health and drain';
+    await queuedHealth(binary, directory, saved.token, saved.vaultId, object, observer!, caps, true);
+    assert(!existsSync(join(directory, '.sync-owner')));
+    console.log('ORDINARY_CHUNK_EXACT_EOF_LEASE_RELEASED');
+    return;
+  }
   if (uploadObserver) {
     stage = 'authorized upload ingress';
     const plaintext = new Uint8Array(4 * 1024 * 1024);

@@ -34,7 +34,7 @@ export async function publicHead(url: string, token: string, vault?: string) {
     cacheControl: response.headers.get('cache-control') };
 }
 
-// Only called by the disposable large-read fixture with its own generated credentials/object.
+// Disposable read fixtures only, with their own generated credentials/object.
 export async function queuedHealth(
   binary: string, root: string, token: string, vault: string, object: EncryptedObject, guard: string,
   capabilities: unknown, observer = false, head?: Awaited<ReturnType<typeof publicHead>>,
@@ -390,7 +390,7 @@ export async function queuedHealth(
     const body = Promise.withResolvers<Buffer>();
     const parts: Buffer[] = [];
     let fileDone = false;
-    const request = `GET /v1/objects/manifest/${object.reference.objectId} HTTP/1.1\r\n` +
+    const request = `GET /v1/objects/${object.reference.objectType}/${object.reference.objectId} HTTP/1.1\r\n` +
       `Host: localhost\r\nAuthorization: Bearer ${token}\r\nX-Nanosync-Vault-Id: ${vault}\r\n\r\n`;
     if (observer) {
       assert(process.env.NS_TEST_EGRESS_PYTHON, 'observer requires the pinned offline Python');
@@ -446,7 +446,8 @@ export async function queuedHealth(
     const pausedBytes = received;
     const health = await fetch(new URL('/v1/health', url));
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { protocolVersion: 1, status: 'ok' });
+    assert.equal(health.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(await health.text(), '{"protocolVersion":1,"status":"ok"}');
     assert(!fileDone, 'file must remain pending until explicit reader/readiness release');
 
     if (observer) await Promise.race([pendingHealth.promise, earlyExit]);
@@ -598,11 +599,11 @@ export async function queuedHealth(
     console.log(observer
       ? 'observer loopback: normal header/body prefix -> owned reader paused -> real poll nonwritable -> ' +
         'Blood health and exact capabilities 200 while paused/pending -> ' +
-        'reader resumed -> exact 9 MiB file/EOF -> ' +
+        `reader resumed -> exact ${object.frame.length}-byte ${object.reference.objectType}/EOF -> ` +
         'capabilities 200 -> SIGTERM 0/reaped/listener refused'
       : 'guarded real loopback: file header sent -> ' +
         'Blood health and exact capabilities 200 while file pending -> ' +
-        'readiness released -> exact normal 9 MiB file/EOF -> SIGTERM 0');
+        `readiness released -> exact normal ${object.frame.length}-byte file/EOF -> SIGTERM 0`);
   } catch {
     if (browserIndex) console.log(`FAIL_${phase}`);
     throw Error('queued response check failed; payload suppressed');

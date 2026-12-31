@@ -373,7 +373,8 @@ struct file_write {
 static int file_write_init(struct file_write *cursor, int fd, int file, uint64_t length,
     uint64_t start, uint64_t end, const unsigned char *header, uint64_t header_length) {
     _Static_assert(sizeof(off_t) >= 8, "positioned reads require 64-bit off_t");
-    if (length <= 8388608 || length > 67108864 || start > end || end > length) return -EINVAL;
+    if (!((length >= 97 && length <= 4194400) || length > 8388608) ||
+        length > 67108864 || start > end || end > length) return -EINVAL;
     struct stat info;
     if (fstat(file, &info)) return -errno;
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_nlink != 1 ||

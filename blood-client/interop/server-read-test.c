@@ -530,6 +530,46 @@ static void cursor_checks(int writer, struct server_disk *disk, int baseline) {
     assert(descriptor_count() == baseline);
 }
 
+static void ordinary_chunk_checks(int writer, struct server_disk *disk, int baseline) {
+    const uint64_t lengths[] = { 97, 4194400 };
+    for (size_t index = 0; index < sizeof(lengths) / sizeof(*lengths); index++) {
+        uint64_t length = lengths[index];
+        assert(ftruncate(writer, 0) == 0 && ftruncate(writer, (off_t)length) == 0);
+        unsigned char out[112];
+        int file = (int)nanosync_server_read_open(disk, "object", length, out, sizeof(out));
+        assert(file >= 0 && file == inspected_fd);
+        assert(lseek(file, 0, SEEK_CUR) == (off_t)length);
+        transfer(file, length, 0, length);
+        transfer(file, length, length - 1, length);
+        assert(lseek(file, 0, SEEK_CUR) == (off_t)length);
+        assert(close(file) == 0 && descriptor_count() == baseline);
+
+        assert(ftruncate(writer, 8388610) == 0);
+        inspect_calls = 0;
+        memset(out, 0xa5, sizeof(out));
+        assert(nanosync_server_read_open(disk, "object", length, out, sizeof(out)) == -EFBIG);
+        assert(inspect_calls == 0 && out[0] == 0xa5 && hashes_live == 0);
+        assert(nanosync_server_read_open(disk, "object", 8388609, out, sizeof(out)) == -EBADMSG);
+        assert(descriptor_count() == baseline);
+
+        assert(symlinkat("object", disk->objects, "fixture-alias") == 0);
+        assert(nanosync_server_read_open(disk, "fixture-alias", length, out, sizeof(out)) == -ELOOP);
+        assert(unlinkat(disk->objects, "fixture-alias", 0) == 0);
+        assert(fchmod(writer, 0644) == 0);
+        assert(nanosync_server_read_open(disk, "object", length, out, sizeof(out)) == -EPERM);
+        assert(fchmod(writer, 0600) == 0);
+        assert(descriptor_count() == baseline);
+    }
+    const uint64_t retained[] = { 0, 1, 96, 4194401, 8388608, 67108865 };
+    for (size_t index = 0; index < sizeof(retained) / sizeof(*retained); index++) {
+        unsigned char out[112];
+        struct file_write cursor;
+        assert(nanosync_server_read_open(disk, "object", retained[index], out, sizeof(out)) == -EINVAL);
+        assert(file_write_init(&cursor, -1, writer, retained[index], 0, retained[index], out, 1) == -EINVAL);
+        assert(descriptor_count() == baseline);
+    }
+}
+
 int main(void) {
     char directory[] = "/tmp/nanosync-read-test-XXXXXX";
     assert(mkdtemp(directory));
@@ -545,6 +585,7 @@ int main(void) {
     assert(nanosync_server_read_open(&disk, "absent", 8388609, out, sizeof(out)) == -ENOENT);
     assert(nanosync_server_read_open(&disk, "object", 8388609, out, sizeof(out)) == -EBADMSG);
     assert(descriptor_count() == baseline);
+    ordinary_chunk_checks(writer, &disk, baseline);
     inspect_checks(writer, &disk, baseline);
     verify_checks(writer, &disk, baseline);
     cancellation_checks(writer, &disk, baseline);

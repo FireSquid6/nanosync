@@ -107,6 +107,125 @@ test "positive supported catalog ranges reject before disk and leave integrity u
     }
 }
 
-priv fn read_catalog(database: nanosync_sqlite.Database, length: u64, checksum: str) needs { nanosync_sqlite.Native } fails { Error } {
-    execute(database, "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status) VALUES(?,?,'manifest',?,?,1,0,'verified')", [MAINTENANCE_VAULT.clone(), ZERO_DIGEST.clone(), checksum.clone(), "$length"])?
+test "ordinary chunk verified file dispatch retains tiny invalid and zero catalog behavior" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cap = nanosync_protocol.CHUNK_SIZE + 96
+        let lengths: Vec<u64> = [0, 1, 96, 97, cap, cap + 1]
+        for length in lengths {
+            let temporary = std.r#test.TempDir.with_prefix("nanosync-chunk-read")?
+            defer temporary.close_quiet()
+            let root = std.path.join(temporary.path(), "server")
+            initialize_directory(root)?
+            let disk = Disk.open(root)?
+            defer disk.close()
+            let database = auth_database()?
+            defer database.close() ?? ()
+            execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+            let identity = Identity { principal: "", device: "", vault: MAINTENANCE_VAULT.clone(), legacy: true }
+            // This isolated fixture also covers catalogs the production schema cannot admit.
+            control(database, "PRAGMA ignore_check_constraints=ON")?
+            control(database, "DROP TRIGGER object_catalog_immutable")?
+            let bytes: Vec<u8> = Vec.filled(length, 0)
+            let checksum = digest(bytes)?
+            read_catalog(database, length, checksum, .Chunk)?
+            let key = object_key(true, identity.vault, .Chunk, ZERO_DIGEST)
+            if length > 0 {
+                let refused = download(database, disk, identity, Request { method: "GET", path: "", range: "bytes=$length-" }, .Chunk, ZERO_DIGEST)?
+                assert(refused.status == 416 && refused.file == -1)
+                assert(refused.headers == "Content-Type: application/json; charset=utf-8\r\nContent-Range: bytes */$length\r\n")
+                refused.close()
+                assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='verified' AND integrity_checked_at_ms IS NULL")?)
+            }
+            let missing = download(database, disk, identity, Request { method: "GET", path: "" }, .Chunk, ZERO_DIGEST) catch {
+                Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+                _ => ?,
+            }
+            missing.close()
+            assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='missing'")?)
+            assert(disk.put(key, bytes)?)
+            let ranges: Vec<str> = if length == 0 { [""] } else { ["", "bytes=-1"] }
+            for range in ranges {
+                let request = Request { method: "GET", path: "", range: range.clone() }
+                let reply = download(database, disk, identity, request, .Chunk, ZERO_DIGEST)?
+                let backed = length >= 97 && length <= cap
+                assert((reply.file >= 0) == backed)
+                assert(reply.status == if range.is_empty() { 200 } else { 206 })
+                let start = if range.is_empty() || length == 0 { 0 } else { length - 1 }
+                let range_header = if range.is_empty() { "" } else { "Content-Range: bytes $start-${length - 1}/$length\r\n" }
+                assert(reply.headers == "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nX-Nanosync-Protocol-Version: 1\r\nX-Nanosync-Object-Format-Version: 1\r\nX-Nanosync-Object-Type: chunk\r\nX-Nanosync-Ciphertext-Sha256: $checksum\r\n$range_header")
+                if backed {
+                    assert(reply.body.is_empty() && reply.file_length == length && reply.start == start && reply.end == length)
+                } else { assert(reply.body == bytes.slice(start, length)) }
+                reply.close()
+            }
+            // Even a suffix must verify the whole object before producing success headers.
+            execute(database, "UPDATE object_catalog SET ciphertext_checksum=?", [ZERO_DIGEST.clone()])?
+            let corrupt = download(database, disk, identity, Request { method: "GET", path: "", range: "bytes=-1" }, .Chunk, ZERO_DIGEST) catch {
+                Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+                _ => ?,
+            }
+            assert(corrupt.file == -1 && !corrupt.headers.contains("Accept-Ranges"))
+            corrupt.close()
+            assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='corrupt'")?)
+            execute(database, "UPDATE object_catalog SET ciphertext_length=-1")?
+            let negative = download(database, disk, identity, Request { method: "GET", path: "" }, .Chunk, ZERO_DIGEST) catch {
+                Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+                _ => ?,
+            }
+            negative.close()
+            assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='corrupt'")?)
+        }
+    }
+}
+
+test "ordinary unsafe and over-buffer reads retain storage errors without integrity mutation" {
+    provide { Native, nanosync_sqlite.Native, nanosync_sync_native.OpenSsl, std.sys.SystemFs, std.sys.SystemEnv } {
+        let kinds: Vec<nanosync_protocol.ObjectKind> = [.Chunk, .Manifest]
+        for kind in kinds {
+            let temporary = std.r#test.TempDir.with_prefix("nanosync-read-errors")?
+            defer temporary.close_quiet()
+            let root = std.path.join(temporary.path(), "server")
+            initialize_directory(root)?
+            let disk = Disk.open(root)?
+            defer disk.close()
+            let database = auth_database()?
+            defer database.close() ?? ()
+            execute(database, "INSERT INTO server_state(singleton,vault_id,current_sequence) VALUES(1,?,0)", [MAINTENANCE_VAULT.clone()])?
+            let identity = Identity { principal: "", device: "", vault: MAINTENANCE_VAULT.clone(), legacy: true }
+            let ordinary = kind == .Chunk
+            let length: u64 = if ordinary { 97 } else { OBJECT_LIMIT + 1 }
+            read_catalog(database, length, ZERO_DIGEST, kind)?
+            let key = object_key(true, identity.vault, kind, ZERO_DIGEST)
+            let path = std.path.join(std.path.join(root, "objects"), key)
+            let bytes: Vec<u8> = Vec.filled(OBJECT_LIMIT + 2, 0)
+            assert(disk.put(key, bytes)?)
+            let target = std.path.join(root, "fixture-target")
+            std.sys.write_text(target, "untouched")?
+            for state in ["oversized", "symlink"] {
+                if state == "symlink" {
+                    std.sys.Fs.remove(path)?
+                    std.sys.Fs.symlink(target, path)?
+                }
+                execute(database, "UPDATE object_catalog SET integrity_status='verified',integrity_checked_at_ms=NULL")?
+                let reply = download(database, disk, identity, Request { method: "GET", path: "", range: "bytes=80-95" }, kind, ZERO_DIGEST) catch {
+                    Error.Storage => error_reply(500, "INTERNAL"),
+                    Error.Api { status, code } => { assert(status == 503 && code == "UNAVAILABLE"); error_reply(status, code) },
+                    _ => ?,
+                }
+                assert(reply.status == if ordinary { 500 } else { 503 })
+                assert(reply.file == -1 && !reply.headers.contains("Accept-Ranges"))
+                reply.close()
+                if ordinary {
+                    assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='verified' AND integrity_checked_at_ms IS NULL")?)
+                } else {
+                    assert(exists(database, "SELECT 1 FROM object_catalog WHERE integrity_status='corrupt' AND integrity_checked_at_ms IS NOT NULL")?)
+                }
+                assert(std.sys.Fs.read_text(target)? == "untouched")
+            }
+        }
+    }
+}
+
+priv fn read_catalog(database: nanosync_sqlite.Database, length: u64, checksum: str, kind: nanosync_protocol.ObjectKind = .Manifest) needs { nanosync_sqlite.Native } fails { Error } {
+    execute(database, "INSERT INTO object_catalog(vault_id,object_id,object_type,ciphertext_checksum,ciphertext_length,object_format_version,durable_created_at_ms,integrity_status) VALUES(?,?,?,?,?,1,0,'verified')", [MAINTENANCE_VAULT.clone(), ZERO_DIGEST.clone(), kind_text(kind), checksum.clone(), "$length"])?
 }

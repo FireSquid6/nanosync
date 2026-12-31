@@ -549,13 +549,17 @@ static void file_verify_close(struct file_verify *owner) {
 static void file_verify_begin(struct file_verify *owner, void *handle, const char *key,
     uint64_t expected) {
     int file = -EINVAL;
-    if (expected > 8388608 && expected <= 67108864) file = object_open(handle, key);
+    if (((expected >= 97 && expected <= 4194400) || expected > 8388608) &&
+        expected <= 67108864) file = object_open(handle, key);
     if (file < 0) {
         owner->inspect = (struct file_inspect){ .file = -1, .done = 1,
             .expected = expected, .result = file };
         return;
     }
     file_inspect_init(&owner->inspect, file, expected, owner->out);
+    // Match the old ordinary read buffer cap before classifying a length mismatch.
+    if (expected <= 4194400 && owner->inspect.result > 8388608)
+        owner->inspect.result = -EFBIG;
     if (owner->inspect.done) file_verify_close(owner);
 }
 
